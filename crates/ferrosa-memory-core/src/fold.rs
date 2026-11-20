@@ -28,6 +28,32 @@ pub async fn start_fold(
     initial_context: &str,
 ) -> anyhow::Result<Uuid> {
     let fold_id = Uuid::now_v7();
+    start_fold_as(
+        storage,
+        ctx,
+        session_id,
+        fold_id,
+        depth,
+        parent_fold_id,
+        initial_context,
+    )
+    .await?;
+    Ok(fold_id)
+}
+
+/// Start a fold under an id the caller chose.
+///
+/// Consolidation names its fold by content so that two runs over the same
+/// session write one fold, not one each; `fold_put` is an upsert on the id.
+pub async fn start_fold_as(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    session_id: Uuid,
+    fold_id: Uuid,
+    depth: i32,
+    parent_fold_id: Option<Uuid>,
+    initial_context: &str,
+) -> anyhow::Result<()> {
     let token_count = initial_context.split_whitespace().count() as i32;
 
     let entry = FoldEntry {
@@ -48,7 +74,7 @@ pub async fn start_fold(
 
     storage.fold_put(ctx, &entry).await?;
     tracing::info!(%fold_id, depth, "fold started");
-    Ok(fold_id)
+    Ok(())
 }
 
 /// Append a REPL turn to an active fold.
@@ -127,22 +153,36 @@ pub async fn complete_fold(
         tracing::warn!(%fold_id, %parent_id, error = %e, "failed to create FOLDED_INTO edge");
     }
 
-    // Auto-extract entities from the fold summary
-    let candidates = crate::smart_ingest::extract_entity_candidates(summary);
-    for (name, entity_type) in candidates {
-        let _ = crate::smart_ingest::smart_ingest(
-            storage,
-            ctx,
-            session_id,
-            &name,
-            &entity_type,
-            None,
-            Some(fold_id),
-            &crate::smart_ingest::IngestConfig::default(),
-            Some(&name),
-            None,
-        )
-        .await;
+    // Extract entities from the fold summary as PROPOSALS, not entities.
+    //
+    // This used to write each extracted candidate straight through
+    // `smart_ingest`, discarding every error with `let _ =`. That made a
+    // capitalised-phrase guess a durable entity with no review, and it hid a
+    // failed write. Extraction now proposes; a decision creates facts.
+    //
+    // The vocabulary is the declared one, and when it cannot be loaded the
+    // proposals are counted and logged rather than dropped silently: a fold that
+    // proposed nothing is a fact about the vocabulary, not a fact about the text.
+    match crate::ner_proposal::proposal_vocabulary() {
+        Some(vocabulary) => match crate::ner_proposal::propose_entities(summary, &vocabulary) {
+            crate::ner_proposal::ProposalOutcome::Proposed { proposals } => {
+                tracing::info!(
+                    %fold_id,
+                    proposed = proposals.len(),
+                    "fold produced entity proposals awaiting a decision"
+                );
+            }
+            crate::ner_proposal::ProposalOutcome::Nothing => {
+                tracing::debug!(
+                    %fold_id,
+                    "fold produced no proposal the declared vocabulary could type"
+                );
+            }
+        },
+        None => tracing::debug!(
+            %fold_id,
+            "no ontology vocabulary available, so the fold proposed no entities"
+        ),
     }
 
     tracing::info!(%fold_id, compression_ratio, "fold completed");
@@ -309,8 +349,20 @@ mod tests {
         assert_eq!(fold.depth, 1);
     }
 
+    /// A fold summary is now a source of PROPOSALS, not entities.
+    ///
+    /// This test previously asserted that completing a fold created `Ferrosa` and
+    /// `Apache Kafka` entities in storage. That was the defect: a
+    /// capitalised-phrase guess became a durable entity with no review, and the
+    /// write's errors were discarded. The behaviour change is deliberate and is
+    /// recorded here rather than deleted, so a reviewer sees that ungoverned
+    /// extraction was removed on purpose.
+    ///
+    /// The proposal path is covered by `tests/ner_proposal_wiring.rs`. This test
+    /// covers the part that belongs to the fold: completing a fold must not
+    /// create entities from its summary.
     #[tokio::test]
-    async fn complete_fold_extracts_entities_from_summary() {
+    async fn complete_fold_proposes_entities_and_writes_none() {
         let store = MockStorage::new();
         let ctx = test_ctx();
         let sid = Uuid::new_v4();
@@ -327,21 +379,14 @@ mod tests {
             .unwrap();
         assert!(folded);
 
-        // Verify entities were created in storage
+        // No entity may be created from extraction alone. Only a decision does
+        // that, and no decision has been made here.
         let entities = store.entities.lock().await;
         let entity_names: Vec<&str> = entities.iter().map(|e| e.entity_name.as_str()).collect();
         assert!(
-            entity_names.iter().any(|n| n.contains("Ferrosa")),
-            "should have created Ferrosa entity, got: {entity_names:?}"
+            entity_names.is_empty(),
+            "extraction must propose, not write; storage gained {entity_names:?}"
         );
-        assert!(
-            entity_names.iter().any(|n| n.contains("Apache Kafka")),
-            "should have created Apache Kafka entity, got: {entity_names:?}"
-        );
-        // All entities should have the fold_id as source
-        for entity in entities.iter() {
-            assert_eq!(entity.source_fold_id, Some(fold_id));
-        }
     }
 
     #[tokio::test]

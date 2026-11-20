@@ -1,0 +1,170 @@
+{
+  "contract": "memory-tenant-grants/v1",
+  "about": "Shared resolver parity cases (design §3). Checked into ferrosa-dbaas and ferrosa-memory-private; each repo's CI evaluates every case and must produce `expect`. Inputs are exactly the contract rows plus the caller's resolved standing. `expect` is {right, basis, audit?} or null (no access) or {error: <code>}; `audit` (absent = false) is whether the access must be audited before it is served.",
+  "now": "2026-10-15T12:00:00Z",
+  "ids": {
+    "org": "00000000-0000-0000-0000-0000000000a0",
+    "other_org": "00000000-0000-0000-0000-0000000000a9",
+    "tenant": "00000000-0000-0000-0000-0000000000f0",
+    "owner": "00000000-0000-0000-0000-0000000000b1",
+    "user": "00000000-0000-0000-0000-0000000000b2",
+    "group": "00000000-0000-0000-0000-0000000000c1",
+    "domain": "00000000-0000-0000-0000-0000000000d1"
+  },
+  "cases": [
+    {
+      "name": "unknown tenant",
+      "tenant": null, "grants": [],
+      "standing": {"account": "user"},
+      "expect": {"error": "tenant_not_found"}
+    },
+    {
+      "name": "pending tenant is not served",
+      "tenant": {"authority_version": 1, "revocation_epoch": 1, "status": "pending", "kind": "org", "owner_org": "org", "owner_account": null, "grant_count": 0},
+      "grants": [],
+      "standing": {"account": "user", "org_roles": {"org": "admin"}},
+      "expect": {"error": "tenant_not_active"}
+    },
+    {
+      "name": "archived tenant is not served",
+      "tenant": {"authority_version": 4, "revocation_epoch": 3, "status": "archived", "kind": "org", "owner_org": "org", "owner_account": null, "grant_count": 0},
+      "grants": [],
+      "standing": {"account": "user", "platform_admin": true},
+      "expect": {"error": "tenant_not_active"}
+    },
+    {
+      "name": "stale grant row fails closed",
+      "tenant": {"authority_version": 3, "revocation_epoch": 2, "status": "active", "kind": "org", "owner_org": "org", "owner_account": null, "grant_count": 1},
+      "grants": [{"principal_type": "account", "principal_id": "user", "access_right": "write", "expires_at": null, "authority_version": 2}],
+      "standing": {"account": "user"},
+      "expect": {"error": "grant_projection_stale"}
+    },
+    {
+      "name": "missing grant row fails closed",
+      "tenant": {"authority_version": 3, "revocation_epoch": 2, "status": "active", "kind": "org", "owner_org": "org", "owner_account": null, "grant_count": 2},
+      "grants": [{"principal_type": "org_role", "principal_id": "org/admin", "access_right": "admin", "expires_at": null, "authority_version": 3}],
+      "standing": {"account": "user"},
+      "expect": {"error": "grant_projection_incomplete"}
+    },
+    {
+      "name": "personal owner is admin",
+      "tenant": {"authority_version": 1, "revocation_epoch": 1, "status": "active", "kind": "personal", "owner_org": null, "owner_account": "owner", "grant_count": 0},
+      "grants": [],
+      "standing": {"account": "owner"},
+      "expect": {"right": "admin", "basis": "personal_owner"}
+    },
+    {
+      "name": "org owner has nothing on a member's personal tenant",
+      "tenant": {"authority_version": 1, "revocation_epoch": 1, "status": "active", "kind": "personal", "owner_org": null, "owner_account": "owner", "grant_count": 0},
+      "grants": [],
+      "standing": {"account": "user", "org_roles": {"org": "owner"}},
+      "expect": null
+    },
+    {
+      "name": "platform admin gets no content on someone else's personal tenant",
+      "tenant": {"authority_version": 1, "revocation_epoch": 1, "status": "active", "kind": "personal", "owner_org": null, "owner_account": "owner", "grant_count": 0},
+      "grants": [],
+      "standing": {"account": "user", "platform_admin": true},
+      "expect": null
+    },
+    {
+      "name": "platform admin holding an admin grant on someone else's personal tenant is audited",
+      "tenant": {"authority_version": 1, "revocation_epoch": 1, "status": "active", "kind": "personal", "owner_org": null, "owner_account": "owner", "grant_count": 1},
+      "grants": [{"principal_type": "account", "principal_id": "user", "access_right": "admin", "expires_at": null, "authority_version": 1}],
+      "standing": {"account": "user", "platform_admin": true},
+      "expect": {"right": "admin", "basis": "grant", "audit": true}
+    },
+    {
+      "name": "super-admin with an explicit share of a personal tenant is served by the grant (and must be audited, GAP-110)",
+      "tenant": {"authority_version": 2, "revocation_epoch": 1, "status": "active", "kind": "personal", "owner_org": null, "owner_account": "owner", "grant_count": 1},
+      "grants": [{"principal_type": "account", "principal_id": "user", "access_right": "read", "expires_at": null, "authority_version": 2}],
+      "standing": {"account": "user", "platform_admin": true},
+      "expect": {"right": "read", "basis": "grant", "audit": true}
+    },
+    {
+      "name": "explicit share of a personal tenant",
+      "tenant": {"authority_version": 2, "revocation_epoch": 1, "status": "active", "kind": "personal", "owner_org": null, "owner_account": "owner", "grant_count": 1},
+      "grants": [{"principal_type": "account", "principal_id": "user", "access_right": "read", "expires_at": null, "authority_version": 2}],
+      "standing": {"account": "user"},
+      "expect": {"right": "read", "basis": "grant"}
+    },
+    {
+      "name": "org viewer reads the org tenant",
+      "tenant": {"authority_version": 1, "revocation_epoch": 1, "status": "active", "kind": "org", "owner_org": "org", "owner_account": null, "grant_count": 2},
+      "grants": [
+        {"principal_type": "org_role", "principal_id": "org/admin", "access_right": "admin", "expires_at": null, "authority_version": 1},
+        {"principal_type": "org_role", "principal_id": "org/viewer", "access_right": "read", "expires_at": null, "authority_version": 1}
+      ],
+      "standing": {"account": "user", "org_roles": {"org": "viewer"}},
+      "expect": {"right": "read", "basis": "grant"}
+    },
+    {
+      "name": "a role in another org never matches",
+      "tenant": {"authority_version": 1, "revocation_epoch": 1, "status": "active", "kind": "org", "owner_org": "org", "owner_account": null, "grant_count": 2},
+      "grants": [
+        {"principal_type": "org_role", "principal_id": "org/admin", "access_right": "admin", "expires_at": null, "authority_version": 1},
+        {"principal_type": "org_role", "principal_id": "org/viewer", "access_right": "read", "expires_at": null, "authority_version": 1}
+      ],
+      "standing": {"account": "user", "org_roles": {"other_org": "owner"}},
+      "expect": null
+    },
+    {
+      "name": "org admin is admin on a shared tenant without a matching grant row",
+      "tenant": {"authority_version": 1, "revocation_epoch": 1, "status": "active", "kind": "group", "owner_org": "org", "owner_account": null, "grant_count": 2},
+      "grants": [
+        {"principal_type": "org_role", "principal_id": "org/owner", "access_right": "admin", "expires_at": null, "authority_version": 1},
+        {"principal_type": "group", "principal_id": "group", "access_right": "write", "expires_at": null, "authority_version": 1}
+      ],
+      "standing": {"account": "user", "org_roles": {"org": "admin"}},
+      "expect": {"right": "admin", "basis": "org_manager"}
+    },
+    {
+      "name": "highest right wins across group and domain",
+      "tenant": {"authority_version": 5, "revocation_epoch": 2, "status": "active", "kind": "security_domain", "owner_org": "org", "owner_account": null, "grant_count": 3},
+      "grants": [
+        {"principal_type": "org_role", "principal_id": "org/admin", "access_right": "admin", "expires_at": null, "authority_version": 5},
+        {"principal_type": "group", "principal_id": "group", "access_right": "read", "expires_at": null, "authority_version": 5},
+        {"principal_type": "security_domain", "principal_id": "domain", "access_right": "write", "expires_at": null, "authority_version": 5}
+      ],
+      "standing": {"account": "user", "org_roles": {"org": "viewer"}, "groups": ["group"], "security_domains": ["domain"]},
+      "expect": {"right": "write", "basis": "grant"}
+    },
+    {
+      "name": "expired grant is absent",
+      "tenant": {"authority_version": 2, "revocation_epoch": 1, "status": "active", "kind": "org", "owner_org": "org", "owner_account": null, "grant_count": 2},
+      "grants": [
+        {"principal_type": "org_role", "principal_id": "org/admin", "access_right": "admin", "expires_at": null, "authority_version": 2},
+        {"principal_type": "account", "principal_id": "user", "access_right": "write", "expires_at": "2026-10-15T11:59:59Z", "authority_version": 2}
+      ],
+      "standing": {"account": "user"},
+      "expect": null
+    },
+    {
+      "name": "unexpired grant is live",
+      "tenant": {"authority_version": 2, "revocation_epoch": 1, "status": "active", "kind": "org", "owner_org": "org", "owner_account": null, "grant_count": 2},
+      "grants": [
+        {"principal_type": "org_role", "principal_id": "org/admin", "access_right": "admin", "expires_at": null, "authority_version": 2},
+        {"principal_type": "account", "principal_id": "user", "access_right": "write", "expires_at": "2026-10-15T12:00:01Z", "authority_version": 2}
+      ],
+      "standing": {"account": "user"},
+      "expect": {"right": "write", "basis": "grant"}
+    },
+    {
+      "name": "operator role grant matches an admin",
+      "tenant": {"authority_version": 1, "revocation_epoch": 1, "status": "active", "kind": "org", "owner_org": "org", "owner_account": null, "grant_count": 2},
+      "grants": [
+        {"principal_type": "org_role", "principal_id": "org/owner", "access_right": "admin", "expires_at": null, "authority_version": 1},
+        {"principal_type": "org_role", "principal_id": "org/operator", "access_right": "write", "expires_at": null, "authority_version": 1}
+      ],
+      "standing": {"account": "user", "org_roles": {"org": "operator"}},
+      "expect": {"right": "write", "basis": "grant"}
+    },
+    {
+      "name": "platform admin gets no content on an org tenant it has no role in",
+      "tenant": {"authority_version": 1, "revocation_epoch": 1, "status": "active", "kind": "org", "owner_org": "org", "owner_account": null, "grant_count": 1},
+      "grants": [{"principal_type": "org_role", "principal_id": "org/admin", "access_right": "admin", "expires_at": null, "authority_version": 1}],
+      "standing": {"account": "user", "platform_admin": true},
+      "expect": null
+    }
+  ]
+}

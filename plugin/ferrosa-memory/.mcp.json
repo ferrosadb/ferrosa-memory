@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "ferrosa-memory": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/ferrosa-memory-mcp-launch",
+      "args": [],
+      "env": {
+        "FERROSA_PLUGIN_DATA": "${CLAUDE_PLUGIN_DATA}",
+        "FERROSA_MEMORY_PLUGIN_CONFIG": "${user_config.config_file}",
+        "FERROSA_MEMORY_PLUGIN_TENANT": "${user_config.tenant}",
+        "FERROSA_MEMORY_AGENT": "claude-code",
+        "FERROSA_MEMORY_PLUGIN_UPSTREAM": "${user_config.upstream_remote}"
+      }
+    }
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "ferrosa-memory",
+  "version": "0.59.2",
+  "displayName": "Ferrosa Memory",
+  "description": "Durable, typed agent memory on Ferrosa: the ferrosa-memory MCP server, lifecycle hooks that record each turn through fmem hook, and the memory skills.",
+  "author": {
+    "name": "Ferrosa",
+    "url": "https://www.ferrosa.ai"
+  },
+  "homepage": "https://www.ferrosa.ai",
+  "repository": "https://github.com/ferrosadb/ferrosa-memory",
+  "license": "Apache-2.0",
+  "keywords": [
+    "memory",
+    "mcp",
+    "knowledge-graph",
+    "ferrosa",
+    "agent-memory"
+  ],
+  "userConfig": {
+    "config_file": {
+      "type": "file",
+      "title": "Memory server config",
+      "description": "A ferrosa-memory TOML with [server] transport = \"stdio\" and a tenant_id. Leave empty to use ~/.ferrosa/config/ferrosa-memory-stdio.toml."
+    },
+    "upstream_remote": {
+      "type": "string",
+      "title": "Remote memory upstream",
+      "description": "Optional. A remote registered with `fmem remote add` (its id or name) to send memory calls to, while brokered local tools (the control listener's) are still served here. It must be the default (`fmem set default`) and have a credential (`fmem remote credential`), and the stdio config must set [consolidation] enabled = false. Leave empty to serve memory from the local node."
+    },
+    "tenant": {
+      "type": "string",
+      "title": "Tenant",
+      "description": "The memory tenant UUID. The MCP server refuses to start if its config serves a different one, and the hooks register sessions under it."
+    },
+    "server_url": {
+      "type": "string",
+      "title": "Memory server URL for hooks",
+      "description": "The MCP URL the lifecycle hooks record turns to, such as http://127.0.0.1:43971/mcp. Leave empty to use fmem's default server (fmem get default). The MCP server itself runs locally; to use a server over HTTP, install ferrosa-memory-remote instead."
+    },
+    "authorization": {
+      "type": "string",
+      "title": "Authorization for server_url",
+      "description": "The whole Authorization header value the hooks send to server_url, such as 'Basic ...' or 'Bearer ...'. Stored in the system keychain.",
+      "sensitive": true
+    }
+  }
+}

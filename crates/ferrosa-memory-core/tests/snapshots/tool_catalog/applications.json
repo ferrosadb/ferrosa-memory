@@ -1,0 +1,118 @@
+[
+  {
+    "name": "application_revision_get",
+    "description": "Read an immutable JSON-LD application revision from the authenticated tenant database. Omit revision_id to read the current head.",
+    "inputSchema": {
+      "properties": {
+        "application_id": {
+          "maxLength": 2048,
+          "type": "string"
+        },
+        "revision_id": {
+          "maxLength": 2048,
+          "type": "string"
+        }
+      },
+      "required": [
+        "application_id"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "properties": {
+        "duration_ms": {
+          "description": "Server-side tool execution duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "is_error": {
+          "description": "False for successful tool results.",
+          "type": "boolean"
+        },
+        "requested_tool": {
+          "description": "Tool name requested by the client, after alias resolution.",
+          "type": "string"
+        },
+        "tool": {
+          "description": "Canonical tool name that handled the call.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "requested_tool",
+        "duration_ms",
+        "is_error"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "application_revision_append",
+    "description": "Append an immutable JSON-LD application revision and compare-and-set the current head. A stale expected_head returns a conflict and never overwrites the current revision.",
+    "inputSchema": {
+      "properties": {
+        "application_id": {
+          "maxLength": 2048,
+          "type": "string"
+        },
+        "context_uri": {
+          "maxLength": 2048,
+          "type": "string"
+        },
+        "document": {
+          "type": "object"
+        },
+        "expected_head": {
+          "maxLength": 2048,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision_id": {
+          "maxLength": 2048,
+          "type": "string"
+        }
+      },
+      "required": [
+        "application_id",
+        "revision_id",
+        "expected_head",
+        "context_uri",
+        "document"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "properties": {
+        "duration_ms": {
+          "description": "Server-side tool execution duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "is_error": {
+          "description": "False for successful tool results.",
+          "type": "boolean"
+        },
+        "requested_tool": {
+          "description": "Tool name requested by the client, after alias resolution.",
+          "type": "string"
+        },
+        "tool": {
+          "description": "Canonical tool name that handled the call.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "requested_tool",
+        "duration_ms",
+        "is_error"
+      ],
+      "type": "object"
+    }
+  }
+]

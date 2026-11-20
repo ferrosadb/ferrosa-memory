@@ -65,6 +65,29 @@ def test_a_file_with_placeholders_is_never_named_plist():
     assert checked, "no launchd files found; this test would pass vacuously"
 
 
+def test_every_template_runs_as_an_interactive_job():
+    """A job with no ProcessType gets launchd's "light resource limits"
+    (throttled CPU and I/O), and Background is darwinbg: efficiency cores
+    only, ~100 ms timer leeway, throttled I/O. Whatever a job starts inherits
+    its class. On 2026-10-07 a local memory cluster under Background took
+    1.9 s for a 440-byte commit-log write and fsync that takes 4 ms at normal
+    priority; as Interactive its adjacency heal ran ~10x faster with no
+    timeouts."""
+    import plistlib
+    import re
+
+    checked = 0
+    for path in sorted(LAUNCHD.glob("*.plist.in")):
+        filled = re.sub(r"__[A-Z][A-Z_]*__", "/placeholder", path.read_text())
+        job = plistlib.loads(filled.encode())
+        assert job.get("ProcessType") == "Interactive", (
+            f"{path.name} runs as {job.get('ProcessType', 'launchd default (throttled)')}, "
+            "not Interactive"
+        )
+        checked += 1
+    assert checked, "no templates found; this test would pass vacuously"
+
+
 def test_every_template_is_actually_a_template():
     """The inverse. A `.plist.in` with nothing to substitute is a plist that
     someone renamed, and the installer's substitution step is then a lie."""

@@ -72,6 +72,7 @@ The core tools above cover 90% of cases. When you hit limits, responses suggest 
 | `explore_connections` finds few edges | `spread_activation` (broader associative recall) |
 | "How does X relate to Y?" | `find_memory_chain` (shortest path) |
 | Need transitive/inferred relationships | `query_derived` (Datalog inference) |
+| Have your own rules to run over the graph | `evaluate` (read-only; your rules only, full-arity tuples) |
 | Need scoring or next-context prediction | `importance_score`, `predict_needed` |
 | Need cleanup or quality checks | `find_duplicates`, `run_consolidation` |
 | Need governance / operator state | `manage_rules`, `manage_claims`, `manage_approvals`, `manage_aliases`, `explain_derived`, `get_effective_rule_set` |

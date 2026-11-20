@@ -190,8 +190,17 @@
           ],
           "type": "string"
         },
-        "session_id": {
-          "type": "string"
+        "skill_limit": {
+          "description": "Override reserved skill count for this call; 0 disables reservation. Server default 1.",
+          "maximum": 20,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skill_min_relevance": {
+          "description": "Override the server skill relevance threshold for this call. Only skills strictly above it are reserved.",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
         },
         "workspace_cwd": {
           "description": "Alias for cwd; explicit workspace path used for reranking affinity.",
@@ -265,9 +274,6 @@
             "session",
             "global"
           ],
-          "type": "string"
-        },
-        "session_id": {
           "type": "string"
         },
         "target_id": {

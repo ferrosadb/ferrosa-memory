@@ -38,7 +38,7 @@
 
 use uuid::Uuid;
 
-use crate::datalog::{evaluate, parse_rule};
+use crate::datalog::{evaluate_for_decision, parse_rule};
 use crate::tiers::Tier;
 use crate::types::{FactSet, Term};
 
@@ -126,7 +126,26 @@ impl ShareGrant {
         // Iterations bounded by the rule count: this program is a fixed chain
         // and cannot need more rounds than it has links, plus room for the
         // floor and collector rules to settle.
-        let (derived, _) = evaluate(&rules, &facts, rules.len() + 2, max_facts);
+        //
+        // A share is a decision, so a refused or budget-truncated evaluation
+        // shares NOTHING rather than whatever prefix was derived (t_c16aac9a).
+        //
+        // `rules.len() + 2` was too tight and nobody could tell: the iteration
+        // budget is spent across strata from one pot, and each stratum needs a
+        // round to see that it settled. Unchecked, an exhausted budget just
+        // returned what it had; checked, it refused every multi-hop grant.
+        // Same sizing as the tag-access program, for the same reason.
+        let (derived, _) = evaluate_for_decision(
+            "share grant",
+            &rules,
+            &facts,
+            rules.len() * 2 + 8,
+            max_facts,
+            chrono::Utc::now(),
+        )
+        .map_err(|reason| ShareError::Refused {
+            reason: reason.to_string(),
+        })?;
 
         let mut reached: Vec<Uuid> = derived
             .facts
@@ -154,6 +173,10 @@ pub enum ShareError {
     /// A generated rule was rejected by the engine. Always a bug here rather
     /// than bad input, which is why it carries the rule text.
     Rule { body: String, message: String },
+    /// The evaluation was refused (unstratifiable) or cut short by a budget.
+    /// Nothing is shared: a partial answer is not an answer to "what may
+    /// leave".
+    Refused { reason: String },
 }
 
 impl std::fmt::Display for ShareError {
@@ -162,6 +185,7 @@ impl std::fmt::Display for ShareError {
             Self::Rule { body, message } => {
                 write!(formatter, "generated rule rejected: {body} ({message})")
             }
+            Self::Refused { reason } => write!(formatter, "share refused: {reason}"),
         }
     }
 }
@@ -505,10 +529,31 @@ pub async fn preview_share(
         .map(|rule| parse_rule(rule))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| anyhow::anyhow!("registry rule did not parse: {e}"))?;
-    let (derived, _) = evaluate(&rules, &facts, 64, scan_limit);
+    // Tiers decide what clears the floor. A refused tier rule set used to
+    // derive nothing, so every item fell to the Data floor and the preview
+    // looked like "nothing qualifies" (t_c16aac9a). Refused or truncated is
+    // now an error: nothing is shared on a guess.
+    // Sized by the program, not fixed: the registry holds a rule per root, and
+    // a fixed 64 ran out at stratum 2 on an ordinary registry once it was
+    // checked. `max_facts` is what bounds real work.
+    //
+    // The fact budget is sized from what was LOADED, not from `scan_limit`.
+    // They used to be the same number, which was harmless while a truncated
+    // evaluation was silently accepted; checked, a scan bound of 2 became an
+    // evaluation budget of 2 and refused every small preview. The scan bound
+    // is already reported as `truncated`; this bound only stops runaway work.
+    let (derived, _) = evaluate_for_decision(
+        "share tier derivation",
+        &rules,
+        &facts,
+        rules.len() * 2 + 64,
+        evaluation_budget(facts.len()),
+        chrono::Utc::now(),
+    )
+    .map_err(|reason| anyhow::anyhow!("share refused: {reason}"))?;
 
     let reached = grant
-        .resolve(&derived, scan_limit)
+        .resolve(&derived, evaluation_budget(derived.len()))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let page = store.sources(ctx, scan_limit).await?;
@@ -551,6 +596,16 @@ pub async fn preview_share(
         excluded_seeds,
         truncated: loaded.truncated || page.truncated,
     })
+}
+
+/// The fact budget for evaluating a share over `loaded` facts.
+///
+/// A share program derives at most a handful of facts per loaded one: a tier,
+/// `shareable`, one `share_k` per hop and `shared`. So `MAX_HOPS + 4` per fact
+/// plus headroom is enough for any legitimate grant, and a program that needs
+/// more is runaway work, which is refused.
+fn evaluation_budget(loaded: usize) -> usize {
+    loaded.saturating_mul(MAX_HOPS + 4).saturating_add(64)
 }
 
 /// Read the tier each entity ended up with, from the derived facts.

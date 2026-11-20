@@ -16,7 +16,9 @@ security updates.
 
 Report privately via one of these channels:
 
-1. **GitHub Security Advisories** (preferred): https://github.com/ferrosadb/ferrosa-memory/security/advisories/new
+1. **GitHub Security Advisories** (preferred): this repository's **Security** tab,
+   then **Report a vulnerability** (`/security/advisories/new` under the
+   repository URL)
 2. **Email**: security@ferrosadb.com
 
 Please include:

@@ -39,6 +39,8 @@ INSERT INTO agent_memory.entity_types (type_name, description, created_at)
 VALUES ('document', 'A documentation file (spec, README, architecture doc)', toTimestamp(now()));
 INSERT INTO agent_memory.entity_types (type_name, description, created_at)
 VALUES ('section', 'A section within a document (heading-delimited)', toTimestamp(now()));
+INSERT INTO agent_memory.entity_types (type_name, description, created_at)
+VALUES ('note', 'A short free-form note captured on a device or agent, stored as a global-scope entity', toTimestamp(now()));
 
 -- Seed edge types
 INSERT INTO agent_memory.edge_types (type_name, description, src_types, dst_types, created_at)

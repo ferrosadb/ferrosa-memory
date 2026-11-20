@@ -43,10 +43,6 @@
           },
           "type": "array"
         },
-        "session_id": {
-          "description": "Caller's session UUID (optional, recorded for audit). Omit or pass 'default' to use the configured default session.",
-          "type": "string"
-        },
         "steps": {
           "description": "Ordered steps to follow when invoking the skill.",
           "items": {
@@ -145,10 +141,6 @@
           "maximum": 2.0,
           "minimum": 0.0,
           "type": "number"
-        },
-        "session_id": {
-          "description": "Caller's session UUID (optional, used for the used_in_session flag).",
-          "type": "string"
         }
       },
       "required": [
@@ -194,10 +186,6 @@
         "current_context": {
           "description": "Optional context hint — what you're working on right now.",
           "maxLength": 4096,
-          "type": "string"
-        },
-        "session_id": {
-          "description": "Caller's session UUID (optional; used for prerequisite-satisfaction tracking).",
           "type": "string"
         },
         "skill_name": {
@@ -255,10 +243,6 @@
           "description": "Broader tag name (e.g. 'testing').",
           "maxLength": 256,
           "type": "string"
-        },
-        "session_id": {
-          "description": "Caller session UUID (optional; used for ingested_by_session audit).",
-          "type": "string"
         }
       },
       "required": [
@@ -302,10 +286,6 @@
     "description": "Verify a skill's graph neighborhood for ingest pipelines and audits. Returns resolved tags, prerequisites (outgoing REQUIRES), required_by (incoming REQUIRES), and missing_prerequisites (raw names declared at ingest that never landed as edges).\n\nCALL WHEN: A bulk ingest finishes and the caller wants to confirm every skill's edges are intact. Safe to call for unknown skill names — returns {exists: false} cleanly, not an error.\n\nThis is an administrative read. For executing a skill, use invoke_skill.\nCost: ~10ms (one entity lookup + two edge scans).",
     "inputSchema": {
       "properties": {
-        "session_id": {
-          "description": "Caller session UUID (optional).",
-          "type": "string"
-        },
         "skill_name": {
           "description": "Exact skill name (case-sensitive).",
           "maxLength": 256,

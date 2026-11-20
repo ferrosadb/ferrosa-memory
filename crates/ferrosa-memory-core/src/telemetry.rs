@@ -5,8 +5,8 @@
 //! written on a testing build without being asked for, and when neither is
 //! turned on by a value that cannot work.
 //!
-//! Last revised: 2026-08-28
-//! Last changed: New.
+//! Last revised: 2026-11-02
+//! Last changed: Bound application logs and avoid duplicate tracing payload on stderr.
 //!
 //! # Why the DSN is not in this file
 //!
@@ -26,6 +26,36 @@
 //! would bury the errors and empty the quota on noise.
 
 use std::path::PathBuf;
+
+mod bounded_log;
+
+pub use bounded_log::Retention as DiagnosticLogRetention;
+
+/// Open one owned bounded diagnostic writer at exactly `directory/file_name`.
+///
+/// `file_name` is one UTF-8 basename; no extension is appended. Recognized
+/// numeric/daily `file_name.*` archives share its retention budget. Other files
+/// are preserved. Defaults are 10 MiB per file, five files including active,
+/// and seven days; `DiagnosticLogRetention::from_env` preserves configured limits.
+///
+/// Keep one writer per filename. Tracing accepts `std::sync::Mutex::new(writer)`
+/// as a synchronous `MakeWriter`. Async services can instead use
+/// `tracing_appender::non_blocking` and retain its returned worker guard.
+/// This factory installs no
+/// subscriber or Sentry client and does not write to stdout or stderr on success.
+/// A persistent zero-byte `file_name.writer.lock` inode coordinates ownership
+/// with the launcher. A competing writer receives `WouldBlock` before any log
+/// mutation. The coordination inode is never unlinked and is separate from the
+/// diagnostic segment count/byte budget; that suffix is reserved for ownership.
+/// Both inodes must be regular files. Unix opens are nonblocking and refuse
+/// symlinks, so a substituted FIFO cannot hang logger initialization.
+pub fn bounded_file_writer(
+    directory: &std::path::Path,
+    file_name: &str,
+    policy: DiagnosticLogRetention,
+) -> std::io::Result<impl std::io::Write + Send + 'static> {
+    bounded_log::BoundedLog::open_named(directory, file_name, policy)
+}
 
 /// Where this process should send diagnostics.
 ///
@@ -99,6 +129,25 @@ impl TelemetryPlan {
 /// from git. `unknown` is honest: a stale SHA would be believed.
 pub const BUILD_SHA: &str = env!("FERROSA_BUILD_SHA");
 
+/// [`BUILD_SHA`] for machine-readable surfaces (`GET /version`, the
+/// `build_info` metric): `None` when the build could not learn its commit, so
+/// the sentinel `unknown` is never mistaken for a SHA by a consumer.
+pub fn build_git_sha() -> Option<&'static str> {
+    match BUILD_SHA.trim() {
+        "" | "unknown" => None,
+        sha => Some(sha),
+    }
+}
+
+/// The `GET /version` body: `{"version": "<workspace version>", "git_sha":
+/// "<sha>" | null}`. Build-time values only; an unknown commit is `null`.
+pub fn version_json() -> serde_json::Value {
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": build_git_sha(),
+    })
+}
+
 /// How one build identifies itself to Sentry.
 ///
 /// `service@version+sha`, e.g. `memory-mcp@0.29.0+a1b2c3d4e5f6`.
@@ -171,6 +220,7 @@ pub fn plan_from_env_prefixed(prefix: &str) -> TelemetryPlan {
 pub fn init(service: &str, plan: &TelemetryPlan, default_filter: &str) -> TelemetryGuard {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{Layer, filter::LevelFilter, filter::filter_fn};
 
     let sentry_guard = plan.sentry_dsn.as_ref().map(|dsn| {
         // Built field by field: ClientOptions is #[non_exhaustive], so a
@@ -194,9 +244,18 @@ pub fn init(service: &str, plan: &TelemetryPlan, default_filter: &str) -> Teleme
                 );
                 (None, None)
             } else {
-                let appender = tracing_appender::rolling::daily(dir, format!("{service}.log"));
-                let (writer, guard) = tracing_appender::non_blocking(appender);
-                (Some(writer), Some(guard))
+                match bounded_log::Retention::from_env()
+                    .and_then(|policy| bounded_log::BoundedLog::open(dir, service, policy))
+                {
+                    Ok(appender) => {
+                        let (writer, guard) = tracing_appender::non_blocking(appender);
+                        (Some(writer), Some(guard))
+                    }
+                    Err(error) => {
+                        eprintln!("ferrosa: cannot open bounded debug log for {service}: {error}");
+                        (None, None)
+                    }
+                }
             }
         }
         None => (None, None),
@@ -207,11 +266,18 @@ pub fn init(service: &str, plan: &TelemetryPlan, default_filter: &str) -> Teleme
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)),
         )
-        // STDERR, always. ferrosa-memory-mcp speaks the MCP protocol on
+        // STDERR when there is no application file. A working application
+        // file is the canonical stream, so launchd does not retain a duplicate
+        // full payload. The installer separately bounds residual stderr.
+        // ferrosa-memory-mcp speaks the MCP protocol on
         // STDOUT, and a log line written there corrupts the stream — the
         // client sees malformed JSON-RPC rather than a log it can ignore.
         // fmt::layer() defaults to stdout, so this is not optional.
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(
+            debug_writer
+                .is_none()
+                .then(|| tracing_subscriber::fmt::layer().with_writer(std::io::stderr)),
+        )
         .with(debug_writer.map(|writer| {
             tracing_subscriber::fmt::layer()
                 .with_writer(writer)
@@ -219,15 +285,25 @@ pub fn init(service: &str, plan: &TelemetryPlan, default_filter: &str) -> Teleme
                 // anchored pattern score zero on a file full of errors.
                 .with_ansi(false)
         }))
+        // Warnings become breadcrumbs, not events: they are context for the
+        // error that follows, and as events they would bury it. Installed
+        // before the error layer, so a warning's breadcrumb is already in the
+        // scope of the error event that ends the sequence.
+        //
+        // Split layers rather than the legacy combined one: sentry-tracing
+        // 0.49.5 deprecates `layer()` and `EventFilter`, and a deprecation is
+        // an error under `clippy -D warnings`. The filter pairs are the same
+        // table the combined `event_filter` expressed: ERROR is an event, WARN
+        // is a breadcrumb, nothing else is reported on this side.
         .with(sentry_guard.as_ref().map(|_| {
-            sentry_tracing::layer().event_filter(|meta| match *meta.level() {
-                tracing::Level::ERROR => sentry_tracing::EventFilter::Event,
-                // Warnings become breadcrumbs, not events: they are context for
-                // the error that follows, and as events they would bury it.
-                tracing::Level::WARN => sentry_tracing::EventFilter::Breadcrumb,
-                _ => sentry_tracing::EventFilter::Ignore,
-            })
+            sentry_tracing::BreadcrumbLayer::new()
+                .with_filter(filter_fn(|meta| *meta.level() == tracing::Level::WARN))
         }))
+        .with(
+            sentry_guard
+                .as_ref()
+                .map(|_| sentry_tracing::ErrorLayer::new().with_filter(LevelFilter::ERROR)),
+        )
         .init();
 
     // Said out loud so nobody has to guess whether reporting is on. A side

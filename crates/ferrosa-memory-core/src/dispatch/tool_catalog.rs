@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 
 use super::tool_schemas::{ToolRecord, tool_definition_records};
 
+/// The bounded source seam. See the module docs for the cost model.
+pub(super) mod source;
+
 /// Maximum UTF-8 bytes in a caller-visible catalog result.
 pub const MAX_CATALOG_RESPONSE_BYTES: usize = 16_384;
 const MAX_CURSOR_BYTES: usize = 2_048;
@@ -257,54 +260,91 @@ pub fn build_catalog_page(
     let catalog_version = catalog_version(entity_types)?;
     let fingerprint = query.fingerprint()?;
     let after = decode_cursor(query, &catalog_version, &fingerprint)?;
-    let mut tools = Vec::new();
-    let mut last_admitted = after;
-    let mut has_more = false;
+    let index = source::CatalogIndex::shared();
 
-    // Validate exact names independently of page position. Otherwise a name
-    // emitted on page one would appear "missing" when page two completes.
-    if !query.names.is_empty() {
-        let mut missing: BTreeSet<&str> = query.names.iter().map(String::as_str).collect();
-        for record in tool_definition_records(entity_types) {
-            missing.remove(record.tool.name.as_str());
-            if missing.is_empty() {
-                break;
-            }
-        }
-        if let Some(name) = missing.first() {
-            return Err(CatalogError::UnknownToolName((*name).to_string()));
+    // Reject an unknown name before any entry is built, so a typo cannot cost
+    // a page. The walk below would also refuse it, but only after materializing
+    // every entry that sorts before it.
+    for name in &query.names {
+        if index.descriptor(name).is_none() {
+            return Err(CatalogError::UnknownToolName(name.clone()));
         }
     }
 
-    for (index, record) in tool_definition_records(entity_types).enumerate() {
-        if index <= after.unwrap_or(usize::MAX) && after.is_some() {
-            continue;
-        }
-        if !eligible(&record, query) {
-            continue;
-        }
-        let entry = project(&record, query.detail)?;
+    // A cursor past the end of the catalog is an empty page, not a restart.
+    if let Some(position) = after
+        && index.at(position).is_none()
+    {
+        return page_value(
+            query,
+            &catalog_version,
+            &[],
+            false,
+            Some(position),
+            &fingerprint,
+        );
+    }
+
+    let records = source::FamilyRecords::new(entity_types);
+    let mut after_key = after
+        .and_then(|position| index.at(position))
+        .map(|descriptor| descriptor.key.clone());
+    let mut tools: Vec<Value> = Vec::new();
+    let mut last_admitted = after;
+    let mut has_more = false;
+
+    // One entry per step: the source owns the cursor, the filter, the
+    // projection, and the limit; this loop owns the byte budget, which is the
+    // one admission rule that depends on the final encoded envelope.
+    loop {
+        let step = source::page_with(
+            index,
+            &records,
+            &source::SourceRequest {
+                after: after_key.as_deref(),
+                categories: &query.categories,
+                names: &query.names,
+                query: query.query.as_deref(),
+                visibility: query.visibility,
+                detail: query.detail,
+                limit: 1,
+            },
+        )?;
+        let Some(entry) = step.entries.into_iter().next() else {
+            break;
+        };
+        let position = index
+            .position(&entry.key)
+            .expect("a source entry is always indexed");
         let mut candidate_tools = tools.clone();
-        candidate_tools.push(entry);
+        candidate_tools.push(entry.value);
         let candidate = page_value(
             query,
             &catalog_version,
             &candidate_tools,
             true,
-            Some(index),
+            Some(position),
             &fingerprint,
         )?;
         if encoded_len(query.surface, &candidate)? > MAX_CATALOG_RESPONSE_BYTES {
             if tools.is_empty() {
                 return Err(CatalogError::EntryTooLarge {
-                    name: record.tool.name,
+                    name: index
+                        .at(position)
+                        .expect("a source entry is always indexed")
+                        .key
+                        .clone(),
                 });
             }
             has_more = true;
             break;
         }
         tools = candidate_tools;
-        last_admitted = Some(index);
+        last_admitted = Some(position);
+        if !step.has_more {
+            break;
+        }
+        after_key = step.next_after;
     }
 
     let page = page_value(
@@ -427,31 +467,6 @@ fn bounded_strings(
         result.push(normalized);
     }
     Ok(result)
-}
-
-fn eligible(record: &ToolRecord, query: &CatalogQuery) -> bool {
-    if matches!(query.visibility, CatalogVisibility::Tier1) && !super::is_tier1(&record.tool.name) {
-        return false;
-    }
-    if !query.names.is_empty() && !query.names.iter().any(|name| name == &record.tool.name) {
-        return false;
-    }
-    if !query.categories.is_empty()
-        && !query
-            .categories
-            .iter()
-            .any(|category| category == record.category)
-    {
-        return false;
-    }
-    let Some(needle) = &query.query else {
-        return true;
-    };
-    record.tool.name.to_lowercase().contains(needle)
-        || record.category.contains(needle)
-        || summary(&record.tool.description)
-            .to_lowercase()
-            .contains(needle)
 }
 
 fn project(record: &ToolRecord, detail: CatalogDetail) -> Result<Value, CatalogError> {

@@ -3,7 +3,7 @@
 # offers system-service registration. Assumes Ferrosa is already running at
 # localhost:9042 (install via https://www.ferrosa.ai/install.sh first).
 #
-# SOURCE OF TRUTH: this file (ferrosadb/ferrosa-memory : docs/install-memory.sh).
+# SOURCE OF TRUTH: this file (ferrosadb/ferrosa-memory-private : docs/install-memory.sh).
 # It is mirrored into ferrosadb/ferrosa docs/install-memory.sh, which is what
 # GitHub Pages serves at https://www.ferrosa.ai/install-memory.sh. Edit it HERE;
 # the ferrosa copy is a published mirror.
@@ -24,7 +24,7 @@
 #   curl -fsSL https://www.ferrosa.ai/install-memory.sh | bash -s -- --version v0.16.0 --no-service
 set -euo pipefail
 
-REPO="ferrosadb/ferrosa-memory"
+REPO="ferrosadb/ferrosa-memory-private"
 RELEASE_HOST="https://github.com/${REPO}/releases"
 INSTALL_ROOT="${HOME}/.ferrosa"
 BIN_DIR="${INSTALL_ROOT}/bin"
@@ -47,6 +47,11 @@ WANT_SERVICE=""    # ask|yes|no
 # directory so `/memory-session-start`, `/set-foresight`, etc. are available.
 WANT_SKILLS="yes"
 SKILLS_DIR="${FERROSA_MEMORY_SKILLS_DIR:-${HOME}/.claude/skills}"
+# A same-named skill that is a symlink is normally the operator's own tree linked
+# into the skill directory (a research catalog, say). Replacing it would detach the
+# harness from that source and freeze a snapshot that then drifts, so the installer
+# leaves a symlink alone and warns about it — unless the operator opts in here.
+REPLACE_SYMLINKED_SKILLS="no"
 # Install from a local release tarball instead of downloading from GitHub.
 # Used by the install smoke test (and devs) to exercise THIS script against a
 # just-built binary before it is published. Honors the
@@ -65,6 +70,7 @@ while [ $# -gt 0 ]; do
     --service)      WANT_SERVICE="yes"; shift ;;
     --no-skills)    WANT_SKILLS="no"; shift ;;
     --skills-dir)   SKILLS_DIR="$2"; shift 2 ;;
+    --replace-symlinked-skills) REPLACE_SYMLINKED_SKILLS="yes"; shift ;;
     -h|--help)
       cat <<EOF
 ferrosa-memory installer
@@ -74,6 +80,7 @@ ferrosa-memory installer
   --service / --no-service   enable or skip system-service install
   --no-skills                skip installing the bundled agent skills
   --skills-dir <path>        agent skill dir (default: ~/.claude/skills)
+  --replace-symlinked-skills replace a skill that is a symlink (default: warn + skip)
 EOF
       exit 0 ;;
     *) echo "unknown flag: $1" >&2; exit 2 ;;
@@ -95,7 +102,7 @@ detect_target() {
   case "$os/$arch" in
     Darwin/arm64)              echo "aarch64-apple-darwin" ;;
     Darwin/x86_64)
-      die "Intel macOS is not supported. Please build from source: https://github.com/ferrosadb/ferrosa-memory#building" ;;
+      die "Intel macOS is not supported. Please build from source: https://github.com/ferrosadb/ferrosa-memory-private#building" ;;
     Linux/x86_64)              echo "x86_64-unknown-linux-musl" ;;
     Linux/aarch64|Linux/arm64) echo "aarch64-unknown-linux-musl" ;;
     *) die "unsupported platform: $os/$arch" ;;
@@ -205,20 +212,59 @@ fi
 
 # ---------- agent skills ----------
 # Copy the bundled slash-command skills (memory-session-start, set-foresight,
-# consolidate-wrapup, defer, whats-next, roadmap) into the agent skill directory.
-# Idempotent: each shipped skill is replaced so a re-install upgrades it; other
-# skills in the directory are left untouched.
+# consolidate-wrapup, forge, defer, whats-next, roadmap) into the agent skill directory.
+# Idempotent: each shipped skill replaces a same-named plain directory so a re-install
+# upgrades it; other skills in the directory are left untouched.
+#
+# A same-named entry that is a *symlink* is warned about and skipped. Those are usually
+# the operator's own tree linked into the skill directory (a research catalog, say), and
+# swapping the link for a snapshot detaches the harness from its source and freezes a
+# copy that then drifts against it — a working machine silently downgraded by an install,
+# with no way to abort a `curl … | bash` mid-stream. --replace-symlinked-skills is the
+# only thing that replaces a link.
+
+# resolve_skill_link <link>: best-effort absolute target of a symlink. macOS readlink has
+# no -f on older releases, so fall back to cd/pwd -P; and never fail the install because
+# the target could not be resolved — print what we have (or `?`) instead.
+resolve_skill_link() {
+  local link="$1" target dir resolved
+  target=$(readlink "$link" 2>/dev/null) || target=""
+  [ -n "$target" ] || { printf '?'; return 0; }
+  case "$target" in
+    /*) printf '%s' "$target"; return 0 ;;
+  esac
+  dir=$(cd "$(dirname "$link")" 2>/dev/null && pwd -P) || dir=""
+  [ -n "$dir" ] || { printf '%s' "$target"; return 0; }
+  resolved=$(cd "$dir/$target" 2>/dev/null && pwd -P) || resolved=""
+  if [ -n "$resolved" ]; then printf '%s' "$resolved"; else printf '%s' "$dir/$target"; fi
+}
+
 if [ "$WANT_SKILLS" = "yes" ] && [ -d "$TMP/skills" ]; then
   mkdir -p "$SKILLS_DIR"
   n=0
+  skipped=0
   for skill in "$TMP"/skills/*/; do
     [ -d "$skill" ] || continue
     name=$(basename "$skill")
-    rm -rf "${SKILLS_DIR:?}/$name"
+    dest="${SKILLS_DIR:?}/$name"
+    # set -euo pipefail is on: test -L as an if-condition, never as a bare
+    # `[ -L … ] && …` statement (which returns 1 on a non-match and aborts the script).
+    if [ -L "$dest" ]; then
+      if [ "$REPLACE_SYMLINKED_SKILLS" != "yes" ]; then
+        say "warning: $name is a symlink into $(resolve_skill_link "$dest") — skipping (pass --replace-symlinked-skills to replace it with the released snapshot)"
+        skipped=$((skipped + 1))
+        continue
+      fi
+    fi
+    rm -rf "$dest"
     cp -R "$skill" "$SKILLS_DIR/$name"
     n=$((n + 1))
   done
-  say "installed $n agent skill(s) to $SKILLS_DIR (use --no-skills to skip)"
+  if [ "$skipped" -gt 0 ]; then
+    say "installed $n agent skill(s) to $SKILLS_DIR ($skipped skipped: symlinked; use --no-skills to skip)"
+  else
+    say "installed $n agent skill(s) to $SKILLS_DIR (use --no-skills to skip)"
+  fi
 elif [ "$WANT_SKILLS" = "yes" ]; then
   say "this release bundles no skills; skipping skill install"
 fi
@@ -387,5 +433,5 @@ To register with Claude Code, add to your MCP config:
 Upgrade later by re-running this installer (idempotent):
   curl -fsSL https://www.ferrosa.ai/install-memory.sh | bash -s -- --channel ${CHANNEL}
 
-Docs: https://github.com/ferrosadb/ferrosa-memory
+Docs: https://github.com/ferrosadb/ferrosa-memory-private
 EOF

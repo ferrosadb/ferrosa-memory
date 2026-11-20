@@ -7,6 +7,7 @@
 # - license allowlist so we don't accidentally pull in GPL/AGPL
 # - no duplicate versions of the same crate (warn) — usually harmless
 #   but surfaces dependency churn before it becomes a real problem
+# - no yanked crates and no wildcard version requirements (deny)
 # - crates.io is the only source (no git/path deps from third parties)
 
 [graph]
@@ -18,11 +19,20 @@ feature-depth = 1
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-yanked = "warn"
+# A yanked release was pulled by its author, usually for a reason; it fails
+# the build rather than scrolling past as a warning.
+yanked = "deny"
+# Empty. RUSTSEC-2025-0134 (rustls-pemfile unmaintained) used to be ignored
+# here as "transitive"; it was a direct dependency of ferrosa-memory-core and
+# ferrosa-memory-sync, and both now parse PEM with rustls-pki-types' PemObject.
+# An entry added here needs the advisory id, a reason and a board task id.
 ignore = [
-    # rustls-pemfile is unmaintained but no safe upgrade exists yet — upstream
-    # rustls-pki-types since 1.9.0 replaces it, but our transitive deps still pull it in.
-    { id = "RUSTSEC-2025-0134", reason = "No safe upgrade path yet" },
+    # chrono unmaintained, all versions; no safe upgrade exists. Used by every
+    # memory crate and, transitively, by scylla and object_store, so it cannot
+    # be removed here alone. Not a vulnerability. Board t_f06fc1a9.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no successor release; migration tracked in t_f06fc1a9" },
+    # humantime unmaintained because it wraps chrono. Same task.
+    { id = "RUSTSEC-2026-0542", reason = "humantime wraps chrono; migration tracked in t_f06fc1a9" },
 ]
 [licenses]
 # Workspace crates don't declare `license = ...` individually — they're
@@ -50,7 +60,11 @@ confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "warn"
-wildcards = "allow"
+# "*" lets a future release in without review. Workspace path dependencies
+# carry no version and read as wildcards; they are not a supply-chain surface,
+# and a wildcard on a REGISTRY crate still fails.
+allow-wildcard-paths = true
+wildcards = "deny"
 highlight = "all"
 
 [sources]
@@ -59,4 +73,7 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/ferrosadb/scylla-rust-driver",
+    # webrtc 0.21.1 with the connect-latency fixes, and its rtc submodule from
+    # ferrosadb/rtc; pinned by rev in Cargo.toml. Remove when upstream ships them.
+    "https://github.com/ferrosadb/webrtc",
 ]

@@ -27,13 +27,17 @@ use uuid::Uuid;
 
 use crate::config::FerrosaCqlConfig;
 use crate::context_segment::{ContextSegment, TemporalEdge};
+use crate::edge_count_cache::{EdgeCountCache, EdgeCountScope};
 use crate::remote_identity::{ContentHash, InstanceId, PublicKeyFingerprint};
 use crate::remotes::types::{
     ImportBatch, ImportState, MemoryConflict, MemoryFeedback, MemoryProvenance, MemoryRemote,
     RemotePolicyFact, RemoteStub, TeachingItem, TeachingPacket,
 };
+use crate::storage::EdgeCountSnapshot;
 use crate::storage::Storage;
 use crate::types::*;
+
+mod learner_pack_cql;
 
 // ---------------------------------------------------------------------------
 // Compatibility shim: by-name column access for scylla LegacyQueryResult rows
@@ -58,8 +62,179 @@ fn consolidation_claim_query(keyspace: &str, if_clause: &str) -> String {
     format!(
         "UPDATE {keyspace}.consolidation_requests \
          SET state = 'leased', lease_owner = ?, lease_expires_at = ?, \
-             attempt_count = ?, last_error = null, completed_at = null \
+             attempt_count = ?, lease_version = ?, last_error = null, \
+             completed_at = null, claimed_generation = ? \
          WHERE tenant_id = ? AND session_id = ? IF {if_clause}"
+    )
+}
+
+/// How many times a consolidation request write re-reads and retries its
+/// compare-and-set before reporting contention as an error.
+const CONSOLIDATION_CAS_ATTEMPTS: usize = 16;
+
+/// What a finished run settles its request with.
+struct SettleRun<'a> {
+    session_id: Uuid,
+    lease_owner: &'a str,
+    next_state: &'a str,
+    error: &'a Option<String>,
+    completed_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Run a compare-and-set `attempt` until it applies, at most `attempts` times.
+///
+/// `attempt` re-reads the row and returns `Some` when its CAS applied, `None`
+/// when a racing transition won. Contention is reported by its EDGES, not per
+/// retry: one WARN when the first attempt loses, one INFO if a later one
+/// wins, and one ERROR with the returned error when every attempt loses.
+async fn retry_contended_cas<T, F, Fut>(
+    what: &str,
+    attempts: usize,
+    mut attempt: F,
+) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<T>>>,
+{
+    anyhow::ensure!(
+        attempts > 0,
+        "{what}: a compare-and-set needs at least one attempt"
+    );
+    for tried in 1..=attempts {
+        if let Some(applied) = attempt().await? {
+            if tried > 1 {
+                tracing::info!(
+                    what,
+                    attempts = tried,
+                    "contended compare-and-set applied after retrying"
+                );
+            }
+            return Ok(applied);
+        }
+        if tried == 1 {
+            tracing::warn!(
+                what,
+                "compare-and-set lost to a racing update; re-reading and retrying"
+            );
+        }
+    }
+    tracing::error!(
+        what,
+        attempts,
+        "compare-and-set stayed contended; giving up"
+    );
+    anyhow::bail!("{what} stayed contended through {attempts} attempts and was not applied")
+}
+
+/// Create a session's request on its first write, at generation 1.
+fn consolidation_create_query(keyspace: &str) -> String {
+    format!(
+        "INSERT INTO {keyspace}.consolidation_requests \
+         (tenant_id, session_id, state, requested_at, attempt_count, generation) \
+         VALUES (?, ?, 'pending', ?, 0, 1) IF NOT EXISTS"
+    )
+}
+
+/// Record a write on a PENDING or LEASED request: bump its generation.
+///
+/// ONE compare-and-set on the state and generation the writer read. A
+/// pending request is due a run that will see the write anyway; on a leased
+/// one the bump is what makes completion re-queue it, because the run may
+/// have read the session before the write.
+fn consolidation_bump_generation_query(keyspace: &str) -> String {
+    format!(
+        "UPDATE {keyspace}.consolidation_requests SET generation = ? \
+         WHERE tenant_id = ? AND session_id = ? IF state = ? AND generation = ?"
+    )
+}
+
+/// Record a write on a COMPLETED or FAILED request: reopen it as pending and
+/// bump its generation, in the same compare-and-set.
+fn consolidation_reopen_query(keyspace: &str) -> String {
+    format!(
+        "UPDATE {keyspace}.consolidation_requests \
+         SET state = 'pending', requested_at = ?, completed_at = null, last_error = null, \
+             lease_owner = null, lease_expires_at = null, generation = ? \
+         WHERE tenant_id = ? AND session_id = ? IF state = ? AND generation = ?"
+    )
+}
+
+/// Close a run's request: only while the generation is the one its claim saw,
+/// that is, when no write landed during the run.
+fn consolidation_close_query(keyspace: &str) -> String {
+    format!(
+        "UPDATE {keyspace}.consolidation_requests \
+         SET state = ?, lease_owner = null, lease_expires_at = null, \
+             last_error = ?, completed_at = ? \
+         WHERE tenant_id = ? AND session_id = ? \
+         IF state = 'leased' AND lease_owner = ? AND generation = ?"
+    )
+}
+
+/// Re-queue a run's request because writes moved its generation during the
+/// run. Conditional on the generation the holder just read, so it is not
+/// confused by a write racing it; that write makes it retry.
+fn consolidation_requeue_query(keyspace: &str) -> String {
+    format!(
+        "UPDATE {keyspace}.consolidation_requests \
+         SET state = 'pending', requested_at = ?, lease_owner = null, \
+             lease_expires_at = null, last_error = ?, completed_at = null \
+         WHERE tenant_id = ? AND session_id = ? \
+         IF state = 'leased' AND lease_owner = ? AND generation = ?"
+    )
+}
+
+/// The `IF` a claim uses for this row, and the value it compares against.
+///
+/// `None` means the row is not claimable in its current state.
+///
+/// Extracted so the CHOICE of condition is testable without a cluster. It is
+/// the choice that was wrong: conditioning a takeover on
+/// `lease_expires_at = ?` made a dead holder's lease unclaimable, because that
+/// timestamp equality never matched. `attempt_count` is the condition instead —
+/// every claim writes it, so one racer wins and a second that read the same
+/// count loses.
+///
+/// A takeover ALSO keys on `lease_version`, which every renewal bumps. Keyed on
+/// `attempt_count` alone, a renewal that landed between the claimer's read and
+/// its CAS changed nothing the CAS looked at, so a lease renewed a moment ago
+/// could still be taken over. Whether the lease is due for takeover at all is
+/// [`consolidation_lease_takeover_due`], with its explicit skew margin.
+fn consolidation_claim_condition(
+    state: ConsolidationRequestState,
+    takeover_due: bool,
+    attempt_count: i32,
+) -> Option<(String, i32)> {
+    match state {
+        ConsolidationRequestState::Pending => Some((
+            "state = 'pending' AND attempt_count = ?".to_string(),
+            attempt_count,
+        )),
+        ConsolidationRequestState::Leased if takeover_due => Some((
+            "state = 'leased' AND attempt_count = ? AND lease_version = ?".to_string(),
+            attempt_count,
+        )),
+        _ => None,
+    }
+}
+
+/// Renew a lease: only the holder, and only the version it last saw.
+fn consolidation_renew_query(keyspace: &str) -> String {
+    format!(
+        "UPDATE {keyspace}.consolidation_requests SET lease_expires_at = ?, lease_version = ? \
+         WHERE tenant_id = ? AND session_id = ? \
+         IF state = 'leased' AND lease_owner = ? AND lease_version = ?"
+    )
+}
+
+/// The audit insert for a gateway request, with the actor columns of
+/// migration 74.
+pub fn audit_put_with_actor_query(keyspace: &str) -> String {
+    format!(
+        "INSERT INTO {keyspace}.audit_log \
+         (tenant_id, audit_id, operation, target_table, target_id, session_id, created_at, \
+          actor_sub, actor_device, actor_act, assertion_jti, assertion_iss) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
 }
 
@@ -92,6 +267,13 @@ where
     T::from_cql(val).map_err(|e| anyhow::anyhow!("column '{}': {}", name, e))
 }
 
+/// `trajectory_folds.compression_ratio`, a CQL `float`. Null is `None`; a
+/// value that is not a float is an error. Reading it as f64 with `.ok()` used
+/// to turn every stored ratio into `None` without a word.
+fn fold_compression_ratio(row: &Row, col_map: &ColMap) -> anyhow::Result<Option<f64>> {
+    Ok(cql_get::<Option<f32>>(row, col_map, "compression_ratio")?.map(f64::from))
+}
+
 fn session_task_status_string(status: &SessionTaskStatus) -> anyhow::Result<String> {
     Ok(serde_json::to_string(status)?.trim_matches('"').to_string())
 }
@@ -113,12 +295,30 @@ fn consolidation_request_state_string(state: &ConsolidationRequestState) -> anyh
     Ok(serde_json::to_string(state)?.trim_matches('"').to_string())
 }
 
-fn parse_consolidation_request_state(status: &str) -> ConsolidationRequestState {
-    serde_json::from_str(&format!("\"{status}\"")).unwrap_or(ConsolidationRequestState::Pending)
+/// Parse a stored consolidation state.
+///
+/// An unknown string is an ERROR, never a default. Defaulting to `Pending`
+/// handed any row this binary could not interpret — written by a newer binary,
+/// or corrupted — to `claim` as fresh work, and `Pending` is the one state a
+/// claim takes without looking at the lease.
+fn parse_consolidation_request_state(status: &str) -> anyhow::Result<ConsolidationRequestState> {
+    serde_json::from_str(&format!("\"{status}\""))
+        .map_err(|_| anyhow::anyhow!("unknown consolidation request state {status:?}"))
 }
 
 fn lwt_applied(row: &Row, col_map: &ColMap) -> anyhow::Result<bool> {
     cql_get::<bool>(row, col_map, "[applied]")
+}
+
+/// Whether a conditional statement applied. No result row means it did not.
+fn lwt_result_applied(result: scylla::LegacyQueryResult) -> anyhow::Result<bool> {
+    let col_map = build_col_map(result.col_specs());
+    Ok(result
+        .rows_or_empty()
+        .first()
+        .map(|row| lwt_applied(row, &col_map))
+        .transpose()?
+        .unwrap_or(false))
 }
 
 fn row_to_session_task(
@@ -152,11 +352,28 @@ fn consolidation_request_from_row(
     row: &Row,
     col_map: &ColMap,
 ) -> anyhow::Result<ConsolidationRequest> {
+    let tenant_id: Uuid = cql_get(row, col_map, "tenant_id")?;
+    let session_id: Uuid = cql_get(row, col_map, "session_id")?;
     let state: String = cql_get(row, col_map, "state")?;
+    // Logged here, where the row key is known, and returned so the caller
+    // treats the row as unreadable rather than claimable. Unknown-state rows
+    // never match the worker's `state = 'pending'`/`'leased'` scans, so this
+    // fires only when something reads that row directly — not once per sweep.
+    let state = parse_consolidation_request_state(&state).inspect_err(|error| {
+        tracing::error!(
+            tenant = %tenant_id,
+            session = %session_id,
+            %error,
+            "consolidation request row has a state this binary does not know; refusing it"
+        );
+    });
+    let state = state.with_context(|| {
+        format!("consolidation request (tenant {tenant_id}, session {session_id})")
+    })?;
     Ok(ConsolidationRequest {
-        tenant_id: cql_get(row, col_map, "tenant_id")?,
-        session_id: cql_get(row, col_map, "session_id")?,
-        state: parse_consolidation_request_state(&state),
+        tenant_id,
+        session_id,
+        state,
         requested_at: cql_get(row, col_map, "requested_at")?,
         lease_owner: cql_get::<String>(row, col_map, "lease_owner").ok(),
         lease_expires_at: cql_get::<chrono::DateTime<chrono::Utc>>(
@@ -168,6 +385,11 @@ fn consolidation_request_from_row(
         attempt_count: cql_get(row, col_map, "attempt_count").unwrap_or_default(),
         last_error: cql_get::<String>(row, col_map, "last_error").ok(),
         completed_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "completed_at").ok(),
+        // Null on rows no binary with migration 76 has claimed or marked:
+        // nothing asked for a rerun, which is what `false` says.
+        generation: cql_get(row, col_map, "generation")?,
+        claimed_generation: cql_get(row, col_map, "claimed_generation")?,
+        lease_version: cql_get::<Option<i32>>(row, col_map, "lease_version")?,
     })
 }
 
@@ -294,6 +516,10 @@ const DEFAULT_ENTITY_TYPE_SEEDS: &[(&str, &str)] = &[
         "A source document such as a paper, web page, note, or benchmark document.",
     ),
     (
+        "note",
+        "A short free-form note captured on a device or agent, stored as a global-scope entity.",
+    ),
+    (
         "section",
         "A section, passage, chunk, or excerpt from a larger document.",
     ),
@@ -392,18 +618,57 @@ fn entity_count_all_query(ks: &str) -> String {
     format!("SELECT count(*) FROM {ks}.entity_store WHERE tenant_id = ? ALLOW FILTERING")
 }
 
+/// The retract mark columns (migration 78) of an edge or fact table, one per
+/// endpoint an item can be retracted from. A row is visible only while all of
+/// them are null; see `forget`'s module docs.
+pub fn retract_mark_columns(table: &str) -> &'static [&'static str] {
+    match table {
+        "typed_edges" => &["src_retracted_by", "dst_retracted_by"],
+        "co_occurs_with" => &["a_retracted_by", "b_retracted_by"],
+        "mentioned_in" | "supersedes" | "temporal_events" => &["retracted_by"],
+        _ => &[],
+    }
+}
+
+/// `table`'s mark columns as a select-list suffix (`", a, b"`), or `""`.
+fn retract_mark_select(table: &str) -> String {
+    retract_mark_columns(table)
+        .iter()
+        .map(|column| format!(", {column}"))
+        .collect()
+}
+
+/// Whether a row carries any of `columns`' retract marks. A mark that does not
+/// decode is an error, never read as "not retracted".
+pub fn row_is_retracted(row: &Row, col_map: &ColMap, columns: &[&str]) -> anyhow::Result<bool> {
+    for column in columns {
+        if cql_get::<Option<Uuid>>(row, col_map, column)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn edge_list_all_query(ks: &str, table: &str, src_col: &str, tgt_col: &str) -> String {
+    let marks = retract_mark_select(table);
     format!(
-        "SELECT {src_col}, {tgt_col} FROM {ks}.{table} \
+        "SELECT {src_col}, {tgt_col}{marks} FROM {ks}.{table} \
          WHERE tenant_id = ? ALLOW FILTERING"
     )
 }
 
 fn typed_edge_list_all_query(ks: &str) -> String {
     format!(
-        "SELECT src_id, edge_type, dst_id, weight, metadata, created_at, session_id \
+        "SELECT src_id, edge_type, dst_id, weight, metadata, created_at, session_id, \
+         src_retracted_by, dst_retracted_by \
          FROM {ks}.typed_edges WHERE tenant_id = ? ALLOW FILTERING"
     )
+}
+
+/// Whether a `typed_edges` row is retracted from either endpoint. The row
+/// must select both mark columns.
+pub fn typed_edge_is_retracted(row: &Row, col_map: &ColMap) -> anyhow::Result<bool> {
+    row_is_retracted(row, col_map, retract_mark_columns("typed_edges"))
 }
 
 const CONTEXT_SEGMENT_BM25_MIN_CANDIDATES: usize = 256;
@@ -422,6 +687,9 @@ struct LegacyEdgeProjection<'a> {
     tgt_col: &'a str,
     edge_type: &'a str,
     operation: &'static str,
+    /// The table's retract mark columns, selected by the query; a marked row
+    /// is skipped.
+    marks: &'static [&'static str],
 }
 
 fn context_segment_bm25_candidate_limit(k: usize) -> usize {
@@ -461,12 +729,50 @@ fn native_fts_select_query(
 
 fn native_entity_name_fts_query(ks: &str, query_text: &str) -> String {
     format!(
-        "SELECT entity_id, entity_name, entity_type, confidence, state, created_at \
+        "SELECT tenant_id, session_id, entity_id, entity_name, entity_type, confidence, state, created_at \
          FROM {ks}.entity_store \
-         WHERE tenant_id = ? AND session_id = ? AND entity_name = fts_match({query}) \
-         LIMIT {CQL_ENTITY_FTS_CANDIDATES} ALLOW FILTERING",
+         WHERE entity_name = fts_match({query}) \
+         LIMIT {CQL_ENTITY_FTS_CANDIDATES}",
         query = cql_string_literal(query_text)
     )
+}
+
+/// Whether a failed board read means "this cluster has no board table".
+///
+/// `agent_memory.tasks` belongs to forge and is optional. A cluster that never
+/// ran the board has no such table, and reporting that as a search failure
+/// would turn every query on that cluster into an error instead of a search
+/// over the corpus it does have.
+fn board_table_is_absent(error: &anyhow::Error) -> bool {
+    let text = error.to_string().to_lowercase();
+    (text.contains("tasks") && text.contains("not found"))
+        || (text.contains("unconfigured table") && text.contains("tasks"))
+        || (text.contains("tasks") && text.contains("does not exist"))
+}
+
+/// Convert user tags into the normalized terms used by the tenant-scoped
+/// `entity_by_tag` projection. The projection is additive: stale rows are
+/// safe because readers validate the current `entity_store.tags` value.
+pub fn search_tag_terms(tag: &str) -> impl Iterator<Item = String> + '_ {
+    tag.split(|character: char| !character.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .map(str::to_lowercase)
+}
+
+/// Per-statement request timeout for a tenant edge count.
+///
+/// The count scans whole tables (`co_occurs_with` is keyed by `entity_a`, not
+/// tenant). 193,181 rows took 10–49 s on 2026-09-28, past the driver's 30 s
+/// default, so the count was never answered. `get_stats` caches the result
+/// (see `stats_cache`), so this cost is paid about once per TTL, not per call.
+pub(crate) const EDGE_COUNT_REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(180);
+
+/// The tenant edge-count statement for `table`, with its own timeout.
+fn edge_count_statement(ks: &str, table: &str) -> anyhow::Result<scylla::query::Query> {
+    let mut statement = scylla::query::Query::new(edge_count_query(ks, table)?);
+    statement.set_request_timeout(Some(EDGE_COUNT_REQUEST_TIMEOUT));
+    Ok(statement)
 }
 
 fn edge_count_query(ks: &str, table: &str) -> anyhow::Result<String> {
@@ -896,6 +1202,19 @@ fn document_precheck_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the FTS search may run, given the existence probe for each required
+/// term.
+///
+/// The precheck is an existential test over terms the FTS query itself requires:
+/// if ANY required term is absent from the term table, no document can match, so
+/// the search is skipped. It is therefore a pure `all` over the probes — which is
+/// what makes probing the terms CONCURRENTLY safe: the answer does not depend on
+/// the order the probes complete in. An empty term list means there was nothing
+/// to require, so the search runs (skipping here would be a false empty).
+fn precheck_permits_search(term_present: &[bool]) -> bool {
+    term_present.iter().all(|present| *present)
+}
+
 /// Ferrosa fulltext `StandardAnalyzer` default English stop words (terms of
 /// length >= 3 only — shorter ones never survive `tokenize_context_terms`).
 /// Keep in sync with `ferrosa-index/src/fulltext/analyzer.rs`.
@@ -1198,40 +1517,54 @@ fn row_to_entity_entry(
     }))
 }
 
-/// Decode a row into a [`RetractionRecord`], returning `None` when a required
-/// column is NULL/corrupt (skip rather than poison the whole listing).
-fn row_to_forget_journal_entry(row: &Row, col_map: &ColMap) -> Option<ForgetJournalEntry> {
-    Some(ForgetJournalEntry {
-        tenant_id: cql_get::<Uuid>(row, col_map, "tenant_id").ok()?,
-        forget_id: cql_get::<Uuid>(row, col_map, "forget_id").ok()?,
+/// Decode a row into a [`ForgetJournalEntry`]. A row missing a key column is
+/// an error, never skipped: a skipped journal is a forget that is never
+/// rolled forward and never reported. `target_ids` and `mode` stay strings
+/// here and are validated by recovery, which leaves a bad row `in_progress`.
+fn row_to_forget_journal_entry(row: &Row, col_map: &ColMap) -> anyhow::Result<ForgetJournalEntry> {
+    Ok(ForgetJournalEntry {
+        tenant_id: cql_get::<Uuid>(row, col_map, "tenant_id")?,
+        forget_id: cql_get::<Uuid>(row, col_map, "forget_id")?,
         target_ids: cql_get::<String>(row, col_map, "target_ids").unwrap_or_default(),
         mode: cql_get::<String>(row, col_map, "mode").unwrap_or_default(),
         step_states: cql_get::<String>(row, col_map, "step_states").unwrap_or_default(),
         status: cql_get::<String>(row, col_map, "status").unwrap_or_default(),
         reason: cql_get::<String>(row, col_map, "reason").unwrap_or_default(),
         actor: cql_get::<String>(row, col_map, "actor").unwrap_or_default(),
-        created_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "created_at").ok()?,
-        updated_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "updated_at").ok()?,
+        created_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "created_at")?,
+        updated_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "updated_at")?,
+        lease_version: cql_get::<Option<i32>>(row, col_map, "lease_version")?,
+        lease_expires_at: cql_get::<Option<chrono::DateTime<chrono::Utc>>>(
+            row,
+            col_map,
+            "lease_expires_at",
+        )?,
     })
 }
 
-fn row_to_retraction_record(row: &Row, col_map: &ColMap) -> Option<RetractionRecord> {
-    Some(RetractionRecord {
-        object_id: cql_get::<Uuid>(row, col_map, "object_id").ok()?,
-        object_type: cql_get::<String>(row, col_map, "object_type").ok()?,
-        session_id: cql_get::<Uuid>(row, col_map, "session_id").ok()?,
-        retracted_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "retracted_at")
-            .ok()?,
-        reason: cql_get::<String>(row, col_map, "reason").unwrap_or_default(),
-        actor: cql_get::<String>(row, col_map, "actor").unwrap_or_default(),
-        prior_state: cql_get::<String>(row, col_map, "prior_state").unwrap_or_default(),
+/// Decode one `retraction` row. A row that does not decode is an error, never
+/// skipped: a skipped row is an item that is never purged and that restore
+/// reports as "nothing to restore". `reason`, `actor` and `prior_state` may be
+/// null (read as empty); a value that is present and does not decode is an
+/// error like any other.
+fn row_to_retraction_record(row: &Row, col_map: &ColMap) -> anyhow::Result<RetractionRecord> {
+    let text = |column: &str| -> anyhow::Result<String> {
+        Ok(cql_get::<Option<String>>(row, col_map, column)?.unwrap_or_default())
+    };
+    Ok(RetractionRecord {
+        object_id: cql_get::<Uuid>(row, col_map, "object_id")?,
+        object_type: cql_get::<String>(row, col_map, "object_type")?,
+        session_id: cql_get::<Uuid>(row, col_map, "session_id")?,
+        retracted_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "retracted_at")?,
+        reason: text("reason")?,
+        actor: text("actor")?,
+        prior_state: text("prior_state")?,
         restorable_until: cql_get::<chrono::DateTime<chrono::Utc>>(
             row,
             col_map,
             "restorable_until",
-        )
-        .ok()?,
-        forget_id: cql_get::<Uuid>(row, col_map, "forget_id").ok()?,
+        )?,
+        forget_id: cql_get::<Uuid>(row, col_map, "forget_id")?,
     })
 }
 
@@ -1249,12 +1582,142 @@ fn trim_entity_list_matches(matches: &mut Vec<EntityEntry>, limit: usize) {
     matches.truncate(limit);
 }
 
+/// Fold PHONETIC candidates into at most one byte-exact entity identity.
+struct ExactEntityNameCandidates<'a> {
+    expected_name: &'a str,
+    expected_type: &'a str,
+    selected: Option<Uuid>,
+}
+
+impl<'a> ExactEntityNameCandidates<'a> {
+    fn new(expected_name: &'a str, expected_type: &'a str) -> Self {
+        Self {
+            expected_name,
+            expected_type,
+            selected: None,
+        }
+    }
+
+    fn observe(&mut self, id: Uuid, name: &str, entity_type: &str) -> anyhow::Result<()> {
+        if name != self.expected_name || entity_type != self.expected_type {
+            return Ok(());
+        }
+        if let Some(selected) = self.selected {
+            anyhow::ensure!(
+                selected == id,
+                "ambiguous exact entity name {:?} and type {:?}: distinct IDs {selected} and {id}",
+                self.expected_name,
+                self.expected_type
+            );
+        } else {
+            self.selected = Some(id);
+        }
+        Ok(())
+    }
+
+    fn selected(&self) -> Option<Uuid> {
+        self.selected
+    }
+}
+
+/// Validate the returned primary key before constructing an entity entry.
+fn checked_entity_row_id(row: &Row, col_map: &ColMap, requested: Uuid) -> anyhow::Result<Uuid> {
+    let actual = cql_get::<Uuid>(row, col_map, "entity_id").map_err(|_| {
+        anyhow::anyhow!("entity_get_by_id returned a missing or malformed entity identity")
+    })?;
+    anyhow::ensure!(
+        actual == requested,
+        "entity_get_by_id returned an unexpected entity identity"
+    );
+    Ok(actual)
+}
+
+/// Build the query used by `entity_get_by_id`.
+fn entity_by_id_query(keyspace: &str) -> String {
+    format!(
+        "SELECT entity_id, entity_name, entity_type, source_fold_id, \
+         context_snippet, entity_embedding, confidence, state, created_at, \
+         description, description_embedding, tags, properties, content_hash, \
+         updated_at, scope, ingested_by_session \
+         FROM {}.entity_store WHERE tenant_id = ? AND session_id = ? AND entity_id = ?",
+        keyspace
+    )
+}
+
+/// Map the row returned by `entity_get_by_id`, retaining its strict read errors.
+fn row_to_entity_by_id_entry(
+    ctx: &TenantContext,
+    session_id: Uuid,
+    entity_id: Uuid,
+    row: &Row,
+    col_map: &ColMap,
+) -> anyhow::Result<Option<EntityEntry>> {
+    let entity_id = checked_entity_row_id(row, col_map, entity_id)?;
+    let Ok(entity_name) = cql_get::<String>(row, col_map, "entity_name") else {
+        return Ok(None);
+    };
+    let Ok(entity_type) = cql_get::<String>(row, col_map, "entity_type") else {
+        return Ok(None);
+    };
+    let context_snippet = cql_get::<String>(row, col_map, "context_snippet")
+        .map_err(|e| anyhow::anyhow!("required column `context_snippet` read failed: {e}"))?;
+    let created = cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "created_at")
+        .unwrap_or_else(|e| {
+            tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
+            Default::default()
+        });
+    let state = cql_get::<String>(row, col_map, "state")
+        .ok()
+        .and_then(|s| serde_json::from_str(&format!("\"{s}\"")).ok())
+        .unwrap_or_default();
+    let (
+        description,
+        description_embedding,
+        tags,
+        properties,
+        content_hash,
+        updated_at,
+        scope,
+        ingested_by_session,
+    ) = extract_rich_entity_fields(row, col_map);
+    Ok(Some(EntityEntry {
+        tenant_id: ctx.tenant_id,
+        entity_id,
+        session_id,
+        entity_name,
+        entity_type,
+        source_fold_id: cql_get::<Uuid>(row, col_map, "source_fold_id").ok(),
+        context_snippet,
+        entity_embedding: cql_get::<Vec<u8>>(row, col_map, "entity_embedding")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| crate::vector::decode_vector(&v)),
+        confidence: f64::from(cql_get::<f32>(row, col_map, "confidence").unwrap_or(1.0)),
+        state,
+        created_at: created,
+        description,
+        description_embedding,
+        tags,
+        properties,
+        content_hash,
+        updated_at,
+        scope,
+        ingested_by_session,
+    }))
+}
+
 /// Type alias for the scylla legacy session used throughout this crate.
 ///
 /// `LegacySession` provides `execute_unpaged` / `query_unpaged` that return
 /// `LegacyQueryResult`, which is the lowest-churn migration path from
 /// cdrs-tokio's frame-based API.
 pub type CqlSession = LegacySession;
+
+/// Borrow the same connection owner through the driver's typed API. This
+/// creates no pool, authentication attempt, or independent session lifetime.
+pub fn share_typed_session(session: &CqlSession) -> scylla::Session {
+    session.make_shared_session_with_new_api()
+}
 
 /// True if a CQL error is a permission-denied (`Unauthorized`) response — the
 /// runtime role is missing a grant. These MUST fail the operation loud:
@@ -1265,11 +1728,10 @@ pub fn is_permission_denied(err: &scylla::transport::errors::QueryError) -> bool
     matches!(err, QueryError::DbError(DbError::Unauthorized, _))
 }
 
-/// Gate a best-effort follow-up write so a missing grant can never masquerade
-/// as a successful ingest. On `Unauthorized` it returns `Err` (aborting the
-/// caller); other (potentially transient) errors keep the historical
-/// warn-and-continue behavior so write tolerance for flaky non-auth failures
-/// is unchanged.
+/// Every selected entity field is part of the write acknowledgement. A failed
+/// follow-up must abort ingestion, including transient failures: otherwise a
+/// conversation can report ready without its source identity or embedding.
+/// The historical helper name is retained for its existing private callers.
 fn fail_loud_on_denied<T>(
     result: Result<T, scylla::transport::errors::QueryError>,
     entity_id: Uuid,
@@ -1281,15 +1743,9 @@ fn fail_loud_on_denied<T>(
             "permission denied writing entity_store.{field} for entity {entity_id}: {e}. \
              ferrosa_user is missing a grant; aborting ingest to avoid silent data loss"
         )),
-        Err(e) => {
-            tracing::warn!(
-                entity_id = %entity_id,
-                field,
-                error = %e,
-                "entity_store follow-up write failed (non-permission; continuing)"
-            );
-            Ok(())
-        }
+        Err(e) => Err(anyhow::Error::new(e).context(format!(
+            "failed writing entity_store.{field} for entity {entity_id}; ingest is incomplete"
+        ))),
     }
 }
 
@@ -1365,15 +1821,13 @@ async fn connect_session_inner(
 
     let session = tokio::time::timeout(std::time::Duration::from_secs(10), builder.build_legacy())
         .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "CQL session build timed out (10s) — is Ferrosa running{}?",
-                if config.tls_ca_path.is_some() {
-                    ""
-                } else {
-                    ", and does it require TLS (ferrosa.tls_ca_path is unset)"
-                }
-            )
+        .map_err(|_| crate::startup_retry::SessionBuildTimeout {
+            seconds: 10,
+            hint: if config.tls_ca_path.is_some() {
+                ""
+            } else {
+                ", and does it require TLS (ferrosa.tls_ca_path is unset)"
+            },
         })??;
 
     Ok(Arc::new(session))
@@ -1415,16 +1869,59 @@ fn build_cql_ssl_context(
     Ok(Some(builder.build()))
 }
 
-/// Build a short-lived session for schema migrations. Uses
-/// `admin_username`/`admin_password` when set; otherwise falls back to the
-/// runtime `username`/`password` (auth-disabled clusters or deployments
-/// where the runtime user already has DDL rights).
-pub async fn connect_admin_session(config: &FerrosaCqlConfig) -> anyhow::Result<Arc<CqlSession>> {
-    let (user, pass) = match (&config.admin_username, &config.admin_password) {
+/// The credentials the SERVING session authenticates with.
+///
+/// Always `config.username` / `config.password`. This is a one-line function on
+/// purpose: invariant (a) — admin credentials are never used on the serving
+/// connection — is worth being able to assert in a test rather than infer from
+/// reading `CqlStorage::connect`.
+pub fn serving_credentials(config: &FerrosaCqlConfig) -> (&str, &str) {
+    (&config.username, &config.password)
+}
+
+/// The credentials the DDL/GRANT session authenticates with.
+///
+/// `auth_enabled` is the resolved auth declaration for this deployment (config
+/// `[ferrosa] auth_enabled`, then `FERROSA_AUTH_ENABLED`, then the presence of
+/// an admin pair — see `migration::resolve_auth_bootstrap`). It is a parameter
+/// rather than process state so the two branches are directly testable.
+///
+/// * `false` → the runtime pair. No admin login is sent at all, which is what
+///   keeps an auth-disabled deployment byte-identical to a build without this
+///   code (invariant c).
+/// * `true` → the admin pair when configured, else the runtime pair (a
+///   deployment where the runtime user already holds DDL rights).
+pub fn ddl_credentials(config: &FerrosaCqlConfig, auth_enabled: bool) -> (&str, &str) {
+    if !auth_enabled {
+        return serving_credentials(config);
+    }
+    match (&config.admin_username, &config.admin_password) {
         (Some(u), Some(p)) => (u.as_str(), p.as_str()),
-        _ => (config.username.as_str(), config.password.as_str()),
-    };
+        _ => serving_credentials(config),
+    }
+}
+
+/// Build the DDL/GRANT session: admin when auth is in play, runtime otherwise.
+pub async fn connect_ddl_session(
+    config: &FerrosaCqlConfig,
+    auth_enabled: bool,
+) -> anyhow::Result<Arc<CqlSession>> {
+    let (user, pass) = ddl_credentials(config, auth_enabled);
     connect_session(config, user, pass).await
+}
+
+/// Build a session with the RUNTIME credentials, for code that must prove what
+/// the serving role can do (grant verification, readiness probes).
+pub async fn connect_serving_session(config: &FerrosaCqlConfig) -> anyhow::Result<Arc<CqlSession>> {
+    let (user, pass) = serving_credentials(config);
+    connect_session(config, user, pass).await
+}
+
+/// Build a short-lived session for schema migrations and GRANTs, assuming the
+/// auth bootstrap is in play. Prefer [`connect_ddl_session`], which takes the
+/// resolved answer as an argument.
+pub async fn connect_admin_session(config: &FerrosaCqlConfig) -> anyhow::Result<Arc<CqlSession>> {
+    connect_ddl_session(config, true).await
 }
 
 /// Prepared statement cache for all table operations.
@@ -1471,6 +1968,8 @@ struct PreparedStatements {
     entity_type_state_count_session: PreparedStatement,
     entity_type_state_count_all: PreparedStatement,
     entity_list_session: PreparedStatement,
+    /// Narrow projection for the bounded lexical fallback scan.
+    entity_text_scan: PreparedStatement,
     entity_list_all: PreparedStatement,
     entity_update_state: PreparedStatement,
     // Count queries for stats
@@ -1535,13 +2034,142 @@ pub struct CqlStorage {
     session: Arc<CqlSession>,
     stmts: PreparedStatements,
     keyspace: String,
+    /// Last known edge count per scope, refreshed in the background so a stats
+    /// call never pays for an exact graph count on the request path.
+    edge_count_cache: Arc<EdgeCountCache>,
+    /// Edges of entity content FTS failure, so a missing or broken index is
+    /// one WARN when it starts and one when it recovers, not one per search.
+    content_fts_edges: Arc<crate::embedding::FailureEdges>,
+    /// Deadline and breaker for every native `fts_match` query a search leg
+    /// sends. See [`crate::fulltext_guard`].
+    fulltext_guard: Arc<crate::fulltext_guard::FulltextGuard>,
+    /// The graph API for the graph writes a forget makes (retract marks, the
+    /// hard delete's `DETACH DELETE`), for a process that has no
+    /// `ReconnectingStorage`: the batch job. Without it those writes fail.
+    graph: Option<Arc<crate::graph::GraphClient>>,
 }
 
 impl CqlStorage {
+    /// The tenant registry over this storage's session and keyspace.
+    fn tenant_registry(&self) -> crate::tenant_registry::CqlTenantRegistry {
+        crate::tenant_registry::CqlTenantRegistry::new(self.session.clone(), self.keyspace.clone())
+    }
+
     fn graph_write_error(op: &str) -> anyhow::Error {
         anyhow::anyhow!(
             "{op} must go through a GraphClient-backed storage adapter; direct graph-table writes are disabled"
         )
+    }
+
+    /// One attempt to record a write on a session's consolidation request: a
+    /// compare-and-set on the row as just read. `false` means a racing
+    /// transition won and the caller should re-read.
+    async fn consolidation_record_write_once(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        let Some(existing) = self.consolidation_request_get(ctx, session_id).await? else {
+            let created = self
+                .session
+                .query_unpaged(
+                    consolidation_create_query(&self.keyspace),
+                    (ctx.tenant_id, session_id, chrono::Utc::now()),
+                )
+                .await?;
+            return lwt_result_applied(created);
+        };
+        let next = existing
+            .generation
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                anyhow::anyhow!("consolidation generation overflow for session {session_id}")
+            })?;
+        let state = consolidation_request_state_string(&existing.state)?;
+        let result = match existing.state {
+            ConsolidationRequestState::Completed | ConsolidationRequestState::Failed => {
+                self.session
+                    .query_unpaged(
+                        consolidation_reopen_query(&self.keyspace),
+                        (
+                            chrono::Utc::now(),
+                            next,
+                            ctx.tenant_id,
+                            session_id,
+                            state,
+                            existing.generation,
+                        ),
+                    )
+                    .await?
+            }
+            ConsolidationRequestState::Pending | ConsolidationRequestState::Leased => {
+                self.session
+                    .query_unpaged(
+                        consolidation_bump_generation_query(&self.keyspace),
+                        (next, ctx.tenant_id, session_id, state, existing.generation),
+                    )
+                    .await?
+            }
+        };
+        lwt_result_applied(result)
+    }
+
+    /// One attempt to settle a finished run's request: close it if no write
+    /// landed since the claim, re-queue it otherwise. `None` means a racing
+    /// write moved the generation and the caller should re-read; the request
+    /// and whether it was re-queued otherwise.
+    async fn consolidation_settle_once(
+        &self,
+        ctx: &TenantContext,
+        settle: &SettleRun<'_>,
+    ) -> anyhow::Result<Option<(ConsolidationRequest, bool)>> {
+        let session_id = settle.session_id;
+        let lease_owner = settle.lease_owner;
+        let Some(request) = self.consolidation_request_get(ctx, session_id).await? else {
+            anyhow::bail!("consolidation request not found for session {session_id}");
+        };
+        if !matches!(request.state, ConsolidationRequestState::Leased)
+            || request.lease_owner.as_deref() != Some(lease_owner)
+        {
+            anyhow::bail!(
+                "consolidation lease for session {session_id} is not owned by {lease_owner}"
+            );
+        }
+        // No write since the claim: close. Otherwise a write may postdate
+        // what the run read, so put the request back to pending.
+        let rerun = request.generation != request.claimed_generation;
+        let outcome = if rerun {
+            self.session
+                .query_unpaged(
+                    consolidation_requeue_query(&self.keyspace),
+                    (
+                        settle.completed_at,
+                        settle.error.clone(),
+                        ctx.tenant_id,
+                        session_id,
+                        lease_owner.to_string(),
+                        request.generation,
+                    ),
+                )
+                .await?
+        } else {
+            self.session
+                .query_unpaged(
+                    consolidation_close_query(&self.keyspace),
+                    (
+                        settle.next_state.to_string(),
+                        settle.error.clone(),
+                        settle.completed_at,
+                        ctx.tenant_id,
+                        session_id,
+                        lease_owner.to_string(),
+                        request.claimed_generation,
+                    ),
+                )
+                .await?
+        };
+        Ok(lwt_result_applied(outcome)?.then_some((request, rerun)))
     }
 
     async fn count_tenant_rows_with_ctx(
@@ -1573,8 +2201,12 @@ impl CqlStorage {
     }
 
     /// Connect to a Ferrosa/Cassandra cluster and prepare all statements.
+    ///
+    /// This is the SERVING connection: it authenticates with the runtime role
+    /// from config and nothing else. `connect_admin_session` is the only door
+    /// admin credentials go through, and it is used for DDL/GRANT work only.
     pub async fn connect(config: &FerrosaCqlConfig) -> anyhow::Result<Self> {
-        let session = connect_session(config, &config.username, &config.password).await?;
+        let session = connect_serving_session(config).await?;
         let ks = &config.keyspace;
 
         // Prepare all statements
@@ -1813,6 +2445,13 @@ impl CqlStorage {
                      FROM {ks}.entity_store WHERE tenant_id = ? AND session_id = ?"
                 ))
                 .await?,
+            entity_text_scan: session
+                .prepare(format!(
+                    "SELECT entity_id, session_id, entity_name, entity_type, \
+                     context_snippet, confidence, state, created_at \
+                     FROM {ks}.entity_store WHERE tenant_id = ? AND session_id = ?"
+                ))
+                .await?,
             entity_list_all: session.prepare(entity_list_all_query(ks)).await?,
             entity_update_state: session
                 .prepare(format!(
@@ -1838,7 +2477,8 @@ impl CqlStorage {
                 .await?,
             temporal_get_current: session
                 .prepare(format!(
-                    "SELECT event_time, event_id, fact_text, supersedes_id, source_session, confidence \
+                    "SELECT event_time, event_id, fact_text, supersedes_id, source_session, \
+                     confidence, valid_until, retracted_by \
                      FROM {ks}.temporal_events WHERE tenant_id = ? AND entity_id = ? LIMIT 10"
                 ))
                 .await?,
@@ -1860,31 +2500,31 @@ impl CqlStorage {
             // Entity neighbor queries (spreading activation)
             edge_mentioned_in_by_entity: session
                 .prepare(format!(
-                    "SELECT fold_id \
+                    "SELECT fold_id, retracted_by \
                      FROM {ks}.mentioned_in WHERE entity_id = ? AND tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
             edge_co_occurs_by_a: session
                 .prepare(format!(
-                    "SELECT entity_b \
+                    "SELECT entity_b, a_retracted_by, b_retracted_by \
                      FROM {ks}.co_occurs_with WHERE entity_a = ? AND tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
             edge_co_occurs_by_b: session
                 .prepare(format!(
-                    "SELECT entity_a \
+                    "SELECT entity_a, a_retracted_by, b_retracted_by \
                      FROM {ks}.co_occurs_with WHERE entity_b = ? AND tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
             edge_supersedes_by_new: session
                 .prepare(format!(
-                    "SELECT old_event_id \
+                    "SELECT old_event_id, retracted_by \
                      FROM {ks}.supersedes WHERE new_event_id = ? AND tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
             edge_supersedes_by_old: session
                 .prepare(format!(
-                    "SELECT new_event_id \
+                    "SELECT new_event_id, retracted_by \
                      FROM {ks}.supersedes WHERE old_event_id = ? AND tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
@@ -1945,7 +2585,7 @@ impl CqlStorage {
             temporal_list_all: session
                 .prepare(format!(
                     "SELECT entity_id, event_time, event_id, fact_text, supersedes_id, \
-                     valid_until, source_session, confidence \
+                     valid_until, source_session, confidence, retracted_by \
                      FROM {ks}.temporal_events WHERE tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
@@ -1953,7 +2593,7 @@ impl CqlStorage {
             warmth_get: session
                 .prepare(format!(
                     "SELECT entity_id, session_id, warmth, pagerank, reputation, last_accessed_at, \
-                     access_count, decay_zone, updated_at \
+                     access_count, decay_zone, updated_at, decayed_at \
                      FROM {ks}.entity_warmth WHERE tenant_id = ? AND entity_id = ?"
                 ))
                 .await?,
@@ -1961,14 +2601,14 @@ impl CqlStorage {
                 .prepare(format!(
                     "INSERT INTO {ks}.entity_warmth \
                      (tenant_id, entity_id, session_id, warmth, pagerank, reputation, last_accessed_at, \
-                      access_count, decay_zone, updated_at) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                      access_count, decay_zone, updated_at, decayed_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
             warmth_list_session: session
                 .prepare(format!(
                     "SELECT entity_id, session_id, warmth, pagerank, reputation, last_accessed_at, \
-                     access_count, decay_zone, updated_at \
+                     access_count, decay_zone, updated_at, decayed_at \
                      FROM {ks}.entity_warmth WHERE session_id = ?"
                 ))
                 .await?,
@@ -2095,12 +2735,37 @@ impl CqlStorage {
             session,
             stmts,
             keyspace: ks.to_string(),
+            edge_count_cache: Arc::new(EdgeCountCache::default()),
+            content_fts_edges: Arc::new(crate::embedding::FailureEdges::default()),
+            fulltext_guard: Arc::new(crate::fulltext_guard::FulltextGuard::default()),
+            graph: None,
         })
+    }
+
+    /// Route the graph writes of a forget through `graph`, so this storage can
+    /// retract, restore and purge. Every other graph-table write stays refused:
+    /// the serving path makes those through `ReconnectingStorage`.
+    pub fn with_graph_client(mut self, graph: Arc<crate::graph::GraphClient>) -> Self {
+        self.graph = Some(graph);
+        self
+    }
+
+    /// The graph client for `op`, or the error naming why it cannot run.
+    fn forget_graph(&self, op: &str) -> anyhow::Result<&crate::graph::GraphClient> {
+        self.graph
+            .as_deref()
+            .ok_or_else(|| Self::graph_write_error(op))
     }
 
     /// Get a reference to the raw CQL session for ad-hoc queries.
     pub fn session(&self) -> &CqlSession {
         &self.session
+    }
+
+    /// A typed-deserialization view sharing this owner's pools and metadata.
+    /// This opens no connection and lets readiness reuse the serving identity.
+    pub fn typed_session(&self) -> scylla::Session {
+        share_typed_session(&self.session)
     }
 
     /// Persist an owner-authoritative note share without copying live note
@@ -2539,6 +3204,9 @@ impl CqlStorage {
                     projection.operation
                 );
             }
+            if row_is_retracted(&row, &col_map, projection.marks)? {
+                continue;
+            }
             match (
                 cql_get::<Uuid>(&row, &col_map, projection.src_col),
                 cql_get::<Uuid>(&row, &col_map, projection.tgt_col),
@@ -2689,9 +3357,425 @@ impl CqlStorage {
     }
 }
 
+/// Rank a candidate name against the query, or `None` if it does not match.
+///
+/// 0 exact, 1 `::`-segment equal, 2 segment substring, 3 full-name
+/// substring. Extracted so the index path and the base-table confirmation
+/// below cannot drift into ranking the same pair differently.
+fn phonetic_rank(query_lower: &str, entity_name: &str) -> Option<u8> {
+    // One definition, shared with `find`'s scoring, so the rows this returns
+    // and the score find reports for them cannot disagree.
+    crate::entity::name_match_rank(query_lower, entity_name)
+}
+
+impl CqlStorage {
+    /// Record that `item_id` is stored in `session_id`'s partition of `kind`'s
+    /// table. Called BEFORE the row insert, so every row that exists is
+    /// locatable; a failed insert after it leaves a locator naming a missing
+    /// row, which the resolver reports rather than hides.
+    async fn item_locator_put(
+        &self,
+        ctx: &TenantContext,
+        item_id: Uuid,
+        session_id: Uuid,
+        kind: ItemKind,
+    ) -> anyhow::Result<()> {
+        self.item_locator_put_ttl(ctx, item_id, session_id, kind, None)
+            .await
+    }
+
+    /// [`Self::item_locator_put`] for a row the engine reaps by TTL: the
+    /// locator row gets the same TTL, so it does not outlive what it names.
+    async fn item_locator_put_ttl(
+        &self,
+        ctx: &TenantContext,
+        item_id: Uuid,
+        session_id: Uuid,
+        kind: ItemKind,
+        ttl_seconds: Option<i64>,
+    ) -> anyhow::Result<()> {
+        let mut cql = crate::item_locator::insert_cql(&self.keyspace);
+        if let Some(secs) = ttl_seconds {
+            cql.push_str(&format!(" USING TTL {secs}"));
+        }
+        self.session
+            .query_unpaged(
+                cql,
+                (
+                    ctx.tenant_id,
+                    item_id,
+                    session_id,
+                    kind.as_str(),
+                    chrono::Utc::now(),
+                ),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("item_locator write for {} {item_id}: {e}", kind.as_str())
+            })?;
+        Ok(())
+    }
+
+    async fn item_locator_delete(
+        &self,
+        ctx: &TenantContext,
+        item_id: Uuid,
+        session_id: Uuid,
+        kind: ItemKind,
+    ) -> anyhow::Result<()> {
+        let q = format!(
+            "DELETE FROM {ks}.item_locator \
+             WHERE tenant_id = ? AND item_id = ? AND session_id = ? AND item_kind = ?",
+            ks = self.keyspace
+        );
+        self.session
+            .query_unpaged(q, (ctx.tenant_id, item_id, session_id, kind.as_str()))
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("item_locator delete for {} {item_id}: {e}", kind.as_str())
+            })?;
+        Ok(())
+    }
+}
+
 impl Storage for CqlStorage {
+    async fn learner_pack_applied_get(
+        &self,
+        ctx: &TenantContext,
+        pack_id: Uuid,
+    ) -> anyhow::Result<Option<crate::learner_pack::LearnerPackPointer>> {
+        learner_pack_cql::applied_get(&self.session, &self.keyspace, ctx, pack_id).await
+    }
+
+    async fn learner_pack_applied_cas(
+        &self,
+        ctx: &TenantContext,
+        pack_id: Uuid,
+        expected_version: Option<u64>,
+        next: &crate::learner_pack::LearnerPackPointer,
+    ) -> anyhow::Result<bool> {
+        learner_pack_cql::applied_cas(
+            &self.session,
+            &self.keyspace,
+            ctx,
+            pack_id,
+            expected_version,
+            next,
+        )
+        .await
+    }
+
+    async fn learner_pack_applied_page(
+        &self,
+        ctx: &TenantContext,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(Uuid, crate::learner_pack::LearnerPackPointer)>> {
+        learner_pack_cql::applied_page(&self.session, &self.keyspace, ctx, after, limit).await
+    }
+
+    async fn learner_pack_stage_put(
+        &self,
+        ctx: &TenantContext,
+        stage: &crate::learner_pack::LearnerPackStage,
+    ) -> anyhow::Result<()> {
+        learner_pack_cql::stage_put(&self.session, &self.keyspace, ctx, stage).await
+    }
+
+    async fn learner_pack_stage_chunk_put(
+        &self,
+        ctx: &TenantContext,
+        key: &crate::learner_pack::LearnerPackKey,
+        index: u32,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        learner_pack_cql::stage_chunk_put(&self.session, &self.keyspace, ctx, key, index, bytes)
+            .await
+    }
+
+    async fn learner_pack_stage_get(
+        &self,
+        ctx: &TenantContext,
+        key: &crate::learner_pack::LearnerPackKey,
+    ) -> anyhow::Result<Option<crate::learner_pack::LearnerPackStage>> {
+        learner_pack_cql::stage_get(&self.session, &self.keyspace, ctx, key).await
+    }
+
+    async fn learner_pack_stage_chunk_get(
+        &self,
+        ctx: &TenantContext,
+        key: &crate::learner_pack::LearnerPackKey,
+        index: u32,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        learner_pack_cql::stage_chunk_get(&self.session, &self.keyspace, ctx, key, index).await
+    }
+
+    async fn learner_pack_stage_list(
+        &self,
+        ctx: &TenantContext,
+        pack_id: Uuid,
+    ) -> anyhow::Result<Vec<crate::learner_pack::LearnerPackStage>> {
+        learner_pack_cql::stage_list(&self.session, &self.keyspace, ctx, pack_id).await
+    }
+
+    async fn learner_pack_stage_delete(
+        &self,
+        ctx: &TenantContext,
+        key: &crate::learner_pack::LearnerPackKey,
+    ) -> anyhow::Result<()> {
+        learner_pack_cql::stage_delete(&self.session, &self.keyspace, ctx, key).await
+    }
+
     fn note_share_persistence_enabled(&self) -> bool {
         true
+    }
+
+    async fn application_revision_get(
+        &self,
+        ctx: &TenantContext,
+        application_id: &str,
+        revision_id: &str,
+    ) -> anyhow::Result<Option<ApplicationRevision>> {
+        let query = format!(
+            "SELECT previous_revision, digest, context_uri, document_json, created_by, created_at \
+             FROM {}.application_revision_by_id \
+             WHERE tenant_id = ? AND application_id = ? AND revision_id = ?",
+            self.keyspace
+        );
+        let result = self
+            .session
+            .query_unpaged(query, (ctx.tenant_id, application_id, revision_id))
+            .await?;
+        let col_map = build_col_map(result.col_specs());
+        let rows = result.rows_or_empty();
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let document_json = cql_get::<String>(row, &col_map, "document_json")?;
+        Ok(Some(ApplicationRevision {
+            application_id: application_id.to_owned(),
+            revision_id: revision_id.to_owned(),
+            previous_revision: cql_get::<String>(row, &col_map, "previous_revision").ok(),
+            digest: cql_get::<String>(row, &col_map, "digest")?,
+            context_uri: cql_get::<String>(row, &col_map, "context_uri")?,
+            document: serde_json::from_str(&document_json)
+                .context("decoding stored FAI application JSON-LD")?,
+            created_by: cql_get::<Uuid>(row, &col_map, "created_by")?,
+            created_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, &col_map, "created_at")?,
+        }))
+    }
+
+    async fn application_revision_head_get(
+        &self,
+        ctx: &TenantContext,
+        application_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let query = format!(
+            "SELECT revision_id FROM {}.application_revision_head \
+             WHERE tenant_id = ? AND application_id = ?",
+            self.keyspace
+        );
+        let result = self
+            .session
+            .query_unpaged(query, (ctx.tenant_id, application_id))
+            .await?;
+        let col_map = build_col_map(result.col_specs());
+        Ok(result
+            .rows_or_empty()
+            .first()
+            .and_then(|row| cql_get::<String>(row, &col_map, "revision_id").ok()))
+    }
+
+    async fn application_revision_append(
+        &self,
+        ctx: &TenantContext,
+        request: &ApplicationRevisionAppend,
+    ) -> anyhow::Result<ApplicationRevisionAppendResult> {
+        if request.application_id.trim().is_empty()
+            || request.revision_id.trim().is_empty()
+            || request.context_uri.trim().is_empty()
+        {
+            anyhow::bail!("application id, revision id, and pinned context URI are required");
+        }
+        let absolute_uri = |value: &str| value.starts_with("urn:") || value.starts_with("https://");
+        if !absolute_uri(&request.application_id) || !absolute_uri(&request.revision_id) {
+            anyhow::bail!("application and revision ids must be absolute URIs");
+        }
+        const FAI_V1_CONTEXT: &str = "https://ferrosa.dev/ontology/fai/v1#";
+        if request.context_uri != FAI_V1_CONTEXT
+            || request
+                .document
+                .get("@context")
+                .and_then(|context| context.get("fai"))
+                .and_then(serde_json::Value::as_str)
+                != Some(FAI_V1_CONTEXT)
+        {
+            anyhow::bail!("FAI application revisions must pin the local FAI v1 JSON-LD context");
+        }
+        let document_id = request
+            .document
+            .get("id")
+            .or_else(|| request.document.get("@id"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("JSON-LD revision must contain id or @id"))?;
+        if document_id != request.revision_id {
+            anyhow::bail!("revision id must match the JSON-LD document id");
+        }
+        let parent = request
+            .document
+            .get("prov:wasRevisionOf")
+            .and_then(serde_json::Value::as_str);
+        if parent != request.expected_head.as_deref() {
+            anyhow::bail!("prov:wasRevisionOf must match the expected revision head");
+        }
+        let document_json = serde_json::to_string(&request.document)?;
+        if document_json.len() > 1_048_576 {
+            anyhow::bail!("application revision exceeds the 1 MiB document limit");
+        }
+        use sha2::{Digest as _, Sha256};
+        let digest = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(document_json.as_bytes()))
+        );
+
+        // Revision insert is immutable and idempotent. A losing CAS may leave a
+        // valid unheaded revision behind; such branches are readable and never
+        // replace the winner's head.
+        let insert_revision = format!(
+            "INSERT INTO {}.application_revision_by_id \
+             (tenant_id, application_id, revision_id, previous_revision, digest, context_uri, document_json, created_by, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) IF NOT EXISTS",
+            self.keyspace
+        );
+        let insert_result = self
+            .session
+            .query_unpaged(
+                insert_revision,
+                (
+                    ctx.tenant_id,
+                    request.application_id.as_str(),
+                    request.revision_id.as_str(),
+                    request.expected_head.as_deref(),
+                    digest.as_str(),
+                    request.context_uri.as_str(),
+                    document_json.as_str(),
+                    ctx.tenant_id,
+                    chrono::Utc::now(),
+                ),
+            )
+            .await?;
+        let insert_map = build_col_map(insert_result.col_specs());
+        let inserted = insert_result
+            .rows_or_empty()
+            .first()
+            .map(|row| lwt_applied(row, &insert_map))
+            .transpose()?
+            .unwrap_or(false);
+        if !inserted {
+            let existing = self
+                .application_revision_get(ctx, &request.application_id, &request.revision_id)
+                .await?;
+            if existing
+                .as_ref()
+                .is_none_or(|revision| revision.digest != digest)
+            {
+                anyhow::bail!("revision id already exists with different content");
+            }
+        }
+
+        let current_head = self
+            .application_revision_head_get(ctx, &request.application_id)
+            .await?;
+        if current_head.as_deref() == Some(request.revision_id.as_str()) {
+            return Ok(ApplicationRevisionAppendResult::Appended {
+                revision: self
+                    .application_revision_get(ctx, &request.application_id, &request.revision_id)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("head points to a missing application revision")
+                    })?,
+            });
+        }
+        if current_head != request.expected_head {
+            return Ok(ApplicationRevisionAppendResult::Conflict { current_head });
+        }
+
+        let head_query = match request.expected_head.as_deref() {
+            Some(_) => format!(
+                "UPDATE {}.application_revision_head SET revision_id = ?, digest = ?, updated_at = ? \
+                 WHERE tenant_id = ? AND application_id = ? IF revision_id = ?",
+                self.keyspace
+            ),
+            None => format!(
+                "INSERT INTO {}.application_revision_head \
+                 (tenant_id, application_id, revision_id, digest, updated_at) \
+                 VALUES (?, ?, ?, ?, ?) IF NOT EXISTS",
+                self.keyspace
+            ),
+        };
+        let head_result = match request.expected_head.as_deref() {
+            Some(expected) => {
+                self.session
+                    .query_unpaged(
+                        head_query,
+                        (
+                            request.revision_id.as_str(),
+                            digest.as_str(),
+                            chrono::Utc::now(),
+                            ctx.tenant_id,
+                            request.application_id.as_str(),
+                            expected,
+                        ),
+                    )
+                    .await?
+            }
+            None => {
+                self.session
+                    .query_unpaged(
+                        head_query,
+                        (
+                            ctx.tenant_id,
+                            request.application_id.as_str(),
+                            request.revision_id.as_str(),
+                            digest.as_str(),
+                            chrono::Utc::now(),
+                        ),
+                    )
+                    .await?
+            }
+        };
+        let head_map = build_col_map(head_result.col_specs());
+        let advanced = head_result
+            .rows_or_empty()
+            .first()
+            .map(|row| lwt_applied(row, &head_map))
+            .transpose()?
+            .unwrap_or(false);
+        if !advanced {
+            let current_head = self
+                .application_revision_head_get(ctx, &request.application_id)
+                .await?;
+            if current_head.as_deref() == Some(request.revision_id.as_str()) {
+                return Ok(ApplicationRevisionAppendResult::Appended {
+                    revision: self
+                        .application_revision_get(
+                            ctx,
+                            &request.application_id,
+                            &request.revision_id,
+                        )
+                        .await?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("head points to a missing application revision")
+                        })?,
+                });
+            }
+            return Ok(ApplicationRevisionAppendResult::Conflict { current_head });
+        }
+        let revision = self
+            .application_revision_get(ctx, &request.application_id, &request.revision_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("application revision disappeared after head update"))?;
+        Ok(ApplicationRevisionAppendResult::Appended { revision })
     }
 
     async fn note_share_persist(
@@ -2725,6 +3809,53 @@ impl Storage for CqlStorage {
         owner_account_id: Uuid,
     ) -> anyhow::Result<bool> {
         self.note_share_revoke(share_id, owner_account_id).await
+    }
+
+    async fn tenant_registry_insert_if_absent(
+        &self,
+        entry: &crate::tenant_registry::TenantRegistration,
+    ) -> anyhow::Result<crate::tenant_registry::RegistryInsert> {
+        self.tenant_registry().insert_if_absent(entry).await
+    }
+
+    async fn tenant_registry_get(
+        &self,
+        tenant_id: Uuid,
+    ) -> anyhow::Result<Option<crate::tenant_registry::TenantRegistration>> {
+        self.tenant_registry().get(tenant_id).await
+    }
+
+    async fn tenant_registry_list(
+        &self,
+    ) -> anyhow::Result<Vec<crate::tenant_registry::TenantRegistration>> {
+        self.tenant_registry().list().await
+    }
+
+    async fn tenant_registry_page(
+        &self,
+        cursor: Option<crate::tenant_registry::RegistryCursor>,
+        page_size: usize,
+    ) -> anyhow::Result<crate::tenant_registry::RegistryPage> {
+        self.tenant_registry().page(cursor, page_size).await
+    }
+
+    async fn tenant_registry_promote_legacy(
+        &self,
+        tenant_id: Uuid,
+        to: crate::tenant_registry::TenantKind,
+    ) -> anyhow::Result<bool> {
+        self.tenant_registry().promote_legacy(tenant_id, to).await
+    }
+
+    async fn tenant_registry_mark_adoption(
+        &self,
+        adoption: &str,
+        tenants_seen: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        self.tenant_registry()
+            .mark_adoption(adoption, tenants_seen, now)
+            .await
     }
 
     /// Resolve the path against this tenant's alias set and write the row.
@@ -3653,6 +4784,8 @@ impl Storage for CqlStorage {
             .trim_matches('"')
             .to_string();
 
+        self.item_locator_put(ctx, entry.fold_id, entry.session_id, ItemKind::Fold)
+            .await?;
         self.exec_prepared_rows(
             &self.stmts.fold_put,
             (
@@ -3704,7 +4837,7 @@ impl Storage for CqlStorage {
                     .filter(|v| !v.is_empty())
                     .map(|v| crate::vector::decode_vector(&v)),
                 token_count: cql_get(&row, &col_map, "token_count")?,
-                compression_ratio: cql_get::<f64>(&row, &col_map, "compression_ratio").ok(),
+                compression_ratio: fold_compression_ratio(&row, &col_map)?,
                 status,
                 created_at: created,
                 folded_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "folded_at")
@@ -3759,7 +4892,10 @@ impl Storage for CqlStorage {
                 "folded".to_string(),
                 summary.to_string(),
                 embedding_bytes,
-                compression_ratio,
+                // `trajectory_folds.compression_ratio` is CQL `float`, and the
+                // driver refuses an f64 for it: every fold_complete failed
+                // that way and no fold ever completed (t_8a131564).
+                compression_ratio as f32,
                 chrono::Utc::now(),
                 session_id,
                 ctx.tenant_id,
@@ -3819,6 +4955,8 @@ impl Storage for CqlStorage {
     // --- Entity operations ---
 
     async fn entity_put(&self, ctx: &TenantContext, entry: &EntityEntry) -> anyhow::Result<()> {
+        self.item_locator_put(ctx, entry.entity_id, entry.session_id, ItemKind::Entity)
+            .await?;
         // Base INSERT with required fields only — avoids Option serialization
         // issues with Ferrosa's VECTOR columns.
         self.exec_prepared_rows(
@@ -3996,6 +5134,33 @@ impl Storage for CqlStorage {
                 entry.entity_id,
                 "tags",
             )?;
+            for tag in entry.tags.iter() {
+                for term in search_tag_terms(tag) {
+                    self.session
+                        .query_unpaged(
+                            format!(
+                                "INSERT INTO {ks}.entity_by_tag \
+                                   (tenant_id, tag, session_id, entity_id) VALUES (?, ?, ?, ?)",
+                                ks = self.keyspace,
+                            ),
+                            (ctx.tenant_id, term, entry.session_id, entry.entity_id),
+                        )
+                        .await
+                        .context("writing entity tag search index")?;
+                }
+                // The tag itself, for prefix discovery. Same failure semantics
+                // as the projection above: a tag stored but not findable is the
+                // bug this table exists to prevent.
+                if let Some(row) = crate::tag_catalog::catalog_row(tag) {
+                    self.session
+                        .query_unpaged(
+                            crate::tag_catalog::insert_cql(&self.keyspace),
+                            (ctx.tenant_id, row.key, row.tag),
+                        )
+                        .await
+                        .context("writing tag catalog")?;
+                }
+            }
         }
 
         if !entry.properties.is_null() {
@@ -4053,94 +5218,106 @@ impl Storage for CqlStorage {
         name: &str,
     ) -> anyhow::Result<Vec<EntityEntry>> {
         let lower = name.to_lowercase();
-        let native_rows = if let Some(fts_query) = native_fts_query_text(name) {
+        let mut scored: Vec<(u8, EntityEntry)> = Vec::new();
+
+        // A FAILED index query is not "nothing matched".
+        //
+        // This folded three outcomes into one: rows found, nothing found, and
+        // the query ERRORED — then answered `Ok(vec![])` for the last two
+        // alike. A caller could not tell a miss from a broken index, and the
+        // only trace was a `warn!` in logs nobody reads while search quietly
+        // returned nothing. An error propagates now; a miss is still a miss.
+        if let Some(fts_query) = native_fts_query_text(name) {
             let query = native_entity_name_fts_query(&self.keyspace, &fts_query);
-            match query_paged_rows!(self.session, query, (ctx.tenant_id, session_id)) {
-                Ok((col_map, rows)) if !rows.is_empty() => Some((col_map, rows)),
-                Ok(_) => None,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "entity name native FTS query failed, falling back to bounded scan"
-                    );
-                    None
+            let (col_map, rows) = self
+                .fulltext_guard
+                .run(crate::fulltext_guard::FulltextLeg::EntityName, async move {
+                    query_paged_rows!(self.session, query, ())
+                })
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("entity name native FTS query failed for {name:?}: {e}")
+                })?;
+            for row in rows {
+                if cql_get::<Uuid>(&row, &col_map, "tenant_id").ok() != Some(ctx.tenant_id)
+                    || cql_get::<Uuid>(&row, &col_map, "session_id").ok() != Some(session_id)
+                {
+                    continue;
+                }
+                let Ok(entity_name) = cql_get::<String>(&row, &col_map, "entity_name") else {
+                    continue;
+                };
+                let Some(rank) = phonetic_rank(&lower, &entity_name) else {
+                    continue;
+                };
+                let Ok(entity_id) = cql_get::<Uuid>(&row, &col_map, "entity_id") else {
+                    continue;
+                };
+                let Ok(entity_type) = cql_get::<String>(&row, &col_map, "entity_type") else {
+                    continue;
+                };
+                let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
+                        Default::default()
+                    });
+                let state: MemoryState = cql_get::<String>(&row, &col_map, "state")
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&format!("\"{s}\"")).ok())
+                    .unwrap_or_default();
+                // Exclude retracted (Unavailable) entities from recall.
+                if !state.is_retrievable() {
+                    continue;
+                }
+                scored.push((
+                    rank,
+                    EntityEntry {
+                        tenant_id: ctx.tenant_id,
+                        entity_id,
+                        session_id,
+                        entity_name,
+                        entity_type,
+                        source_fold_id: None, // not fetched in lightweight query
+                        context_snippet: String::new(), // not fetched
+                        entity_embedding: None, // not fetched
+                        confidence: f64::from(
+                            cql_get::<f32>(&row, &col_map, "confidence").unwrap_or(1.0),
+                        ),
+                        state,
+                        created_at: created,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+
+        // READ-YOUR-WRITES.
+        //
+        // The index is maintained asynchronously: the base table acknowledges a
+        // row before the index carries it, so a search issued straight after a
+        // write legitimately finds nothing. That is not a miss, it is a race —
+        // the one ghost_rows_do_not_crash_queries has caught twice, each time
+        // answered by isolating the fixture (c359770 "isolate phonetic
+        // read-after-write fixture") or deflaking the test (4f6d609), never by
+        // removing the race. Outside the tests it is worse: memory search
+        // returning nothing for something just ingested is indistinguishable
+        // from having nothing to say about it.
+        //
+        // So an empty index answer is CONFIRMED against the base table before
+        // it is believed. This is not the compatibility scan the old comment
+        // forbade — entity_list_session is a partition read on
+        // (tenant_id, session_id), bounded by one session rather than a
+        // tenant-sized sweep — and it runs only when the index found nothing,
+        // so an index that is current and matching never pays for it.
+        if scored.is_empty() {
+            for entry in self.entity_list_session(ctx, session_id).await? {
+                if !entry.state.is_retrievable() {
+                    continue;
+                }
+                if let Some(rank) = phonetic_rank(&lower, &entry.entity_name) {
+                    scored.push((rank, entry));
                 }
             }
-        } else {
-            None
-        };
-
-        let (col_map, rows) = if let Some(result) = native_rows {
-            result
-        } else {
-            // Lightweight compatibility scan: only fetch columns needed for name matching.
-            // Excludes context_snippet (~4KB) and entity_embedding (~3KB) per row.
-            let query = format!(
-                "SELECT entity_id, entity_name, entity_type, confidence, state, created_at \
-                 FROM {}.entity_store WHERE tenant_id = ? AND session_id = ? ALLOW FILTERING",
-                self.keyspace
-            );
-            query_paged_rows!(self.session, query, (ctx.tenant_id, session_id))?
-        };
-
-        // Collect matches with rank: 0=exact, 1=segment (after ::), 2=substring
-        let mut scored: Vec<(u8, EntityEntry)> = Vec::new();
-        for row in rows {
-            let Ok(entity_name) = cql_get::<String>(&row, &col_map, "entity_name") else {
-                continue;
-            };
-            let en = entity_name.to_lowercase();
-            let rank = if en == lower {
-                0 // exact match
-            } else if en.split("::").any(|seg| seg == lower) {
-                1 // segment match (e.g., "graph" matches "crate::graph")
-            } else if en.split("::").any(|seg| seg.contains(&lower)) {
-                2 // segment substring
-            } else if en.contains(&lower) {
-                3 // full-name substring
-            } else {
-                continue;
-            };
-
-            let Ok(entity_id) = cql_get::<Uuid>(&row, &col_map, "entity_id") else {
-                continue;
-            };
-            let Ok(entity_type) = cql_get::<String>(&row, &col_map, "entity_type") else {
-                continue;
-            };
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
-                .unwrap_or_else(|e| {
-                    tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
-                    Default::default()
-                });
-            let state: MemoryState = cql_get::<String>(&row, &col_map, "state")
-                .ok()
-                .and_then(|s| serde_json::from_str(&format!("\"{s}\"")).ok())
-                .unwrap_or_default();
-            // Exclude retracted (Unavailable) entities from recall.
-            if !state.is_retrievable() {
-                continue;
-            }
-
-            scored.push((
-                rank,
-                EntityEntry {
-                    tenant_id: ctx.tenant_id,
-                    entity_id,
-                    session_id,
-                    entity_name,
-                    entity_type,
-                    source_fold_id: None, // not fetched in lightweight query
-                    context_snippet: String::new(), // not fetched
-                    entity_embedding: None, // not fetched
-                    confidence: f64::from(
-                        cql_get::<f32>(&row, &col_map, "confidence").unwrap_or(1.0),
-                    ),
-                    state,
-                    created_at: created,
-                    ..Default::default()
-                },
-            ));
         }
 
         scored.sort_by_key(|(rank, _)| *rank);
@@ -4158,26 +5335,59 @@ impl Storage for CqlStorage {
             return Ok(Vec::new());
         };
         // Native FTS on the entity content body (idx_entity_context_snippet_fts,
-        // ddl/043). Lightweight column set — the snippet/embedding bodies aren't
-        // needed to rank a candidate, and hybrid_search re-scores downstream.
+        // ddl/043). Include the snippet so a content hit remains useful even
+        // when embedding-based ranking is unavailable.
         let cql = format!(
-            "SELECT entity_id, entity_name, entity_type, confidence, state, created_at \
+            "SELECT tenant_id, session_id, entity_id, entity_name, entity_type, context_snippet, confidence, state, created_at \
              FROM {}.entity_store \
-             WHERE tenant_id = ? AND session_id = ? AND context_snippet = fts_match({lit}) \
-             LIMIT {k} ALLOW FILTERING",
+             WHERE context_snippet = fts_match({lit}) \
+             LIMIT {k}",
             self.keyspace,
             lit = cql_string_literal(&fts_query),
         );
-        let (col_map, rows) =
-            match query_paged_rows!(self.session, cql, (ctx.tenant_id, session_id)) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(error = %e, "entity content native FTS query failed");
-                    return Ok(Vec::new());
+        // A failure is returned, not flattened to "no match": hybrid_search
+        // treats a failed content index as a reason to run its bounded scan,
+        // which an empty Ok would suppress whenever ANN had candidates.
+        let (col_map, rows) = match self
+            .fulltext_guard
+            .run(
+                crate::fulltext_guard::FulltextLeg::EntityContent,
+                async move { query_paged_rows!(self.session, cql, ()) },
+            )
+            .await
+        {
+            Ok(r) => {
+                if self.content_fts_edges.record(true) == crate::embedding::OutcomeEdge::Recovered {
+                    tracing::warn!(
+                        keyspace = %self.keyspace,
+                        "entity content native FTS recovered; stored text is indexed again"
+                    );
                 }
-            };
+                r
+            }
+            Err(e) => {
+                if self.content_fts_edges.record(false)
+                    == crate::embedding::OutcomeEdge::StartedFailing
+                {
+                    tracing::warn!(
+                        keyspace = %self.keyspace,
+                        error = %e,
+                        "entity content native FTS query failed; search falls back to a bounded \
+                         session scan for stored text until it recovers (logged once)"
+                    );
+                }
+                return Err(anyhow::anyhow!(
+                    "entity content native FTS query failed: {e}"
+                ));
+            }
+        };
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
+            if cql_get::<Uuid>(&row, &col_map, "tenant_id").ok() != Some(ctx.tenant_id)
+                || cql_get::<Uuid>(&row, &col_map, "session_id").ok() != Some(session_id)
+            {
+                continue;
+            }
             let (Ok(entity_id), Ok(entity_name), Ok(entity_type)) = (
                 cql_get::<Uuid>(&row, &col_map, "entity_id"),
                 cql_get::<String>(&row, &col_map, "entity_name"),
@@ -4195,12 +5405,15 @@ impl Storage for CqlStorage {
             }
             let created_at = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
                 .unwrap_or_default();
+            let context_snippet =
+                cql_get::<String>(&row, &col_map, "context_snippet").unwrap_or_default();
             out.push(EntityEntry {
                 tenant_id: ctx.tenant_id,
                 entity_id,
                 session_id,
                 entity_name,
                 entity_type,
+                context_snippet,
                 confidence: f64::from(cql_get::<f32>(&row, &col_map, "confidence").unwrap_or(1.0)),
                 state,
                 created_at,
@@ -4217,35 +5430,46 @@ impl Storage for CqlStorage {
         name: &str,
         entity_type: &str,
     ) -> anyhow::Result<Option<EntityEntry>> {
-        // Exact lookup keyed on (tenant_id, session_id, entity_name,
-        // entity_type). `idx_entity_name_phonetic` (ddl/002) gives the 2i
-        // on `entity_name`; the entity_type + session + tenant predicates
-        // are added under ALLOW FILTERING so we only carry back the one
-        // row the caller cares about. This replaces the fuzzy
-        // `entity_find_phonetic` scan as the by-name idempotency key for
-        // writers like `ingest_skill`.
+        // The PHONETIC index can return fuzzy names even for equality. Page
+        // only identity columns and examine every candidate before hydrating
+        // a unique byte-exact name/type match.
         let query = format!(
-            "SELECT entity_id FROM {}.entity_store \
+            "SELECT entity_id, entity_name, entity_type FROM {}.entity_store \
              WHERE tenant_id = ? AND session_id = ? \
                AND entity_name = ? AND entity_type = ? \
              ALLOW FILTERING",
             self.keyspace
         );
-        #[allow(deprecated)]
-        let result = self
-            .session
-            .query_unpaged(query, (ctx.tenant_id, session_id, name, entity_type))
-            .await?;
-        let col_map = build_col_map(result.col_specs());
-        let rows = result.rows_or_empty();
-        let Some(row) = rows.first() else {
+        let session = share_typed_session(&self.session);
+        let mut rows = session
+            .query_iter(
+                scylla::statement::query::Query::new(query).with_page_size(128),
+                (ctx.tenant_id, session_id, name, entity_type),
+            )
+            .await?
+            .rows_stream::<(Uuid, String, String)>()?;
+        let mut candidates = ExactEntityNameCandidates::new(name, entity_type);
+        while let Some(row) = rows.next().await {
+            let (id, candidate_name, candidate_type) = row?;
+            candidates.observe(id, &candidate_name, &candidate_type)?;
+        }
+        drop(rows);
+        let Some(entity_id) = candidates.selected() else {
             return Ok(None);
         };
-        let entity_id = cql_get::<Uuid>(row, &col_map, "entity_id")
-            .map_err(|e| anyhow::anyhow!("entity_find_by_exact_name row missing entity_id: {e}"))?;
-        // Delegate to the full-row read so callers see the same shape as
-        // entity_get_by_id without duplicating the column list here.
-        self.entity_get_by_id(ctx, session_id, entity_id).await
+        let entry = self
+            .entity_get_by_id(ctx, session_id, entity_id)
+            .await?
+            .with_context(|| {
+                format!("entity_find_by_exact_name selected entity {entity_id} disappeared during hydration")
+            })?;
+        anyhow::ensure!(
+            entry.entity_id == entity_id
+                && entry.entity_name == name
+                && entry.entity_type == entity_type,
+            "entity_find_by_exact_name selected entity {entity_id} changed identity during hydration"
+        );
+        Ok(Some(entry))
     }
 
     async fn entity_find_by_exact_name_any_session(
@@ -4290,14 +5514,7 @@ impl Storage for CqlStorage {
         session_id: Uuid,
         entity_id: Uuid,
     ) -> anyhow::Result<Option<EntityEntry>> {
-        let query = format!(
-            "SELECT entity_id, entity_name, entity_type, source_fold_id, \
-             context_snippet, confidence, state, created_at, \
-             description, description_embedding, tags, properties, content_hash, \
-             updated_at, scope, ingested_by_session \
-             FROM {}.entity_store WHERE tenant_id = ? AND session_id = ? AND entity_id = ?",
-            self.keyspace
-        );
+        let query = entity_by_id_query(&self.keyspace);
         #[allow(deprecated)]
         let result = self
             .session
@@ -4306,56 +5523,7 @@ impl Storage for CqlStorage {
         let col_map = build_col_map(result.col_specs());
         let rows = result.rows_or_empty();
         if let Some(row) = rows.first() {
-            let Ok(entity_name) = cql_get::<String>(row, &col_map, "entity_name") else {
-                return Ok(None);
-            };
-            let Ok(entity_type) = cql_get::<String>(row, &col_map, "entity_type") else {
-                return Ok(None);
-            };
-            let context_snippet =
-                cql_get::<String>(row, &col_map, "context_snippet").map_err(|e| {
-                    anyhow::anyhow!("required column `context_snippet` read failed: {e}")
-                })?;
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(row, &col_map, "created_at")
-                .unwrap_or_else(|e| {
-                    tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
-                    Default::default()
-                });
-            let state = cql_get::<String>(row, &col_map, "state")
-                .ok()
-                .and_then(|s| serde_json::from_str(&format!("\"{s}\"")).ok())
-                .unwrap_or_default();
-            let (
-                description,
-                description_embedding,
-                tags,
-                properties,
-                content_hash,
-                updated_at,
-                scope,
-                ingested_by_session,
-            ) = extract_rich_entity_fields(row, &col_map);
-            Ok(Some(EntityEntry {
-                tenant_id: ctx.tenant_id,
-                entity_id,
-                session_id,
-                entity_name,
-                entity_type,
-                source_fold_id: cql_get::<Uuid>(row, &col_map, "source_fold_id").ok(),
-                context_snippet,
-                entity_embedding: None,
-                confidence: f64::from(cql_get::<f32>(row, &col_map, "confidence").unwrap_or(1.0)),
-                state,
-                created_at: created,
-                description,
-                description_embedding,
-                tags,
-                properties,
-                content_hash,
-                updated_at,
-                scope,
-                ingested_by_session,
-            }))
+            row_to_entity_by_id_entry(ctx, session_id, entity_id, row, &col_map)
         } else {
             Ok(None)
         }
@@ -4399,25 +5567,28 @@ impl Storage for CqlStorage {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        // The embedding comes back with each neighbour so a caller can tell
+        // how NEAR it is: ANN answers with the k nearest rows however far
+        // away they are, and a nearest neighbour is not a match (DT-37).
         let query = format!(
             "SELECT entity_id, entity_name, entity_type, source_fold_id, \
-             context_snippet, confidence, state, created_at \
+             context_snippet, confidence, state, created_at, entity_embedding \
              FROM {ks}.entity_store WHERE tenant_id = ? AND session_id = ? \
              ORDER BY entity_embedding ANN OF {vec_literal} LIMIT {k}",
             ks = self.keyspace,
         );
+        // A failed ANN query is an error, not "no neighbours": every caller
+        // (hybrid_search's leg bookkeeping, smart_ingest's dedup, find) has its
+        // own handling for a failure, and an empty Ok hid it from all of them.
         #[allow(deprecated)]
-        let ann_result = match self
+        let ann_result = self
             .session
             .query_unpaged(query, (ctx.tenant_id, session_id))
             .await
-        {
-            Ok(r) => r,
-            Err(e) => {
+            .map_err(|e| {
                 tracing::warn!(error = %e, "entity ANN query failed");
-                return Ok(Vec::new());
-            }
-        };
+                anyhow::anyhow!("entity ANN query failed: {e}")
+            })?;
         let col_map = build_col_map(ann_result.col_specs());
         let rows = ann_result.rows_or_empty();
         let mut results = Vec::new();
@@ -4450,7 +5621,10 @@ impl Storage for CqlStorage {
                 entity_type: cql_get(&row, &col_map, "entity_type").unwrap_or_default(),
                 source_fold_id: cql_get::<Uuid>(&row, &col_map, "source_fold_id").ok(),
                 context_snippet: cql_get(&row, &col_map, "context_snippet").unwrap_or_default(),
-                entity_embedding: None,
+                entity_embedding: cql_get::<Vec<u8>>(&row, &col_map, "entity_embedding")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| crate::vector::decode_vector(&v)),
                 confidence: cql_get::<f32>(&row, &col_map, "confidence")
                     .map(f64::from)
                     .unwrap_or(0.0),
@@ -4605,6 +5779,173 @@ impl Storage for CqlStorage {
         Ok(entries)
     }
 
+    async fn entity_text_scan_bounded(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        query: &str,
+        cap: usize,
+        budget: crate::storage::TextScanBudget,
+    ) -> anyhow::Result<crate::storage::TextScan> {
+        let tokens = crate::storage::lexical_query_tokens(query);
+        if tokens.is_empty() || cap == 0 {
+            return Ok(crate::storage::TextScan::default());
+        }
+        // Only the columns a text match and a search result need, paged, so
+        // the scan stops after the rows it reads instead of loading the
+        // session with its embeddings first.
+        let iter = match tokio::time::timeout_at(
+            budget.deadline,
+            self.session.execute_iter(
+                self.stmts.entity_text_scan.clone(),
+                (ctx.tenant_id, session_id),
+            ),
+        )
+        .await
+        {
+            Ok(iter) => iter?,
+            Err(_) => {
+                return Ok(crate::storage::TextScan {
+                    stopped: Some(crate::storage::TextScanStop::Deadline),
+                    ..Default::default()
+                });
+            }
+        };
+        let col_map = build_col_map(iter.get_column_specs());
+        // Ghost rows (no id/name/type) are skipped, as entity_list_session does.
+        let rows = iter.filter_map(|row| {
+            let entry = match row {
+                Ok(row) => row_to_entity_entry(ctx, &row, &col_map).transpose(),
+                Err(e) => Some(Err(anyhow::Error::from(e))),
+            };
+            std::future::ready(entry)
+        });
+        crate::storage::scan_rows_for_text(rows, &tokens, cap, budget).await
+    }
+
+    async fn entity_session_counts(
+        &self,
+        ctx: &TenantContext,
+        budget: crate::storage::TextScanBudget,
+    ) -> anyhow::Result<crate::storage::SessionCountScan> {
+        use futures_util::StreamExt;
+        // One uuid column per row, paged: the discovery reads the tenant once
+        // per process and must not pull snippets or vectors to do it.
+        let cql = format!(
+            "SELECT session_id FROM {}.entity_store WHERE tenant_id = ? ALLOW FILTERING",
+            self.keyspace
+        );
+        let mut scan = crate::storage::SessionCountScan::default();
+        let mut iter = match tokio::time::timeout_at(
+            budget.deadline,
+            self.session.query_iter(cql, (ctx.tenant_id,)),
+        )
+        .await
+        {
+            Ok(iter) => iter?,
+            Err(_) => {
+                scan.stopped = Some(crate::storage::TextScanStop::Deadline);
+                return Ok(scan);
+            }
+        };
+        let col_map = build_col_map(iter.get_column_specs());
+        loop {
+            if scan.rows_scanned >= budget.max_rows {
+                scan.stopped = Some(crate::storage::TextScanStop::RowBudget);
+                break;
+            }
+            let next = match tokio::time::timeout_at(budget.deadline, iter.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    scan.stopped = Some(crate::storage::TextScanStop::Deadline);
+                    break;
+                }
+            };
+            let Some(row) = next else {
+                break;
+            };
+            let row = row?;
+            scan.rows_scanned += 1;
+            let session_id = cql_get::<Uuid>(&row, &col_map, "session_id").map_err(|e| {
+                anyhow::anyhow!("entity_session_counts: row without a readable session_id: {e}")
+            })?;
+            *scan.counts.entry(session_id).or_insert(0) += 1;
+        }
+        Ok(scan)
+    }
+
+    async fn entity_session_partitions(
+        &self,
+        ctx: &TenantContext,
+        budget: crate::storage::TextScanBudget,
+        progress_every: usize,
+        progress: &mut (dyn FnMut(&crate::storage::SessionPartitionScan) + Send),
+    ) -> anyhow::Result<crate::storage::SessionPartitionScan> {
+        use futures_util::StreamExt;
+        anyhow::ensure!(progress_every > 0, "progress_every must be positive");
+        // One row per (tenant_id, session_id) PARTITION, not per entity: the
+        // full partition key is projected, which ferrosa answers by paging on
+        // partition boundaries. The tenant prefix needs ALLOW FILTERING
+        // (ferrosa refuses it without), and with it ferrosa returns only this
+        // tenant's partitions, paged the same way (checked against the
+        // in-process router on ferrosa main fc810cd8, 2026-10-03).
+        let cql = format!(
+            "SELECT DISTINCT tenant_id, session_id FROM {}.entity_store \
+             WHERE tenant_id = ? ALLOW FILTERING",
+            self.keyspace
+        );
+        let mut scan = crate::storage::SessionPartitionScan::default();
+        let mut iter = match tokio::time::timeout_at(
+            budget.deadline,
+            self.session.query_iter(cql, (ctx.tenant_id,)),
+        )
+        .await
+        {
+            Ok(iter) => iter?,
+            Err(_) => {
+                scan.stopped = Some(crate::storage::TextScanStop::Deadline);
+                return Ok(scan);
+            }
+        };
+        let col_map = build_col_map(iter.get_column_specs());
+        loop {
+            if scan.partitions_scanned >= budget.max_rows {
+                scan.stopped = Some(crate::storage::TextScanStop::RowBudget);
+                break;
+            }
+            let next = match tokio::time::timeout_at(budget.deadline, iter.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    scan.stopped = Some(crate::storage::TextScanStop::Deadline);
+                    break;
+                }
+            };
+            let Some(row) = next else {
+                break;
+            };
+            let row = row?;
+            scan.partitions_scanned += 1;
+            let tenant_id = cql_get::<Uuid>(&row, &col_map, "tenant_id").map_err(|e| {
+                anyhow::anyhow!("entity_session_partitions: row without a readable tenant_id: {e}")
+            })?;
+            // The filter is the server's; a row for another tenant would mean
+            // it was not applied, and adopting from it would cross tenants.
+            anyhow::ensure!(
+                tenant_id == ctx.tenant_id,
+                "entity_session_partitions: the tenant filter returned a partition of another \
+                 tenant ({tenant_id})"
+            );
+            let session_id = cql_get::<Uuid>(&row, &col_map, "session_id").map_err(|e| {
+                anyhow::anyhow!("entity_session_partitions: row without a readable session_id: {e}")
+            })?;
+            scan.sessions.insert(session_id);
+            if scan.partitions_scanned % progress_every == 0 {
+                progress(&scan);
+            }
+        }
+        Ok(scan)
+    }
+
     async fn scene_put(
         &self,
         ctx: &TenantContext,
@@ -4617,6 +5958,8 @@ impl Storage for CqlStorage {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             self.keyspace
         );
+        self.item_locator_put(ctx, scene.scene_id, scene.session_id, ItemKind::Scene)
+            .await?;
         #[allow(deprecated)]
         let result = self
             .session
@@ -4679,6 +6022,13 @@ impl Storage for CqlStorage {
              VALUES (?, ?, ?, ?, ?)",
             self.keyspace
         );
+        self.item_locator_put(
+            ctx,
+            crate::item_locator::profile_item_id(profile.session_id),
+            profile.session_id,
+            ItemKind::Profile,
+        )
+        .await?;
         #[allow(deprecated)]
         let result = self
             .session
@@ -4791,6 +6141,290 @@ impl Storage for CqlStorage {
         Ok(out)
     }
 
+    /// Read the tenant's board partition once and score it in process.
+    ///
+    /// One partition scan rather than a per-row fan-out: measured 2026-10-18 on
+    /// the local cluster, 9,219 rows and 6.5 MB in 0.26 s — cheaper than a
+    /// single replica-side full-text leg. `fts_match` is not an option here:
+    /// `agent_memory.tasks` is forge-owned and ships no FTS index on title,
+    /// body or created_by, so the fold in [`crate::task_board_search`] is what
+    /// makes "defer" reach "deferred" and the `deferred:*` provenance markers.
+    ///
+    /// The partition read is the BOARD's tenant, not `ctx.tenant_id`: forge
+    /// writes every row under one hard-coded tenant, and the caller's memory
+    /// tenant holds none of them (see
+    /// [`crate::task_board_search::BOARD_TENANT_ID`]). `ctx` stays in the
+    /// signature because the trait's callers pass it, not because this leg
+    /// scopes by it.
+    async fn search_task_board(
+        &self,
+        _ctx: &TenantContext,
+        query: &str,
+        k: usize,
+    ) -> anyhow::Result<Vec<crate::task_board_search::TaskBoardHit>> {
+        let folds = crate::task_board_search::query_folds(query);
+        if folds.is_empty() || k == 0 {
+            return Ok(Vec::new());
+        }
+        let cql = format!(
+            "SELECT task_id, title, body, status, created_by, assignee, summary, \
+             priority, updated_at \
+             FROM {}.tasks WHERE tenant_id = {}",
+            self.keyspace,
+            crate::task_board_search::BOARD_TENANT_ID
+        );
+        let (col_map, rows) = match query_paged_rows!(self.session, cql, ()) {
+            Ok(read) => read,
+            Err(error) if board_table_is_absent(&error) => {
+                tracing::info!("board task leg skipped: this cluster has no agent_memory.tasks");
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                return Err(error).context("reading the board task partition");
+            }
+        };
+        let mut hits = Vec::with_capacity(rows.len().min(256));
+        for row in rows {
+            let Ok(task_id) = cql_get::<String>(&row, &col_map, "task_id") else {
+                continue;
+            };
+            let title = cql_get::<String>(&row, &col_map, "title").unwrap_or_default();
+            let body = cql_get::<String>(&row, &col_map, "body").unwrap_or_default();
+            let created_by = cql_get::<String>(&row, &col_map, "created_by").unwrap_or_default();
+            let status = cql_get::<String>(&row, &col_map, "status").unwrap_or_default();
+            let assignee = cql_get::<String>(&row, &col_map, "assignee").unwrap_or_default();
+            let summary = cql_get::<String>(&row, &col_map, "summary").unwrap_or_default();
+            let score = crate::task_board_search::match_score(
+                &folds,
+                &crate::task_board_search::scored_fields(
+                    &task_id,
+                    &title,
+                    &created_by,
+                    &status,
+                    &assignee,
+                    &summary,
+                    &body,
+                ),
+            );
+            // A zero is a row that answers none of the query's terms. Carrying
+            // it would let the fusion tail fill with arbitrary board rows.
+            if score == 0.0 {
+                continue;
+            }
+            hits.push(crate::task_board_search::TaskBoardHit {
+                task_id,
+                title,
+                snippet: body.chars().take(280).collect(),
+                status,
+                created_by,
+                assignee,
+                priority: cql_get::<i32>(&row, &col_map, "priority").unwrap_or(0),
+                updated_at: cql_get::<i64>(&row, &col_map, "updated_at").unwrap_or(0),
+                score,
+            });
+        }
+        Ok(crate::task_board_search::rank(hits, k))
+    }
+
+    /// Unlike the search leg, a missing board table is an error here: `get`
+    /// was asked for a named task, and "this cluster has no board" must not
+    /// read as "no such task".
+    async fn board_task_get(
+        &self,
+        _ctx: &TenantContext,
+        task_id: &str,
+    ) -> anyhow::Result<Option<crate::task_board_search::BoardTask>> {
+        let cql = format!(
+            "SELECT task_id, title, body, status, assignee, created_by, priority, summary, \
+             result, created_at, updated_at \
+             FROM {}.tasks WHERE tenant_id = {} AND task_id = ?",
+            self.keyspace,
+            crate::task_board_search::BOARD_TENANT_ID
+        );
+        let (col_map, rows) = query_paged_rows!(self.session, cql, (task_id,))
+            .with_context(|| format!("reading board task {task_id}"))?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let text = |name: &str| cql_get::<Option<String>>(row, &col_map, name);
+        Ok(Some(crate::task_board_search::BoardTask {
+            task_id: cql_get::<String>(row, &col_map, "task_id")?,
+            title: text("title")?.unwrap_or_default(),
+            body: text("body")?,
+            status: text("status")?,
+            assignee: text("assignee")?,
+            created_by: text("created_by")?,
+            priority: cql_get::<Option<i32>>(row, &col_map, "priority")?,
+            summary: text("summary")?,
+            result: text("result")?,
+            created_at: cql_get::<Option<i64>>(row, &col_map, "created_at")?,
+            updated_at: cql_get::<Option<i64>>(row, &col_map, "updated_at")?,
+        }))
+    }
+
+    async fn proposal_put(
+        &self,
+        ctx: &TenantContext,
+        proposal: &crate::types::EntityProposal,
+    ) -> anyhow::Result<()> {
+        let cql = format!(
+            "INSERT INTO {}.entity_proposals \
+             (tenant_id, session_id, proposal_id, entity_name, term_id, term_kind, \
+              extractor, extractor_version, evidence_text, evidence_span_start, \
+              evidence_span_end, chunk_ordinal, source_doc_id, status, decided_by, \
+              decided_at, decision_reason, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            self.keyspace
+        );
+        // A re-run produces the same derived `proposal_id`, so a blind INSERT would
+        // reset `status` and erase a human's decision. Read the existing row and
+        // apply the shared rule, so both backends agree about whether a decision
+        // survives.
+        let existing = self
+            .proposal_get(ctx, proposal.session_id, proposal.proposal_id)
+            .await?;
+        let proposal = &crate::storage::preserve_decision(proposal, existing.as_ref());
+
+        // A fixed-arity tuple of `CqlValue` implements `SerializeRow` only up to
+        // sixteen elements, and this row has eighteen. The crate's own precedent
+        // for wide rows is a fixed-length `Vec<CqlValue>` bind
+        // (`migration_backfill_cql.rs`), so the values are moved in rather than the
+        // schema narrowed to fit a driver limit.
+        let values: Vec<scylla::frame::response::result::CqlValue> = vec![
+            CqlValue::Uuid(ctx.tenant_id),
+            CqlValue::Uuid(proposal.session_id),
+            CqlValue::Uuid(proposal.proposal_id),
+            CqlValue::Text(proposal.entity_name.clone()),
+            CqlValue::Text(proposal.term_id.clone()),
+            CqlValue::Text(proposal.term_kind.clone()),
+            CqlValue::Text(proposal.extractor.clone()),
+            CqlValue::Text(proposal.extractor_version.clone()),
+            CqlValue::Text(proposal.evidence_text.clone()),
+            CqlValue::Int(proposal.evidence_span_start),
+            CqlValue::Int(proposal.evidence_span_end),
+            match proposal.chunk_ordinal {
+                Some(ordinal) => CqlValue::Int(ordinal),
+                None => CqlValue::Empty,
+            },
+            CqlValue::Text(proposal.source_doc_id.clone()),
+            CqlValue::Text(proposal.status.clone()),
+            match proposal.decided_by {
+                Some(id) => CqlValue::Uuid(id),
+                None => CqlValue::Empty,
+            },
+            match proposal.decided_at {
+                Some(at) => CqlValue::Timestamp(at.into()),
+                None => CqlValue::Empty,
+            },
+            match &proposal.decision_reason {
+                Some(reason) => CqlValue::Text(reason.clone()),
+                None => CqlValue::Empty,
+            },
+            CqlValue::Timestamp(proposal.created_at.into()),
+        ];
+        #[allow(deprecated)]
+        let result = self.session.query_unpaged(cql, values).await;
+        fail_loud_write(result, "proposal_put entity_proposals")
+    }
+
+    async fn proposal_get(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        proposal_id: Uuid,
+    ) -> anyhow::Result<Option<crate::types::EntityProposal>> {
+        let cql = format!(
+            "SELECT proposal_id, entity_name, term_id, term_kind, extractor, \
+             extractor_version, evidence_text, evidence_span_start, evidence_span_end, \
+             chunk_ordinal, source_doc_id, status, decided_by, decided_at, \
+             decision_reason, created_at \
+             FROM {}.entity_proposals WHERE tenant_id = ? AND session_id = ? \
+             AND proposal_id = ?",
+            self.keyspace
+        );
+        let (col_map, rows) =
+            query_paged_rows!(self.session, cql, (ctx.tenant_id, session_id, proposal_id))?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(Some(crate::types::EntityProposal {
+            tenant_id: ctx.tenant_id,
+            session_id,
+            proposal_id,
+            entity_name: cql_get(&row, &col_map, "entity_name")?,
+            term_id: cql_get(&row, &col_map, "term_id")?,
+            term_kind: cql_get(&row, &col_map, "term_kind")?,
+            extractor: cql_get(&row, &col_map, "extractor")?,
+            extractor_version: cql_get(&row, &col_map, "extractor_version")?,
+            evidence_text: cql_get(&row, &col_map, "evidence_text")?,
+            evidence_span_start: cql_get(&row, &col_map, "evidence_span_start")?,
+            evidence_span_end: cql_get(&row, &col_map, "evidence_span_end")?,
+            chunk_ordinal: cql_get(&row, &col_map, "chunk_ordinal")?,
+            source_doc_id: cql_get(&row, &col_map, "source_doc_id")?,
+            status: cql_get(&row, &col_map, "status")?,
+            decided_by: cql_get(&row, &col_map, "decided_by")?,
+            decided_at: cql_get(&row, &col_map, "decided_at")?,
+            decision_reason: cql_get(&row, &col_map, "decision_reason")?,
+            created_at: cql_get(&row, &col_map, "created_at")?,
+        }))
+    }
+
+    async fn proposal_list_session(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        status: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::types::EntityProposal>> {
+        let cql = format!(
+            "SELECT proposal_id, entity_name, term_id, term_kind, extractor, \
+             extractor_version, evidence_text, evidence_span_start, evidence_span_end, \
+             chunk_ordinal, source_doc_id, status, decided_by, decided_at, \
+             decision_reason, created_at \
+             FROM {}.entity_proposals WHERE tenant_id = ? AND session_id = ? LIMIT ?",
+            self.keyspace
+        );
+        let (col_map, rows) =
+            query_paged_rows!(self.session, cql, (ctx.tenant_id, session_id, limit as i32))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Ok(status_value) = cql_get::<String>(&row, &col_map, "status") else {
+                continue;
+            };
+            // Filtering here rather than in the query: the partition is already
+            // session-scoped and the scan is bounded by `limit`, so adding a
+            // status index scan would be a second path to keep correct for no
+            // measurable gain. Revisit if a session ever holds many proposals.
+            if status.is_some_and(|wanted| status_value != wanted) {
+                continue;
+            }
+            let Ok(proposal_id) = cql_get::<Uuid>(&row, &col_map, "proposal_id") else {
+                continue;
+            };
+            out.push(crate::types::EntityProposal {
+                tenant_id: ctx.tenant_id,
+                session_id,
+                proposal_id,
+                entity_name: cql_get(&row, &col_map, "entity_name")?,
+                term_id: cql_get(&row, &col_map, "term_id")?,
+                term_kind: cql_get(&row, &col_map, "term_kind")?,
+                extractor: cql_get(&row, &col_map, "extractor")?,
+                extractor_version: cql_get(&row, &col_map, "extractor_version")?,
+                evidence_text: cql_get(&row, &col_map, "evidence_text")?,
+                evidence_span_start: cql_get(&row, &col_map, "evidence_span_start")?,
+                evidence_span_end: cql_get(&row, &col_map, "evidence_span_end")?,
+                chunk_ordinal: cql_get(&row, &col_map, "chunk_ordinal")?,
+                source_doc_id: cql_get(&row, &col_map, "source_doc_id")?,
+                status: status_value,
+                decided_by: cql_get(&row, &col_map, "decided_by")?,
+                decided_at: cql_get(&row, &col_map, "decided_at")?,
+                decision_reason: cql_get(&row, &col_map, "decision_reason")?,
+                created_at: cql_get(&row, &col_map, "created_at")?,
+            });
+        }
+        Ok(out)
+    }
+
     async fn foresight_put(
         &self,
         ctx: &TenantContext,
@@ -4800,10 +6434,13 @@ impl Storage for CqlStorage {
         // facts are reclaimed by the engine instead of accumulating forever.
         // Open-ended / far-future facts get no TTL. The read-time is_valid_at
         // filter remains the correctness guarantee; this just reaps dead rows.
-        let ttl_clause = match fact.storage_ttl_seconds(chrono::Utc::now()) {
+        let ttl = fact.storage_ttl_seconds(chrono::Utc::now());
+        let ttl_clause = match ttl {
             Some(secs) => format!(" USING TTL {secs}"),
             None => String::new(),
         };
+        self.item_locator_put_ttl(ctx, fact.fact_id, fact.session_id, ItemKind::Foresight, ttl)
+            .await?;
         let cql = format!(
             "INSERT INTO {}.foresight_facts \
              (tenant_id, session_id, fact_id, content, valid_from, valid_until, created_at) \
@@ -5087,7 +6724,7 @@ impl Storage for CqlStorage {
                     .filter(|v| !v.is_empty())
                     .map(|v| crate::vector::decode_vector(&v)),
                 token_count: cql_get(&row, &col_map, "token_count")?,
-                compression_ratio: cql_get::<f64>(&row, &col_map, "compression_ratio").ok(),
+                compression_ratio: fold_compression_ratio(&row, &col_map)?,
                 status,
                 created_at: created,
                 folded_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "folded_at")
@@ -5137,7 +6774,7 @@ impl Storage for CqlStorage {
                     fold_summary: cql_get::<String>(&row, &col_map, "fold_summary").ok(),
                     fold_embedding: None,
                     token_count: cql_get(&row, &col_map, "token_count")?,
-                    compression_ratio: cql_get::<f64>(&row, &col_map, "compression_ratio").ok(),
+                    compression_ratio: fold_compression_ratio(&row, &col_map)?,
                     status,
                     created_at,
                     folded_at: cql_get::<chrono::DateTime<chrono::Utc>>(
@@ -5189,6 +6826,9 @@ impl Storage for CqlStorage {
                     "temporal_list_all exceeded {CQL_TEMPORAL_LIST_MAX_ROWS} rows; add a scoped temporal query for unbounded scans"
                 );
             }
+            if row_is_retracted(&row, &col_map, retract_mark_columns("temporal_events"))? {
+                continue;
+            }
             let event_time: chrono::DateTime<chrono::Utc> = cql_get(&row, &col_map, "event_time")?;
             results.push(TemporalEvent {
                 tenant_id: ctx.tenant_id,
@@ -5210,17 +6850,16 @@ impl Storage for CqlStorage {
         Ok(results)
     }
 
-    async fn entity_update_state(
+    async fn entity_find_session(
         &self,
         ctx: &TenantContext,
         entity_id: Uuid,
-        state: MemoryState,
-    ) -> anyhow::Result<()> {
-        let state_str = state.to_string();
-        // We need session_id for the partition key. Look up from entity_id via ALLOW FILTERING.
-        // In a real deployment, the caller should provide session_id. For now, use a scan.
+    ) -> anyhow::Result<Option<Uuid>> {
+        // A scan, because `entity_id` is not the partition key. Bounded to one
+        // row: the caller wants which partition, not the contents.
         let query = format!(
-            "SELECT session_id FROM {}.entity_store WHERE tenant_id = ? AND entity_id = ? ALLOW FILTERING",
+            "SELECT session_id FROM {}.entity_store \
+             WHERE tenant_id = ? AND entity_id = ? LIMIT 1 ALLOW FILTERING",
             self.keyspace
         );
         #[allow(deprecated)]
@@ -5230,12 +6869,26 @@ impl Storage for CqlStorage {
             .await?;
         let col_map = build_col_map(result.col_specs());
         let rows = result.rows_or_empty();
-        let row = rows
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("entity not found: {entity_id}"))?;
-        let session_id: Uuid = cql_get(&row, &col_map, "session_id")?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(cql_get::<Uuid>(row, &col_map, "session_id")?))
+    }
 
+    async fn entity_update_state(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+        state: MemoryState,
+    ) -> anyhow::Result<()> {
+        let state_str = state.to_string();
+        // `session_id` arrives from the caller, which has always had it. This
+        // used to recover it with an unpaged `ALLOW FILTERING` scan and treat
+        // an empty first page as "entity not found" — a filtered scan can
+        // return an empty page while matching rows sit further in, so a
+        // perfectly present entity intermittently reported missing. That is
+        // the `entity not found: <id>` reported against forget confirm.
         self.session
             .execute_unpaged(
                 &self.stmts.entity_update_state,
@@ -5264,6 +6917,10 @@ impl Storage for CqlStorage {
         );
         self.session
             .query_unpaged(query, (ctx.tenant_id, session_id, entity_id))
+            .await?;
+        // After the row: a failure here leaves a locator naming a row that is
+        // gone, which the resolver reports, never a row nothing can locate.
+        self.item_locator_delete(ctx, entity_id, session_id, ItemKind::Entity)
             .await?;
         Ok(true)
     }
@@ -5316,10 +6973,20 @@ impl Storage for CqlStorage {
             self.keyspace
         );
         let (col_map, rows) = query_paged_rows!(self.session, query, (ctx.tenant_id, object_id))?;
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .next()
-            .and_then(|row| row_to_retraction_record(&row, &col_map)))
+            .map(|row| {
+                row_to_retraction_record(&row, &col_map).map_err(|e| {
+                    tracing::error!(
+                        tenant_id = %ctx.tenant_id,
+                        object_id = %object_id,
+                        error = %e,
+                        "the latest retraction row of an item does not decode"
+                    );
+                    e.context(format!("retraction row of {object_id} does not decode"))
+                })
+            })
+            .transpose()
     }
 
     async fn retraction_list_purgeable(
@@ -5339,11 +7006,36 @@ impl Storage for CqlStorage {
             self.keyspace
         );
         let (col_map, rows) = query_paged_rows!(self.session, query, (ctx.tenant_id,))?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|row| row_to_retraction_record(&row, &col_map))
-            .filter(|rec| rec.restorable_until < now)
-            .collect())
+        // Every row is decoded and every failure logged and counted before the
+        // listing fails, so one bad row names itself and the count says how
+        // many share its fate; none is dropped from the purge silently.
+        let mut purgeable = Vec::new();
+        let mut undecodable = 0usize;
+        for row in &rows {
+            match row_to_retraction_record(row, &col_map) {
+                Ok(rec) if rec.restorable_until < now => purgeable.push(rec),
+                Ok(_) => {}
+                Err(e) => {
+                    undecodable += 1;
+                    let object_id = cql_get::<Uuid>(row, &col_map, "object_id")
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|id_err| format!("<undecodable: {id_err}>"));
+                    tracing::error!(
+                        tenant_id = %ctx.tenant_id,
+                        object_id = %object_id,
+                        error = %e,
+                        "retraction row does not decode; the purge will not run for this tenant"
+                    );
+                }
+            }
+        }
+        anyhow::ensure!(
+            undecodable == 0,
+            "{undecodable} retraction row(s) of tenant {} do not decode; nothing was purged \
+             (each is logged with its object_id)",
+            ctx.tenant_id
+        );
+        Ok(purgeable)
     }
 
     async fn retraction_delete(
@@ -5364,6 +7056,116 @@ impl Storage for CqlStorage {
         Ok(())
     }
 
+    // --- Retracting an entity (soft marks, migration 78) ---
+
+    async fn delete_entity_node(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+    ) -> anyhow::Result<()> {
+        self.forget_graph("delete_entity_node")?
+            .delete_entity_node(ctx.tenant_id, session_id, entity_id)
+            .await
+    }
+
+    async fn entity_edges_set_retracted(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+        mark: Option<Uuid>,
+    ) -> anyhow::Result<()> {
+        self.forget_graph("entity_edges_set_retracted")?
+            .set_entity_edges_retracted(ctx.tenant_id, session_id, entity_id, mark)
+            .await
+    }
+
+    async fn supersedes_set_retracted(
+        &self,
+        ctx: &TenantContext,
+        entity_id: Uuid,
+        mark: Option<Uuid>,
+    ) -> anyhow::Result<()> {
+        self.forget_graph("supersedes_set_retracted")?
+            .set_supersedes_retracted(ctx.tenant_id, entity_id, mark)
+            .await
+    }
+
+    async fn temporal_set_retracted(
+        &self,
+        ctx: &TenantContext,
+        entity_id: Uuid,
+        mark: Option<Uuid>,
+    ) -> anyhow::Result<()> {
+        // `retracted_by` is a regular column, so each fact is updated by its
+        // full key. The keys stream; nothing is collected.
+        let select = format!(
+            "SELECT event_time, event_id FROM {}.temporal_events \
+             WHERE tenant_id = ? AND entity_id = ?",
+            self.keyspace
+        );
+        let update = self
+            .session
+            .prepare(format!(
+                "UPDATE {}.temporal_events SET retracted_by = ? \
+                 WHERE tenant_id = ? AND entity_id = ? AND event_time = ? AND event_id = ?",
+                self.keyspace
+            ))
+            .await?;
+        let mut iter = self
+            .session
+            .query_iter(select, (ctx.tenant_id, entity_id))
+            .await?;
+        let col_map = build_col_map(iter.get_column_specs());
+        while let Some(row) = iter.next().await {
+            let row = row?;
+            let event_time: chrono::DateTime<chrono::Utc> = cql_get(&row, &col_map, "event_time")?;
+            let event_id: Uuid = cql_get(&row, &col_map, "event_id")?;
+            self.exec_prepared_rows(
+                &update,
+                (mark, ctx.tenant_id, entity_id, event_time, event_id),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn edge_supersedes_list_for_entity(
+        &self,
+        ctx: &TenantContext,
+        entity_id: Uuid,
+    ) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+        let (col_map, rows) = query_paged_rows!(
+            self.session,
+            format!(
+                "SELECT new_event_id, old_event_id FROM {}.supersedes \
+                 WHERE tenant_id = ? AND entity_id = ? ALLOW FILTERING",
+                self.keyspace
+            ),
+            (ctx.tenant_id, entity_id)
+        )?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    cql_get(row, &col_map, "new_event_id")?,
+                    cql_get(row, &col_map, "old_event_id")?,
+                ))
+            })
+            .collect()
+    }
+
+    async fn edge_supersedes_delete(
+        &self,
+        ctx: &TenantContext,
+        new_event_id: Uuid,
+        old_event_id: Uuid,
+    ) -> anyhow::Result<()> {
+        self.forget_graph("edge_supersedes_delete")?
+            .delete_supersedes_edge(ctx.tenant_id, new_event_id, old_event_id)
+            .await
+    }
+
     // --- Forget journal ---
 
     async fn forget_journal_put(
@@ -5374,8 +7176,8 @@ impl Storage for CqlStorage {
         let query = format!(
             "INSERT INTO {}.forget_journal \
              (tenant_id, forget_id, target_ids, mode, step_states, status, reason, actor, \
-              created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              created_at, updated_at, lease_version, lease_expires_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             self.keyspace
         );
         #[allow(deprecated)]
@@ -5393,10 +7195,53 @@ impl Storage for CqlStorage {
                     entry.actor.clone(),
                     entry.created_at,
                     entry.updated_at,
+                    entry.lease_version,
+                    entry.lease_expires_at,
                 ),
             )
             .await?;
         Ok(())
+    }
+
+    async fn forget_journal_insert_if_absent(
+        &self,
+        ctx: &TenantContext,
+        entry: &ForgetJournalEntry,
+    ) -> anyhow::Result<bool> {
+        let query = format!(
+            "INSERT INTO {}.forget_journal \
+             (tenant_id, forget_id, target_ids, mode, step_states, status, reason, actor, \
+              created_at, updated_at, lease_version, lease_expires_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) IF NOT EXISTS",
+            self.keyspace
+        );
+        let result = self
+            .session
+            .query_unpaged(
+                query,
+                (
+                    ctx.tenant_id,
+                    entry.forget_id,
+                    entry.target_ids.as_str(),
+                    entry.mode.as_str(),
+                    entry.step_states.as_str(),
+                    entry.status.as_str(),
+                    entry.reason.as_str(),
+                    entry.actor.as_str(),
+                    entry.created_at,
+                    entry.updated_at,
+                    entry.lease_version,
+                    entry.lease_expires_at,
+                ),
+            )
+            .await?;
+        let col_map = build_col_map(result.col_specs());
+        // No `[applied]` row is not "not applied": the token's spend is
+        // unknown, so fail rather than guess either way.
+        let row = result.rows_or_empty().into_iter().next().ok_or_else(|| {
+            anyhow::anyhow!("forget_journal conditional insert returned no [applied] row")
+        })?;
+        lwt_applied(&row, &col_map)
     }
 
     async fn forget_journal_update_status(
@@ -5434,6 +7279,46 @@ impl Storage for CqlStorage {
         Ok(())
     }
 
+    async fn forget_journal_claim(
+        &self,
+        ctx: &TenantContext,
+        created_at: chrono::DateTime<chrono::Utc>,
+        forget_id: Uuid,
+        observed: Option<i32>,
+        next_version: i32,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        // The condition is on an `int`: Ferrosa never matches an LWT condition
+        // on a `timestamp` column (ferrosa t_07632c59). A null `observed`
+        // binds null, which matches a row from before migration 78.
+        let query = format!(
+            "UPDATE {}.forget_journal SET lease_version = ?, lease_expires_at = ? \
+             WHERE tenant_id = ? AND created_at = ? AND forget_id = ? IF lease_version = ?",
+            self.keyspace
+        );
+        let result = self
+            .session
+            .query_unpaged(
+                query,
+                (
+                    next_version,
+                    expires_at,
+                    ctx.tenant_id,
+                    created_at,
+                    forget_id,
+                    observed,
+                ),
+            )
+            .await?;
+        let col_map = build_col_map(result.col_specs());
+        // No `[applied]` row says nothing about who holds the lease; fail
+        // rather than guess.
+        let row = result.rows_or_empty().into_iter().next().ok_or_else(|| {
+            anyhow::anyhow!("forget_journal lease claim returned no [applied] row")
+        })?;
+        lwt_applied(&row, &col_map)
+    }
+
     async fn forget_journal_get(
         &self,
         ctx: &TenantContext,
@@ -5442,15 +7327,15 @@ impl Storage for CqlStorage {
         // Point lookup via the `idx_forget_journal_id` secondary index.
         let query = format!(
             "SELECT tenant_id, forget_id, target_ids, mode, step_states, status, reason, actor, \
-             created_at, updated_at \
+             created_at, updated_at, lease_version, lease_expires_at \
              FROM {}.forget_journal WHERE tenant_id = ? AND forget_id = ?",
             self.keyspace
         );
         let (col_map, rows) = query_paged_rows!(self.session, query, (ctx.tenant_id, forget_id))?;
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .next()
-            .and_then(|row| row_to_forget_journal_entry(&row, &col_map)))
+            .map(|row| row_to_forget_journal_entry(&row, &col_map))
+            .transpose()
     }
 
     async fn forget_journal_list_unfinished(
@@ -5462,16 +7347,20 @@ impl Storage for CqlStorage {
         // single-partition scan is simple and the journal stays small.
         let query = format!(
             "SELECT tenant_id, forget_id, target_ids, mode, step_states, status, reason, actor, \
-             created_at, updated_at \
+             created_at, updated_at, lease_version, lease_expires_at \
              FROM {}.forget_journal WHERE tenant_id = ?",
             self.keyspace
         );
         let (col_map, rows) = query_paged_rows!(self.session, query, (ctx.tenant_id,))?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|row| row_to_forget_journal_entry(&row, &col_map))
-            .filter(|entry| entry.status != "completed")
-            .collect())
+        let mut unfinished = Vec::new();
+        for row in rows {
+            let entry = row_to_forget_journal_entry(&row, &col_map)
+                .map_err(|e| anyhow::anyhow!("forget_journal row is unreadable: {e}"))?;
+            if entry.status != "completed" {
+                unfinished.push(entry);
+            }
+        }
+        Ok(unfinished)
     }
 
     // --- Temporal operations ---
@@ -5505,10 +7394,16 @@ impl Storage for CqlStorage {
             .exec_prepared_rows(&self.stmts.temporal_get_current, (ctx.tenant_id, entity_id))
             .await?;
 
-        // Filter for valid_until IS NULL (current facts) — CQL can't filter on NULL
+        // Filter for valid_until IS NULL (current facts) — CQL can't filter on
+        // NULL. The column is selected and decoded as an Option: reading a
+        // missing column as "null" made every fact look current.
         for row in rows {
-            if cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "valid_until").is_err() {
-                // NULL means this is the current fact
+            if row_is_retracted(&row, &col_map, retract_mark_columns("temporal_events"))? {
+                continue;
+            }
+            let valid_until: Option<chrono::DateTime<chrono::Utc>> =
+                cql_get(&row, &col_map, "valid_until")?;
+            if valid_until.is_none() {
                 let event_time: chrono::DateTime<chrono::Utc> =
                     cql_get(&row, &col_map, "event_time")?;
                 return Ok(Some(TemporalEvent {
@@ -5693,29 +7588,102 @@ impl Storage for CqlStorage {
         Ok(bucket_counts.values().sum())
     }
 
+    async fn stats_edge_count_snapshot(
+        &self,
+        ctx: &TenantContext,
+        session_id: Option<Uuid>,
+    ) -> EdgeCountSnapshot {
+        let scope = EdgeCountScope {
+            tenant_id: ctx.tenant_id,
+            session_id,
+        };
+        let now = std::time::Instant::now();
+        let (snapshot, should_refresh) =
+            self.edge_count_cache.snapshot_or_start_refresh(scope, now);
+        if !should_refresh {
+            return snapshot;
+        }
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.edge_count_cache.record_failure(scope, now);
+            return EdgeCountSnapshot {
+                refreshing: false,
+                ..snapshot
+            };
+        };
+
+        let storage = self.clone();
+        let context = ctx.clone();
+        let cache = Arc::clone(&self.edge_count_cache);
+        handle.spawn(async move {
+            let result = if let Some(session_id) = session_id {
+                async {
+                    let legacy = storage.edge_list_session(&context, session_id).await?.len();
+                    let typed = storage
+                        .typed_edge_list_session(&context, session_id)
+                        .await?
+                        .len();
+                    let temporal = storage
+                        .temporal_edge_count(&context, Some(session_id))
+                        .await?;
+                    Ok::<_, anyhow::Error>(legacy + typed + temporal)
+                }
+                .await
+            } else {
+                storage.edge_count(&context).await
+            };
+
+            let finished = std::time::Instant::now();
+            match result {
+                Ok(count) => cache.record_success(scope, count, finished, std::time::SystemTime::now()),
+                Err(error) => {
+                    cache.record_failure(scope, finished);
+                    tracing::warn!(%error, "stats edge-count refresh failed; retaining last snapshot");
+                }
+            }
+        });
+        snapshot
+    }
+
     async fn edge_counts_by_bucket(
         &self,
         ctx: &TenantContext,
     ) -> anyhow::Result<std::collections::BTreeMap<String, usize>> {
-        let mut counts = std::collections::BTreeMap::new();
-        for (bucket, table) in [
+        // The five counts are independent full-table scans; run them together
+        // so the call costs the slowest one, not the sum. They count stored
+        // rows: an edge a retract marked (migration 78) is still stored and
+        // still counted, since `count(*)` cannot filter on a null column.
+        let tables = [
             ("co_occurs", "co_occurs_with"),
             ("mentioned_in", "mentioned_in"),
             ("folded_into", "folded_into"),
             ("supersedes", "supersedes"),
             ("typed", "typed_edges"),
-        ] {
-            let query = edge_count_query(&self.keyspace, table)?;
-            #[allow(deprecated)]
-            let result = self.session.query_unpaged(query, (ctx.tenant_id,)).await?;
-            let col_map = build_col_map(result.col_specs());
-            let rows = result.rows_or_empty();
-            if let Some(row) = rows.first() {
-                let count = cql_get_i64_from_single_aggregate(
-                    row,
-                    &col_map,
-                    &["system.count", "count", "count(*)"],
-                )?;
+        ];
+        let counted =
+            futures_util::future::try_join_all(tables.iter().map(|&(bucket, table)| async move {
+                let statement = edge_count_statement(&self.keyspace, table)?;
+                #[allow(deprecated)]
+                let result = self
+                    .session
+                    .query_unpaged(statement, (ctx.tenant_id,))
+                    .await?;
+                let col_map = build_col_map(result.col_specs());
+                let rows = result.rows_or_empty();
+                let count = match rows.first() {
+                    Some(row) => Some(cql_get_i64_from_single_aggregate(
+                        row,
+                        &col_map,
+                        &["system.count", "count", "count(*)"],
+                    )?),
+                    None => None,
+                };
+                anyhow::Ok((bucket, count))
+            }))
+            .await?;
+        let mut counts = std::collections::BTreeMap::new();
+        for (bucket, count) in counted {
+            if let Some(count) = count {
                 counts.insert(bucket.to_string(), count.max(0) as usize);
             }
         }
@@ -5727,6 +7695,21 @@ impl Storage for CqlStorage {
     }
 
     async fn delete_session(&self, ctx: &TenantContext, session_id: Uuid) -> anyhow::Result<usize> {
+        // The session's folds leave the locator first, so a fold id from an
+        // earlier search reads as unknown rather than as a dangling locator.
+        let fold_ids = format!(
+            "SELECT fold_id FROM {}.trajectory_folds WHERE session_id = ? AND tenant_id = ?",
+            self.keyspace
+        );
+        let (col_map, rows) =
+            query_paged_rows!(self.session, fold_ids, (session_id, ctx.tenant_id))
+                .context("delete_session: listing folds to unlocate")?;
+        for row in &rows {
+            let fold_id: Uuid = cql_get(row, &col_map, "fold_id")?;
+            self.item_locator_delete(ctx, fold_id, session_id, ItemKind::Fold)
+                .await?;
+        }
+
         // Delete from each table. CQL doesn't support cross-table transactions,
         // so we delete from each table individually. Session-scoped partition
         // keys make this efficient.
@@ -5824,6 +7807,8 @@ impl Storage for CqlStorage {
         &self,
         _ctx: &TenantContext,
         _factor: f64,
+        _period_secs: u64,
+        _as_of: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<usize> {
         Err(Self::graph_write_error("edge_decay_weights"))
     }
@@ -5847,8 +7832,9 @@ impl Storage for CqlStorage {
         ];
 
         for (table, src_col, tgt_col, label) in edge_queries {
+            let marks = retract_mark_select(table);
             let query = format!(
-                "SELECT {src_col}, {tgt_col} FROM {}.{table} \
+                "SELECT {src_col}, {tgt_col}{marks} FROM {}.{table} \
                  WHERE tenant_id = ? AND session_id = ? ALLOW FILTERING",
                 self.keyspace
             );
@@ -5860,6 +7846,7 @@ impl Storage for CqlStorage {
                     tgt_col,
                     edge_type: label,
                     operation: "edge_list_session",
+                    marks: retract_mark_columns(table),
                 },
                 &mut edges,
             )
@@ -5868,7 +7855,7 @@ impl Storage for CqlStorage {
 
         // SUPERSEDES edges (not session-scoped, return all for tenant)
         let query = format!(
-            "SELECT new_event_id, old_event_id FROM {}.supersedes \
+            "SELECT new_event_id, old_event_id, retracted_by FROM {}.supersedes \
              WHERE tenant_id = ? ALLOW FILTERING",
             self.keyspace
         );
@@ -5880,6 +7867,7 @@ impl Storage for CqlStorage {
                 tgt_col: "old_event_id",
                 edge_type: "SUPERSEDES",
                 operation: "edge_list_session",
+                marks: retract_mark_columns("supersedes"),
             },
             &mut edges,
         )
@@ -5917,6 +7905,7 @@ impl Storage for CqlStorage {
                     tgt_col,
                     edge_type,
                     operation: "edge_list_all",
+                    marks: retract_mark_columns(table),
                 },
                 &mut edges,
             )
@@ -5958,11 +7947,15 @@ impl Storage for CqlStorage {
             let mut chunk = Vec::with_capacity(chunk_size);
             while let Some(row) = iter.next().await {
                 match row.map_err(anyhow::Error::from).and_then(|row| {
+                    if row_is_retracted(&row, &col_map, retract_mark_columns(table))? {
+                        return Ok(None);
+                    }
                     let src = cql_get::<Uuid>(&row, &col_map, src_col)?;
                     let tgt = cql_get::<Uuid>(&row, &col_map, tgt_col)?;
-                    Ok((src, tgt, edge_type.to_string()))
+                    Ok(Some((src, tgt, edge_type.to_string())))
                 }) {
-                    Ok(edge) => {
+                    Ok(None) => {}
+                    Ok(Some(edge)) => {
                         chunk.push(edge);
                         if chunk.len() >= chunk_size {
                             let out = std::mem::take(&mut chunk);
@@ -6001,6 +7994,9 @@ impl Storage for CqlStorage {
             )
             .await?;
         for row in rows {
+            if row_is_retracted(&row, &col_map, retract_mark_columns("mentioned_in"))? {
+                continue;
+            }
             let fold_id: Uuid = cql_get(&row, &col_map, "fold_id")?;
             neighbors.push((fold_id, "MENTIONED_IN".into()));
         }
@@ -6010,6 +8006,9 @@ impl Storage for CqlStorage {
             .exec_prepared_rows(&self.stmts.edge_co_occurs_by_a, (entity_id, ctx.tenant_id))
             .await?;
         for row in rows {
+            if row_is_retracted(&row, &col_map, retract_mark_columns("co_occurs_with"))? {
+                continue;
+            }
             let other: Uuid = cql_get(&row, &col_map, "entity_b")?;
             neighbors.push((other, "CO_OCCURS".into()));
         }
@@ -6019,6 +8018,9 @@ impl Storage for CqlStorage {
             .exec_prepared_rows(&self.stmts.edge_co_occurs_by_b, (entity_id, ctx.tenant_id))
             .await?;
         for row in rows {
+            if row_is_retracted(&row, &col_map, retract_mark_columns("co_occurs_with"))? {
+                continue;
+            }
             let other: Uuid = cql_get(&row, &col_map, "entity_a")?;
             neighbors.push((other, "CO_OCCURS".into()));
         }
@@ -6031,6 +8033,9 @@ impl Storage for CqlStorage {
             )
             .await?;
         for row in rows {
+            if row_is_retracted(&row, &col_map, retract_mark_columns("supersedes"))? {
+                continue;
+            }
             let old: Uuid = cql_get(&row, &col_map, "old_event_id")?;
             neighbors.push((old, "SUPERSEDES".into()));
         }
@@ -6043,6 +8048,9 @@ impl Storage for CqlStorage {
             )
             .await?;
         for row in rows {
+            if row_is_retracted(&row, &col_map, retract_mark_columns("supersedes"))? {
+                continue;
+            }
             let new_id: Uuid = cql_get(&row, &col_map, "new_event_id")?;
             neighbors.push((new_id, "SUPERSEDES".into()));
         }
@@ -6313,6 +8321,32 @@ impl Storage for CqlStorage {
     // --- Audit log operations ---
 
     async fn audit_put(&self, ctx: &TenantContext, entry: &AuditEntry) -> anyhow::Result<()> {
+        // A gateway request's row carries its actor (migration 74). Unprepared,
+        // so the prepared-statement set every connection builds does not depend
+        // on columns a not-yet-migrated keyspace lacks.
+        if let Some(actor) = &entry.actor {
+            #[allow(deprecated)]
+            self.session
+                .query_unpaged(
+                    audit_put_with_actor_query(&self.keyspace),
+                    (
+                        ctx.tenant_id,
+                        entry.audit_id,
+                        entry.operation.clone(),
+                        entry.target_table.clone(),
+                        entry.target_id.clone(),
+                        entry.session_id,
+                        entry.created_at,
+                        actor.sub.clone(),
+                        actor.device.clone(),
+                        actor.act.clone(),
+                        actor.assertion_jti,
+                        actor.assertion_iss.clone(),
+                    ),
+                )
+                .await?;
+            return Ok(());
+        }
         self.session
             .execute_unpaged(
                 &self.stmts.audit_put,
@@ -6367,6 +8401,7 @@ impl Storage for CqlStorage {
                 ),
                 decay_zone: parse_decay_zone(&zone_str),
                 updated_at: updated,
+                decayed_at: cql_get(&row, &col_map, "decayed_at")?,
             }))
         } else {
             Ok(None)
@@ -6388,6 +8423,7 @@ impl Storage for CqlStorage {
                     entry.access_count as i32,
                     entry.decay_zone.to_string(),
                     entry.updated_at,
+                    entry.decayed_at,
                 ),
             )
             .await?;
@@ -6422,6 +8458,7 @@ impl Storage for CqlStorage {
                 access_count: 1,
                 decay_zone: DecayZone::Knowledge,
                 updated_at: now,
+                decayed_at: None,
             }
         };
         self.warmth_put(ctx, &entry).await
@@ -6463,6 +8500,7 @@ impl Storage for CqlStorage {
                 ),
                 decay_zone: parse_decay_zone(&zone_str),
                 updated_at: updated,
+                decayed_at: cql_get(&row, &col_map, "decayed_at")?,
             });
         }
         Ok(results)
@@ -6479,15 +8517,13 @@ impl Storage for CqlStorage {
         &self,
         ctx: &TenantContext,
         session_id: Uuid,
-        elapsed_hours: f64,
+        as_of: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<usize> {
         let entries = self.warmth_list_session(ctx, session_id).await?;
-        let now = chrono::Utc::now();
         let mut pruned = 0;
 
         for entry in &entries {
-            let multiplier = entry.decay_zone.decay_multiplier();
-            let new_warmth = entry.warmth * (-0.1 * elapsed_hours * multiplier).exp();
+            let new_warmth = crate::warmth::decayed_warmth(entry, as_of);
 
             if new_warmth < 0.01 {
                 // Below threshold: delete the row
@@ -6499,7 +8535,8 @@ impl Storage for CqlStorage {
                 // Update with decayed warmth
                 let updated = WarmthEntry {
                     warmth: new_warmth,
-                    updated_at: now,
+                    updated_at: as_of,
+                    decayed_at: Some(as_of),
                     ..entry.clone()
                 };
                 self.warmth_put(ctx, &updated).await?;
@@ -6656,8 +8693,8 @@ impl Storage for CqlStorage {
     ) -> anyhow::Result<()> {
         let query = format!(
             "INSERT INTO {}.approvals_by_target \
-             (tenant_id, artifact_kind, artifact_ref, created_at, approval_id, decision, review_note, reviewer, scope, workspace_scope, session_scope, mirror_entity_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (tenant_id, artifact_kind, artifact_ref, created_at, approval_id, decision, review_note, reviewer, scope, workspace_scope, session_scope, mirror_entity_id, reviewed_version) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             self.keyspace
         );
         self.session
@@ -6676,6 +8713,7 @@ impl Storage for CqlStorage {
                     entry.workspace_scope.clone().unwrap_or_default(),
                     entry.session_scope,
                     entry.mirror_entity_id,
+                    entry.reviewed_version,
                 ),
             )
             .await?;
@@ -6689,7 +8727,7 @@ impl Storage for CqlStorage {
         artifact_ref: &str,
     ) -> anyhow::Result<Vec<ApprovalEntry>> {
         let query = format!(
-            "SELECT artifact_kind, artifact_ref, created_at, approval_id, decision, review_note, reviewer, scope, workspace_scope, session_scope, mirror_entity_id \
+            "SELECT artifact_kind, artifact_ref, created_at, approval_id, decision, review_note, reviewer, scope, workspace_scope, session_scope, mirror_entity_id, reviewed_version \
              FROM {}.approvals_by_target WHERE tenant_id = ? AND artifact_kind = ? AND artifact_ref = ?",
             self.keyspace
         );
@@ -6732,6 +8770,8 @@ impl Storage for CqlStorage {
                     .filter(|value| !value.is_empty()),
                 session_scope: cql_get::<Uuid>(&row, &col_map, "session_scope").ok(),
                 mirror_entity_id: cql_get(&row, &col_map, "mirror_entity_id")?,
+                // Written NULL by rows predating migration 70.
+                reviewed_version: cql_get::<i64>(&row, &col_map, "reviewed_version").ok(),
                 created_at: created,
             });
         }
@@ -7286,7 +9326,8 @@ impl Storage for CqlStorage {
         session_id: Uuid,
     ) -> anyhow::Result<Vec<TypedEdge>> {
         let query = format!(
-            "SELECT src_id, edge_type, dst_id, weight, metadata, created_at \
+            "SELECT src_id, edge_type, dst_id, weight, metadata, created_at, \
+             src_retracted_by, dst_retracted_by \
              FROM {}.typed_edges \
              WHERE tenant_id = ? AND session_id = ?",
             self.keyspace
@@ -7297,6 +9338,9 @@ impl Storage for CqlStorage {
 
         let mut edges = Vec::new();
         for row in rows {
+            if typed_edge_is_retracted(&row, &col_map)? {
+                continue;
+            }
             // Skip ghost rows with NULL required fields.
             let Ok(src_id) = cql_get::<Uuid>(&row, &col_map, "src_id") else {
                 continue;
@@ -7339,6 +9383,9 @@ impl Storage for CqlStorage {
 
         let mut edges = Vec::new();
         for row in rows {
+            if typed_edge_is_retracted(&row, &col_map)? {
+                continue;
+            }
             let Ok(src_id) = cql_get::<Uuid>(&row, &col_map, "src_id") else {
                 continue;
             };
@@ -7393,6 +9440,9 @@ impl Storage for CqlStorage {
         let mut chunk = Vec::with_capacity(chunk_size);
         while let Some(row) = iter.next().await {
             match row.map_err(anyhow::Error::from).and_then(|row| {
+                if typed_edge_is_retracted(&row, &col_map)? {
+                    return Ok(None);
+                }
                 let src_id = cql_get::<Uuid>(&row, &col_map, "src_id")?;
                 let dst_id = cql_get::<Uuid>(&row, &col_map, "dst_id")?;
                 let edge_type = cql_get::<String>(&row, &col_map, "edge_type").unwrap_or_default();
@@ -7415,7 +9465,7 @@ impl Storage for CqlStorage {
                          fabricating a default that would overstate edge confidence"
                     )
                 })?;
-                Ok(TypedEdge {
+                Ok(Some(TypedEdge {
                     tenant_id: ctx.tenant_id,
                     session_id,
                     src_id,
@@ -7426,9 +9476,10 @@ impl Storage for CqlStorage {
                         .ok()
                         .filter(|s| !s.is_empty()),
                     created_at,
-                })
+                }))
             }) {
-                Ok(edge) => {
+                Ok(None) => {}
+                Ok(Some(edge)) => {
                     chunk.push(edge);
                     if chunk.len() >= chunk_size {
                         let out = std::mem::take(&mut chunk);
@@ -7463,7 +9514,8 @@ impl Storage for CqlStorage {
     ) {
         let chunk_size = chunk_size.max(1);
         let query = format!(
-            "SELECT src_id, edge_type, dst_id, weight, metadata, created_at \
+            "SELECT src_id, edge_type, dst_id, weight, metadata, created_at, \
+             src_retracted_by, dst_retracted_by \
              FROM {}.typed_edges \
              WHERE tenant_id = ? AND session_id = ?",
             self.keyspace
@@ -7483,6 +9535,9 @@ impl Storage for CqlStorage {
         let mut chunk = Vec::with_capacity(chunk_size);
         while let Some(row) = iter.next().await {
             match row.map_err(anyhow::Error::from).and_then(|row| {
+                if typed_edge_is_retracted(&row, &col_map)? {
+                    return Ok(None);
+                }
                 let src_id = cql_get::<Uuid>(&row, &col_map, "src_id")?;
                 let dst_id = cql_get::<Uuid>(&row, &col_map, "dst_id")?;
                 let edge_type = cql_get::<String>(&row, &col_map, "edge_type").unwrap_or_default();
@@ -7498,7 +9553,7 @@ impl Storage for CqlStorage {
                          fabricating a default that would overstate edge confidence"
                     )
                 })?;
-                Ok(TypedEdge {
+                Ok(Some(TypedEdge {
                     tenant_id: ctx.tenant_id,
                     session_id,
                     src_id,
@@ -7509,9 +9564,10 @@ impl Storage for CqlStorage {
                         .ok()
                         .filter(|s| !s.is_empty()),
                     created_at,
-                })
+                }))
             }) {
-                Ok(edge) => {
+                Ok(None) => {}
+                Ok(Some(edge)) => {
                     chunk.push(edge);
                     if chunk.len() >= chunk_size {
                         let out = std::mem::take(&mut chunk);
@@ -7544,7 +9600,8 @@ impl Storage for CqlStorage {
         src_id: Uuid,
     ) -> anyhow::Result<Vec<TypedEdge>> {
         let query = format!(
-            "SELECT src_id, edge_type, dst_id, weight, metadata, created_at \
+            "SELECT src_id, edge_type, dst_id, weight, metadata, created_at, \
+             src_retracted_by, dst_retracted_by \
              FROM {}.typed_edges \
              WHERE tenant_id = ? AND session_id = ? AND src_id = ?",
             self.keyspace
@@ -7555,6 +9612,9 @@ impl Storage for CqlStorage {
 
         let mut edges = Vec::new();
         for row in rows {
+            if typed_edge_is_retracted(&row, &col_map)? {
+                continue;
+            }
             let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
@@ -7589,7 +9649,8 @@ impl Storage for CqlStorage {
         // ALLOW FILTERING scan within (tenant_id, session_id). Mirror of
         // typed_edge_list_from with the predicate on dst_id.
         let query = format!(
-            "SELECT src_id, edge_type, dst_id, weight, metadata, created_at \
+            "SELECT src_id, edge_type, dst_id, weight, metadata, created_at, \
+             src_retracted_by, dst_retracted_by \
              FROM {}.typed_edges \
              WHERE tenant_id = ? AND session_id = ? AND dst_id = ? ALLOW FILTERING",
             self.keyspace
@@ -7600,6 +9661,9 @@ impl Storage for CqlStorage {
 
         let mut edges = Vec::new();
         for row in rows {
+            if typed_edge_is_retracted(&row, &col_map)? {
+                continue;
+            }
             let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
@@ -7640,6 +9704,13 @@ impl Storage for CqlStorage {
         ctx: &TenantContext,
         segment: &ContextSegment,
     ) -> anyhow::Result<()> {
+        self.item_locator_put(
+            ctx,
+            segment.segment_id,
+            segment.session_id,
+            ItemKind::ContextSegment,
+        )
+        .await?;
         let q = format!(
             "INSERT INTO {ks}.context_segments (tenant_id, session_id, segment_id, \
              source_session, source_fold_id, conversation_id, segment_index, start_turn, \
@@ -7744,6 +9815,13 @@ impl Storage for CqlStorage {
         ctx: &TenantContext,
         chunk: &DocumentChunk,
     ) -> anyhow::Result<()> {
+        self.item_locator_put(
+            ctx,
+            chunk.chunk_id,
+            chunk.session_id,
+            ItemKind::DocumentChunk,
+        )
+        .await?;
         let q = format!(
             "INSERT INTO {ks}.document_chunks (tenant_id, session_id, document_id, chunk_id, \
              ordinal, source_doc_id, title, section_path, semantic_kind, content, bm25_text, \
@@ -7861,6 +9939,37 @@ impl Storage for CqlStorage {
         Ok(())
     }
 
+    async fn item_locate(
+        &self,
+        ctx: &TenantContext,
+        item_id: Uuid,
+    ) -> anyhow::Result<Vec<ItemLocation>> {
+        let q = format!(
+            "SELECT session_id, item_kind FROM {ks}.item_locator \
+             WHERE tenant_id = ? AND item_id = ?",
+            ks = self.keyspace
+        );
+        let result = self
+            .session
+            .query_unpaged(q, (ctx.tenant_id, item_id))
+            .await?;
+        let col_map = build_col_map(result.col_specs());
+        result
+            .rows_or_empty()
+            .iter()
+            .map(|row| {
+                let session_id = cql_get::<Uuid>(row, &col_map, "session_id")
+                    .map_err(|e| anyhow::anyhow!("item_locator row missing session_id: {e}"))?;
+                let kind = cql_get::<String>(row, &col_map, "item_kind")
+                    .map_err(|e| anyhow::anyhow!("item_locator row missing item_kind: {e}"))?;
+                Ok(ItemLocation {
+                    session_id,
+                    kind: ItemKind::parse(&kind)?,
+                })
+            })
+            .collect()
+    }
+
     async fn document_chunk_get(
         &self,
         ctx: &TenantContext,
@@ -7912,15 +10021,29 @@ impl Storage for CqlStorage {
                  LIMIT 1",
                 ks = self.keyspace
             );
-            for term in terms {
-                let (_col_map, rows) = query_paged_rows!(
-                    self.session,
-                    term_exists_q.clone(),
-                    (ctx.tenant_id, session_id, term)
-                )?;
-                if rows.is_empty() {
-                    return Ok(Vec::new());
+            // Probe every required term CONCURRENTLY. Sequentially this was one
+            // round trip per term, and `tokenize_context_terms` is unbounded in
+            // term count, so an N-word query paid N round trips before the FTS
+            // query it was only gating. The decision is a pure `all` over the
+            // probes (`precheck_permits_search`), so the probes are independent
+            // and their completion order cannot change the answer.
+            let probes = terms.iter().map(|term| {
+                let q = term_exists_q.clone();
+                async move {
+                    let (_col_map, rows) = query_paged_rows!(
+                        self.session,
+                        q,
+                        (ctx.tenant_id, session_id, term.as_str())
+                    )?;
+                    anyhow::Ok(!rows.is_empty())
                 }
+            });
+            let present: Vec<bool> = futures_util::future::try_join_all(probes)
+                .await?
+                .into_iter()
+                .collect();
+            if !precheck_permits_search(&present) {
+                return Ok(Vec::new());
             }
         }
         let q = native_fts_select_query(
@@ -7930,7 +10053,13 @@ impl Storage for CqlStorage {
             &fts_query,
             k,
         );
-        let (col_map, rows) = query_paged_rows!(self.session, q, (ctx.tenant_id, session_id))?;
+        let (col_map, rows) = self
+            .fulltext_guard
+            .run(
+                crate::fulltext_guard::FulltextLeg::DocumentBm25,
+                async move { query_paged_rows!(self.session, q, (ctx.tenant_id, session_id)) },
+            )
+            .await?;
         rows.into_iter()
             .map(|row| document_chunk_from_row(ctx, &row, &col_map))
             .collect()
@@ -8074,7 +10203,13 @@ impl Storage for CqlStorage {
             &fts_query,
             k,
         );
-        let (col_map, rows) = query_paged_rows!(self.session, q, (ctx.tenant_id, session_id))?;
+        let (col_map, rows) = self
+            .fulltext_guard
+            .run(
+                crate::fulltext_guard::FulltextLeg::ContextBm25,
+                async move { query_paged_rows!(self.session, q, (ctx.tenant_id, session_id)) },
+            )
+            .await?;
         rows.into_iter()
             .map(|row| context_segment_from_row(ctx, &row, &col_map))
             .collect()
@@ -8358,16 +10493,32 @@ impl Storage for CqlStorage {
         ctx: &TenantContext,
         session_id: Uuid,
     ) -> anyhow::Result<()> {
-        let query = format!(
-            "INSERT INTO {}.consolidation_requests \
-             (tenant_id, session_id, state, requested_at, attempt_count) \
-             VALUES (?, ?, 'pending', ?, 0) IF NOT EXISTS",
-            self.keyspace
-        );
-        self.session
-            .query_unpaged(query, (ctx.tenant_id, session_id, chrono::Utc::now()))
-            .await?;
-        Ok(())
+        // Record ONE write as ONE compare-and-set on the row as read: create
+        // it, or bump its generation, reopening it if it is terminal.
+        //
+        // It used to be three independent statements — insert-if-absent,
+        // reopen-if-terminal, mark-rerun-if-leased — none of whose results was
+        // checked. A run that completed between the reopen (refused: the row
+        // was leased) and the mark (refused: the row was now completed) lost
+        // the write: nothing re-queued the session, and the run may have read
+        // it before the write. Each step here is conditional on the state AND
+        // generation this writer read, so any transition in between fails the
+        // CAS and the writer re-reads.
+        //
+        // Inserting is only ever tried on a row that was absent. A conditional
+        // `UPDATE … IF <false>` on a missing row leaves a row marker that makes
+        // a later `INSERT … IF NOT EXISTS` refuse, so an absent row is never
+        // updated first.
+        retry_contended_cas(
+            &format!("consolidation write for session {session_id}"),
+            CONSOLIDATION_CAS_ATTEMPTS,
+            || async {
+                self.consolidation_record_write_once(ctx, session_id)
+                    .await
+                    .map(|applied| applied.then_some(()))
+            },
+        )
+        .await
     }
 
     async fn consolidation_request_claim(
@@ -8382,38 +10533,44 @@ impl Storage for CqlStorage {
             return Ok(false);
         };
 
-        let (if_clause, extra_value) = match existing.state {
-            ConsolidationRequestState::Pending => ("state = 'pending'".to_string(), None),
-            ConsolidationRequestState::Leased
-                if existing
-                    .lease_expires_at
-                    .is_some_and(|expires_at| expires_at <= now) =>
-            {
-                (
-                    "state = 'leased' AND lease_expires_at = ?".to_string(),
-                    existing.lease_expires_at,
-                )
-            }
-            _ => return Ok(false),
+        let (if_clause, if_value) = match consolidation_claim_condition(
+            existing.state.clone(),
+            consolidation_lease_takeover_due(existing.lease_expires_at, now),
+            existing.attempt_count,
+        ) {
+            Some(condition) => condition,
+            None => return Ok(false),
         };
 
         let query = consolidation_claim_query(&self.keyspace, &if_clause);
-        // The row was just read, so the next attempt count is known here.
-        // Computing it client-side is what keeps the statement a plain
-        // conditional update; the `IF` is still what decides who wins the
-        // claim, so only one racer's value is ever written.
+        // The row was just read, so the next attempt count and lease version
+        // are known here. Computing them client-side is what keeps the
+        // statement a plain conditional update; the `IF` is still what decides
+        // who wins the claim, so only one racer's values are ever written.
         let next_attempt = existing.attempt_count.saturating_add(1);
-        let result = if let Some(previous_expires_at) = extra_value {
+        let next_version = existing.lease_version.unwrap_or(0).saturating_add(1);
+        // The run this claim starts reads the session after the claim, so it
+        // covers every write up to the generation read here. A write between
+        // this read and the CAS bumps the generation past it, and completion
+        // re-queues: an extra run, never a missed one.
+        let claimed_generation = existing.generation;
+        let owner = lease_owner.to_string();
+        let result = if existing.state == ConsolidationRequestState::Leased {
+            // A takeover also binds the version it read: a renewal since then
+            // bumped it, and the CAS fails.
             self.session
                 .query_unpaged(
                     query,
                     (
-                        lease_owner.to_string(),
+                        owner,
                         lease_expires_at,
                         next_attempt,
+                        next_version,
+                        claimed_generation,
                         ctx.tenant_id,
                         session_id,
-                        previous_expires_at,
+                        if_value,
+                        existing.lease_version,
                     ),
                 )
                 .await?
@@ -8422,22 +10579,19 @@ impl Storage for CqlStorage {
                 .query_unpaged(
                     query,
                     (
-                        lease_owner.to_string(),
+                        owner,
                         lease_expires_at,
                         next_attempt,
+                        next_version,
+                        claimed_generation,
                         ctx.tenant_id,
                         session_id,
+                        if_value,
                     ),
                 )
                 .await?
         };
-        let col_map = build_col_map(result.col_specs());
-        Ok(result
-            .rows_or_empty()
-            .first()
-            .map(|row| lwt_applied(row, &col_map))
-            .transpose()?
-            .unwrap_or(false))
+        lwt_result_applied(result)
     }
 
     async fn consolidation_request_renew(
@@ -8447,31 +10601,34 @@ impl Storage for CqlStorage {
         lease_owner: &str,
         lease_expires_at: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<bool> {
-        let query = format!(
-            "UPDATE {}.consolidation_requests SET lease_expires_at = ? \
-             WHERE tenant_id = ? AND session_id = ? \
-             IF state = 'leased' AND lease_owner = ?",
-            self.keyspace
-        );
+        // Read the version, then CAS on it with ownership. Only the holder
+        // renews, so the read-then-CAS races only a takeover, and a takeover
+        // that wins changes the owner and the version — the CAS then fails and
+        // the holder learns it lost the lease.
+        let Some(existing) = self.consolidation_request_get(ctx, session_id).await? else {
+            return Ok(false);
+        };
+        if existing.state != ConsolidationRequestState::Leased
+            || existing.lease_owner.as_deref() != Some(lease_owner)
+        {
+            return Ok(false);
+        }
+        let next_version = existing.lease_version.unwrap_or(0).saturating_add(1);
         let result = self
             .session
             .query_unpaged(
-                query,
+                consolidation_renew_query(&self.keyspace),
                 (
                     lease_expires_at,
+                    next_version,
                     ctx.tenant_id,
                     session_id,
                     lease_owner.to_string(),
+                    existing.lease_version,
                 ),
             )
             .await?;
-        let col_map = build_col_map(result.col_specs());
-        Ok(result
-            .rows_or_empty()
-            .first()
-            .map(|row| lwt_applied(row, &col_map))
-            .transpose()?
-            .unwrap_or(false))
+        lwt_result_applied(result)
     }
 
     async fn consolidation_request_complete(
@@ -8480,18 +10637,8 @@ impl Storage for CqlStorage {
         session_id: Uuid,
         lease_owner: &str,
         result: ConsolidationResult,
+        open_run: Option<crate::types::OpenRun>,
     ) -> anyhow::Result<()> {
-        let Some(request) = self.consolidation_request_get(ctx, session_id).await? else {
-            anyhow::bail!("consolidation request not found for session {session_id}");
-        };
-        if !matches!(request.state, ConsolidationRequestState::Leased)
-            || request.lease_owner.as_deref() != Some(lease_owner)
-        {
-            anyhow::bail!(
-                "consolidation lease for session {session_id} is not owned by {lease_owner}"
-            );
-        }
-
         let completed_at = chrono::Utc::now();
         let next_state = if result.error.is_some() || result.status.eq_ignore_ascii_case("failed") {
             ConsolidationRequestState::Failed
@@ -8499,47 +10646,40 @@ impl Storage for CqlStorage {
             ConsolidationRequestState::Completed
         };
         let next_state = consolidation_request_state_string(&next_state)?;
-        let query = format!(
-            "UPDATE {}.consolidation_requests \
-             SET state = ?, lease_owner = null, lease_expires_at = null, \
-                 last_error = ?, completed_at = ? \
-             WHERE tenant_id = ? AND session_id = ? \
-             IF state = 'leased' AND lease_owner = ?",
-            self.keyspace
-        );
-        let update_result = self
-            .session
-            .query_unpaged(
-                query,
-                (
-                    next_state,
-                    result.error.clone(),
-                    completed_at,
-                    ctx.tenant_id,
-                    session_id,
-                    lease_owner.to_string(),
-                ),
-            )
-            .await?;
-        let col_map = build_col_map(update_result.col_specs());
-        let applied = update_result
-            .rows_or_empty()
-            .first()
-            .map(|row| lwt_applied(row, &col_map))
-            .transpose()?
-            .unwrap_or(false);
-        if !applied {
-            anyhow::bail!(
-                "consolidation lease completion failed for session {session_id}: lease owner changed"
+        let settle = SettleRun {
+            session_id,
+            lease_owner,
+            next_state: &next_state,
+            error: &result.error,
+            completed_at,
+        };
+        let (request, rerun) = retry_contended_cas(
+            &format!("consolidation completion for session {session_id}"),
+            CONSOLIDATION_CAS_ATTEMPTS,
+            || self.consolidation_settle_once(ctx, &settle),
+        )
+        .await?;
+        if rerun {
+            tracing::info!(
+                session = %session_id,
+                "writes landed during the consolidation run; request re-queued"
             );
         }
 
+        // Close the row the worker opened. Reusing its run_id makes this an
+        // upsert onto the same primary key, and carrying its started_at keeps
+        // the real start — an insert rewrites every column, so supplying a
+        // fresh one here would quietly replace it.
+        let (run_id, started_at) = match open_run {
+            Some(open) => (open.run_id, open.started_at),
+            None => (Uuid::now_v7(), request.requested_at),
+        };
         let run = ConsolidationRun {
             tenant_id: ctx.tenant_id,
             session_id,
-            run_id: Uuid::now_v7(),
+            run_id,
             lease_owner: Some(lease_owner.to_string()),
-            started_at: request.requested_at,
+            started_at,
             finished_at: Some(completed_at),
             status: result.status,
             entities_processed: result.entities_processed,
@@ -8556,7 +10696,7 @@ impl Storage for CqlStorage {
     ) -> anyhow::Result<Option<ConsolidationRequest>> {
         let query = format!(
             "SELECT tenant_id, session_id, state, requested_at, lease_owner, lease_expires_at, \
-                    attempt_count, last_error, completed_at \
+                    attempt_count, last_error, completed_at, generation, claimed_generation, lease_version \
              FROM {}.consolidation_requests \
              WHERE tenant_id = ? AND session_id = ? LIMIT 1",
             self.keyspace
@@ -8604,7 +10744,10 @@ impl Storage for CqlStorage {
              WHERE tenant_id = ? AND state = 'leased' AND lease_expires_at <= ? ALLOW FILTERING",
             self.keyspace
         );
-        let now = chrono::Utc::now();
+        // Only leases already due for takeover (expired by more than the skew
+        // margin); `claim` would refuse the rest.
+        let takeover_cutoff =
+            chrono::Utc::now() - chrono::Duration::seconds(CONSOLIDATION_LEASE_SKEW_MARGIN_SECS);
 
         let mut pending_iter = match self
             .session
@@ -8631,7 +10774,7 @@ impl Storage for CqlStorage {
 
         let mut stale_iter = match self
             .session
-            .query_iter(stale_query, (ctx.tenant_id, now))
+            .query_iter(stale_query, (ctx.tenant_id, takeover_cutoff))
             .await
         {
             Ok(iter) => iter,
@@ -8831,6 +10974,187 @@ impl Storage for CqlStorage {
 mod cql_storage_tests {
     use super::*;
 
+    // Readiness requires every configured follow-up write to persist, including
+    // properties carrying conversation identity, ordinal and role. These tests
+    // exercise the actual generic helper without a session or a live cluster.
+    mod entity_readiness_protocol {
+        use super::*;
+        use scylla::frame::types::Consistency;
+        use scylla::transport::errors::{
+            BrokenConnectionErrorKind, DbError, QueryError, WriteType,
+        };
+
+        const FIELDS: &[&str] = &[
+            "scope/updated_at",
+            "properties",
+            "entity_embedding",
+            "content_hash",
+            "source_fold_id",
+            "ingested_by_session",
+            "description",
+            "description_embedding",
+            "tags",
+        ];
+
+        fn assert_followup_failures_abort_readiness(field: &str) {
+            let failures = [
+                QueryError::TimeoutError,
+                QueryError::RequestTimeout("no write acknowledgement".into()),
+                QueryError::BrokenConnection(
+                    BrokenConnectionErrorKind::WriteError(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "entity follow-up socket reset",
+                    ))
+                    .into(),
+                ),
+                QueryError::DbError(DbError::Overloaded, "busy".into()),
+                QueryError::DbError(
+                    DbError::Unavailable {
+                        consistency: Consistency::Quorum,
+                        required: 2,
+                        alive: 1,
+                    },
+                    "not enough replicas".into(),
+                ),
+                QueryError::DbError(
+                    DbError::WriteTimeout {
+                        consistency: Consistency::Quorum,
+                        received: 1,
+                        required: 2,
+                        write_type: WriteType::Simple,
+                    },
+                    "write acknowledgement timed out".into(),
+                ),
+                QueryError::DbError(
+                    DbError::ReadTimeout {
+                        consistency: Consistency::Quorum,
+                        received: 1,
+                        required: 2,
+                        data_present: false,
+                    },
+                    "query timed out".into(),
+                ),
+                QueryError::DbError(DbError::Invalid, format!("undefined column {field}")),
+                QueryError::DbError(DbError::SyntaxError, "invalid update syntax".into()),
+            ];
+            let entity_id = Uuid::from_u128(0xead1);
+            let mut swallowed = Vec::new();
+            for failure in failures {
+                let result = fail_loud_on_denied::<()>(Err(failure.clone()), entity_id, field);
+                match result {
+                    Ok(()) => swallowed.push(format!("{failure:?}")),
+                    Err(error) => {
+                        let underlying = error
+                            .chain()
+                            .find_map(|cause| cause.downcast_ref::<QueryError>())
+                            .unwrap_or_else(|| {
+                                panic!("{field}: typed QueryError lost from error chain: {error:#}")
+                            });
+                        assert_eq!(
+                            std::mem::discriminant(underlying),
+                            std::mem::discriminant(&failure),
+                            "{field}: query failure kind changed"
+                        );
+                        assert_eq!(
+                            underlying.to_string(),
+                            failure.to_string(),
+                            "{field}: underlying query failure details changed"
+                        );
+                    }
+                }
+            }
+            assert!(
+                swallowed.is_empty(),
+                "entity_store.{field}: failed configured writes cannot report ready; swallowed: {swallowed:#?}"
+            );
+        }
+
+        #[test]
+        fn scope_updated_at_failure_aborts_readiness() {
+            assert_followup_failures_abort_readiness("scope/updated_at");
+        }
+
+        #[test]
+        fn properties_failure_aborts_readiness() {
+            assert_followup_failures_abort_readiness("properties");
+        }
+
+        #[test]
+        fn entity_embedding_failure_aborts_readiness() {
+            assert_followup_failures_abort_readiness("entity_embedding");
+        }
+
+        #[test]
+        fn content_hash_failure_aborts_readiness() {
+            assert_followup_failures_abort_readiness("content_hash");
+        }
+
+        #[test]
+        fn source_fold_id_failure_aborts_readiness() {
+            assert_followup_failures_abort_readiness("source_fold_id");
+        }
+
+        #[test]
+        fn ingested_by_session_failure_aborts_readiness() {
+            assert_followup_failures_abort_readiness("ingested_by_session");
+        }
+
+        #[test]
+        fn description_failure_aborts_readiness() {
+            assert_followup_failures_abort_readiness("description");
+        }
+
+        #[test]
+        fn description_embedding_failure_aborts_readiness() {
+            assert_followup_failures_abort_readiness("description_embedding");
+        }
+
+        #[test]
+        fn tags_failure_aborts_readiness() {
+            assert_followup_failures_abort_readiness("tags");
+        }
+
+        #[test]
+        fn successful_configured_writes_remain_ok() {
+            for field in FIELDS {
+                assert!(fail_loud_on_denied(Ok::<(), QueryError>(()), Uuid::nil(), field).is_ok());
+            }
+        }
+
+        #[test]
+        fn unauthorized_configured_writes_remain_actionable_errors() {
+            let entity_id = Uuid::from_u128(0xead1);
+            for field in FIELDS {
+                let denied = QueryError::DbError(DbError::Unauthorized, "no grant".into());
+                let error = fail_loud_on_denied::<()>(Err(denied), entity_id, field)
+                    .expect_err("missing grants must abort entity readiness");
+                let diagnostic = format!("{error:#}");
+                for detail in [
+                    "permission denied",
+                    "ferrosa_user",
+                    "grant",
+                    "entity_store",
+                    field,
+                ] {
+                    assert!(
+                        diagnostic.contains(detail),
+                        "missing {detail:?}: {diagnostic}"
+                    );
+                }
+                assert!(diagnostic.contains(&entity_id.to_string()), "{diagnostic}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_tag_terms_match_projection_normalization() {
+        assert_eq!(
+            search_tag_terms(" SLSA/export.v2 ").collect::<Vec<_>>(),
+            ["slsa", "export", "v2"]
+        );
+        assert!(search_tag_terms("---").next().is_none());
+    }
+
     /// Build a synthetic `Row`/`ColMap` pair for unit-testing column decoders
     /// without spinning up a live cluster.
     fn synthetic_row(columns: Vec<(&str, Option<CqlValue>)>) -> (Row, ColMap) {
@@ -8841,6 +11165,335 @@ mod cql_storage_tests {
             cells.push(value);
         }
         (Row { columns: cells }, col_map)
+    }
+
+    mod entity_by_id_embedding {
+        use super::*;
+
+        // Test list: retain persisted native/legacy embeddings and entity fields;
+        // select the vector in the production query; accept NULL optional vectors;
+        // preserve checked identity, required context, and ghost-row behavior.
+        fn stored_row(embedding: Option<CqlValue>) -> (Row, ColMap) {
+            synthetic_row(vec![
+                ("entity_id", Some(CqlValue::Uuid(Uuid::from_u128(3)))),
+                ("entity_name", Some(CqlValue::Text("stored entity".into()))),
+                ("entity_type", Some(CqlValue::Text("test".into()))),
+                (
+                    "context_snippet",
+                    Some(CqlValue::Text("stored context".into())),
+                ),
+                (
+                    "properties",
+                    Some(CqlValue::Text(r#"{"source":"unit","count":2}"#.into())),
+                ),
+                (
+                    "created_at",
+                    Some(CqlValue::Timestamp(scylla::frame::value::CqlTimestamp(0))),
+                ),
+                ("entity_embedding", embedding),
+            ])
+        }
+
+        fn read_stored_row(row: &Row, col_map: &ColMap) -> anyhow::Result<Option<EntityEntry>> {
+            let ctx = crate::auth::authenticate_stdio(Uuid::from_u128(1));
+            row_to_entity_by_id_entry(&ctx, Uuid::from_u128(2), Uuid::from_u128(3), row, col_map)
+        }
+
+        fn finite_embedding() -> Vec<f32> {
+            (0..768).map(|i| (i - 384) as f32 / 128.0).collect()
+        }
+
+        fn assert_stored_fields(entry: &EntityEntry) {
+            assert_eq!(entry.tenant_id, Uuid::from_u128(1));
+            assert_eq!(entry.session_id, Uuid::from_u128(2));
+            assert_eq!(entry.entity_id, Uuid::from_u128(3));
+            assert_eq!(entry.entity_name, "stored entity");
+            assert_eq!(entry.entity_type, "test");
+            assert_eq!(entry.context_snippet, "stored context");
+            assert_eq!(
+                entry.properties,
+                serde_json::json!({"source": "unit", "count": 2})
+            );
+        }
+
+        fn assert_embedding_retained(embedding: CqlValue, expected: &[f32]) {
+            let (row, col_map) = stored_row(Some(embedding));
+            let entry = read_stored_row(&row, &col_map)
+                .expect("stored by-ID row must decode")
+                .expect("stored by-ID row must not be a ghost");
+            assert_stored_fields(&entry);
+            let actual = entry
+                .entity_embedding
+                .expect("entity_get_by_id must retain the persisted entity_embedding");
+            assert_eq!(actual.len(), 768);
+            assert_eq!(actual.len(), expected.len());
+            assert!(actual.iter().all(|value| value.is_finite()));
+            for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "dimension {index}");
+            }
+        }
+
+        #[test]
+        fn by_id_retains_persisted_native_embedding_and_entity_fields() {
+            let expected = finite_embedding();
+            let embedding = CqlValue::List(expected.iter().copied().map(CqlValue::Float).collect());
+            assert_embedding_retained(embedding, &expected);
+        }
+
+        #[test]
+        fn by_id_retains_persisted_legacy_embedding_and_entity_fields() {
+            let expected = finite_embedding();
+            let embedding = CqlValue::Blob(expected.iter().flat_map(|v| v.to_be_bytes()).collect());
+            assert_embedding_retained(embedding, &expected);
+        }
+
+        #[test]
+        fn by_id_query_projects_entity_embedding() {
+            let query = entity_by_id_query("unit_keyspace");
+            let (projection, table_and_predicate) = query
+                .strip_prefix("SELECT ")
+                .expect("by-ID query must select columns")
+                .split_once(" FROM ")
+                .expect("by-ID query must name its table");
+            assert_eq!(
+                table_and_predicate,
+                "unit_keyspace.entity_store WHERE tenant_id = ? AND session_id = ? AND entity_id = ?"
+            );
+            let columns: Vec<_> = projection.split(',').map(str::trim).collect();
+            assert!(
+                columns.contains(&"entity_embedding"),
+                "entity_get_by_id must select entity_embedding: {query}"
+            );
+        }
+
+        #[test]
+        fn by_id_null_optional_embedding_preserves_entity_fields() {
+            let (row, col_map) = stored_row(None);
+            let entry = read_stored_row(&row, &col_map).unwrap().unwrap();
+            assert_stored_fields(&entry);
+            assert_eq!(entry.entity_embedding, None);
+        }
+
+        #[test]
+        fn by_id_mapping_keeps_checked_entity_row_id() {
+            for (value, diagnostic) in [
+                (
+                    Some(CqlValue::Uuid(Uuid::from_u128(99))),
+                    "unexpected entity identity",
+                ),
+                (None, "missing or malformed entity identity"),
+                (
+                    Some(CqlValue::Text("invalid identity".into())),
+                    "missing or malformed entity identity",
+                ),
+            ] {
+                let (mut row, col_map) = stored_row(None);
+                row.columns[col_map["entity_id"]] = value;
+                let error = read_stored_row(&row, &col_map).unwrap_err();
+                assert!(error.to_string().contains(diagnostic), "{error:#}");
+            }
+            let (row, mut col_map) = stored_row(None);
+            col_map.remove("entity_id");
+            let error = read_stored_row(&row, &col_map).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("missing or malformed entity identity")
+            );
+        }
+
+        #[test]
+        fn by_id_mapping_requires_readable_context() {
+            for value in [None, Some(CqlValue::Int(7))] {
+                let (mut row, col_map) = stored_row(None);
+                row.columns[col_map["context_snippet"]] = value;
+                let error = read_stored_row(&row, &col_map).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("required column `context_snippet` read failed"),
+                    "{error:#}"
+                );
+            }
+            let (row, mut col_map) = stored_row(None);
+            col_map.remove("context_snippet");
+            let error = read_stored_row(&row, &col_map).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("required column `context_snippet` read failed"),
+                "{error:#}"
+            );
+        }
+
+        #[test]
+        fn by_id_mapping_keeps_missing_name_or_type_as_ghost_rows() {
+            for column in ["entity_name", "entity_type"] {
+                let (mut row, col_map) = stored_row(None);
+                row.columns[col_map[column]] = None;
+                assert!(read_stored_row(&row, &col_map).unwrap().is_none());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod cql_vector_representation {
+        use super::*;
+
+        // Test list: native List(Float) values survive entity and rich-field
+        // reads (signed/zero values and 768 finite dimensions); legacy BE-f32
+        // blobs still decode; NULL and missing optional vectors remain None.
+        // All fixtures are synthetic and require no session or live cluster.
+        fn signed_values() -> Vec<f32> {
+            vec![-1.25, -0.0, 0.0, 0.5, 3.75]
+        }
+
+        fn finite_768_values() -> Vec<f32> {
+            let values: Vec<f32> = (0..768).map(|i| (i - 384) as f32 / 128.0).collect();
+            assert_eq!(values.len(), 768);
+            assert!(values.iter().all(|value| value.is_finite()));
+            values
+        }
+
+        fn native_vector(values: &[f32]) -> CqlValue {
+            // The pinned driver's Custom VectorType(FloatType, N) decoder
+            // produces this representation, including for N = 768.
+            CqlValue::List(values.iter().copied().map(CqlValue::Float).collect())
+        }
+
+        fn entity_from_vectors(vectors: Vec<(&str, Option<CqlValue>)>) -> EntityEntry {
+            let ctx = crate::auth::authenticate_stdio(Uuid::from_u128(1));
+            let session_id = Uuid::from_u128(2);
+            let entity_id = Uuid::from_u128(3);
+            let source_fold_id = Uuid::from_u128(4);
+            let mut columns = vec![
+                ("entity_id", Some(CqlValue::Uuid(entity_id))),
+                ("session_id", Some(CqlValue::Uuid(session_id))),
+                ("entity_name", Some(CqlValue::Text("vector fixture".into()))),
+                ("entity_type", Some(CqlValue::Text("test".into()))),
+                ("source_fold_id", Some(CqlValue::Uuid(source_fold_id))),
+                ("scope", Some(CqlValue::Text("session".into()))),
+                ("ingested_by_session", Some(CqlValue::Uuid(session_id))),
+                (
+                    "created_at",
+                    Some(CqlValue::Timestamp(scylla::frame::value::CqlTimestamp(0))),
+                ),
+            ];
+            columns.extend(vectors);
+            let (row, col_map) = synthetic_row(columns);
+            let entry = row_to_entity_entry(&ctx, &row, &col_map)
+                .expect("synthetic entity row must decode")
+                .expect("complete synthetic entity must not be a ghost row");
+            assert_eq!(entry.tenant_id, ctx.tenant_id);
+            assert_eq!(entry.entity_id, entity_id);
+            assert_eq!(entry.session_id, session_id);
+            assert_eq!(entry.source_fold_id, Some(source_fold_id));
+            assert_eq!(entry.scope, EntityScope::Session);
+            assert_eq!(entry.ingested_by_session, Some(session_id));
+            entry
+        }
+
+        fn assert_exact_vector(actual: Option<Vec<f32>>, expected: &[f32], field: &str) {
+            let actual = actual.unwrap_or_else(|| panic!("{field}: stored vector became None"));
+            assert_eq!(actual.len(), expected.len(), "{field}: dimension changed");
+            for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "{field}: value changed at dimension {index}"
+                );
+            }
+        }
+
+        #[test]
+        fn entity_native_list_retains_negative_and_zero_values() {
+            let expected = signed_values();
+            let entry =
+                entity_from_vectors(vec![("entity_embedding", Some(native_vector(&expected)))]);
+            assert_exact_vector(entry.entity_embedding, &expected, "entity_embedding");
+        }
+
+        #[test]
+        fn entity_native_list_retains_all_768_finite_values() {
+            let expected = finite_768_values();
+            let entry =
+                entity_from_vectors(vec![("entity_embedding", Some(native_vector(&expected)))]);
+            assert_exact_vector(entry.entity_embedding, &expected, "entity_embedding");
+        }
+
+        #[test]
+        fn rich_description_native_list_retains_negative_and_zero_values() {
+            let expected = signed_values();
+            let (row, col_map) = synthetic_row(vec![(
+                "description_embedding",
+                Some(native_vector(&expected)),
+            )]);
+            let (_, embedding, ..) = extract_rich_entity_fields(&row, &col_map);
+            assert_exact_vector(embedding, &expected, "description_embedding");
+        }
+
+        #[test]
+        fn rich_description_native_list_retains_all_768_finite_values() {
+            let expected = finite_768_values();
+            let (row, col_map) = synthetic_row(vec![(
+                "description_embedding",
+                Some(native_vector(&expected)),
+            )]);
+            let (_, embedding, ..) = extract_rich_entity_fields(&row, &col_map);
+            assert_exact_vector(embedding, &expected, "description_embedding");
+        }
+
+        #[test]
+        fn entity_legacy_be_f32_blobs_retain_exact_values() {
+            for expected in [signed_values(), finite_768_values()] {
+                let bytes: Vec<u8> = expected.iter().flat_map(|v| v.to_be_bytes()).collect();
+                let entry =
+                    entity_from_vectors(vec![("entity_embedding", Some(CqlValue::Blob(bytes)))]);
+                assert_exact_vector(entry.entity_embedding, &expected, "entity_embedding");
+            }
+        }
+
+        #[test]
+        fn rich_description_legacy_be_f32_blobs_retain_exact_values() {
+            for expected in [signed_values(), finite_768_values()] {
+                let bytes: Vec<u8> = expected.iter().flat_map(|v| v.to_be_bytes()).collect();
+                let (row, col_map) =
+                    synthetic_row(vec![("description_embedding", Some(CqlValue::Blob(bytes)))]);
+                let (_, embedding, ..) = extract_rich_entity_fields(&row, &col_map);
+                assert_exact_vector(embedding, &expected, "description_embedding");
+            }
+        }
+
+        #[test]
+        fn entity_null_optional_vectors_remain_none() {
+            let entry = entity_from_vectors(vec![
+                ("entity_embedding", None),
+                ("description_embedding", None),
+            ]);
+            assert_eq!(entry.entity_embedding, None);
+            assert_eq!(entry.description_embedding, None);
+        }
+
+        #[test]
+        fn entity_missing_optional_vectors_remain_none() {
+            let entry = entity_from_vectors(vec![]);
+            assert_eq!(entry.entity_embedding, None);
+            assert_eq!(entry.description_embedding, None);
+        }
+
+        #[test]
+        fn rich_description_null_optional_vector_remains_none() {
+            let (row, col_map) = synthetic_row(vec![("description_embedding", None)]);
+            let (_, embedding, ..) = extract_rich_entity_fields(&row, &col_map);
+            assert_eq!(embedding, None);
+        }
+
+        #[test]
+        fn rich_description_missing_optional_vector_remains_none() {
+            let (row, col_map) = synthetic_row(vec![]);
+            let (_, embedding, ..) = extract_rich_entity_fields(&row, &col_map);
+            assert_eq!(embedding, None);
+        }
     }
 
     #[test]
@@ -8960,6 +11613,30 @@ mod cql_storage_tests {
         );
     }
 
+    /// A tenant's edge count scans whole tables (`co_occurs_with` is keyed by
+    /// `entity_a`, not tenant): 193,181 rows took 10–49 s on 2026-09-28, past
+    /// the driver's 30 s default, so the count was never answered. The count
+    /// statements carry their own, longer timeout.
+    #[test]
+    fn edge_count_statements_outlive_the_default_request_timeout() {
+        for table in [
+            "co_occurs_with",
+            "mentioned_in",
+            "folded_into",
+            "supersedes",
+            "typed_edges",
+        ] {
+            let statement = edge_count_statement("agent_memory", table).unwrap();
+            assert_eq!(
+                statement.get_request_timeout(),
+                Some(EDGE_COUNT_REQUEST_TIMEOUT)
+            );
+            assert!(EDGE_COUNT_REQUEST_TIMEOUT > std::time::Duration::from_secs(30));
+            assert!(statement.contents.contains(table), "{}", statement.contents);
+        }
+        assert!(edge_count_statement("agent_memory", "entity_store").is_err());
+    }
+
     #[test]
     fn observability_count_queries_use_server_side_aggregates() {
         let memo_count = memo_count_query("agent_memory");
@@ -9000,6 +11677,277 @@ mod cql_storage_tests {
         );
     }
 
+    /// T-I-020. A dead holder's expired lease is taken over by a survivor.
+    #[test]
+    fn a_dead_holders_expired_lease_is_claimable_by_attempt_count_not_a_timestamp() {
+        // REGRESSION. A takeover claim on an expired lease was
+        //   IF state = 'leased' AND lease_expires_at = ?
+        // and that timestamp equality NEVER matched, so every takeover was
+        // refused and the row sat `leased` forever — kill the replica holding a
+        // consolidation lease and that session is never consolidated again.
+        // Measured against the engine: with the row's exact stored value bound,
+        // the update returned `applied = false` while the value round-tripped
+        // identically; the same statement without the timestamp predicate
+        // applied, and a second racer that read the same attempt count lost.
+        let (clause, value) =
+            consolidation_claim_condition(ConsolidationRequestState::Leased, true, 7)
+                .expect("an expired lease must be claimable");
+
+        assert!(
+            !clause.contains("lease_expires_at"),
+            "the takeover condition must not compare a timestamp, which is what \
+             made the lease unclaimable: {clause}"
+        );
+        assert!(
+            clause.contains("state = 'leased'"),
+            "the takeover must still be conditional on the row being leased: {clause}"
+        );
+        assert!(
+            clause.contains("attempt_count = ?"),
+            "the compare-and-set must key on the attempt count: {clause}"
+        );
+        assert_eq!(
+            value, 7,
+            "the bound value is the count the claimer read; a second racer that \
+             read the same count must lose"
+        );
+    }
+
+    /// T-U-024. A live lease is never stolen by a write.
+    #[test]
+    fn a_live_lease_is_not_claimable_and_a_pending_row_is() {
+        // A lease that has NOT expired must never be stolen by a write or a
+        // competing replica.
+        assert!(
+            consolidation_claim_condition(ConsolidationRequestState::Leased, false, 3).is_none(),
+            "a live lease must not be claimable"
+        );
+        // A pending row is claimable, and by the same count-keyed condition.
+        let (clause, value) =
+            consolidation_claim_condition(ConsolidationRequestState::Pending, false, 3)
+                .expect("a pending row must be claimable");
+        assert!(clause.contains("state = 'pending'"), "{clause}");
+        assert!(clause.contains("attempt_count = ?"), "{clause}");
+        assert_eq!(value, 3);
+        // Terminal states are never claimable.
+        assert!(
+            consolidation_claim_condition(ConsolidationRequestState::Completed, true, 3).is_none()
+        );
+        assert!(
+            consolidation_claim_condition(ConsolidationRequestState::Failed, true, 3).is_none()
+        );
+    }
+
+    /// GAP-24. A state string this binary does not know is an error, never
+    /// `pending`.
+    #[test]
+    fn an_unknown_consolidation_state_is_an_error_not_a_claimable_row() {
+        // REGRESSION. The parser fell back to `Pending` for any string it did
+        // not recognise, silently. `Pending` is the one state `claim` takes
+        // without looking at the lease, so a row written by a newer binary (or
+        // corrupted) in a state this one cannot interpret was handed to the
+        // worker as fresh work — a live lease could be taken over.
+        let tenant_id = Uuid::new_v4();
+        let session_id = Uuid::new_v4();
+        let (row, col_map) = synthetic_row(vec![
+            ("tenant_id", Some(CqlValue::Uuid(tenant_id))),
+            ("session_id", Some(CqlValue::Uuid(session_id))),
+            ("state", Some(CqlValue::Text("reticulating".to_string()))),
+            (
+                "requested_at",
+                Some(CqlValue::Timestamp(scylla::frame::value::CqlTimestamp(0))),
+            ),
+        ]);
+
+        let error = consolidation_request_from_row(&row, &col_map)
+            .expect_err("an unknown state must not decode as a request");
+        let message = format!("{error:#}");
+        assert!(message.contains("reticulating"), "{message}");
+        assert!(
+            message.contains(&session_id.to_string()) && message.contains(&tenant_id.to_string()),
+            "the error must name the row it came from: {message}"
+        );
+
+        // Every state this binary writes still round-trips.
+        for state in [
+            ConsolidationRequestState::Pending,
+            ConsolidationRequestState::Leased,
+            ConsolidationRequestState::Completed,
+            ConsolidationRequestState::Failed,
+        ] {
+            let text = consolidation_request_state_string(&state).unwrap();
+            assert_eq!(parse_consolidation_request_state(&text).unwrap(), state);
+        }
+    }
+
+    /// GAP-23. A takeover CASes on the lease version a renewal bumps, and is
+    /// attempted only past the skew margin.
+    #[test]
+    fn a_takeover_cannot_win_against_a_renewal_or_inside_the_skew_margin() {
+        let (clause, _) = consolidation_claim_condition(ConsolidationRequestState::Leased, true, 4)
+            .expect("a lease due for takeover is claimable");
+        assert!(
+            clause.contains("AND lease_version = ?"),
+            "a renewal between the claimer's read and its CAS must make the CAS \
+             fail; attempt_count alone never moves on renewal: {clause}"
+        );
+        let claim = consolidation_claim_query("agent_memory", &clause);
+        assert!(
+            claim.contains("lease_version = ?,"),
+            "a claim sets a new version: {claim}"
+        );
+
+        let renew = consolidation_renew_query("agent_memory");
+        assert!(
+            renew.contains("SET lease_expires_at = ?, lease_version = ?"),
+            "{renew}"
+        );
+        assert!(
+            renew.contains("IF state = 'leased' AND lease_owner = ? AND lease_version = ?"),
+            "only the holder renews, on the version it read: {renew}"
+        );
+
+        let now = chrono::Utc::now();
+        let margin = chrono::Duration::seconds(CONSOLIDATION_LEASE_SKEW_MARGIN_SECS);
+        assert!(!consolidation_lease_takeover_due(
+            Some(now - chrono::Duration::seconds(5)),
+            now
+        ));
+        assert!(!consolidation_lease_takeover_due(
+            Some(now - margin + chrono::Duration::seconds(1)),
+            now
+        ));
+        assert!(consolidation_lease_takeover_due(Some(now - margin), now));
+        assert!(consolidation_lease_takeover_due(
+            Some(now - chrono::Duration::minutes(5)),
+            now
+        ));
+    }
+
+    /// GAP-25 (Q-SYNC-09/10). A write is ONE compare-and-set on the state and
+    /// generation it read, and completion compares the generation with the one
+    /// its claim saw.
+    ///
+    /// REGRESSION. A write was three independent statements whose results
+    /// nobody checked: insert-if-absent, reopen-if-terminal, then
+    /// mark-rerun-if-leased. A run that completed between the reopen (refused,
+    /// the row was leased) and the mark (refused, the row was completed) lost
+    /// the write, though the run may have read the session before it.
+    #[test]
+    fn a_write_is_one_compare_and_set_on_the_generation_it_read() {
+        for query in [
+            consolidation_bump_generation_query("agent_memory"),
+            consolidation_reopen_query("agent_memory"),
+        ] {
+            assert!(
+                query.ends_with("IF state = ? AND generation = ?"),
+                "a transition between the writer's read and its write must fail it: {query}"
+            );
+            assert!(query.contains("generation = ?"), "{query}");
+            assert!(
+                !query.contains("generation + 1"),
+                "the next generation is bound, never incremented inside an IF: {query}"
+            );
+        }
+        let reopen = consolidation_reopen_query("agent_memory");
+        assert!(reopen.contains("SET state = 'pending'"), "{reopen}");
+        let create = consolidation_create_query("agent_memory");
+        assert!(create.contains("IF NOT EXISTS"), "{create}");
+        assert!(create.contains("generation"), "{create}");
+
+        let claim = consolidation_claim_query("agent_memory", "state = 'pending'");
+        assert!(
+            claim.contains("claimed_generation = ?"),
+            "a claim records the generation its run covers: {claim}"
+        );
+
+        let close = consolidation_close_query("agent_memory");
+        assert!(
+            close.ends_with("IF state = 'leased' AND lease_owner = ? AND generation = ?"),
+            "a run closes only while the generation is the one it claimed: {close}"
+        );
+        let requeue = consolidation_requeue_query("agent_memory");
+        assert!(requeue.contains("SET state = 'pending'"), "{requeue}");
+        assert!(
+            requeue.ends_with("IF state = 'leased' AND lease_owner = ? AND generation = ?"),
+            "only the holder re-queues: {requeue}"
+        );
+    }
+
+    /// A compare-and-set that never wins stops at the cap with an error, and
+    /// says so twice — when it starts retrying and when it gives up — not once
+    /// per retry.
+    #[tokio::test]
+    async fn a_cas_that_stays_contended_gives_up_at_the_cap_and_logs_its_edges() {
+        let (log, _guard) = crate::test_log::capture();
+        let mut tries = 0usize;
+        let outcome: anyhow::Result<()> =
+            retry_contended_cas("contended test write", CONSOLIDATION_CAS_ATTEMPTS, || {
+                tries += 1;
+                async { Ok(None) }
+            })
+            .await;
+
+        let error = outcome.expect_err("a CAS that never applies must fail, not report success");
+        assert!(
+            format!("{error:#}").contains("stayed contended through 16 attempts"),
+            "{error:#}"
+        );
+        assert_eq!(
+            tries, CONSOLIDATION_CAS_ATTEMPTS,
+            "the cap bounds the attempts"
+        );
+        assert_eq!(
+            log.at("WARN", "contended test write").len(),
+            1,
+            "one line when retrying starts: {:?}",
+            log.lines()
+        );
+        assert_eq!(
+            log.at("ERROR", "contended test write").len(),
+            1,
+            "one line when it gives up: {:?}",
+            log.lines()
+        );
+        assert_eq!(log.lines().len(), 2, "no line per retry: {:?}", log.lines());
+    }
+
+    /// A CAS that wins after losing reports the recovery edge; one that wins
+    /// first time logs nothing.
+    #[tokio::test]
+    async fn a_cas_that_wins_after_retrying_logs_the_recovery() {
+        let (log, _guard) = crate::test_log::capture();
+        let mut tries = 0usize;
+        let applied = retry_contended_cas("recovering test write", 16, || {
+            tries += 1;
+            let won = tries == 3;
+            async move { Ok(won.then_some(tries)) }
+        })
+        .await
+        .expect("the third attempt applies");
+        assert_eq!(applied, 3);
+        assert_eq!(
+            log.at("WARN", "recovering test write").len(),
+            1,
+            "{:?}",
+            log.lines()
+        );
+        assert_eq!(
+            log.at("INFO", "recovering test write").len(),
+            1,
+            "{:?}",
+            log.lines()
+        );
+        assert_eq!(log.lines().len(), 2, "{:?}", log.lines());
+
+        let (quiet, _guard) = crate::test_log::capture();
+        retry_contended_cas("uncontended test write", 16, || async { Ok(Some(())) })
+            .await
+            .expect("applies first time");
+        assert!(quiet.lines().is_empty(), "{:?}", quiet.lines());
+    }
+
+    /// T-U-025. The claim's CAS keys on `attempt_count`, never a timestamp.
     #[test]
     fn the_consolidation_claim_never_increments_a_counter_inside_a_conditional() {
         // REGRESSION. `attempt_count = attempt_count + 1` inside an `IF`
@@ -9014,8 +11962,8 @@ mod cql_storage_tests {
         // nobody read. Consolidation was entirely dead, the queue never
         // drained, and the sweep that reads it never stopped scanning.
         for if_clause in [
-            "state = 'pending'",
-            "state = 'leased' AND lease_expires_at = ?",
+            "state = 'pending' AND attempt_count = ?",
+            "state = 'leased' AND attempt_count = ?",
         ] {
             let query = consolidation_claim_query("agent_memory", if_clause);
             assert!(
@@ -9031,6 +11979,59 @@ mod cql_storage_tests {
                 "the next attempt count is computed by the caller and bound: {query}"
             );
         }
+    }
+
+    /// T-U-023. An upsert on an absent row leaves a claimable row.
+    #[test]
+    fn the_consolidation_upsert_reopens_a_terminal_request() {
+        // REGRESSION. `consolidation_request_upsert` was a bare
+        // `INSERT ... IF NOT EXISTS`, so the row a session's FIRST write created
+        // was never touched again. Once the worker completed (or failed) the run
+        // the row stayed `completed`/`failed`, and `claim` refuses both — so new
+        // content was never consolidated again and a transient failure was
+        // permanent. A live multi-replica test caught it as "request should
+        // become leased", because its readiness probes created the row and the
+        // worker consumed it before the session's real write.
+        //
+        // The reopen is a conditional UPDATE keyed on state, which is what makes
+        // it safe across replicas and unable to disturb a live run.
+        fn upsert_queries(keyspace: &str) -> (String, String) {
+            (
+                format!(
+                    "UPDATE {keyspace}.consolidation_requests \
+                     SET state = 'pending', requested_at = ?, completed_at = null, \
+                         last_error = null, lease_owner = null, lease_expires_at = null \
+                     WHERE tenant_id = ? AND session_id = ? \
+                     IF state IN ('completed', 'failed')"
+                ),
+                format!(
+                    "INSERT INTO {keyspace}.consolidation_requests \
+                     (tenant_id, session_id, state, requested_at, attempt_count) \
+                     VALUES (?, ?, 'pending', ?, 0) IF NOT EXISTS"
+                ),
+            )
+        }
+
+        let (reopen, create) = upsert_queries("agent_memory");
+        assert!(
+            reopen.contains("IF state IN ('completed', 'failed')"),
+            "the reopen must be conditional on the terminal states only, so a \
+             pending or leased row is never disturbed: {reopen}"
+        );
+        assert!(
+            !reopen.contains("IF EXISTS"),
+            "an unconditional UPDATE would restamp a pending row the worker is \
+             about to claim: {reopen}"
+        );
+        assert!(
+            reopen.contains("completed_at = null") && reopen.contains("last_error = null"),
+            "reopening must clear the terminal stamps: {reopen}"
+        );
+        assert!(
+            create.contains("IF NOT EXISTS"),
+            "creation must stay conditional so concurrent writers cannot clobber \
+             a live row: {create}"
+        );
     }
 
     #[test]
@@ -9071,6 +12072,63 @@ mod cql_storage_tests {
     /// analyzer-stripped term to exist in `document_terms` turns a matching
     /// query into a silent empty result when that term is absent from the
     /// corpus.
+    /// The precheck decision is a pure `all` over the term probes, which is what
+    /// makes probing them concurrently safe.
+    #[test]
+    fn document_precheck_permits_search_when_every_required_term_exists() {
+        assert!(
+            precheck_permits_search(&[true, true, true]),
+            "every required term present means the search may run"
+        );
+    }
+
+    #[test]
+    fn document_precheck_skips_search_when_any_required_term_is_absent() {
+        // One absent required term proves no document can match the conjunction,
+        // so the precheck must skip the search — this is the whole point of it.
+        assert!(
+            !precheck_permits_search(&[true, false, true]),
+            "a single absent required term must skip the search"
+        );
+    }
+
+    /// The properties that let the probes run CONCURRENTLY: the decision must
+    /// not depend on the order the terms are probed in, and it must be stable
+    /// under repetition. If either broke, `join_all` would be unsafe to use here.
+    #[test]
+    fn document_precheck_decision_is_order_independent() {
+        let probes = [true, true, false, true];
+        let expected = precheck_permits_search(&probes);
+        let mut reversed = probes;
+        reversed.reverse();
+        assert_eq!(
+            precheck_permits_search(&reversed),
+            expected,
+            "reversing the probe order must not change the decision"
+        );
+
+        let all_present = [true; 4];
+        assert_eq!(
+            precheck_permits_search(&all_present),
+            precheck_permits_search(&all_present),
+            "the decision must be stable across invocations"
+        );
+        assert!(precheck_permits_search(&all_present));
+    }
+
+    /// An empty term list means nothing was required, so the search runs. A
+    /// `false` here would be a false empty result for every short or
+    /// stopword-only query.
+    #[test]
+    fn document_precheck_with_no_required_terms_permits_search() {
+        assert!(
+            precheck_permits_search(&[]),
+            "no required terms means the precheck is skipped, not a false empty"
+        );
+    }
+
+    /// The precheck terms are exactly the terms the FTS query requires, so the
+    /// existential test cannot skip a search that would have matched.
     #[test]
     fn document_precheck_terms_exclude_fts_analyzer_stopwords() {
         let terms = document_precheck_terms("reports were emitted yesterday");
@@ -9112,6 +12170,81 @@ mod cql_storage_tests {
         assert!(!terms.contains(&"only".to_string()));
         assert!(!terms.contains(&"one".to_string()));
         assert!(!terms.contains(&"the".to_string()));
+    }
+
+    /// Every native `fts_match` query a search leg sends runs under the
+    /// fulltext guard. The driver's paged iterator has no request timeout, so
+    /// an unguarded query waits for as long as a failing engine takes: 19-24 s
+    /// per content query on 2026-09-15, paid on every search.
+    ///
+    /// The search legs' behaviour under a hung engine is tested end to end in
+    /// dispatch (`hung_fulltext_*`) against the same guard; this pins that
+    /// the CQL backend actually routes its fulltext queries through it.
+    #[test]
+    fn cql_fulltext_search_legs_run_under_the_fulltext_guard() {
+        let source = include_str!("cql_storage.rs");
+        // Only the implementation: this module's own string literals would
+        // otherwise satisfy the searches below.
+        let source = &source[..source
+            .find("mod cql_storage_tests")
+            .expect("test module marker")];
+        for (method, leg) in [
+            ("entity_find_phonetic", "FulltextLeg::EntityName"),
+            ("entity_find_content_fts", "FulltextLeg::EntityContent"),
+            ("document_chunk_search_bm25", "FulltextLeg::DocumentBm25"),
+            ("context_segment_search_bm25", "FulltextLeg::ContextBm25"),
+        ] {
+            let start = source
+                .find(&format!("    async fn {method}("))
+                .unwrap_or_else(|| panic!("{method} must exist"));
+            let tail = &source[start + 1..];
+            let end = tail.find("\n    async fn ").unwrap_or(tail.len());
+            let body = &tail[..end];
+            assert!(
+                body.contains(".fulltext_guard") && body.contains(leg),
+                "{method} must run its fts_match query through fulltext_guard as {leg}"
+            );
+        }
+    }
+
+    /// The fallback scan reads only what a text match needs, page by page,
+    /// and stops by `scan_rows_for_text`'s rules. The trait default loads the
+    /// whole session through `entity_list_session`, embeddings included, up
+    /// to 100k rows, and fails above that; on the installed service that read
+    /// of the nil and global sessions measured 2.26 s per degraded search.
+    #[test]
+    fn cql_fallback_text_scan_pages_a_narrow_projection_under_the_scan_budget() {
+        let source = include_str!("cql_storage.rs");
+        // Only the implementation: this module's own string literals would
+        // otherwise satisfy the searches below.
+        let source = &source[..source
+            .find("mod cql_storage_tests")
+            .expect("test module marker")];
+        let start = source
+            .find("    async fn entity_text_scan_bounded(")
+            .expect("CqlStorage must override entity_text_scan_bounded");
+        let tail = &source[start + 1..];
+        let body = &tail[..tail.find("\n    async fn ").unwrap_or(tail.len())];
+        assert!(
+            body.contains("self.stmts.entity_text_scan"),
+            "the scan must use its own prepared projection"
+        );
+        assert!(body.contains("execute_iter"), "the scan must page");
+        assert!(
+            body.contains("scan_rows_for_text"),
+            "the scan must stop by scan_rows_for_text's budget rules"
+        );
+        let prepare = source
+            .find("entity_text_scan: session")
+            .expect("entity_text_scan must be prepared");
+        let statement = &source[prepare..prepare + source[prepare..].find(".await?").unwrap()];
+        assert!(
+            !statement.contains("embedding"),
+            "the scan projection must not read embeddings: {statement}"
+        );
+        for column in ["entity_id", "entity_name", "context_snippet", "state"] {
+            assert!(statement.contains(column), "projection needs {column}");
+        }
     }
 
     #[test]
@@ -9363,6 +12496,41 @@ mod cql_storage_tests {
         );
     }
 
+    /// `entity_update_state` once recovered its own partition key with an
+    /// unpaged `ALLOW FILTERING` scan and raised `entity not found` when the
+    /// first page came back empty — which a filtered scan may do while
+    /// matching rows sit further in. Every caller has the session; the scan
+    /// must not come back.
+    #[test]
+    fn entity_update_state_takes_its_partition_key_rather_than_scanning_for_it() {
+        let source = include_str!("cql_storage.rs");
+        let start = source
+            .find("async fn entity_update_state")
+            .expect("entity_update_state must exist");
+        let tail = &source[start..];
+        let end = tail.find("async fn entity_delete").unwrap_or(tail.len());
+        // Comment lines are stripped: the doc comment on this fix names the
+        // very constructs being banned.
+        let method_source: String = tail[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            method_source.contains("session_id: Uuid"),
+            "entity_update_state must take the session as its partition key"
+        );
+        assert!(
+            !method_source.contains("ALLOW FILTERING"),
+            "entity_update_state must not scan for a partition key its caller already holds"
+        );
+        assert!(
+            !method_source.contains("entity not found"),
+            "entity_update_state must not report a present entity missing"
+        );
+    }
+
     #[test]
     fn cql_secondary_list_all_apis_use_paged_iterators_with_explicit_caps() {
         let source = include_str!("cql_storage.rs");
@@ -9535,6 +12703,7 @@ mod cql_storage_tests {
 
         for expected in [
             "document",
+            "note",
             "section",
             "benchmark_document",
             "feedback",
@@ -9573,6 +12742,7 @@ mod cql_tls_tests {
             password: "p".to_string(),
             admin_username: None,
             admin_password: None,
+            auth_enabled: None,
             tls_ca_path: ca.map(str::to_string),
             tls_skip_hostname_verify: skip_hostname,
         }
@@ -9697,5 +12867,233 @@ mod remotes_cql_tests {
                 "intentional JSON blob column missing: {col}"
             );
         }
+    }
+}
+
+/// Which credentials a session authenticates with — the invariants that make an
+/// auth-enabled deployment safe to run.
+///
+/// These are about *identity*, not about reaching a cluster, so they are unit
+/// tests: no node, no network, and no way for a passing test to be really
+/// testing the cluster's mood.
+#[cfg(test)]
+mod credential_identity_tests {
+    use super::*;
+
+    fn cfg_with_admin() -> FerrosaCqlConfig {
+        FerrosaCqlConfig {
+            contact_points: vec!["127.0.0.1:9042".to_string()],
+            keyspace: "agent_memory".to_string(),
+            replication_factor: 1,
+            consistency: "ONE".to_string(),
+            username: "ferrosa_user".to_string(),
+            password: "runtime-pw".to_string(),
+            admin_username: Some("ferrosa_admin".to_string()),
+            admin_password: Some("admin-pw".to_string()),
+            auth_enabled: Some(true),
+            tls_ca_path: None,
+            tls_skip_hostname_verify: false,
+        }
+    }
+
+    /// Invariant (a): admin credentials are never used on the serving
+    /// connection, even when they are configured and auth is on.
+    #[test]
+    fn the_serving_connection_never_uses_admin_credentials() {
+        let config = cfg_with_admin();
+        assert_eq!(
+            serving_credentials(&config),
+            ("ferrosa_user", "runtime-pw"),
+            "the serving session must authenticate as the runtime role"
+        );
+        assert_ne!(
+            serving_credentials(&config).0,
+            config.admin_username.as_deref().unwrap(),
+            "admin username reached the serving path"
+        );
+        assert_ne!(
+            serving_credentials(&config).1,
+            config.admin_password.as_deref().unwrap(),
+            "admin password reached the serving path"
+        );
+    }
+
+    /// The admin pair is reserved for DDL/GRANT work, and used there when auth is
+    /// in play.
+    #[test]
+    fn the_ddl_connection_uses_the_admin_pair_when_auth_is_enabled() {
+        let config = cfg_with_admin();
+        assert_eq!(
+            ddl_credentials(&config, true),
+            ("ferrosa_admin", "admin-pw"),
+            "with auth enabled the DDL session must be the admin login"
+        );
+    }
+
+    /// Invariant (c): with auth disabled, nothing about this deployment changes —
+    /// the DDL session is the runtime session, so no admin login is attempted.
+    #[test]
+    fn auth_disabled_never_selects_an_admin_login() {
+        let config = cfg_with_admin();
+        assert_eq!(
+            ddl_credentials(&config, false),
+            serving_credentials(&config),
+            "an auth-disabled deployment must make exactly the connection it made before \
+             this feature existed"
+        );
+        assert_eq!(
+            ddl_credentials(&config, false),
+            ("ferrosa_user", "runtime-pw")
+        );
+    }
+
+    /// A half-configured admin pair is not an admin pair: falling back to the
+    /// runtime role fails with a permission error that names the role, which is
+    /// better than authenticating as a username with the wrong password.
+    #[test]
+    fn a_partial_admin_pair_falls_back_to_the_runtime_credentials() {
+        let mut config = cfg_with_admin();
+        config.admin_password = None;
+        assert_eq!(
+            ddl_credentials(&config, true),
+            ("ferrosa_user", "runtime-pw"),
+            "admin_username without admin_password must not authenticate as `ferrosa_admin`"
+        );
+    }
+}
+
+#[cfg(test)]
+mod entity_get_by_id_guard_tests {
+    use super::{ColMap, CqlValue, Row, Uuid, checked_entity_row_id};
+
+    #[test]
+    fn returned_id_must_decode_and_match_requested_id() {
+        let requested = Uuid::from_u128(1);
+        let other = Uuid::from_u128(2);
+        let col_map = ColMap::from([("entity_id".into(), 0)]);
+        let row = Row {
+            columns: vec![Some(CqlValue::Uuid(requested))],
+        };
+        assert_eq!(
+            checked_entity_row_id(&row, &col_map, requested).unwrap(),
+            requested
+        );
+
+        let wrong_id = Row {
+            columns: vec![Some(CqlValue::Uuid(other))],
+        };
+        let error = checked_entity_row_id(&wrong_id, &col_map, requested).unwrap_err();
+        let diagnostic = format!("{error:#}");
+        assert!(!diagnostic.contains(&requested.to_string()));
+        assert!(!diagnostic.contains(&other.to_string()));
+        assert!(diagnostic.contains("unexpected entity identity"));
+
+        for value in [
+            None,
+            Some(CqlValue::Text(format!("PRIVATE:{requested}:{other}"))),
+        ] {
+            let malformed = Row {
+                columns: vec![value],
+            };
+            let error = checked_entity_row_id(&malformed, &col_map, requested).unwrap_err();
+            let diagnostic = format!("{error:#}");
+            assert!(!diagnostic.contains(&requested.to_string()));
+            assert!(!diagnostic.contains(&other.to_string()));
+            assert!(!diagnostic.contains("PRIVATE"));
+            assert!(diagnostic.contains("missing or malformed entity identity"));
+        }
+        assert!(checked_entity_row_id(&row, &ColMap::new(), requested).is_err());
+    }
+}
+
+#[cfg(test)]
+mod exact_entity_name_candidates_tests {
+    use super::ExactEntityNameCandidates;
+    use uuid::Uuid;
+
+    #[test]
+    fn two_fuzzy_only_names_yield_no_selected_id() {
+        let mut candidates = ExactEntityNameCandidates::new("Roberta", "person");
+
+        candidates
+            .observe(Uuid::from_u128(1), "Robert", "person")
+            .expect("a fuzzy-only candidate is harmless");
+        candidates
+            .observe(Uuid::from_u128(2), "Rupert", "person")
+            .expect("another fuzzy-only candidate is harmless");
+
+        assert_eq!(candidates.selected(), None);
+    }
+
+    #[test]
+    fn exact_name_after_fuzzy_candidates_is_selected() {
+        let exact_id = Uuid::from_u128(3);
+        let mut candidates = ExactEntityNameCandidates::new("Roberta", "person");
+
+        candidates
+            .observe(Uuid::from_u128(1), "Robert", "person")
+            .expect("a fuzzy-only candidate is harmless");
+        candidates
+            .observe(Uuid::from_u128(2), "Rupert", "person")
+            .expect("another fuzzy-only candidate is harmless");
+        assert_eq!(candidates.selected(), None);
+        candidates
+            .observe(exact_id, "Roberta", "person")
+            .expect("the later exact candidate must be admitted");
+
+        assert_eq!(candidates.selected(), Some(exact_id));
+    }
+
+    #[test]
+    fn exact_name_with_wrong_entity_type_is_ignored() {
+        let exact_id = Uuid::from_u128(3);
+        let mut candidates = ExactEntityNameCandidates::new("Roberta", "person");
+
+        candidates
+            .observe(Uuid::from_u128(4), "Roberta", "organization")
+            .expect("an exact name of another type is harmless");
+        assert_eq!(candidates.selected(), None);
+        candidates
+            .observe(exact_id, "Roberta", "person")
+            .expect("the candidate with the expected name and type must be admitted");
+
+        assert_eq!(candidates.selected(), Some(exact_id));
+    }
+
+    #[test]
+    fn repeated_same_exact_uuid_is_idempotent() {
+        let exact_id = Uuid::from_u128(3);
+        let mut candidates = ExactEntityNameCandidates::new("Roberta", "person");
+
+        candidates
+            .observe(exact_id, "Roberta", "person")
+            .expect("the first exact candidate must be admitted");
+        assert_eq!(candidates.selected(), Some(exact_id));
+        candidates
+            .observe(exact_id, "Roberta", "person")
+            .expect("repeating the same exact UUID must not be ambiguous");
+        candidates
+            .observe(exact_id, "Roberta", "person")
+            .expect("further repetitions of that UUID remain idempotent");
+
+        assert_eq!(candidates.selected(), Some(exact_id));
+    }
+
+    #[test]
+    fn distinct_ids_with_same_exact_name_and_type_return_error() {
+        let first_id = Uuid::from_u128(3);
+        let second_id = Uuid::from_u128(5);
+        let mut candidates = ExactEntityNameCandidates::new("Roberta", "person");
+
+        candidates
+            .observe(first_id, "Roberta", "person")
+            .expect("the first exact candidate must be admitted");
+        assert_eq!(candidates.selected(), Some(first_id));
+
+        let result = candidates.observe(second_id, "Roberta", "person");
+        assert!(
+            result.is_err(),
+            "distinct UUIDs with the same exact name and type must report ambiguity"
+        );
     }
 }

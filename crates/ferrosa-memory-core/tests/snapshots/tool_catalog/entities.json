@@ -31,9 +31,6 @@
           ],
           "type": "string"
         },
-        "session_id": {
-          "type": "string"
-        },
         "source_fold_id": {
           "description": "Optional: fold UUID from start_fold. Omit if not in a fold context.",
           "format": "uuid",
@@ -117,10 +114,6 @@
           },
           "maxItems": 100,
           "type": "array"
-        },
-        "session_id": {
-          "description": "Session UUID",
-          "type": "string"
         }
       },
       "required": [
@@ -226,9 +219,6 @@
           },
           "maxItems": 100,
           "type": "array"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [
@@ -287,13 +277,120 @@
           },
           "maxItems": 100,
           "type": "array"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [
         "entities"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "properties": {
+        "duration_ms": {
+          "description": "Server-side tool execution duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "is_error": {
+          "description": "False for successful tool results.",
+          "type": "boolean"
+        },
+        "requested_tool": {
+          "description": "Tool name requested by the client, after alias resolution.",
+          "type": "string"
+        },
+        "tool": {
+          "description": "Canonical tool name that handled the call.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "requested_tool",
+        "duration_ms",
+        "is_error"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "ingest_conversation",
+    "description": "Import one bounded source-ordered conversation page in the authenticated tenant and configured session. Native turn IDs are deterministic; exact same-page replay repairs partial writes and missing link directions. Validate the whole page before mutation. The caller must serialize writers per conversation; this is not a cross-process transaction. Success requires entity/index and both temporal directions to be ready. Defaults request real embeddings; disabled embedding fixtures may explicitly use embed_missing=false.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "conversation_id": {
+          "description": "Opaque source conversation ID, at most 512 UTF-8 bytes. Total source fields are bounded to 1 MiB UTF-8 bytes per page.",
+          "maxLength": 512,
+          "minLength": 1,
+          "type": "string"
+        },
+        "options": {
+          "additionalProperties": false,
+          "properties": {
+            "embed_missing": {
+              "default": true,
+              "type": "boolean"
+            },
+            "embedding_model": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "previous_turn_id": {
+          "description": "Native predecessor from the preceding page, in the same conversation with the preceding ordinal. Required for append pages.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "turns": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "id": {
+                "description": "Opaque source turn ID, at most 512 UTF-8 bytes.",
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "ordinal": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "role": {
+                "enum": [
+                  "user",
+                  "assistant",
+                  "system"
+                ],
+                "type": "string"
+              },
+              "timestamp": {
+                "description": "Original source timestamp text, preserved verbatim.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "ordinal",
+              "role",
+              "content"
+            ],
+            "type": "object"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "conversation_id",
+        "turns"
       ],
       "type": "object"
     },
@@ -432,23 +529,81 @@
               ],
               "type": "string"
             },
+            "scope": {
+              "description": "Where the entities live: your session, or the tenant (visible to every session). Omit to let each entity_type decide: concept, skill, decision, pattern, code_symbol, person, place and org are tenant-wide; everything else is session-scoped. Edges go to the narrowest scope that can see both ends.",
+              "enum": [
+                "session",
+                "tenant"
+              ],
+              "type": "string"
+            },
             "strict_edges": {
               "type": "boolean"
             }
           },
           "type": "object"
+        }
+      },
+      "required": [
+        "entities"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "properties": {
+        "duration_ms": {
+          "description": "Server-side tool execution duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
         },
-        "session_id": {
+        "is_error": {
+          "description": "False for successful tool results.",
+          "type": "boolean"
+        },
+        "requested_tool": {
+          "description": "Tool name requested by the client, after alias resolution.",
           "type": "string"
         },
-        "tenant_id": {
-          "format": "uuid",
+        "tool": {
+          "description": "Canonical tool name that handled the call.",
           "type": "string"
         }
       },
       "required": [
-        "tenant_id",
-        "entities"
+        "tool",
+        "requested_tool",
+        "duration_ms",
+        "is_error"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "promote_scope",
+    "description": "Moves entities between your session and the tenant's shared scope. `to: \"tenant\"` promotes: the entity becomes visible to every session of the tenant. `to: \"session\"` demotes it back into your session. It is a move, not a copy: one identity in one place.\n\nEdges follow one rule: an edge lives in the narrowest scope that can see both of its ends. An edge to an entity that is (or becomes) tenant-scoped moves with it; an edge to an entity that stays in your session stays there.\n\nIdempotent and resumable: promoting twice reports already_in_scope, and re-running an interrupted move finishes it. `server` scope (every tenant) is reserved and refused.\n\nRETURNS: per-entity status (moved, already_in_scope, not_found, failed) with edges moved and kept.",
+    "inputSchema": {
+      "properties": {
+        "entity_ids": {
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "maxItems": 200,
+          "minItems": 1,
+          "type": "array"
+        },
+        "to": {
+          "enum": [
+            "tenant",
+            "session"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "entity_ids",
+        "to"
       ],
       "type": "object"
     },
@@ -500,9 +655,6 @@
         },
         "query": {
           "maxLength": 4096,
-          "type": "string"
-        },
-        "session_id": {
           "type": "string"
         },
         "strategy": {
@@ -622,9 +774,6 @@
           "description": "Owner instance public identity used to verify the entitlement",
           "type": "object"
         },
-        "session_id": {
-          "type": "string"
-        },
         "share_id": {
           "type": "string"
         }
@@ -740,10 +889,6 @@
             "all"
           ],
           "type": "string"
-        },
-        "session_id": {
-          "description": "Session UUID to target only with scope=session. Supplying it alone does not change the tenant-wide default.",
-          "type": "string"
         }
       },
       "required": [],
@@ -784,9 +929,6 @@
     "description": "Scans a session's entities for potential duplicates using text similarity (Jaccard coefficient) on context snippets. Returns pairs above the threshold, sorted by similarity descending.\n\nCALL WHEN: After bulk entity ingestion, or when you suspect duplicate entities exist in a session. Useful before consolidation to identify merge candidates.\nDO NOT CALL: On sessions with very few entities (< 3). Use retrieve_entities with phonetic matching for single-entity dedup.\nCost: O(n^2) comparisons -- fast for <1000 entities per session.",
     "inputSchema": {
       "properties": {
-        "session_id": {
-          "type": "string"
-        },
         "threshold": {
           "description": "Similarity threshold (0-1). Default: 0.7. Higher = fewer, more confident matches.",
           "maximum": 1,

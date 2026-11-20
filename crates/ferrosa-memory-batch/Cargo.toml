@@ -3,6 +3,7 @@ name = "ferrosa-memory-batch"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 ferrosa-memory-core = { path = "../ferrosa-memory-core" }

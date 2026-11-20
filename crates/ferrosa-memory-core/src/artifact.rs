@@ -2,8 +2,8 @@
 //! Correctness: Correct when every artifact has a stable `a_` identity, user
 //! tags normalize consistently, reserved system tags cannot be forged, and a
 //! pending artifact cannot be activated without its required policy decision.
-//! Last revised: 2026-08-31
-//! Last changed: Added policy-gated activation decisions for artifact links.
+//! Last revised: 2026-09-28
+//! Last changed: The uploader can no longer approve their own upload.
 
 use std::collections::BTreeSet;
 
@@ -96,13 +96,19 @@ pub enum ActivationError {
     NotPending,
     ReviewerNotAuthorized,
     PolicyChangeRequired,
+    /// The reviewer uploaded it. Nobody approves their own upload
+    /// (t_1e3244f0), whatever reviewer set they are in.
+    SelfApproval,
 }
 
 /// Determines whether a reviewer may activate a pending artifact link.
 ///
-/// The uploader is allowed to approve a normal classification decision. A
-/// policy-expanding decision requires an authorized reviewer and an explicit
-/// `policy_change` grant; it is never implied by the artifact's tags.
+/// The reviewer must be in the tenant's reviewer set and must not be the
+/// uploader: an upload is a submission, and approving it is someone else's
+/// job. This used to let the uploader approve a normal classification
+/// decision, which made every upload self-approvable. A policy-expanding
+/// decision additionally requires an explicit `policy_change` grant; it is
+/// never implied by the artifact's tags.
 pub fn activation_allowed(
     state: ArtifactState,
     uploader_id: &str,
@@ -114,8 +120,10 @@ pub fn activation_allowed(
     if state != ArtifactState::Pending {
         return Err(ActivationError::NotPending);
     }
-    let authorized = reviewer_id == uploader_id || authorized_reviewers.contains(reviewer_id);
-    if !authorized {
+    if reviewer_id == uploader_id {
+        return Err(ActivationError::SelfApproval);
+    }
+    if !authorized_reviewers.contains(reviewer_id) {
         return Err(ActivationError::ReviewerNotAuthorized);
     }
     if expands_policy && !policy_change {
@@ -225,14 +233,49 @@ mod tests {
         assert!(!artifact.activate());
     }
 
+    /// The uploader cannot approve their own upload, even as a listed
+    /// reviewer and even with a policy-change grant (t_1e3244f0). This test
+    /// replaced one that pinned the opposite: "normal activation allows the
+    /// uploader".
     #[test]
-    fn normal_activation_allows_the_uploader_but_policy_expansion_requires_explicit_grant() {
-        let reviewers = BTreeSet::new();
-        assert!(
+    fn the_uploader_cannot_approve_their_own_upload() {
+        let reviewers = BTreeSet::from(["device-a".to_owned()]);
+        for (expands, grant) in [(false, false), (true, true)] {
+            assert_eq!(
+                activation_allowed(
+                    ArtifactState::Pending,
+                    "device-a",
+                    "device-a",
+                    &reviewers,
+                    expands,
+                    grant,
+                ),
+                Err(ActivationError::SelfApproval)
+            );
+        }
+        // Not in any reviewer set either: still refused as self-approval, the
+        // more specific reason.
+        assert_eq!(
             activation_allowed(
                 ArtifactState::Pending,
                 "device-a",
                 "device-a",
+                &BTreeSet::new(),
+                false,
+                false,
+            ),
+            Err(ActivationError::SelfApproval)
+        );
+    }
+
+    #[test]
+    fn another_listed_reviewer_approves_and_policy_expansion_requires_explicit_grant() {
+        let reviewers = BTreeSet::from(["reviewer-b".to_owned()]);
+        assert!(
+            activation_allowed(
+                ArtifactState::Pending,
+                "device-a",
+                "reviewer-b",
                 &reviewers,
                 false,
                 false,
@@ -243,7 +286,7 @@ mod tests {
             activation_allowed(
                 ArtifactState::Pending,
                 "device-a",
-                "device-a",
+                "reviewer-b",
                 &reviewers,
                 true,
                 false,
@@ -254,7 +297,7 @@ mod tests {
             activation_allowed(
                 ArtifactState::Pending,
                 "device-a",
-                "device-a",
+                "reviewer-b",
                 &reviewers,
                 true,
                 true,

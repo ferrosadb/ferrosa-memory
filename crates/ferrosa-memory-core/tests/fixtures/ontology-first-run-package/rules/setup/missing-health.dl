@@ -1,0 +1,1 @@
+needs_check(Component, "health") :- component(Component), configured(Component, "true"), not health(Component, "healthy").

@@ -32,6 +32,9 @@
   <key>ThrottleInterval</key>
   <integer>5</integer>
 
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
   <key>StandardOutPath</key>
   <string>/tmp/ferrosa-memory-mcp.log</string>
 

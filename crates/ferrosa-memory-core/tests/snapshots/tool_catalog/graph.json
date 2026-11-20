@@ -26,10 +26,6 @@
           "minimum": 1,
           "type": "integer"
         },
-        "session_id": {
-          "description": "Session ID (required for fold_ancestors, related_entities, entities_in_fold)",
-          "type": "string"
-        },
         "traversal": {
           "description": "The type of graph traversal to perform",
           "enum": [
@@ -92,9 +88,6 @@
           "minimum": 1,
           "type": "integer"
         },
-        "session_id": {
-          "type": "string"
-        },
         "source": {
           "description": "Entity ID to start from",
           "format": "uuid",
@@ -153,9 +146,6 @@
         },
         "metadata": {
           "description": "Optional metadata about the relationship",
-          "type": "string"
-        },
-        "session_id": {
           "type": "string"
         },
         "src_entity_id": {
@@ -239,9 +229,6 @@
           },
           "maxItems": 200,
           "type": "array"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [
@@ -314,9 +301,6 @@
           },
           "maxItems": 200,
           "type": "array"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [
@@ -384,9 +368,6 @@
           },
           "maxItems": 200,
           "type": "array"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [

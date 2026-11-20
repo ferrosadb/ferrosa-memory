@@ -1,15 +1,37 @@
 # cargo-nextest configuration.
 #
-# The CI integration job runs the cluster-gated (`#[ignore]`) tests via
+# ---------------------------------------------------------------------------
+# Requirement markers: a test that needs something the default run cannot
+# provide lives in a module NAMED for that requirement, and that module name
+# is the only marker. There is no `#[ignore]` in this workspace, and
+# `.github/scripts/check-no-ignored-tests.sh` keeps it that way.
+#
+#   needs_cluster       the isolated test cluster (FERROSA_TEST_CQL_PORT, ...)
+#   needs_auth_node     an auth-enforcing node (FMEM_AUTH_TEST_*, FMEM_GRANTS_TEST_*)
+#   needs_loopback_net  real UDP/TCP sockets on the loopback interface
+#   needs_tmux          a tmux binary and server
+#   needs_object_store  a real S3-compatible store (FERROSA_S3_*)
+#   needs_db_restart    the database restarted between two runs of the profile
+#   needs_embed_server  a llama.cpp embedding server (FERROSA_TEST_EMBED_URL)
+#   slow                minutes of wall clock; runs on the merge queue and main
+#
+# The default profile runs everything else. Each requirement has a profile of
+# the same name that runs exactly its tests, and a CI step that provides the
+# requirement and runs that profile. A test under a profile whose requirement
+# is missing FAILS naming the variable; it never passes without running.
+#
+# Plain `cargo test` ignores this file and so runs the marked tests too; they
+# fail loudly on a machine without their requirement. Use nextest.
+# ---------------------------------------------------------------------------
+#
+# Migration serialisation. The CI integration job runs the cluster tests via
 # `cargo nextest run`, which executes each test in its OWN PROCESS, in parallel.
 # The live tests in `tests/migration_drift.rs` all operate on the SAME shared
 # `agent_memory_test` keyspace and mutate `schema_version` + DROP/CREATE tables
 # to simulate partial-migration recovery. Run concurrently, one test's schema
 # changes break another's migration-count assertions (e.g. dropping
 # `entity_warmth`/`typed_edges` makes a sibling's gap-detector re-apply extra
-# migrations). Serialize these binaries so these tests can't race. (Under
-# `make test-live` / libtest the same serialization is enforced by an
-# in-process async mutex shared by those tests.)
+# migrations). Serialize these binaries so these tests can't race.
 #
 # The group must cover EVERY binary that calls `run_migrations` against the
 # shared keyspace, not just `migration_drift`. `launch_gates_g3_g4` and
@@ -18,14 +40,64 @@
 # t03 deletes the v31 `schema_version` row and asserts its own
 # `run_migrations` re-applies exactly one migration, but a concurrent
 # `run_migrations` from another binary re-applied v31 first, so t03 found
-# nothing pending and got 0 (CI run 32606574972).
+# nothing pending and got 0 (CI run 32606574972). The eval crate's live tests
+# start ferrosa-memory-mcp servers that migrate the shared keyspace, so all
+# of them are in the group too.
 #
 # `every_migration_running_binary_is_serialized_by_the_nextest_group` in
 # tests/migration_drift.rs fails if a new migration-running binary is added
-# without being listed here.
+# without being listed here. Overrides on the default profile also apply to
+# every other profile.
 [test-groups]
 migration-drift = { max-threads = 1 }
 
+[profile.default]
+default-filter = 'not test(/(^|::)(needs_[a-z_]+|slow)::/)'
+
 [[profile.default.overrides]]
-filter = 'package(ferrosa-memory-core) and (binary(migration_drift) or binary(launch_gates_g3_g4) or binary(skill_e2e_live))'
+filter = '''
+(package(ferrosa-memory-core) and (
+    binary(migration_drift)
+    or binary(launch_gates_g3_g4)
+    or binary(skill_e2e_live)
+    or binary(fallback_text_scan_live)
+    or binary(tenant_registry_live)
+    or binary(item_locator_live)
+    or binary(auth_on_bootstrap_live)
+    or binary(forget_redemption_live)
+    or binary(consolidation_lease_live)
+    or binary(graph_live)
+    or binary(fold_complete_live)
+    or binary(timestamp_units_live)
+)) or (package(ferrosa-memory-eval) and (
+    test(/(^|::)needs_cluster::/)
+    or test(live_multi_replica_consolidation_takeover_after_holder_kill)
+))
+'''
 test-group = 'migration-drift'
+
+[profile.needs_cluster]
+default-filter = 'test(/(^|::)needs_cluster::/) and not test(/(^|::)slow::/)'
+
+[profile.needs_auth_node]
+default-filter = 'test(/(^|::)needs_auth_node::/)'
+# Every test creates roles and applies grants on the one auth node.
+test-threads = 1
+
+[profile.needs_loopback_net]
+default-filter = 'test(/(^|::)needs_loopback_net::/)'
+
+[profile.needs_tmux]
+default-filter = 'test(/(^|::)needs_tmux::/)'
+
+[profile.needs_object_store]
+default-filter = 'test(/(^|::)needs_object_store::/)'
+
+[profile.needs_db_restart]
+default-filter = 'test(/(^|::)needs_db_restart::/)'
+
+[profile.needs_embed_server]
+default-filter = 'test(/(^|::)needs_embed_server::/)'
+
+[profile.slow]
+default-filter = 'test(/(^|::)slow::/)'

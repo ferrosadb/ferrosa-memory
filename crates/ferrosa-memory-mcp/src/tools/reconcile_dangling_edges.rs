@@ -63,12 +63,15 @@ async fn main() -> anyhow::Result<()> {
         None
     } else {
         Some(
-            GraphClient::connect(&GraphConfig {
-                http_url: config.graph.http_url.clone(),
-                username: config.graph.username.clone(),
-                password: config.graph.password.clone(),
-                keyspace: config.ferrosa.keyspace.clone(),
-            })
+            GraphClient::connect_with_ca(
+                &GraphConfig {
+                    http_url: config.graph.http_url.clone(),
+                    username: config.graph.username.clone(),
+                    password: config.graph.password.clone(),
+                    keyspace: config.ferrosa.keyspace.clone(),
+                },
+                config.graph.tls_ca_path.as_deref(),
+            )
             .await?,
         )
     };

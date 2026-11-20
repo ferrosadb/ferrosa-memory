@@ -1,10 +1,11 @@
 //! Helper for integration tests that target the isolated test cluster
 //! (started via `scripts/start-test-cluster.sh`).
 //!
-//! Tests use [`TestClusterConfig::from_env`] to read connection details
-//! from `FERROSA_TEST_*` environment variables. When unset, tests should
-//! skip — the pattern is `#[ignore]` on the test plus a check via
-//! [`TestClusterConfig::from_env_or_skip`] inside the body.
+//! Tests that need the cluster live in a module named `needs_cluster`, which
+//! the nextest `needs_cluster` profile selects and the default profile
+//! excludes. They read connection details with
+//! [`TestClusterConfig::from_env_or_panic`], which FAILS naming the missing
+//! variable: a cluster test with no cluster is a setup error, never a pass.
 
 /// Connection details for the isolated test Ferrosa cluster.
 ///
@@ -19,13 +20,44 @@ pub struct TestClusterConfig {
     pub s3_endpoint: String,
 }
 
+/// Why the test cluster's environment could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestClusterEnvError {
+    /// `FERROSA_TEST_CQL_PORT` is not set.
+    PortUnset,
+    /// `FERROSA_TEST_CQL_PORT` is set but is not a port number.
+    PortInvalid(String),
+}
+
+impl std::fmt::Display for TestClusterEnvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PortUnset => write!(
+                f,
+                "FERROSA_TEST_CQL_PORT is not set. This test needs the isolated test \
+                 cluster: run it under `cargo nextest run --profile needs_cluster` with \
+                 FERROSA_TEST_CQL_PORT (and FERROSA_TEST_CQL_HOST) pointing at the cluster \
+                 that scripts/start-test-cluster.sh starts"
+            ),
+            Self::PortInvalid(raw) => write!(
+                f,
+                "FERROSA_TEST_CQL_PORT={raw:?} is not a port number; it must name the \
+                 isolated test cluster's CQL port"
+            ),
+        }
+    }
+}
+
 impl TestClusterConfig {
-    /// Construct from `FERROSA_TEST_*` env vars. Returns `None` when the
-    /// required ones (currently just `FERROSA_TEST_CQL_PORT`) are unset,
-    /// so tests can skip cleanly.
-    pub fn from_env() -> Option<Self> {
-        let port: u16 = std::env::var("FERROSA_TEST_CQL_PORT").ok()?.parse().ok()?;
-        Some(Self {
+    /// Construct from `FERROSA_TEST_*` env vars, reporting which required
+    /// variable (currently just `FERROSA_TEST_CQL_PORT`) is missing or bad.
+    pub fn try_from_env() -> Result<Self, TestClusterEnvError> {
+        let raw =
+            std::env::var("FERROSA_TEST_CQL_PORT").map_err(|_| TestClusterEnvError::PortUnset)?;
+        let port: u16 = raw
+            .parse()
+            .map_err(|_| TestClusterEnvError::PortInvalid(raw.clone()))?;
+        Ok(Self {
             cql_host: std::env::var("FERROSA_TEST_CQL_HOST").unwrap_or_else(|_| "localhost".into()),
             cql_port: port,
             graph_url: std::env::var("FERROSA_TEST_GRAPH_URL")
@@ -37,18 +69,13 @@ impl TestClusterConfig {
         })
     }
 
-    /// Same as [`Self::from_env`], but prints a skip message to stderr when the
-    /// cluster isn't wired. Call from the top of an `#[ignore]`d integration
-    /// test body.
-    pub fn from_env_or_skip() -> Option<Self> {
-        let cfg = Self::from_env();
-        if cfg.is_none() {
-            eprintln!(
-                "FERROSA_TEST_CQL_PORT unset; skipping live test. \
-                 Start the test cluster: scripts/start-test-cluster.sh"
-            );
+    /// The test cluster's connection details, or a panic naming the missing
+    /// variable. Call from the top of every `needs_cluster` test body.
+    pub fn from_env_or_panic() -> Self {
+        match Self::try_from_env() {
+            Ok(cfg) => cfg,
+            Err(error) => panic!("{error}"),
         }
-        cfg
     }
 
     /// Contact-point string suitable for cdrs-tokio.
@@ -74,20 +101,41 @@ mod tests {
     }
 
     #[test]
-    fn from_env_returns_none_when_port_unset() {
-        // SAFETY: This test explicitly unsets a scoped env var with no
-        // other threads reading it. The serial_test crate would be
-        // cleaner, but we're not pulling in an extra dep for one case.
+    fn missing_and_invalid_port_are_named_errors() {
+        // SAFETY: This test explicitly mutates a scoped env var with no
+        // other threads reading it. nextest runs each test in its own process;
+        // under libtest no other test in this binary reads this variable.
         let prev = std::env::var("FERROSA_TEST_CQL_PORT").ok();
         unsafe {
             std::env::remove_var("FERROSA_TEST_CQL_PORT");
         }
-        let result = TestClusterConfig::from_env();
-        if let Some(p) = prev {
-            unsafe {
-                std::env::set_var("FERROSA_TEST_CQL_PORT", p);
+        let unset = TestClusterConfig::try_from_env().map(|_| ());
+        unsafe {
+            std::env::set_var("FERROSA_TEST_CQL_PORT", "not-a-port");
+        }
+        let invalid = TestClusterConfig::try_from_env().map(|_| ());
+        let panicked = std::panic::catch_unwind(TestClusterConfig::from_env_or_panic);
+        unsafe {
+            match prev {
+                Some(p) => std::env::set_var("FERROSA_TEST_CQL_PORT", p),
+                None => std::env::remove_var("FERROSA_TEST_CQL_PORT"),
             }
         }
-        assert!(result.is_none());
+        assert_eq!(unset, Err(TestClusterEnvError::PortUnset));
+        assert!(
+            TestClusterEnvError::PortUnset
+                .to_string()
+                .contains("FERROSA_TEST_CQL_PORT"),
+            "the unset error must name the variable"
+        );
+        assert_eq!(
+            invalid,
+            Err(TestClusterEnvError::PortInvalid("not-a-port".into()))
+        );
+        let message = panicked
+            .expect_err("from_env_or_panic must panic on an invalid port")
+            .downcast::<String>()
+            .expect("the panic carries a formatted message");
+        assert!(message.contains("FERROSA_TEST_CQL_PORT"), "{message}");
     }
 }

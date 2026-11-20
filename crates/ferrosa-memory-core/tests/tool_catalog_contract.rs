@@ -5,7 +5,8 @@
 //! Last changed: Covered bounded compact/schema pages and restart guidance.
 
 use ferrosa_memory_core::dispatch::tool_catalog::{
-    CatalogDetail, CatalogQuery, CatalogSurface, CatalogVisibility, MAX_CATALOG_RESPONSE_BYTES,
+    CatalogDetail, CatalogError, CatalogQuery, CatalogSurface, CatalogVisibility,
+    MAX_CATALOG_RESPONSE_BYTES, build_catalog_page,
 };
 use ferrosa_memory_core::dispatch::{SessionState, dispatch, dispatch_modern};
 use ferrosa_memory_core::storage::mock::MockStorage;
@@ -14,14 +15,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 // Test list:
-// - [ ] Compact discovery is the all_tools default.
-// - [ ] Exact names select schema detail without scanning unrelated entries.
-// - [ ] Lexical query and exact categories filter before pagination.
-// - [ ] Cursors bind version, surface, visibility, detail, and normalized filters.
-// - [ ] Stale cursors include safe restart arguments.
-// - [ ] Pages split only between entries and final encoded results stay <= 16 KiB.
-// - [ ] A single oversized entry fails without cursor progress.
-// - [ ] Every page includes an actionable continuation or completion hint.
+// - [x] Compact discovery is the all_tools default.
+// - [x] Exact names select schema detail without scanning unrelated entries.
+// - [x] Lexical query and exact categories filter before pagination.
+// - [x] Cursors bind version, surface, visibility, detail, and normalized filters.
+// - [x] Stale cursors include safe restart arguments.
+// - [x] Pages split only between entries and final encoded results stay <= 16 KiB.
+// - [x] A single oversized entry fails without cursor progress.
+// - [x] Every page includes an actionable continuation or completion hint.
 
 #[test]
 fn all_tools_query_defaults_to_compact_discovery() {
@@ -36,6 +37,161 @@ fn all_tools_query_defaults_to_compact_discovery() {
     // Then discovery is compact and the protocol budget is exactly 16 KiB.
     assert_eq!(query.detail(), CatalogDetail::Compact);
     assert_eq!(MAX_CATALOG_RESPONSE_BYTES, 16_384);
+}
+
+#[test]
+fn exact_names_force_schema_detail_and_exclude_unrequested_entries() {
+    let query = CatalogQuery::for_surface(
+        CatalogSurface::AllTools,
+        CatalogVisibility::Full,
+        json!({"detail": "compact", "names": ["all_tools", "stats"]}),
+    )
+    .expect("exact-name lookup is valid");
+
+    assert_eq!(query.detail(), CatalogDetail::Schema);
+    let page = build_catalog_page(&[], &query).expect("requested schemas exist");
+    let tools = page["tools"].as_array().expect("tools array");
+    let names = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("public tool name"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(names, ["all_tools", "stats"]);
+    assert!(tools.iter().all(|tool| tool["inputSchema"].is_object()));
+    assert_eq!(page["has_more"], false);
+}
+
+#[test]
+fn lexical_and_category_filters_apply_before_page_admission() {
+    let lexical = CatalogQuery::for_surface(
+        CatalogSurface::AllTools,
+        CatalogVisibility::Full,
+        json!({"query": "MeMoRy"}),
+    )
+    .expect("case-normalized lexical query is valid");
+    let lexical_page = build_catalog_page(&[], &lexical).expect("lexical page");
+    let lexical_tools = lexical_page["tools"].as_array().expect("tools array");
+    assert!(!lexical_tools.is_empty());
+    assert!(lexical_tools.iter().all(|tool| {
+        ["name", "category", "summary"].iter().any(|field| {
+            tool[*field]
+                .as_str()
+                .is_some_and(|value| value.to_lowercase().contains("memory"))
+        })
+    }));
+
+    let category = CatalogQuery::for_surface(
+        CatalogSurface::AllTools,
+        CatalogVisibility::Full,
+        json!({"categories": ["graph"]}),
+    )
+    .expect("exact category query is valid");
+    let category_page = build_catalog_page(&[], &category).expect("category page");
+    let category_tools = category_page["tools"].as_array().expect("tools array");
+    assert!(!category_tools.is_empty());
+    assert!(
+        category_tools
+            .iter()
+            .all(|tool| tool["category"] == "graph")
+    );
+}
+
+#[test]
+fn cursor_binds_surface_visibility_detail_and_normalized_filters() {
+    let first_query = CatalogQuery::for_surface(
+        CatalogSurface::AllTools,
+        CatalogVisibility::Full,
+        json!({"detail": "schema", "query": "MEMORY"}),
+    )
+    .expect("first query");
+    let first_page = build_catalog_page(&[], &first_query).expect("first page");
+    let cursor = first_page["next_cursor"]
+        .as_str()
+        .expect("schema search spans pages");
+
+    let normalized_resume = CatalogQuery::for_surface(
+        CatalogSurface::AllTools,
+        CatalogVisibility::Full,
+        json!({"detail": "schema", "query": "memory", "cursor": cursor}),
+    )
+    .expect("normalized resume query");
+    build_catalog_page(&[], &normalized_resume).expect("case normalization preserves cursor");
+
+    for changed in [
+        CatalogQuery::for_surface(
+            CatalogSurface::AllTools,
+            CatalogVisibility::Full,
+            json!({"detail": "compact", "query": "memory", "cursor": cursor}),
+        )
+        .unwrap(),
+        CatalogQuery::for_surface(
+            CatalogSurface::LegacyToolsList,
+            CatalogVisibility::Full,
+            json!({"detail": "schema", "query": "memory", "cursor": cursor}),
+        )
+        .unwrap(),
+        CatalogQuery::for_surface(
+            CatalogSurface::AllTools,
+            CatalogVisibility::Tier1,
+            json!({"detail": "schema", "query": "memory", "cursor": cursor}),
+        )
+        .unwrap(),
+        CatalogQuery::for_surface(
+            CatalogSurface::AllTools,
+            CatalogVisibility::Full,
+            json!({"detail": "schema", "query": "graph", "cursor": cursor}),
+        )
+        .unwrap(),
+    ] {
+        let error = build_catalog_page(&[], &changed).expect_err("changed cursor scope must fail");
+        assert_eq!(error.data()["code"], "CURSOR_QUERY_MISMATCH");
+        assert!(error.data()["restart_arguments"].is_object());
+    }
+}
+
+#[test]
+fn stale_cursor_supplies_safe_restart_arguments() {
+    let first_query = CatalogQuery::for_surface(
+        CatalogSurface::AllTools,
+        CatalogVisibility::Full,
+        json!({"detail": "schema"}),
+    )
+    .unwrap();
+    let first_page = build_catalog_page(&["person".into()], &first_query).unwrap();
+    let cursor = first_page["next_cursor"].as_str().expect("next cursor");
+    let resume = CatalogQuery::for_surface(
+        CatalogSurface::AllTools,
+        CatalogVisibility::Full,
+        json!({"detail": "schema", "cursor": cursor}),
+    )
+    .unwrap();
+
+    let error = build_catalog_page(&["person".into(), "project".into()], &resume)
+        .expect_err("catalog version change must stale the cursor");
+    assert_eq!(error.data()["code"], "STALE_CURSOR");
+    assert_eq!(
+        error.data()["restart_arguments"],
+        json!({"detail": "schema"})
+    );
+    assert!(error.data()["hint"].as_str().unwrap().contains("Restart"));
+}
+
+#[test]
+fn oversized_single_entry_fails_without_a_continuation_cursor() {
+    let query = CatalogQuery::for_surface(
+        CatalogSurface::AllTools,
+        CatalogVisibility::Full,
+        json!({"detail": "schema", "categories": ["entities"]}),
+    )
+    .unwrap();
+    let oversized_type = "x".repeat(MAX_CATALOG_RESPONSE_BYTES * 2);
+
+    let error = build_catalog_page(&[oversized_type], &query)
+        .expect_err("one definition larger than the budget cannot make progress");
+    assert!(matches!(error, CatalogError::EntryTooLarge { .. }));
+    let data = error.data();
+    assert_eq!(data["code"], "ENTRY_TOO_LARGE");
+    assert!(data.get("cursor").is_none());
 }
 
 fn context() -> TenantContext {

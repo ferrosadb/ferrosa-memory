@@ -46,9 +46,6 @@
           },
           "type": "array"
         },
-        "session_id": {
-          "type": "string"
-        },
         "succeeded": {
           "type": "boolean"
         },
@@ -127,6 +124,11 @@
           "maxLength": 64,
           "type": "string"
         },
+        "query_id": {
+          "description": "Explicit search snapshot to review, as returned by search. Prevents feedback attaching to a concurrent agent search.",
+          "format": "uuid",
+          "type": "string"
+        },
         "reason": {
           "maxLength": 1024,
           "type": "string"
@@ -139,9 +141,6 @@
           "description": "Per-result feedback in last retrieval order. 1=helpful, -1=irrelevant/wrong, 0=neutral, \"-\" or null=judge abstained/failed.",
           "items": {},
           "type": "array"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [],
@@ -179,7 +178,7 @@
   },
   {
     "name": "config",
-    "description": "Read or update compact runtime defaults. Session-start hooks call this to let fmem create and store the active session_id; retrieval_limit controls default search result count.",
+    "description": "Read or update compact runtime defaults. Session-start hooks set the active server session from agent metadata; retrieval_limit controls default search result count.",
     "inputSchema": {
       "properties": {
         "agent": {
@@ -208,15 +207,55 @@
           "maxLength": 512,
           "type": "string"
         },
+        "persist": {
+          "description": "Persist search changes to the local server config before applying them. Default true.",
+          "type": "boolean"
+        },
         "retrieval_limit": {
           "description": "Default ranked results returned by retrieval tools when k/limit is omitted.",
           "maximum": 50,
           "minimum": 1,
           "type": "integer"
         },
-        "session_id": {
-          "description": "Optional explicit fmem UUID to install as the active runtime session. Hooks normally omit this.",
-          "type": "string"
+        "search": {
+          "additionalProperties": false,
+          "description": "Partial server-wide search settings: skill_min_relevance (0..1), skill_limit (0..20), rerank_* and fusion weights. Used by every attached agent.",
+          "properties": {
+            "fusion": {
+              "type": "object"
+            },
+            "rerank_batch_size": {
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "rerank_max_candidates": {
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "rerank_min_candidates": {
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "rerank_min_score_coverage": {
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "skill_limit": {
+              "maximum": 20,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "skill_min_relevance": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "type": "object"
         },
         "session_start": {
           "description": "Set by a deterministic agent SessionStart hook. fmem creates/stores the active session_id from this metadata.",

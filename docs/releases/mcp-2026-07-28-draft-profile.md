@@ -25,7 +25,7 @@ Shared HTTP deployments currently use TLS plus HTTP Basic authentication to map 
 
 ## Verification
 
-The `MCP Draft Conformance` CI job runs focused modern/legacy regression tests, eval-client request construction tests, and the deterministic end-to-end draft-profile smoke. The fixture endpoints are feature-gated, authenticated, and absent from default production builds.
+The focused modern/legacy regression tests, eval-client request construction tests, and the deterministic end-to-end draft-profile smoke are `--lib` tests; CI runs them in the `Tests & Coverage` job with the rest of the workspace's lib tests. The fixture endpoints are feature-gated, authenticated, and absent from default production builds.
 
 For a reproducible walkthrough, use the [demo runbook](../mcp-draft-demo.md). Protocol details and request examples are in [MCP draft protocol support](../mcp-draft-support.md).
 

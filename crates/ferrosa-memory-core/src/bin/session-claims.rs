@@ -2,8 +2,9 @@
 //! Correctness: Correct when running it twice proposes nothing the second time,
 //! when a session that produced nothing produces no claims, and when it says
 //! what it skipped as loudly as what it filed.
-//! Last revised: 2026-08-25
-//! Last changed: New.
+//! Last revised: 2026-11-10
+//! Last changed: Claims filed on earlier runs are moved by their outcome too
+//! (`--reconcile`); before, a pull request merged after filing stayed a claim.
 //!
 //! # Why a bin rather than a server loop
 //!
@@ -123,6 +124,10 @@ fn usage() -> &'static str {
                           and exit. Feeds scripts/pr-outcomes.sh, so the set of\n\
                           repositories comes from the sessions rather than a\n\
                           list someone has to remember to update.\n\
+     --reconcile          scan nothing; move claims filed on earlier runs to\n\
+                          what their pull requests became (needs --states).\n\
+                          With --list-repos, print the repositories of the\n\
+                          open claims, to feed scripts/pr-outcomes.sh\n\
      --dry-run            report what WOULD be filed, write nothing\n\
      --limit <n>          cap this run (default 200)"
 }
@@ -164,12 +169,147 @@ fn scan_file(path: &std::path::Path) -> Result<Vec<Deliverable>> {
     Ok(scan_transcript(lines))
 }
 
-/// Every pull request URL this tenant already holds a claim or a decision for.
+/// A filed claim nobody has decided yet: the only kind an outcome can still move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenClaim {
+    knowledge_id: uuid::Uuid,
+    url: String,
+    repo: Option<String>,
+    title: String,
+}
+
+/// What the tenant already holds: every URL in any state, and the open subset.
+struct Filed {
+    urls: HashSet<String>,
+    open: Vec<OpenClaim>,
+}
+
+/// Whether a claim in this state may still be moved by what its pull request
+/// became. `Revisit` is included: a pull request sent back to an agent and then
+/// merged was ratified, and leaving it in revisit would keep it on the phone.
+fn still_open(state: KnowledgeState) -> bool {
+    matches!(state, KnowledgeState::Proposed | KnowledgeState::Revisit)
+}
+
+/// One decision a reconcile will record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Refresh {
+    knowledge_id: uuid::Uuid,
+    decision: KnowledgeState,
+    reviewer: String,
+    title: String,
+    url: String,
+}
+
+/// What a reconcile will do, decided before anything is written.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReconcilePlan {
+    refresh: Vec<Refresh>,
+    /// The forge reports these as still open: correctly left as claims.
+    still_open: usize,
+    /// The outcome file says nothing about these. Left as claims, and COUNTED,
+    /// because "no outcome" is not evidence the pull request is still open.
+    no_outcome: Vec<String>,
+}
+
+/// Decide which open claims an outcome file moves.
+///
+/// Merged is Approved and closed is Rejected (D088). An open pull request stays
+/// a claim whatever its reviews say. Pure, so the rule is tested without a store.
+fn reconcile_plan(
+    open: &[OpenClaim],
+    outcomes: &std::collections::HashMap<String, Outcome>,
+) -> ReconcilePlan {
+    let mut plan = ReconcilePlan::default();
+    for claim in open {
+        let Some(outcome) = outcomes.get(&claim.url) else {
+            plan.no_outcome.push(claim.url.clone());
+            continue;
+        };
+        match decided_as(outcome) {
+            Some(decision) => plan.refresh.push(Refresh {
+                knowledge_id: claim.knowledge_id,
+                decision,
+                reviewer: outcome
+                    .by
+                    .clone()
+                    .unwrap_or_else(|| "recorded from the forge".to_owned()),
+                title: claim.title.clone(),
+                url: claim.url.clone(),
+            }),
+            None => plan.still_open += 1,
+        }
+    }
+    plan
+}
+
+/// Record a plan's decisions, one line per claim moved.
+///
+/// Returns how many failed to record. A failure is printed and counted, never
+/// swallowed: an unrecorded outcome is exactly the stale row this exists to clear.
+async fn apply_reconcile(
+    store: &CqlKnowledgeStore,
+    ctx: &TenantContext,
+    plan: &ReconcilePlan,
+    dry_run: bool,
+) -> usize {
+    let mut failed = 0usize;
+    for refresh in &plan.refresh {
+        let landing = if refresh.decision == KnowledgeState::Approved {
+            "approved"
+        } else {
+            "rejected"
+        };
+        if dry_run {
+            println!(
+                "  would reconcile as {landing}: {} ({})",
+                refresh.title, refresh.url
+            );
+            continue;
+        }
+        match store
+            .decide(
+                ctx,
+                refresh.knowledge_id,
+                refresh.decision,
+                Some(&refresh.reviewer),
+                None,
+            )
+            .await
+        {
+            Ok(_) => println!(
+                "  reconciled {landing}: {} ({})",
+                refresh.title, refresh.url
+            ),
+            Err(error) => {
+                failed += 1;
+                eprintln!("!! could not reconcile {}: {error:#}", refresh.url);
+            }
+        }
+    }
+    let summary = format!(
+        "reconcile: {} moved, {} still open at the forge, {} with no recorded outcome{}",
+        plan.refresh.len() - failed,
+        plan.still_open,
+        plan.no_outcome.len(),
+        if failed > 0 {
+            format!(", {failed} FAILED")
+        } else {
+            String::new()
+        }
+    );
+    println!("{summary}");
+    failed
+}
+
+/// Every pull request URL this tenant already holds a claim or a decision for,
+/// and the claims among them that are still open.
 ///
 /// Read across every state on purpose. Skipping only what is still `proposed`
 /// would re-file everything a person had already rejected, on the next run.
-async fn already_filed(store: &CqlKnowledgeStore, ctx: &TenantContext) -> Result<HashSet<String>> {
+async fn already_filed(store: &CqlKnowledgeStore, ctx: &TenantContext) -> Result<Filed> {
     let mut urls = HashSet::new();
+    let mut open = Vec::new();
     for state in [
         KnowledgeState::Proposed,
         KnowledgeState::Revisit,
@@ -183,10 +323,23 @@ async fn already_filed(store: &CqlKnowledgeStore, ctx: &TenantContext) -> Result
             loop {
                 let page = store.page(ctx, state, band, cursor.as_deref(), 200).await?;
                 for item in &page.items {
+                    let mut item_url = None;
                     for version in store.versions(ctx, item.knowledge_id).await? {
                         if let Some(url) = version.body_url {
+                            item_url.get_or_insert_with(|| url.clone());
                             urls.insert(url);
                         }
+                    }
+                    if still_open(state)
+                        && item.kind == "pull_request"
+                        && let Some(url) = item_url
+                    {
+                        open.push(OpenClaim {
+                            knowledge_id: item.knowledge_id,
+                            url,
+                            repo: item.repo.clone(),
+                            title: item.title.clone(),
+                        });
                     }
                 }
                 match page.next_cursor {
@@ -196,7 +349,7 @@ async fn already_filed(store: &CqlKnowledgeStore, ctx: &TenantContext) -> Result
             }
         }
     }
-    Ok(urls)
+    Ok(Filed { urls, open })
 }
 
 #[tokio::main]
@@ -217,11 +370,12 @@ async fn main() -> Result<()> {
         None => std::collections::HashMap::new(),
     };
 
+    let reconcile = args.iter().any(|a| a == "--reconcile");
     let Some(tenant) = arg(&args, "--tenant") else {
         eprintln!("{}", usage());
         std::process::exit(2);
     };
-    if transcript.is_none() && !all {
+    if transcript.is_none() && !all && !reconcile {
         eprintln!("{}", usage());
         std::process::exit(2);
     }
@@ -231,6 +385,40 @@ async fn main() -> Result<()> {
             eprintln!("{}", usage());
             std::process::exit(2);
         });
+
+    if reconcile {
+        let list_repos = args.iter().any(|a| a == "--list-repos");
+        // Without outcomes a reconcile can move nothing, and a run that reports
+        // "0 moved" would read as "nothing is stale". Refuse instead.
+        if !list_repos && outcomes.is_empty() {
+            eprintln!(
+                "!! --reconcile needs --states (from scripts/pr-outcomes.sh), or --list-repos"
+            );
+            std::process::exit(2);
+        }
+        let (store, ctx) = connect(&host, &tenant).await?;
+        let filed = already_filed(&store, &ctx).await?;
+        if list_repos {
+            let mut repos: Vec<&str> = filed
+                .open
+                .iter()
+                .filter_map(|c| c.repo.as_deref())
+                .collect();
+            repos.sort_unstable();
+            repos.dedup();
+            for repo in repos {
+                println!("{repo}");
+            }
+            eprintln!("{} open pull-request claims", filed.open.len());
+            return Ok(());
+        }
+        let plan = reconcile_plan(&filed.open, &outcomes);
+        let failed = apply_reconcile(&store, &ctx, &plan, dry_run).await;
+        if failed > 0 {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     let paths = match &transcript {
         Some(one) => vec![std::path::PathBuf::from(one)],
@@ -286,21 +474,10 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let session = Arc::new(
-        SessionBuilder::new()
-            .known_node(&host)
-            .connection_timeout(std::time::Duration::from_secs(5))
-            .build_legacy()
-            .await
-            .with_context(|| format!("connecting to {host}"))?,
-    );
-    let store = CqlKnowledgeStore::new(session, "agent_memory");
-    let ctx = TenantContext {
-        tenant_id: tenant.parse().context("--tenant must be a UUID")?,
-        session_origin: "session-claims".to_owned(),
-    };
+    let (store, ctx) = connect(&host, &tenant).await?;
 
-    let seen = already_filed(&store, &ctx).await?;
+    let filed = already_filed(&store, &ctx).await?;
+    let seen = &filed.urls;
     let fresh: Vec<&Deliverable> = found.iter().filter(|d| !seen.contains(&d.url)).collect();
     println!(
         "  {} already filed, {} new",
@@ -407,8 +584,113 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Claims filed on an EARLIER run are moved too. Skipping them was the defect:
+    // a pull request merged after it was filed stayed "awaiting review" forever.
+    let mut failed = 0usize;
+    if !outcomes.is_empty() {
+        let plan = reconcile_plan(&filed.open, &outcomes);
+        failed = apply_reconcile(&store, &ctx, &plan, dry_run).await;
+    }
+
     if dry_run {
         println!("dry run: nothing written");
     }
+    if failed > 0 {
+        std::process::exit(1);
+    }
     Ok(())
+}
+
+/// Open the store for one tenant.
+async fn connect(host: &str, tenant: &str) -> Result<(CqlKnowledgeStore, TenantContext)> {
+    let session = Arc::new(
+        SessionBuilder::new()
+            .known_node(host)
+            .connection_timeout(std::time::Duration::from_secs(5))
+            .build_legacy()
+            .await
+            .with_context(|| format!("connecting to {host}"))?,
+    );
+    let store = CqlKnowledgeStore::new(session, "agent_memory");
+    let ctx = TenantContext {
+        tenant_id: tenant.parse().context("--tenant must be a UUID")?,
+        session_origin: "session-claims".to_owned(),
+    };
+    Ok((store, ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn claim(n: u128, url: &str) -> OpenClaim {
+        OpenClaim {
+            knowledge_id: uuid::Uuid::from_u128(n),
+            url: url.to_owned(),
+            repo: Some("ferrosadb/ferrosa".to_owned()),
+            title: format!("pr {n}"),
+        }
+    }
+
+    fn outcome(state: &str, by: Option<&str>) -> Outcome {
+        Outcome {
+            state: state.to_owned(),
+            by: by.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn merged_is_approved_closed_is_rejected_open_stays_a_claim() {
+        let open = [claim(1, "u/1"), claim(2, "u/2"), claim(3, "u/3")];
+        let outcomes = HashMap::from([
+            ("u/1".to_owned(), outcome("MERGED", Some("ben"))),
+            ("u/2".to_owned(), outcome("closed", None)),
+            ("u/3".to_owned(), outcome("open", None)),
+        ]);
+        let plan = reconcile_plan(&open, &outcomes);
+        assert_eq!(plan.refresh.len(), 2);
+        assert_eq!(plan.refresh[0].decision, KnowledgeState::Approved);
+        assert_eq!(plan.refresh[0].reviewer, "ben");
+        assert_eq!(plan.refresh[1].decision, KnowledgeState::Rejected);
+        assert_eq!(plan.refresh[1].reviewer, "recorded from the forge");
+        assert_eq!(
+            plan.still_open, 1,
+            "an open PR stays a claim whatever its reviews say (D088)"
+        );
+        assert!(plan.no_outcome.is_empty());
+    }
+
+    #[test]
+    fn a_claim_with_no_outcome_is_counted_not_presumed_open() {
+        let open = [claim(1, "u/1"), claim(2, "u/missing")];
+        let outcomes = HashMap::from([("u/1".to_owned(), outcome("merged", None))]);
+        let plan = reconcile_plan(&open, &outcomes);
+        assert_eq!(plan.refresh.len(), 1);
+        assert_eq!(plan.no_outcome, vec!["u/missing".to_owned()]);
+        assert_eq!(plan.still_open, 0);
+    }
+
+    #[test]
+    fn an_unrecognised_state_is_not_guessed_into_a_decision() {
+        let open = [claim(1, "u/1")];
+        let outcomes = HashMap::from([("u/1".to_owned(), outcome("draft", None))]);
+        let plan = reconcile_plan(&open, &outcomes);
+        assert!(plan.refresh.is_empty());
+        assert_eq!(plan.still_open, 1);
+    }
+
+    #[test]
+    fn only_undecided_states_can_be_moved() {
+        assert!(still_open(KnowledgeState::Proposed));
+        assert!(still_open(KnowledgeState::Revisit));
+        for decided in [
+            KnowledgeState::Approved,
+            KnowledgeState::Rejected,
+            KnowledgeState::Expired,
+            KnowledgeState::Superseded,
+        ] {
+            assert!(!still_open(decided), "{decided:?} must never be re-decided");
+        }
+    }
 }

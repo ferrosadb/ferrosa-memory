@@ -13,8 +13,8 @@
 //!
 //! Correctness: Correct when the CLI never claims success it was not told, and
 //! when a terminal server response ends the loop instead of spinning.
-//! Last revised: 2026-08-22
-//! Last changed: Initial device-grant client.
+//! Last revised: 2026-10-15
+//! Last changed: Read the console's memory gateway URL; a body that cannot be read is an error.
 
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,25 @@ pub struct Grant {
     pub expires_in: u64,
     /// Seconds the server wants between polls.
     pub interval: u64,
+    /// The memory gateway this console enrolls devices into, if it says.
+    ///
+    /// Optional because no deployed console sends it yet; see
+    /// [`Enrollment::memory_gateway_url`].
+    #[serde(default)]
+    pub memory_gateway_url: Option<String>,
+}
+
+impl Grant {
+    /// Public projection for a linked controller. The poll secret stays in the guest.
+    pub fn controller_event(&self, fingerprint: &str) -> serde_json::Value {
+        serde_json::json!({
+            "state": "awaiting_enrollment",
+            "verification_url": self.verification_uri_complete,
+            "user_code": self.user_code,
+            "fingerprint": fingerprint,
+            "expires_in": self.expires_in,
+        })
+    }
 }
 
 /// What the device became, once a human approved it.
@@ -47,6 +66,15 @@ pub struct Enrollment {
     pub fingerprint: String,
     /// Who it bound as.
     pub email: Option<String>,
+    /// The memory gateway the device was enrolled into: where its signed
+    /// requests (`/v1/devices`, `/v1/memory-servers`) go.
+    ///
+    /// The contract asked of the console (dbaas-api `device_auth_poll`, and
+    /// optionally `device_auth_start`) is to return its configured
+    /// `MEMORY_GATEWAY_URL` under this key. Until it does, this is `None` and
+    /// `fmem login` says so loudly rather than inventing a host.
+    #[serde(default)]
+    pub memory_gateway_url: Option<String>,
 }
 
 /// Why a grant did not complete.
@@ -97,14 +125,54 @@ pub async fn start(
     label: &str,
     kind: &str,
 ) -> Result<Grant, AuthError> {
+    request_grant(
+        client,
+        base_url,
+        grant_body(public_key_hex, label, kind, None),
+    )
+    .await
+}
+
+/// Enroll a VM under an existing physical machine using the server's topology contract.
+pub async fn start_vm(
+    client: &reqwest::Client,
+    base_url: &str,
+    public_key_hex: &str,
+    label: &str,
+    parent: uuid::Uuid,
+) -> Result<Grant, AuthError> {
+    request_grant(
+        client,
+        base_url,
+        grant_body(public_key_hex, label, "memory", Some(parent)),
+    )
+    .await
+}
+
+fn grant_body(
+    public_key_hex: &str,
+    label: &str,
+    kind: &str,
+    parent: Option<uuid::Uuid>,
+) -> serde_json::Value {
+    match parent {
+        Some(parent) => serde_json::json!({
+            "public_key": public_key_hex, "label": label, "kind": kind,
+            "machine_type": "vm", "parent_host_id": parent.to_string(),
+        }),
+        None => serde_json::json!({"public_key": public_key_hex, "label": label, "kind": kind}),
+    }
+}
+
+async fn request_grant(
+    client: &reqwest::Client,
+    base_url: &str,
+    body: serde_json::Value,
+) -> Result<Grant, AuthError> {
     let url = format!("{}/v1/device-auth/start", base_url.trim_end_matches('/'));
     let response = client
         .post(&url)
-        .json(&serde_json::json!({
-            "public_key": public_key_hex,
-            "label": label,
-            "kind": kind,
-        }))
+        .json(&body)
         .send()
         .await
         .map_err(|source| AuthError::Http {
@@ -113,7 +181,10 @@ pub async fn start(
         })?;
 
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = response.text().await.map_err(|source| AuthError::Http {
+        url: url.clone(),
+        source,
+    })?;
     if !status.is_success() {
         // The server validates the key and the kind before minting, so a
         // failure here is a bad request we made — surface its words rather than
@@ -129,6 +200,62 @@ pub async fn start(
         status: status.as_u16(),
         body,
     })
+}
+
+/// The console's public device-auth configuration.
+#[derive(Debug, Deserialize)]
+struct ConsoleConfig {
+    #[serde(default)]
+    memory_gateway_url: Option<String>,
+}
+
+/// Ask a console which memory gateway it enrolls devices into:
+/// `GET {console}/v1/device-auth/config` -> `{"memory_gateway_url": "..."}`.
+///
+/// Public and unauthenticated, like `start`: a device whose record predates
+/// recorded gateways has nothing to authenticate with to the console.
+///
+/// `Ok(None)` when the console does not serve the route (404 — an older
+/// console) or serves it without a URL. Anything else that is not a usable
+/// answer is an error, never `None`: an outage must not read as "this console
+/// has no gateway".
+pub async fn console_config(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Result<Option<String>, AuthError> {
+    let url = format!("{}/v1/device-auth/config", base_url.trim_end_matches('/'));
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|source| AuthError::Http {
+            url: url.clone(),
+            source,
+        })?;
+    let status = response.status();
+    let body = response.text().await.map_err(|source| AuthError::Http {
+        url: url.clone(),
+        source,
+    })?;
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(AuthError::Unexpected {
+            url,
+            status: status.as_u16(),
+            body,
+        });
+    }
+    let config: ConsoleConfig = serde_json::from_str(&body).map_err(|_| AuthError::Unexpected {
+        url,
+        status: status.as_u16(),
+        body: body.clone(),
+    })?;
+    Ok(config
+        .memory_gateway_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty()))
 }
 
 /// Poll until approved, refused, or out of time.
@@ -167,7 +294,10 @@ where
             })?;
 
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = response.text().await.map_err(|source| AuthError::Http {
+            url: url.clone(),
+            source,
+        })?;
 
         if status.is_success() {
             return serde_json::from_str(&body).map_err(|_| AuthError::Unexpected {
@@ -222,6 +352,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vm_grant_carries_topology_without_changing_ordinary_login() {
+        let parent = uuid::Uuid::nil();
+        let vm = grant_body("key", "linux-one", "memory", Some(parent));
+        assert_eq!(vm["machine_type"], "vm");
+        assert_eq!(vm["parent_host_id"], parent.to_string());
+        let host = grant_body("key", "host", "memory", None);
+        assert!(host.get("machine_type").is_none());
+        assert!(host.get("parent_host_id").is_none());
+    }
+
+    #[test]
+    fn controller_event_never_contains_the_poll_secret() {
+        let grant: Grant = serde_json::from_value(serde_json::json!({
+            "device_code": "never-forward-this", "user_code": "ABCD-EFGH",
+            "verification_uri": "https://console.fmem.ai/d",
+            "verification_uri_complete": "https://console.fmem.ai/d/ABCD-EFGH",
+            "expires_in": 600, "interval": 5
+        }))
+        .unwrap();
+        let event = grant.controller_event("fingerprint");
+        assert_eq!(event["state"], "awaiting_enrollment");
+        assert_eq!(event["verification_url"], grant.verification_uri_complete);
+        assert!(!event.to_string().contains("never-forward-this"));
+        assert!(event.get("device_code").is_none());
+    }
+
+    #[test]
     fn a_grant_parses_from_the_servers_shape() {
         let body = r#"{
             "device_code":"f7281712151c4bb5",
@@ -249,6 +406,20 @@ mod tests {
         let done: Enrollment = serde_json::from_str(body).expect("parses");
         assert_eq!(done.email.as_deref(), Some("ben@example.com"));
         assert_eq!(done.fingerprint, "a8b5d7b0");
+        // Today's console sends no gateway; that must still parse, as None.
+        assert!(done.memory_gateway_url.is_none());
+    }
+
+    /// The gateway URL the console is asked to add is read when present.
+    #[test]
+    fn an_enrollment_carries_the_consoles_gateway_when_sent() {
+        let body = r#"{"device_id":"d","fingerprint":"f","email":null,
+                       "memory_gateway_url":"https://gateway.example"}"#;
+        let done: Enrollment = serde_json::from_str(body).expect("parses");
+        assert_eq!(
+            done.memory_gateway_url.as_deref(),
+            Some("https://gateway.example")
+        );
     }
 
     /// An enrollment with no email must still parse — the field is optional and

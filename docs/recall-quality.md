@@ -161,8 +161,13 @@ Or use the [`/consolidate-wrapup`](../skills/consolidate-wrapup/SKILL.md) skill.
 |------------------|---------|---------|
 | `idle_consolidation_enabled` | `true` | Run the background dream cycle |
 | `idle_consolidation_seconds` | `20` | Tick cadence (consolidates only when there is new data) |
-| `edge_decay_factor` | `0.95` | Per-cycle multiplier applied to unreinforced edge weights (`1.0` disables) |
+| `edge_decay_factor` | `0.95` | Multiplier applied to unreinforced edge weights per decay period (`1.0` disables) |
 | `stale_edge_max_days` | `0` | Prune edges older than N days (`0` disables) |
+
+The decay period is `[consolidation] edge_decay_period_seconds` (default
+`86400`, one day). Decay is measured from each edge's last reinforcement or
+decay, so it runs at that rate however many consolidation runs happen, and two
+overlapping runs decay an edge once.
 
 > Consolidation runs under the tenant + session that wrote the data, and is idempotent
 > (stable scene ids), so repeated cycles upsert rather than duplicate.

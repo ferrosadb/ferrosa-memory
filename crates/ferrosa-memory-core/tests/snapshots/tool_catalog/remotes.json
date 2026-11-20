@@ -23,14 +23,9 @@
         "target_id": {
           "description": "Remote item/entity/candidate UUID receiving feedback.",
           "type": "string"
-        },
-        "tenant_id": {
-          "description": "Must match the authenticated tenant context.",
-          "type": "string"
         }
       },
       "required": [
-        "tenant_id",
         "remote_id",
         "target_id",
         "source_namespace",
@@ -88,9 +83,6 @@
         "target_id": {
           "type": "string"
         },
-        "tenant_id": {
-          "type": "string"
-        },
         "usage": {
           "enum": [
             "chosen",
@@ -101,7 +93,6 @@
         }
       },
       "required": [
-        "tenant_id",
         "remote_id",
         "target_id",
         "source_namespace",
@@ -171,13 +162,9 @@
         "source_namespace": {
           "minLength": 1,
           "type": "string"
-        },
-        "tenant_id": {
-          "type": "string"
         }
       },
       "required": [
-        "tenant_id",
         "remote_id",
         "source_namespace",
         "scope",
@@ -499,10 +486,6 @@
           "format": "uuid",
           "type": "string"
         },
-        "tenant_id": {
-          "format": "uuid",
-          "type": "string"
-        },
         "trust_class": {
           "enum": [
             "personal",
@@ -515,7 +498,6 @@
         }
       },
       "required": [
-        "tenant_id",
         "instance_id",
         "name",
         "endpoint",
@@ -595,14 +577,9 @@
         "remote_id": {
           "format": "uuid",
           "type": "string"
-        },
-        "tenant_id": {
-          "format": "uuid",
-          "type": "string"
         }
       },
       "required": [
-        "tenant_id",
         "remote_id",
         "facts"
       ],
@@ -646,14 +623,9 @@
         "remote_id": {
           "format": "uuid",
           "type": "string"
-        },
-        "tenant_id": {
-          "format": "uuid",
-          "type": "string"
         }
       },
       "required": [
-        "tenant_id",
         "remote_id"
       ],
       "type": "object"

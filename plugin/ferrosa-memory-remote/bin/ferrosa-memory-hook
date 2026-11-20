@@ -1,0 +1,55 @@
+#!/bin/sh
+# ferrosa-memory-hook — the plugin's lifecycle hooks: `fmem hook "$@"`.
+#
+# hooks/hooks.json runs, for example,
+#   ferrosa-memory-hook turn-end --harness claude-code
+#
+# The plugin's options reach fmem through the variables fmem already reads
+# (crates/fmem-cli/src/mcp.rs and hook/), and only when set, so an unset option
+# leaves fmem's own server choice (`fmem get default`) in charge:
+#   server_url     (CLAUDE_PLUGIN_OPTION_SERVER_URL)    -> FERROSA_MEMORY_MCP_URL
+#   authorization  (CLAUDE_PLUGIN_OPTION_AUTHORIZATION) -> FERROSA_MEMORY_AUTH_HEADER,
+#                  the whole header value ("Basic ..." or "Bearer ..."), exactly
+#                  as the remote plugin's MCP entry sends it
+#   tenant         (CLAUDE_PLUGIN_OPTION_TENANT)        -> FERROSA_MEMORY_TENANT_ID
+#
+# fmem hook exits 0 unless its arguments are wrong (it must not fail the
+# harness). A missing fmem is a configuration error, so this exits 1 with the
+# reason, which the harness shows without blocking. Never 2: on Stop that would
+# keep the session from ending, on UserPromptSubmit it would eat the prompt.
+set -eu
+
+PLUGIN_ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+. "$PLUGIN_ROOT/libexec/plugin.sh"
+
+if plugin_usable "${CLAUDE_PLUGIN_OPTION_SERVER_URL:-}"; then
+  FERROSA_MEMORY_MCP_URL=$CLAUDE_PLUGIN_OPTION_SERVER_URL
+  export FERROSA_MEMORY_MCP_URL
+fi
+if [ "$PLUGIN_VARIANT" = remote ] && ! plugin_usable "${FERROSA_MEMORY_MCP_URL:-}"; then
+  # Without a URL fmem would pick its own default server, which for someone on
+  # the remote plugin is some other memory than the one they configured.
+  plugin_say "memory hook not run: the remote plugin has no server_url. Set it with /plugin configure ferrosa-memory-remote (or FERROSA_MEMORY_MCP_URL outside Claude Code)."
+  exit 1
+fi
+if plugin_usable "${CLAUDE_PLUGIN_OPTION_AUTHORIZATION:-}"; then
+  case "$CLAUDE_PLUGIN_OPTION_AUTHORIZATION" in
+    'Bearer '?* | 'Basic '?*) ;;
+    *)
+      plugin_say "memory hook not run: the authorization option must be a whole header value, \"Basic ...\" or \"Bearer ...\"."
+      exit 1
+      ;;
+  esac
+  FERROSA_MEMORY_AUTH_HEADER=$CLAUDE_PLUGIN_OPTION_AUTHORIZATION
+  export FERROSA_MEMORY_AUTH_HEADER
+fi
+if plugin_usable "${CLAUDE_PLUGIN_OPTION_TENANT:-}"; then
+  FERROSA_MEMORY_TENANT_ID=$CLAUDE_PLUGIN_OPTION_TENANT
+  export FERROSA_MEMORY_TENANT_ID
+fi
+
+if ! resolve_bin fmem; then
+  plugin_say "memory hook not run: $RESOLVE_ERROR"
+  exit 1
+fi
+exec "$RESOLVED" hook "$@"

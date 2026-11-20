@@ -10,8 +10,8 @@
 //!
 //! Correctness: Correct when an ambiguous host refuses rather than guesses, and
 //! when each system's identity lands in its own file.
-//! Last revised: 2026-08-22
-//! Last changed: Initial per-system resolution.
+//! Last revised: 2026-10-15
+//! Last changed: Server ids, additional-enrollment paths; unreadable configs are reported.
 
 use std::path::{Path, PathBuf};
 
@@ -94,6 +94,34 @@ impl MemorySystem {
         if legacy.exists() { legacy } else { current }
     }
 
+    /// Where the primary enrollment record is written: always the current
+    /// spelling, even when a legacy-spelled one is what [`Self::enrollment_path`]
+    /// finds today.
+    #[must_use]
+    pub fn canonical_enrollment_path(&self, root: &Path) -> PathBuf {
+        root.join("config")
+            .join("devices")
+            .join(format!("{}.enrollment.json", self.port))
+    }
+
+    /// Where this system's enrollments with further consoles live.
+    ///
+    /// A subdirectory rather than more `*.enrollment.json` files beside the
+    /// primary one: ferrosa-coordinator counts those to find the host's single
+    /// enrollment, and would refuse a host that had several.
+    #[must_use]
+    pub fn additional_enrollments_dir(&self, root: &Path) -> PathBuf {
+        root.join("config")
+            .join("devices")
+            .join(format!("{}.enrollments", self.port))
+    }
+
+    /// The stable id this system is listed and selected by: `local:<port>`.
+    #[must_use]
+    pub fn server_id(&self) -> String {
+        format!("local:{}", self.port)
+    }
+
     /// The label this system enrolls under when the operator does not choose.
     ///
     /// Host AND port, because several memory systems on one machine would
@@ -128,13 +156,27 @@ pub fn discover(root: &Path) -> Result<Vec<MemorySystem>, SystemError> {
     };
 
     let mut found = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        // Skipped, not fatal, so one bad entry cannot stop an operator acting
+        // on a system that is fine — but said, so a system that vanished from
+        // the list has a reason on screen.
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                eprintln!("fmem: skipping an entry of {}: {e}", config_dir.display());
+                continue;
+            }
+        };
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("toml") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("fmem: skipping {}: {e}", path.display());
+                continue;
+            }
         };
         if let Some(port) = http_port_from_toml(&text) {
             found.push(MemorySystem {

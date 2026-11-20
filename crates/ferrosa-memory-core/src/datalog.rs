@@ -3,8 +3,10 @@
 //!
 //! The evaluator implements bottom-up fixpoint computation: starting from base
 //! facts, rules fire repeatedly until no new facts are derived. The "semi-naive"
-//! aspect is that each round only considers truly new facts from the previous
-//! round, avoiding redundant re-derivation.
+//! aspect is that after the first round each rule is joined only against the
+//! facts first derived in the previous round, avoiding redundant re-derivation.
+//! A rule with an aggregate is the exception and is evaluated in full each
+//! round, since its value depends on the whole group.
 //!
 //! ## Components
 //!
@@ -364,6 +366,50 @@ pub fn parse_rule(text: &str) -> anyhow::Result<DatalogRule> {
         );
     }
 
+    // Q-DLOG-05: a filter may only test what something binds. An unbound
+    // filter variable used to evaluate to `Unbound`, which passes, so the
+    // filter was silently ignored and the rule fired on every row.
+    let range = range_bound_vars(&bound_so_far, &body, &aggregates);
+    for filter in &filters {
+        let mut used = Vec::new();
+        collect_filter_vars(filter, &mut used);
+        let mut unbound: Vec<String> = used.into_iter().filter(|v| !range.contains(v)).collect();
+        unbound.sort();
+        unbound.dedup();
+        anyhow::ensure!(
+            unbound.is_empty(),
+            "unbound filter variable(s) {} in rule `{text}`: no positive body atom, \
+             binding or aggregate binds them, so the filter could never be decided \
+             (`=` compares; write `Name := expr` to name a new value)",
+            unbound.join(", ")
+        );
+    }
+
+    // Range restriction: every head variable must be bound, or the rule
+    // derives a non-ground fact — `p(a, Y)` with Y a variable, which then
+    // unifies with anything downstream. A computed argument holds a constant
+    // placeholder and is checked above through its expression.
+    let mut unbound_head: Vec<&str> = head
+        .args
+        .iter()
+        .filter_map(|t| match t {
+            Term::Var(name) if !range.contains(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    unbound_head.dedup();
+    anyhow::ensure!(
+        unbound_head.is_empty(),
+        "unbound head variable(s) {} in rule `{text}`: every head variable must be \
+         bound by a positive body atom, a binding or an aggregate, or the rule \
+         derives a non-ground fact",
+        unbound_head
+            .iter()
+            .map(|v| if v.starts_with("_anon_") { "_" } else { v })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
     Ok(DatalogRule {
         head,
         body,
@@ -428,6 +474,53 @@ fn collect_expr_vars(e: &crate::types::FilterExpr, out: &mut Vec<String>) {
                 collect_expr_vars(a, out);
             }
         }
+    }
+}
+
+/// The variables a candidate binding is guaranteed to hold by the time its
+/// filters run and its head is built.
+///
+/// `bound` is what the positive atoms, the `:=` bindings and the aggregate
+/// outputs bind. A rule with no positive atom is seeded from its first
+/// aggregate's groups, so those group variables are bound as well; with a
+/// positive atom they are not, because the evaluator never binds them.
+fn range_bound_vars(
+    bound: &std::collections::HashSet<String>,
+    body: &[Atom],
+    aggregates: &[crate::types::Aggregate],
+) -> std::collections::HashSet<String> {
+    let mut range = bound.clone();
+    if body.is_empty()
+        && let Some(first) = aggregates.first()
+    {
+        range.extend(first.group_vars.iter().cloned());
+    }
+    range
+}
+
+/// Collect every variable a filter references, in order of appearance.
+fn collect_filter_vars(f: &BuiltinFilter, out: &mut Vec<String>) {
+    match f {
+        BuiltinFilter::GreaterThan(v, _) | BuiltinFilter::LessThan(v, _) => out.push(v.clone()),
+        BuiltinFilter::NotEqual(a, b) => {
+            out.push(a.clone());
+            out.push(b.clone());
+        }
+        BuiltinFilter::Compare { lhs, rhs, .. } => {
+            collect_expr_vars(lhs, out);
+            collect_expr_vars(rhs, out);
+        }
+        BuiltinFilter::IsNull(e) => collect_expr_vars(e, out),
+        BuiltinFilter::StrPred { subject, arg, .. } => {
+            collect_expr_vars(subject, out);
+            collect_expr_vars(arg, out);
+        }
+        BuiltinFilter::Any(branches) | BuiltinFilter::All(branches) => {
+            for b in branches {
+                collect_filter_vars(b, out);
+            }
+        }
+        BuiltinFilter::Not(inner) => collect_filter_vars(inner, out),
     }
 }
 
@@ -972,18 +1065,62 @@ type Binding = HashMap<String, Term>;
 /// A candidate row: binding paired with its provenance chain.
 type Candidate = (Binding, Vec<ProvenanceStep>);
 
+/// Which budget ran out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Budget {
+    Iterations,
+    Facts,
+}
+
+/// Whether a fixpoint settled, or was cut short.
+///
+/// This exists because a truncated fact set is shaped exactly like a settled
+/// one. That is tolerable for a ranking or a suggestion; it is not tolerable
+/// under negation, where an UNDER-derived relation makes `not p(X)` match rows
+/// it should not. An access rule written as `visible(X) :- ..., not denied(X)`
+/// therefore GRANTS MORE when evaluation is cut short, which is the wrong
+/// direction to fail in.
+///
+/// Callers that merely rank or suggest may ignore this. Callers that decide
+/// access must not: see `evaluate_checked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completeness {
+    /// Every stratum reached its fixpoint inside the budget.
+    Settled,
+    /// A budget ran out. The fact set is a prefix of the real answer.
+    Truncated { exhausted: Budget, stratum: usize },
+}
+
+impl Completeness {
+    /// True only for a fixpoint that actually settled.
+    ///
+    /// Written as a positive test on purpose: `!is_truncated()` would read as
+    /// "not known to be truncated", which is the assumption this type exists
+    /// to remove.
+    pub fn is_settled(self) -> bool {
+        matches!(self, Self::Settled)
+    }
+}
+
 /// Run semi-naive fixpoint evaluation over a set of rules and initial facts,
 /// stratum by stratum. Stratification ensures aggregates are always computed
-/// over fully-settled base relations. Unstratifiable rule sets (recursion through
-/// an aggregate) are rejected: the original fact set is returned unchanged.
+/// over fully-settled base relations.
 ///
-/// Returns the full derived fact set and a list of derived facts with provenance.
+/// An unstratifiable rule set is an ERROR, not an empty answer (t_c16aac9a).
+/// It used to log a warning and hand back the initial facts, so "your rule set
+/// was refused" looked exactly like "nothing matched" — and for a tier floor,
+/// deriving nothing silently drops everything to the bottom tier.
+///
+/// Returns the full derived fact set and a list of derived facts with
+/// provenance. This form does NOT say whether a budget cut the fixpoint
+/// short, so it is for ranking and suggestion only; anything that decides
+/// access or policy uses [`evaluate_for_decision`] or [`evaluate_checked`].
 pub fn evaluate(
     rules: &[DatalogRule],
     initial_facts: &FactSet,
     max_iterations: usize,
     max_facts: usize,
-) -> (FactSet, Vec<DerivedFact>) {
+) -> Result<(FactSet, Vec<DerivedFact>), crate::types::StratifyError> {
     evaluate_at(
         rules,
         initial_facts,
@@ -1007,107 +1144,329 @@ pub fn evaluate_at(
     max_iterations: usize,
     max_facts: usize,
     now: chrono::DateTime<chrono::Utc>,
-) -> (FactSet, Vec<DerivedFact>) {
+) -> Result<(FactSet, Vec<DerivedFact>), crate::types::StratifyError> {
+    let (facts, derived, _completeness) =
+        evaluate_checked(rules, initial_facts, max_iterations, max_facts, now)?;
+    Ok((facts, derived))
+}
+
+/// Why an evaluation cannot be used to make a decision.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum DecisionRefused {
+    /// The rule set has no stratified model; nothing was evaluated.
+    #[error("{0}")]
+    Unstratifiable(#[from] crate::types::StratifyError),
+    /// A budget ran out, so the fact set is a prefix. Under negation a prefix
+    /// grants MORE, so it is never used to decide.
+    #[error("incomplete_evaluation: {exhausted:?} budget exhausted at stratum {stratum}")]
+    Incomplete { exhausted: Budget, stratum: usize },
+}
+
+/// Evaluate for a caller that decides something — access, sharing, policy.
+///
+/// The only answers are a settled fixpoint or a refusal. An unstratifiable rule
+/// set and a budget-truncated fixpoint are both refusals, so the caller cannot
+/// act on "nothing matched" when the truth is "nothing was evaluated" or "not
+/// everything was evaluated". Logged here with `purpose`, so a denial caused by
+/// a refusal can be told from a policy denial in the log. The caller must treat
+/// `Err` as DENY.
+pub fn evaluate_for_decision(
+    purpose: &str,
+    rules: &[DatalogRule],
+    initial_facts: &FactSet,
+    max_iterations: usize,
+    max_facts: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(FactSet, Vec<DerivedFact>), DecisionRefused> {
+    let refused = |reason: DecisionRefused| {
+        tracing::warn!(purpose, %reason, "datalog: decision evaluation refused; denying");
+        reason
+    };
+    let (facts, derived, completeness) =
+        evaluate_checked(rules, initial_facts, max_iterations, max_facts, now)
+            .map_err(|e| refused(e.into()))?;
+    match completeness {
+        Completeness::Settled => Ok((facts, derived)),
+        Completeness::Truncated { exhausted, stratum } => {
+            Err(refused(DecisionRefused::Incomplete { exhausted, stratum }))
+        }
+    }
+}
+
+/// Evaluate, and say whether the fixpoint settled.
+///
+/// Same evaluation as `evaluate_at`; the only difference is that the caller is
+/// told when the answer is a prefix rather than an answer.
+///
+/// Refuses an unstratifiable rule set with its [`StratifyError`] rather than
+/// deriving nothing (t_c16aac9a). This used to return the initial facts marked
+/// `Settled`, which a caller could not tell from a program that matched
+/// nothing.
+///
+/// [`StratifyError`]: crate::types::StratifyError
+pub fn evaluate_checked(
+    rules: &[DatalogRule],
+    initial_facts: &FactSet,
+    max_iterations: usize,
+    max_facts: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(FactSet, Vec<DerivedFact>, Completeness), crate::types::StratifyError> {
+    evaluate_with(
+        Fixpoint::SemiNaive,
+        rules,
+        initial_facts,
+        max_iterations,
+        max_facts,
+        now,
+    )
+}
+
+fn evaluate_with(
+    strategy: Fixpoint,
+    rules: &[DatalogRule],
+    initial_facts: &FactSet,
+    max_iterations: usize,
+    max_facts: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(FactSet, Vec<DerivedFact>, Completeness), crate::types::StratifyError> {
     let stamped: Vec<DatalogRule> = rules.iter().map(|r| stamp_clock(r, now)).collect();
     let rules = &stamped[..];
-    let strata = match stratify(rules) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = ?e, "datalog: rule set is unstratifiable; deriving nothing");
-            return (initial_facts.clone(), Vec::new());
-        }
-    };
+    let strata = stratify(rules).inspect_err(|error| {
+        tracing::warn!(%error, "datalog: rule set is unstratifiable; evaluation refused");
+    })?;
 
     let mut all_facts = initial_facts.clone();
-    let mut derived = Vec::new();
+    let mut derived = DerivedSet::default();
     let mut budget_iter = max_iterations;
+    // `max_facts` bounds what evaluation ADDS, not what was loaded. The base
+    // facts are already in memory before the first rule fires, so counting
+    // them could only refuse a large store before any work was done; the
+    // derived facts are what a runaway rule grows.
     let mut budget_facts = max_facts;
 
-    for stratum_idxs in strata {
+    for (stratum_index, stratum_idxs) in strata.into_iter().enumerate() {
         let stratum_rules: Vec<DatalogRule> =
             stratum_idxs.iter().map(|i| rules[*i].clone()).collect();
-        let (next_facts, next_derived) = evaluate_stratum(
+        let (next_facts, exhausted) = evaluate_stratum(
             &stratum_rules,
             &all_facts,
             &mut budget_iter,
             &mut budget_facts,
+            &mut derived,
+            strategy,
         );
         all_facts = next_facts;
-        derived.extend(next_derived);
-        if budget_iter == 0 || budget_facts == 0 {
-            break;
+        if let Some(exhausted) = exhausted {
+            let derived = derived.facts;
+            // Loud, because a prefix is indistinguishable from an answer and
+            // an under-derived relation under `not` widens rather than
+            // narrows. One line per evaluation, not per row.
+            tracing::warn!(
+                ?exhausted,
+                stratum = stratum_index,
+                max_iterations,
+                max_facts,
+                "datalog: budget exhausted mid-evaluation; fact set is a prefix"
+            );
+            return Ok((
+                all_facts,
+                derived,
+                Completeness::Truncated {
+                    exhausted,
+                    stratum: stratum_index,
+                },
+            ));
         }
     }
-    (all_facts, derived)
+    Ok((all_facts, derived.facts, Completeness::Settled))
+}
+
+/// A provenance step's identity, for de-duplicating merged derivations.
+type StepKey = (String, String, String, String);
+
+fn step_key(step: &ProvenanceStep) -> StepKey {
+    (
+        step.parent_src.clone(),
+        step.parent_pred.clone(),
+        step.parent_dst.clone(),
+        step.parent_kind.clone(),
+    )
+}
+
+/// The derived facts, one per fact, each carrying the provenance of EVERY
+/// derivation found for it.
+///
+/// A derived fact's tags are the union over all its derivations, read
+/// conjunctively (ADR-011 D11.3, Q-IFLOW-05): a caller must be allowed every
+/// leaf of every derivation. Keeping only the first derivation's provenance
+/// (as this used to) under-reports the leaves, so a fact also supported by a
+/// row the caller may not see looked visible to them (GAP-150).
+///
+/// Provenance is one level deep: a step names a parent fact, and a derived
+/// parent carries its own merged provenance here. So following parents
+/// reaches every leaf of every derivation, and nothing has to be pushed down
+/// to dependants when a parent gains a derivation.
+#[derive(Default)]
+struct DerivedSet {
+    facts: Vec<DerivedFact>,
+    index: HashMap<String, HashMap<Vec<Term>, usize>>,
+    seen: Vec<std::collections::HashSet<StepKey>>,
+}
+
+impl DerivedSet {
+    fn position(&self, pred: &str, args: &[Term]) -> Option<usize> {
+        self.index.get(pred)?.get(args).copied()
+    }
+
+    /// Add the steps of another derivation of fact `i`.
+    fn merge(&mut self, i: usize, steps: Vec<ProvenanceStep>, all_facts: &FactSet) {
+        let fact = &mut self.facts[i];
+        let seen = &mut self.seen[i];
+        let before = fact.provenance.len();
+        for step in steps {
+            if seen.insert(step_key(&step)) {
+                fact.provenance.push(step);
+            }
+        }
+        if fact.provenance.len() != before {
+            fact.support_count = fact.provenance.len() as i32;
+            fact.confidence = compute_confidence(&fact.provenance, all_facts);
+        }
+    }
+
+    /// Record a fact derived for the first time.
+    fn insert_new(
+        &mut self,
+        pred: &str,
+        args: Vec<Term>,
+        rule: &DatalogRule,
+        steps: Vec<ProvenanceStep>,
+        all_facts: &FactSet,
+    ) {
+        let (src_id, dst_id) = extract_src_dst(&args);
+        let i = self.facts.len();
+        self.facts.push(DerivedFact {
+            src_id,
+            pred: pred.to_string(),
+            dst_id,
+            confidence: 0.0,
+            rule_id: format_rule_id(rule),
+            support_count: 0,
+            provenance: Vec::new(),
+        });
+        self.seen.push(std::collections::HashSet::new());
+        self.index
+            .entry(pred.to_string())
+            .or_default()
+            .insert(args, i);
+        self.merge(i, steps, all_facts);
+    }
+
+    /// Commit a round's new facts.
+    fn absorb(&mut self, round: DerivedSet) {
+        let offset = self.facts.len();
+        for (pred, rows) in round.index {
+            let into = self.index.entry(pred).or_default();
+            for (args, i) in rows {
+                into.insert(args, offset + i);
+            }
+        }
+        self.facts.extend(round.facts);
+        self.seen.extend(round.seen);
+    }
 }
 
 /// Inner fixpoint loop for a single stratum of rules.
 ///
-/// Consumes from shared budget counters (`budget_iter`, `budget_facts`) and
-/// stops early if either reaches zero.
+/// Consumes from shared budget counters (`budget_iter`, `budget_facts`, the
+/// derived facts still allowed) and stops early when either runs out. The
+/// third value names the budget that ran out, and is `None` only when the
+/// stratum reached its fixpoint. That is reported directly rather than read
+/// back from a counter at zero: a fixpoint reached on the last iteration, or
+/// with the fact allowance spent exactly, is settled, and a delta refused for
+/// exceeding the allowance is not, whatever the counters then say.
 fn evaluate_stratum(
     rules: &[DatalogRule],
     initial_facts: &FactSet,
     budget_iter: &mut usize,
     budget_facts: &mut usize,
-) -> (FactSet, Vec<DerivedFact>) {
+    derived: &mut DerivedSet,
+    strategy: Fixpoint,
+) -> (FactSet, Option<Budget>) {
     let mut all_facts = initial_facts.clone();
-    let mut derived = Vec::new();
+    // The facts first derived last round; `None` in the first round, which
+    // evaluates every rule in full.
+    let mut last_delta: Option<FactSet> = None;
 
-    while *budget_iter > 0 {
+    loop {
+        if *budget_iter == 0 {
+            return (all_facts, Some(Budget::Iterations));
+        }
         *budget_iter -= 1;
         let mut new_delta = FactSet::new();
+        // Facts first derived this round, kept apart until the round is known
+        // to fit: a refused delta is not part of the answer, so its facts must
+        // not reach `derived` either. A further derivation of a fact already
+        // committed is merged straight in — it is a real derivation over
+        // committed facts whatever happens to this round.
+        let mut round = DerivedSet::default();
 
         for rule in rules {
-            let results = evaluate_rule(rule, &all_facts);
+            let results = match &last_delta {
+                Some(delta) if strategy.uses_delta() => {
+                    evaluate_rule_delta(rule, &all_facts, delta)
+                }
+                _ => evaluate_rule(rule, &all_facts),
+            };
             for (head_args, provenance_steps) in results {
-                let pred = &rule.head.predicate;
-                if !all_facts.contains(pred, &head_args) && !new_delta.contains(pred, &head_args) {
-                    new_delta.insert(pred, head_args.clone());
-
-                    let (src_id, dst_id) = extract_src_dst(&head_args);
-                    // A clock-dependent derivation is non-monotonic in the same
-                    // way a negated one is: it stops being true with no base
-                    // fact changing. Recording that in provenance is what makes
-                    // `is_cacheable` refuse it, by the mechanism absence
-                    // already uses.
-                    let mut provenance_steps = provenance_steps;
-                    if rule_reads_the_clock(rule) {
-                        provenance_steps.push(ProvenanceStep {
-                            parent_src: String::new(),
-                            parent_pred: "now".to_string(),
-                            parent_dst: String::new(),
-                            parent_kind: crate::types::PROVENANCE_KIND_CLOCK.to_string(),
-                        });
-                    }
-                    let confidence = compute_confidence(&provenance_steps, &all_facts);
-
-                    derived.push(DerivedFact {
-                        src_id,
-                        pred: pred.clone(),
-                        dst_id,
-                        confidence,
-                        rule_id: format_rule_id(rule),
-                        support_count: provenance_steps.len() as i32,
-                        provenance: provenance_steps,
+                let pred = rule.head.predicate.as_str();
+                // A clock-dependent derivation is non-monotonic in the same
+                // way a negated one is: it stops being true with no base
+                // fact changing. Recording that in provenance is what makes
+                // `is_cacheable` refuse it, by the mechanism absence
+                // already uses.
+                let mut provenance_steps = provenance_steps;
+                if rule_reads_the_clock(rule) {
+                    provenance_steps.push(ProvenanceStep {
+                        parent_src: String::new(),
+                        parent_pred: "now".to_string(),
+                        parent_dst: String::new(),
+                        parent_kind: crate::types::PROVENANCE_KIND_CLOCK.to_string(),
                     });
+                }
+                if let Some(i) = derived.position(pred, &head_args) {
+                    derived.merge(i, provenance_steps, &all_facts);
+                } else if all_facts.contains(pred, &head_args) {
+                    // Supplied as an input fact, not derived here.
+                } else if let Some(i) = round.position(pred, &head_args) {
+                    round.merge(i, provenance_steps, &all_facts);
+                } else {
+                    new_delta.insert(pred, head_args.clone());
+                    round.insert_new(pred, head_args, rule, provenance_steps, &all_facts);
                 }
             }
         }
 
+        // Every derivation is found in the round after its newest premise
+        // appeared (or in the first round), so when nothing new appeared,
+        // every derivation of every fact has been seen and merged: facts and
+        // provenance reach their fixpoint together.
         if new_delta.is_empty() {
-            break;
+            return (all_facts, None);
         }
 
-        if all_facts.len() + new_delta.len() > *budget_facts {
+        // The allowance is for derived facts only (see `evaluate_checked`).
+        // It used to be compared against the whole fact set, base facts
+        // included, while being decremented by derived facts only, so a store
+        // with many base facts was cut short long before its allowance was
+        // spent.
+        if new_delta.len() > *budget_facts {
             tracing::warn!(
-                "Datalog max_facts cap reached ({} + {} > {})",
-                all_facts.len(),
-                new_delta.len(),
-                *budget_facts
+                delta = new_delta.len(),
+                remaining = *budget_facts,
+                "datalog: max_facts allowance exhausted; refusing the round"
             );
-            *budget_facts = 0;
-            break;
+            return (all_facts, Some(Budget::Facts));
         }
 
         // Merge new_delta into all_facts and deduct from fact budget.
@@ -1116,10 +1475,32 @@ fn evaluate_stratum(
                 all_facts.insert(pred, args.clone());
             }
         }
-        *budget_facts = budget_facts.saturating_sub(new_delta.len());
+        *budget_facts -= new_delta.len();
+        derived.absorb(round);
+        last_delta = Some(new_delta);
     }
+}
 
-    (all_facts, derived)
+/// How a stratum's fixpoint is iterated.
+#[derive(Debug, Clone, Copy)]
+enum Fixpoint {
+    /// After the first round, join each rule only against last round's new
+    /// facts. What production runs.
+    SemiNaive,
+    /// Re-run every rule against every fact each round. Kept as the reference
+    /// semi-naive evaluation is checked against.
+    #[cfg(test)]
+    Naive,
+}
+
+impl Fixpoint {
+    fn uses_delta(self) -> bool {
+        match self {
+            Self::SemiNaive => true,
+            #[cfg(test)]
+            Self::Naive => false,
+        }
+    }
 }
 
 /// Evaluate a single rule against the current fact set.
@@ -1137,6 +1518,38 @@ fn evaluate_rule(rule: &DatalogRule, all_facts: &FactSet) -> Vec<(Vec<Term>, Vec
             Some((args, prov))
         })
         .collect()
+}
+
+/// The derivations of `rule` that use at least one fact from `delta`, the
+/// facts first derived last round.
+///
+/// Every other derivation was already found in an earlier round, with the
+/// same steps, so skipping it loses neither a fact nor a provenance step. A
+/// rule with an aggregate is evaluated in full: its value depends on the
+/// whole group, not on which member is new.
+fn evaluate_rule_delta(
+    rule: &DatalogRule,
+    all_facts: &FactSet,
+    delta: &FactSet,
+) -> Vec<(Vec<Term>, Vec<ProvenanceStep>)> {
+    if !rule.aggregates.is_empty() {
+        return evaluate_rule_with_aggregates(rule, all_facts);
+    }
+    let mut out = Vec::new();
+    for (position, atom) in rule.body.iter().enumerate() {
+        if delta
+            .get(&atom.predicate)
+            .is_none_or(|rows| rows.is_empty())
+        {
+            continue;
+        }
+        out.extend(
+            collect_bindings_from(rule, all_facts, Some((position, delta)))
+                .into_iter()
+                .filter_map(|(binding, prov)| Some((instantiate_head(rule, &binding)?, prov))),
+        );
+    }
+    out
 }
 
 /// Instantiate a head, computing any expression arguments.
@@ -1174,17 +1587,36 @@ fn instantiate_head(rule: &DatalogRule, binding: &Binding) -> Option<Vec<Term>> 
 /// before instantiating the head, so callers can either instantiate
 /// (non-aggregate path) or feed bindings into the aggregate pipeline.
 fn collect_bindings(rule: &DatalogRule, all_facts: &FactSet) -> Vec<Candidate> {
+    collect_bindings_from(rule, all_facts, None)
+}
+
+/// `collect_bindings`, with body atom `i` drawing its rows from `delta`
+/// instead of the whole fact set when `delta_at` is `Some((i, delta))`.
+///
+/// That is the semi-naive step: a derivation that is new this round must use
+/// at least one fact that was new last round, so trying each body position
+/// against last round's delta finds every one of them without re-joining the
+/// facts that have not changed. Negated atoms and filters still read the
+/// whole fact set.
+fn collect_bindings_from(
+    rule: &DatalogRule,
+    all_facts: &FactSet,
+    delta_at: Option<(usize, &FactSet)>,
+) -> Vec<Candidate> {
     // Start with a single empty binding
     let initial_bindings: Vec<Candidate> = vec![(HashMap::new(), Vec::new())];
 
-    let final_bindings = rule
-        .body
-        .iter()
-        .fold(initial_bindings, |current_bindings, body_atom| {
+    let final_bindings = rule.body.iter().enumerate().fold(
+        initial_bindings,
+        |current_bindings, (position, body_atom)| {
             let mut next_bindings = Vec::new();
+            let source = match delta_at {
+                Some((at, delta)) if at == position => delta,
+                _ => all_facts,
+            };
 
             for (binding, provenance) in &current_bindings {
-                if let Some(fact_set) = all_facts.get(&body_atom.predicate) {
+                if let Some(fact_set) = source.get(&body_atom.predicate) {
                     for fact_args in fact_set {
                         if fact_args.len() != body_atom.args.len() {
                             continue;
@@ -1199,7 +1631,8 @@ fn collect_bindings(rule: &DatalogRule, all_facts: &FactSet) -> Vec<Candidate> {
             }
 
             next_bindings
-        });
+        },
+    );
 
     // Apply filters, then negation. Filters first because they are cheap and
     // prune candidates a negation check would otherwise scan facts for.
@@ -1355,7 +1788,12 @@ fn evaluate_rule_with_aggregates(
         {
             continue;
         }
-        let head_args = instantiate(&rule.head.args, &binding);
+        // `instantiate_head`, not `instantiate`: a computed head argument
+        // holds a placeholder until its expression is evaluated, and the
+        // aggregate path used to derive that placeholder string verbatim.
+        let Some(head_args) = instantiate_head(rule, &binding) else {
+            continue;
+        };
         results.push((head_args, prov));
     }
     results
@@ -2334,16 +2772,11 @@ fn eval_filter(filter: &BuiltinFilter, binding: &HashMap<String, Term>) -> Verdi
             _ => Verdict::Unbound,
         },
         BuiltinFilter::GreaterThan(var, threshold) => {
-            match binding.get(var) {
-                Some(Term::ConstFloat(OrderedFloat(v))) => Verdict::of(*v > *threshold),
-                // Legacy: unbound or non-float passes.
-                _ => Verdict::Unbound,
-            }
+            legacy_threshold(var, binding, |v| v > *threshold)
         }
-        BuiltinFilter::LessThan(var, threshold) => match binding.get(var) {
-            Some(Term::ConstFloat(OrderedFloat(v))) => Verdict::of(*v < *threshold),
-            _ => Verdict::Unbound,
-        },
+        BuiltinFilter::LessThan(var, threshold) => {
+            legacy_threshold(var, binding, |v| v < *threshold)
+        }
         BuiltinFilter::Compare { op, lhs, rhs } => {
             match (eval_expr(lhs, binding), eval_expr(rhs, binding)) {
                 (Eval::Value(l), Eval::Value(r)) => Verdict::of(apply_cmp(*op, &l, &r)),
@@ -2387,35 +2820,69 @@ fn eval_filter(filter: &BuiltinFilter, binding: &HashMap<String, Term>) -> Verdi
         // answer, and only an inconclusive set is Unknown.
         BuiltinFilter::All(branches) => {
             let verdicts: Vec<Verdict> = branches.iter().map(|b| eval_filter(b, binding)).collect();
-            if verdicts.contains(&Verdict::Undefined) {
-                Verdict::Undefined
-            } else if verdicts.contains(&Verdict::False) {
-                // `false && unknown` is false: one false branch settles it.
-                Verdict::False
-            } else if verdicts.contains(&Verdict::Unknown) {
-                Verdict::Unknown
-            } else {
-                Verdict::True
-            }
+            combine_all(&verdicts)
         }
         BuiltinFilter::Any(branches) => {
             let verdicts: Vec<Verdict> = branches.iter().map(|b| eval_filter(b, binding)).collect();
-            if verdicts.contains(&Verdict::Undefined) {
-                Verdict::Undefined
-            } else if verdicts.contains(&Verdict::True) || verdicts.contains(&Verdict::Unbound) {
-                // `true || unknown` is true: one true branch settles it.
-                Verdict::True
-            } else if verdicts.contains(&Verdict::Unknown) {
-                Verdict::Unknown
-            } else {
-                Verdict::False
-            }
+            combine_any(&verdicts)
         }
         BuiltinFilter::Not(inner) => match eval_filter(inner, binding) {
             Verdict::True => Verdict::False,
             Verdict::False => Verdict::True,
             other => other,
         },
+    }
+}
+
+/// `&&` over branch verdicts: the highest of
+/// `Undefined > False > Unknown > Unbound > True`.
+///
+/// `Unbound` is sticky, as it is under `!`. Collapsing it into `True` (as
+/// this did) made `X` and `X && true` disagree under negation (SF-13,
+/// `collapsing_unbound_breaks_not` in the Kleene model). An empty
+/// conjunction is `True`.
+fn combine_all(verdicts: &[Verdict]) -> Verdict {
+    use Verdict::*;
+    [Undefined, False, Unknown, Unbound]
+        .into_iter()
+        .find(|v| verdicts.contains(v))
+        .unwrap_or(True)
+}
+
+/// `||` over branch verdicts: the highest of
+/// `Undefined > True > Unknown > Unbound > False`.
+///
+/// `Unbound` no longer counts as `True` here either, so `X || false` is `X`.
+/// An empty disjunction is `False`.
+fn combine_any(verdicts: &[Verdict]) -> Verdict {
+    use Verdict::*;
+    [Undefined, True, Unknown, Unbound]
+        .into_iter()
+        .find(|v| verdicts.contains(v))
+        .unwrap_or(False)
+}
+
+/// A legacy `V > n` / `V < n` filter.
+///
+/// A bound value that is not a number is a type error, so `Undefined`, which
+/// fails. It used to be `Unbound`, which passes, so comparing a string with a
+/// number fired the rule (GAP-146).
+fn legacy_threshold(
+    var: &str,
+    binding: &HashMap<String, Term>,
+    holds: impl Fn(f64) -> bool,
+) -> Verdict {
+    match binding.get(var) {
+        Some(Term::ConstFloat(OrderedFloat(v))) => Verdict::of(holds(*v)),
+        Some(Term::ConstNull) => Verdict::Unknown,
+        None | Some(Term::Var(_)) => Verdict::Unbound,
+        Some(_) => {
+            tracing::warn!(
+                var,
+                "datalog: numeric threshold applied to a non-number; deriving nothing"
+            );
+            Verdict::Undefined
+        }
     }
 }
 
@@ -2611,37 +3078,373 @@ pub async fn load_effective_rule_entries(
     Ok(rules)
 }
 
+/// Refuse a rule write that would leave the tenant's rule set unstratifiable.
+///
+/// Checked at WRITE time (rule put, the phone editor's save, and approval) so
+/// the refusal reaches the person who can fix the rule, with the cycle named,
+/// rather than surfacing later as an error in someone else's query
+/// (t_c16aac9a). The set checked is every effective rule — built-ins and every
+/// approved registry rule, all families — with this `rule_id`'s current
+/// version replaced by `candidate`. A cycle can run across families, so a
+/// per-family check would miss one.
+///
+/// The error is the [`StratifyError`](crate::types::StratifyError), whose
+/// message starts `unstratifiable_rule_set`.
+pub async fn check_rule_write_stratifies(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    rule_id: &str,
+    candidate: &[DatalogRule],
+) -> anyhow::Result<()> {
+    let mut entries = load_effective_rule_entries(storage, ctx, None).await?;
+    entries
+        .retain(|entry| !(entry.source == RuleSource::Registry && entry.entry.rule_id == rule_id));
+    // A stored rule that no longer loads is withheld from evaluation (see
+    // `load_effective_rules`), so it is not part of the set this write joins.
+    // Failing here instead would let one legacy rule block every write in
+    // the tenant, including unrelated ones.
+    let mut rules: Vec<DatalogRule> = candidate.to_vec();
+    rules.extend(isolate_unloadable(entries)?.rules);
+    if let Err(error) = stratify(&rules) {
+        tracing::warn!(
+            tenant_id = %ctx.tenant_id,
+            rule_id,
+            %error,
+            "rule write refused: the rule set would be unstratifiable"
+        );
+        return Err(anyhow::Error::new(error));
+    }
+    Ok(())
+}
+
+/// A stored rule that no longer parses.
+///
+/// Load-time checks have tightened (range restriction, Q-DLOG-05), so a rule
+/// an older binary accepted and stored can be refused after an upgrade. The
+/// stored row is left exactly as it is; it is only kept out of evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedRule {
+    pub rule_id: String,
+    /// The head predicate, read from the text before `:-`.
+    pub head_predicate: String,
+    pub error: String,
+}
+
+/// The effective rule set, with what could not be loaded named.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedRules {
+    /// The rules to evaluate. None of them reads a withheld predicate.
+    pub rules: Vec<DatalogRule>,
+    /// Stored rules that no longer parse.
+    pub rejected: Vec<RejectedRule>,
+    /// The head of every rejected rule, and every predicate whose rules read
+    /// one, transitively. All rules for these heads are withheld, because a
+    /// relation evaluated without one of its rules is under-derived, and
+    /// under `not` an under-derived relation GRANTS more.
+    pub withheld: std::collections::BTreeSet<String>,
+}
+
+impl LoadedRules {
+    /// Refuse a question about a withheld predicate, naming the rules that
+    /// caused it, rather than answering it from a partial rule set.
+    pub fn refuse_if_withheld(&self, predicates: &[&str]) -> anyhow::Result<()> {
+        let hit: Vec<&str> = predicates
+            .iter()
+            .copied()
+            .filter(|p| self.withheld.contains(*p))
+            .collect();
+        if hit.is_empty() {
+            return Ok(());
+        }
+        let causes: Vec<String> = self
+            .rejected
+            .iter()
+            .map(|r| format!("rule {} ({}): {}", r.rule_id, r.head_predicate, r.error))
+            .collect();
+        anyhow::bail!(
+            "rule_not_loadable: {} depend(s) on stored rules that no longer load; \
+             fix or retire them: {}",
+            hit.join(", "),
+            causes.join("; ")
+        )
+    }
+}
+
+/// The head predicate of a rule's text, without parsing the body.
+fn rule_text_head_predicate(text: &str) -> Option<String> {
+    let head = text.split(":-").next()?.trim();
+    let name = head.split('(').next()?.trim();
+    let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid.then(|| name.to_string())
+}
+
+/// Parse every entry, setting aside the ones that no longer load.
+///
+/// A rule whose head cannot even be read is fatal: without its predicate
+/// there is no way to know what to withhold, so nothing is evaluated.
+fn isolate_unloadable(entries: Vec<EffectiveRuleEntry>) -> anyhow::Result<LoadedRules> {
+    let mut parsed: Vec<DatalogRule> = Vec::with_capacity(entries.len());
+    let mut rejected = Vec::new();
+    for entry in entries {
+        // `parse_rules`, not `parse_rule`: a stored rule may use `;`, and each
+        // alternative becomes a rule the evaluator runs.
+        match parse_rules(&entry.entry.rule_body) {
+            Ok(rules) => parsed.extend(rules),
+            Err(error) => {
+                let Some(head_predicate) = rule_text_head_predicate(&entry.entry.rule_body) else {
+                    anyhow::bail!(
+                        "rule {}: {error} (and its head predicate cannot be read, so \
+                         nothing that depends on it can be withheld)",
+                        entry.entry.rule_id
+                    );
+                };
+                tracing::error!(
+                    rule_id = %entry.entry.rule_id,
+                    predicate = %head_predicate,
+                    %error,
+                    "stored rule no longer loads; it and every rule that depends on it are withheld"
+                );
+                rejected.push(RejectedRule {
+                    rule_id: entry.entry.rule_id,
+                    head_predicate,
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+    let withheld = withheld_predicates(&parsed, &rejected);
+    if !withheld.is_empty() {
+        tracing::warn!(
+            withheld = ?withheld,
+            "datalog: predicates withheld because a rule they depend on no longer loads"
+        );
+    }
+    parsed.retain(|rule| !withheld.contains(&rule.head.predicate));
+    Ok(LoadedRules {
+        rules: parsed,
+        rejected,
+        withheld,
+    })
+}
+
+/// The heads of `rejected`, closed under "a rule reads it".
+///
+/// Bounded: each pass adds at least one predicate or stops, and there are at
+/// most as many predicates as rules plus rejected heads.
+fn withheld_predicates(
+    rules: &[DatalogRule],
+    rejected: &[RejectedRule],
+) -> std::collections::BTreeSet<String> {
+    let mut withheld: std::collections::BTreeSet<String> =
+        rejected.iter().map(|r| r.head_predicate.clone()).collect();
+    if withheld.is_empty() {
+        return withheld;
+    }
+    for _ in 0..=rules.len() {
+        let before = withheld.len();
+        for rule in rules {
+            if body_predicates(rule).any(|p| withheld.contains(p)) {
+                withheld.insert(rule.head.predicate.clone());
+            }
+        }
+        if withheld.len() == before {
+            break;
+        }
+    }
+    withheld
+}
+
+/// The effective rules, with any stored rule that no longer loads named and
+/// isolated (see [`LoadedRules`]).
+///
+/// One such rule used to fail the whole load, so a single legacy rule stopped
+/// every Datalog consumer in the tenant. Dropping it silently would be worse:
+/// a relation missing a rule under-derives, and under negation that widens.
+/// So it is named, logged, and its dependants are withheld with it; every
+/// other rule loads and answers exactly as before.
 pub async fn load_effective_rules(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     family: Option<&str>,
-) -> anyhow::Result<Vec<DatalogRule>> {
-    // `parse_rules`, not `parse_rule`: a stored rule may use `;`, and each
-    // alternative becomes a rule the evaluator runs.
-    let entries = load_effective_rule_entries(storage, ctx, family).await?;
-    let mut rules = Vec::with_capacity(entries.len());
-    for entry in entries {
-        rules.extend(parse_rules(&entry.entry.rule_body)?);
+) -> anyhow::Result<LoadedRules> {
+    isolate_unloadable(load_effective_rule_entries(storage, ctx, family).await?)
+}
+
+/// Every predicate a rule reads: positive, negated and aggregate atoms.
+fn body_predicates(rule: &DatalogRule) -> impl Iterator<Item = &str> {
+    let aggregate_atoms = rule
+        .aggregates
+        .iter()
+        .flat_map(|agg| std::iter::once(&agg.inner).chain(agg.inner_conjunction.iter()));
+    rule.body
+        .iter()
+        .chain(rule.negated.iter())
+        .chain(aggregate_atoms)
+        .map(|atom| atom.predicate.as_str())
+}
+
+/// The rules that `predicates` depend on, transitively.
+///
+/// A rule is in the closure when its head is one of `predicates` or is read
+/// by a rule already in it. Selecting rules by the queried predicate alone
+/// left out the rules its body depends on, so a rule like
+/// `can_host_microvm(X, X) :- kvm_host(X, _)` evaluated with `kvm_host`
+/// never derived and answered with an empty set (t_f04fee14).
+///
+/// Bounded: each predicate is expanded at most once, so the loop runs at most
+/// once per distinct predicate named by `rules`.
+pub fn dependency_closure(rules: &[DatalogRule], predicates: &[&str]) -> Vec<DatalogRule> {
+    let mut wanted: std::collections::HashSet<&str> = predicates.iter().copied().collect();
+    let mut frontier: Vec<&str> = wanted.iter().copied().collect();
+    while let Some(predicate) = frontier.pop() {
+        for rule in rules.iter().filter(|r| r.head.predicate == predicate) {
+            for read in body_predicates(rule) {
+                if wanted.insert(read) {
+                    frontier.push(read);
+                }
+            }
+        }
     }
-    Ok(rules)
+    rules
+        .iter()
+        .filter(|rule| wanted.contains(rule.head.predicate.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// The effective rules (built-ins and approved registry rules, every family)
+/// that `predicates` depend on. See [`dependency_closure`].
+///
+/// An error naming the rule when any of `predicates` depends on a stored rule
+/// that no longer loads.
+pub async fn load_rules_for_predicates(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    predicates: &[&str],
+) -> anyhow::Result<Vec<DatalogRule>> {
+    let loaded = load_effective_rules(storage, ctx, None).await?;
+    loaded.refuse_if_withheld(predicates)?;
+    Ok(dependency_closure(&loaded.rules, predicates))
 }
 
 // ─── Fact Loading ─────────────────────────────────────────────────
+
+/// What a fact load could not turn into facts, counted.
+///
+/// A value with no fact form is not an error: the rest of the store still
+/// loads. It is not silent either. A rule that joins on an attr the loader
+/// skipped matches nothing, which looks exactly like "no entity has it", so
+/// every skip is counted here and reported by the caller.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct FactLoadReport {
+    /// Entity attr values that are objects, or arrays inside arrays.
+    pub nested_attr_values: usize,
+    /// Entity `properties` that are present but not a JSON object.
+    pub non_object_attrs: usize,
+    /// Edge-metadata values that are objects, or arrays inside arrays.
+    pub nested_edge_metadata_values: usize,
+    /// Edge metadata that is not a JSON object (unparseable, or a bare value).
+    pub unparseable_edge_metadata: usize,
+}
+
+impl FactLoadReport {
+    /// True when every stored value became a fact.
+    pub fn is_clean(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A JSON value as a fact argument, or `None` when it has no fact form.
+///
+/// A string stays a string even when it looks like a UUID. The loader cannot
+/// know whether `"6f1c…"` names an entity, and guessing would make a rule's
+/// join silently depend on how a value happened to be spelled; a rule that
+/// wants an entity id writes the join itself. A bool is the string `"true"`
+/// or `"false"`, which is what an unquoted `true` in a rule parses to.
+fn json_scalar_term(value: &serde_json::Value) -> Option<Term> {
+    match value {
+        serde_json::Value::String(text) => Some(Term::ConstStr(text.clone())),
+        serde_json::Value::Number(number) => number.as_f64().map(Term::float),
+        serde_json::Value::Bool(flag) => Some(Term::ConstStr(flag.to_string())),
+        serde_json::Value::Null => Some(Term::ConstNull),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
+    }
+}
+
+/// Project one JSON object as facts, `prefix ++ [K, V]` per scalar.
+///
+/// An array of scalars is one fact per element. Returns how many values had
+/// no fact form (objects, and arrays inside arrays).
+fn project_object(
+    facts: &mut FactSet,
+    predicate: &str,
+    prefix: &[Term],
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> usize {
+    let mut skipped = 0;
+    let mut emit = |key: &str, term: Term| {
+        let mut args = prefix.to_vec();
+        args.push(Term::ConstStr(key.to_string()));
+        args.push(term);
+        facts.insert(predicate, args);
+    };
+    for (key, value) in object {
+        match value {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    match json_scalar_term(item) {
+                        Some(term) => emit(key, term),
+                        None => skipped += 1,
+                    }
+                }
+            }
+            other => match json_scalar_term(other) {
+                Some(term) => emit(key, term),
+                None => skipped += 1,
+            },
+        }
+    }
+    skipped
+}
 
 /// Load session facts from storage into canonical Datalog predicates.
 ///
 /// Normalizes storage data into Datalog-friendly predicates:
 /// - `entity_list_session()` -> `node(Id)`, `node_label(Id, Type)`,
-///   `node_name(Id, Name)`, `instance_of(Id, Type)`
+///   `node_name(Id, Name)`, `instance_of(Id, Type)`, and `attr(Id, K, V)`
+///   for each scalar (or scalar array element) of the entity's attrs
 /// - `edge_list_session()` -> `edge(Src, Pred, Dst)` + typed predicates
 ///   (`co_occurs`, `mentioned_in`, etc.)
+/// - `typed_edge_list_session()` -> the same, plus `edge_attr(Src, Type,
+///   Dst, K, V)` for each scalar of the edge's JSON metadata
 /// - `warmth_list_session()` -> `warmth(Id, Score)`
+///
+/// Values with no fact form are counted, and logged once per load when there
+/// are any; [`load_session_facts_reported`] hands the count to the caller.
 pub async fn load_session_facts(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     session_id: Uuid,
 ) -> anyhow::Result<FactSet> {
+    let (facts, report) = load_session_facts_reported(storage, ctx, session_id).await?;
+    if !report.is_clean() {
+        tracing::warn!(
+            %session_id,
+            ?report,
+            "datalog: some stored values have no fact form and were not loaded"
+        );
+    }
+    Ok(facts)
+}
+
+/// [`load_session_facts`], with the count of values that had no fact form.
+pub async fn load_session_facts_reported(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    session_id: Uuid,
+) -> anyhow::Result<(FactSet, FactLoadReport)> {
     let mut facts = FactSet::new();
+    let mut report = FactLoadReport::default();
 
     // Load entities as node facts
     let entities = storage.entity_list_session(ctx, session_id).await?;
@@ -2695,6 +3498,14 @@ pub async fn load_session_facts(
                 Term::ConstStr(e.entity_type.clone()),
             ],
         );
+        match &e.properties {
+            serde_json::Value::Object(attrs) => {
+                report.nested_attr_values +=
+                    project_object(&mut facts, "attr", &[Term::Const(e.entity_id)], attrs);
+            }
+            serde_json::Value::Null => {}
+            _ => report.non_object_attrs += 1,
+        }
     }
 
     // Load edges as typed predicates + generic edge facts
@@ -2731,6 +3542,20 @@ pub async fn load_session_facts(
                 Term::Const(typed_edge.dst_id),
             ],
         );
+        if let Some(metadata) = &typed_edge.metadata {
+            match serde_json::from_str::<serde_json::Value>(metadata) {
+                Ok(serde_json::Value::Object(fields)) => {
+                    let prefix = [
+                        Term::Const(typed_edge.src_id),
+                        Term::ConstStr(pred.clone()),
+                        Term::Const(typed_edge.dst_id),
+                    ];
+                    report.nested_edge_metadata_values +=
+                        project_object(&mut facts, "edge_attr", &prefix, &fields);
+                }
+                Ok(_) | Err(_) => report.unparseable_edge_metadata += 1,
+            }
+        }
     }
 
     // Load warmth scores
@@ -2745,7 +3570,7 @@ pub async fn load_session_facts(
         );
     }
 
-    Ok(facts)
+    Ok((facts, report))
 }
 
 /// Map edge type strings to canonical lowercase predicate names.
@@ -2763,9 +3588,19 @@ fn edge_type_to_predicate(edge_type: &str) -> String {
 
 /// Query derived facts for a predicate, using caching when available.
 ///
-/// 1. Check the derived cache for pre-computed results.
-/// 2. If not cached, load session facts, run the evaluator, and cache the results.
-/// 3. Filter to the requested predicate and return.
+/// 1. Load the session's facts and the rules the predicate depends on.
+/// 2. Serve a cached answer only if it was computed from exactly these facts
+///    and rules (see `evaluation_fingerprint`) and nothing in the closure
+///    reads the clock.
+/// 3. Otherwise evaluate, refuse a truncated evaluation, and cache the answer
+///    when every fact in it can be cached.
+///
+/// The cache used to be keyed by predicate and session alone and written
+/// append-only, so a query after an ingest was served the answer from before
+/// it (t_c05e67f1). Keying by a digest of what the evaluation read makes a
+/// stale entry unreachable by construction, whichever write path changed the
+/// facts; superseded entries expire under the table's default TTL. The facts
+/// are therefore loaded on every query, and a hit saves the evaluation.
 pub async fn query_predicate(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
@@ -2773,55 +3608,343 @@ pub async fn query_predicate(
     predicate: &str,
     config: &DatalogConfig,
 ) -> anyhow::Result<Vec<DerivedFact>> {
-    // 1. Check cache
-    let cache_key = format!("{predicate}:{session_id}");
-    let cached = storage.derived_cache_get(ctx, &cache_key).await?;
-    if !cached.is_empty() {
-        storage.heat_record(ctx, predicate, true, None).await?;
-        return Ok(cached);
-    }
-
-    // 2. Load facts and evaluate
     let start = std::time::Instant::now();
     let facts = load_session_facts(storage, ctx, session_id).await?;
-    let rules = load_effective_rules(storage, ctx, Some(predicate)).await?;
-    let (_, derived) = evaluate(&rules, &facts, config.max_iterations, config.max_facts);
+    let rules = load_rules_for_predicates(storage, ctx, &[predicate]).await?;
 
-    // 3. Filter to requested predicate
+    // A rule reading the clock stops being true with no fact changing, and so
+    // does every rule that reads it. Its own derivations carry a clock marker,
+    // a dependent's do not, so the decision is made on the closure.
+    let cache_key = if rules.iter().any(rule_reads_the_clock) {
+        tracing::debug!(
+            predicate,
+            "datalog: rule closure reads the clock; evaluated live, never cached"
+        );
+        None
+    } else {
+        Some(format!(
+            "{predicate}:{session_id}:{}",
+            evaluation_fingerprint(&facts, &rules)?
+        ))
+    };
+    if let Some(key) = &cache_key {
+        let cached = storage.derived_cache_get(ctx, key).await?;
+        if !cached.is_empty() {
+            storage.heat_record(ctx, predicate, true, None).await?;
+            return Ok(cached);
+        }
+    }
+
+    // A refused rule set is an error here, not an empty result: the caller
+    // (and a person behind a composer) has to be told why nothing came back.
+    // So is a budget-truncated one (t_85ee1860). A prefix is shaped exactly
+    // like an answer, and under `not` an under-derived relation makes the
+    // answer WIDER, so it is never handed back or cached as one.
+    let (_, derived, completeness) = evaluate_checked(
+        &rules,
+        &facts,
+        config.max_iterations,
+        config.max_facts,
+        chrono::Utc::now(),
+    )
+    .map_err(|error| anyhow::anyhow!("{predicate}: {error}"))?;
+    if let Completeness::Truncated { exhausted, stratum } = completeness {
+        anyhow::bail!(
+            "{predicate}: {}",
+            DecisionRefused::Incomplete { exhausted, stratum }
+        );
+    }
+
     let results: Vec<DerivedFact> = derived
         .into_iter()
         .filter(|d| d.pred == predicate)
         .collect();
 
-    // 4. Cache results and record telemetry.
-    //
-    // A derivation resting on an absence is non-monotonic: a later base fact
-    // can falsify it, and this cache is append-only, so it would go on serving
-    // the stale derivation. Those are re-derived live on every query instead.
+    // All or nothing. A hit returns only what was stored, so caching the
+    // cacheable part of an answer (dropping, say, its negated derivations)
+    // would serve that part alone as the whole answer on the next query.
     let elapsed_ms = start.elapsed().as_millis() as i64;
-    let cacheable: Vec<DerivedFact> = results
-        .iter()
-        .filter(|f| !f.rests_on_absence())
-        .cloned()
-        .collect();
-    let uncacheable = results.len() - cacheable.len();
-    if uncacheable > 0 {
-        tracing::debug!(
-            predicate,
-            uncacheable,
-            "datalog: not caching derivations that rest on an absence; re-derived per query"
-        );
-    }
-    if !cacheable.is_empty() {
-        storage
-            .derived_cache_put(ctx, &cache_key, &cacheable)
-            .await?;
+    if let Some(key) = &cache_key {
+        let uncacheable = results.iter().filter(|f| !f.is_cacheable()).count();
+        if uncacheable > 0 {
+            tracing::debug!(
+                predicate,
+                uncacheable,
+                "datalog: answer holds derivations the cache cannot hold; re-derived per query"
+            );
+        } else if !results.is_empty() {
+            storage.derived_cache_put(ctx, key, &results).await?;
+        }
     }
     storage
         .heat_record(ctx, predicate, false, Some(elapsed_ms))
         .await?;
 
     Ok(results)
+}
+
+/// A digest of exactly what an evaluation reads: its facts and its rules.
+///
+/// Two evaluations with the same digest have the same answer, because the
+/// evaluator is a deterministic function of the two (the clock aside, which
+/// the caller excludes). `FactSet` iterates in hash order, so each fact is
+/// digested alone and the digests are combined by wrapping addition, which
+/// does not depend on order; the count is mixed in beside the sum. Rules are
+/// serialized and sorted for the same reason.
+fn evaluation_fingerprint(facts: &FactSet, rules: &[DatalogRule]) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut sum: u128 = 0;
+    let mut count: u64 = 0;
+    for (predicate, rows) in &facts.facts {
+        for args in rows {
+            let mut hasher = Sha256::new();
+            hasher.update(predicate.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(serde_json::to_vec(args)?);
+            let digest = hasher.finalize();
+            let mut low = [0u8; 16];
+            low.copy_from_slice(&digest[..16]);
+            sum = sum.wrapping_add(u128::from_le_bytes(low));
+            count += 1;
+        }
+    }
+    let mut rule_texts = rules
+        .iter()
+        .map(serde_json::to_vec)
+        .collect::<Result<Vec<_>, _>>()?;
+    rule_texts.sort_unstable();
+
+    let mut hasher = Sha256::new();
+    hasher.update(sum.to_le_bytes());
+    hasher.update(count.to_le_bytes());
+    for text in &rule_texts {
+        hasher.update((text.len() as u64).to_le_bytes());
+        hasher.update(text);
+    }
+    let digest = hasher.finalize();
+    let mut low = [0u8; 16];
+    low.copy_from_slice(&digest[..16]);
+    Ok(format!("{:032x}", u128::from_le_bytes(low)))
+}
+
+// ─── Caller-Supplied Evaluation (the `evaluate` tool) ─────────────
+
+/// The most rules one `evaluate` request may carry.
+pub const EVALUATE_MAX_RULES: usize = 256;
+/// The longest one rule text may be, in bytes.
+pub const EVALUATE_MAX_RULE_BYTES: usize = 16 * 1024;
+/// The most predicates one `evaluate` request may ask for.
+pub const EVALUATE_MAX_PREDICATES: usize = 64;
+
+/// Why an `evaluate` request produced no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum EvaluateError {
+    /// The request itself is wrong: a rule that does not parse, a predicate
+    /// no rule derives, heads of one predicate with different widths.
+    #[error("invalid_request: {0}")]
+    Invalid(String),
+    /// The rule set has no stratified model; nothing was evaluated.
+    #[error("{0}")]
+    Unstratifiable(#[from] crate::types::StratifyError),
+    /// A budget ran out. The fact set is a prefix, and is not returned.
+    #[error(
+        "incomplete_evaluation: {exhausted:?} budget exhausted at stratum {stratum} \
+         (max_iterations={max_iterations}, max_facts={max_facts}); a partial answer is \
+         never returned, so narrow the rules or raise the budget"
+    )]
+    Incomplete {
+        exhausted: Budget,
+        stratum: usize,
+        max_iterations: usize,
+        max_facts: usize,
+    },
+    /// Reading the facts failed.
+    #[error("storage: {0}")]
+    Storage(anyhow::Error),
+}
+
+/// Every tuple of one requested predicate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PredicateTuples {
+    /// The head width every rule for this predicate shares.
+    pub arity: usize,
+    /// Sorted, so the same facts always render the same answer.
+    pub tuples: Vec<Vec<Term>>,
+}
+
+/// A settled evaluation of caller-supplied rules.
+#[derive(Debug, Clone)]
+pub struct CallerEvaluation {
+    /// Keyed by requested predicate; every requested predicate is present.
+    pub results: std::collections::BTreeMap<String, PredicateTuples>,
+    /// Base facts loaded from the partition.
+    pub facts_loaded: usize,
+    /// Rules in the dependency closure of the requested predicates.
+    pub rules_evaluated: usize,
+    /// Stored values that had no fact form.
+    pub report: FactLoadReport,
+    /// Predicates the closure reads that no rule derives and no loaded fact
+    /// has. Not an error (a store may legitimately hold none yet), but it is
+    /// also what a misspelt predicate looks like, so it is named.
+    pub unresolved_predicates: Vec<String>,
+}
+
+/// Parse and check a caller's rules and requested predicates.
+///
+/// Returns the dependency closure of `predicates` over the parsed rules.
+pub fn prepare_caller_rules(
+    rule_texts: &[String],
+    predicates: &[String],
+) -> Result<Vec<DatalogRule>, EvaluateError> {
+    let invalid = |message: String| EvaluateError::Invalid(message);
+    if rule_texts.is_empty() || rule_texts.len() > EVALUATE_MAX_RULES {
+        return Err(invalid(format!(
+            "rules must hold 1 to {EVALUATE_MAX_RULES} rule texts, got {}",
+            rule_texts.len()
+        )));
+    }
+    if predicates.is_empty() || predicates.len() > EVALUATE_MAX_PREDICATES {
+        return Err(invalid(format!(
+            "predicates must hold 1 to {EVALUATE_MAX_PREDICATES} names, got {}",
+            predicates.len()
+        )));
+    }
+    let mut rules = Vec::new();
+    for (index, text) in rule_texts.iter().enumerate() {
+        if text.len() > EVALUATE_MAX_RULE_BYTES {
+            return Err(invalid(format!(
+                "rules[{index}] is {} bytes, more than the {EVALUATE_MAX_RULE_BYTES} allowed",
+                text.len()
+            )));
+        }
+        let parsed =
+            parse_rules(text).map_err(|error| invalid(format!("rules[{index}]: {error}")))?;
+        rules.extend(parsed);
+    }
+
+    // A predicate is one relation. Heads of different widths would make the
+    // returned tuples ragged and a join on the narrower one silently miss.
+    let mut arity: HashMap<&str, usize> = HashMap::new();
+    for rule in &rules {
+        let width = rule.head.args.len();
+        let seen = *arity.entry(rule.head.predicate.as_str()).or_insert(width);
+        if seen != width {
+            return Err(invalid(format!(
+                "predicate {} has heads of arity {seen} and {width}",
+                rule.head.predicate
+            )));
+        }
+    }
+    for predicate in predicates {
+        if !arity.contains_key(predicate.as_str()) {
+            return Err(invalid(format!(
+                "no supplied rule derives {predicate}; a requested predicate must be the \
+                 head of a rule in the request"
+            )));
+        }
+    }
+
+    let wanted: Vec<&str> = predicates.iter().map(String::as_str).collect();
+    Ok(dependency_closure(&rules, &wanted))
+}
+
+/// Evaluate caller-supplied rules over one partition, writing nothing.
+///
+/// Only the caller's rules run: not the built-ins and not the registry,
+/// because the caller is asking what ITS rules conclude. Nothing is read from
+/// or written to the derived cache, heat telemetry or the rule registry; the
+/// only storage calls are the partition's fact reads. The clock is read once,
+/// as `now`, so every row in the evaluation agrees on it.
+pub async fn evaluate_caller_rules(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    session_id: Uuid,
+    rule_texts: &[String],
+    predicates: &[String],
+    budget: &DatalogConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<CallerEvaluation, EvaluateError> {
+    let (max_iterations, max_facts) = (budget.max_iterations, budget.max_facts);
+    let rules = prepare_caller_rules(rule_texts, predicates)?;
+    let (facts, report) = load_session_facts_reported(storage, ctx, session_id)
+        .await
+        .map_err(EvaluateError::Storage)?;
+    if !report.is_clean() {
+        tracing::warn!(
+            %session_id,
+            ?report,
+            "evaluate: some stored values have no fact form and were not loaded"
+        );
+    }
+    let facts_loaded = facts.len();
+
+    let heads: std::collections::HashSet<&str> =
+        rules.iter().map(|r| r.head.predicate.as_str()).collect();
+    let mut unresolved: Vec<String> = rules
+        .iter()
+        .flat_map(body_predicates)
+        .filter(|p| !heads.contains(p) && facts.get(p).is_none())
+        .map(str::to_string)
+        .collect();
+    unresolved.sort_unstable();
+    unresolved.dedup();
+
+    let (all_facts, _derived, completeness) =
+        evaluate_checked(&rules, &facts, max_iterations, max_facts, now)?;
+    if let Completeness::Truncated { exhausted, stratum } = completeness {
+        return Err(EvaluateError::Incomplete {
+            exhausted,
+            stratum,
+            max_iterations,
+            max_facts,
+        });
+    }
+
+    let mut results = std::collections::BTreeMap::new();
+    for predicate in predicates {
+        let arity = rules
+            .iter()
+            .find(|r| r.head.predicate == *predicate)
+            .map(|r| r.head.args.len())
+            .ok_or_else(|| {
+                EvaluateError::Invalid(format!("no supplied rule derives {predicate}"))
+            })?;
+        let mut tuples: Vec<Vec<Term>> = all_facts
+            .get(predicate)
+            .map(|rows| rows.iter().cloned().collect())
+            .unwrap_or_default();
+        tuples.sort_by_cached_key(|row| row.iter().map(term_to_string).collect::<Vec<_>>());
+        results.insert(predicate.clone(), PredicateTuples { arity, tuples });
+    }
+
+    Ok(CallerEvaluation {
+        results,
+        facts_loaded,
+        rules_evaluated: rules.len(),
+        report,
+        unresolved_predicates: unresolved,
+    })
+}
+
+/// A ground term as JSON: a UUID, string or time as a string, a number as a
+/// number, `null` as null.
+///
+/// A non-finite float has no JSON number, so it is its string form rather
+/// than `null`, which would read as a known-absent value. An unbound variable
+/// should not reach a derived fact at all; it is rendered as an object naming
+/// it so it cannot pass for a value.
+pub fn term_to_json(term: &Term) -> serde_json::Value {
+    match term {
+        Term::Const(id) => serde_json::Value::String(id.to_string()),
+        Term::ConstStr(text) => serde_json::Value::String(text.clone()),
+        Term::ConstFloat(value) => serde_json::Number::from_f64(value.0)
+            .map(serde_json::Value::Number)
+            .unwrap_or_else(|| serde_json::Value::String(value.0.to_string())),
+        Term::ConstTime(at) => serde_json::Value::String(at.to_rfc3339()),
+        Term::ConstNull => serde_json::Value::Null,
+        Term::Var(name) => serde_json::json!({ "unbound_variable": name }),
+    }
 }
 
 // ─── Stratification Analyzer ─────────────────────────────────────
@@ -3065,8 +4188,41 @@ pub fn stratify(
 
 // ─── Tests ────────────────────────────────────────────────────────
 
+/// Test shorthand for rule sets a test knows stratify.
+///
+/// `evaluate` returns a `Result` now that an unstratifiable rule set is an
+/// error (t_c16aac9a). Tests about ordinary evaluation import these instead
+/// of unwrapping at every call; a test about refusal calls
+/// `super::evaluate` directly and asserts the `Err`.
+#[cfg(test)]
+mod settled_eval {
+    use super::*;
+
+    pub(super) fn evaluate(
+        rules: &[DatalogRule],
+        initial_facts: &FactSet,
+        max_iterations: usize,
+        max_facts: usize,
+    ) -> (FactSet, Vec<DerivedFact>) {
+        super::evaluate(rules, initial_facts, max_iterations, max_facts)
+            .expect("this test's rule set stratifies")
+    }
+
+    pub(super) fn evaluate_at(
+        rules: &[DatalogRule],
+        initial_facts: &FactSet,
+        max_iterations: usize,
+        max_facts: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> (FactSet, Vec<DerivedFact>) {
+        super::evaluate_at(rules, initial_facts, max_iterations, max_facts, now)
+            .expect("this test's rule set stratifies")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::settled_eval::evaluate;
     use super::*;
 
     // ── Parsing tests ─────────────────────────────────────────────
@@ -3362,6 +4518,80 @@ mod tests {
             capped_facts.len() <= max_facts + base_count,
             "facts ({}) should be bounded",
             capped_facts.len(),
+        );
+    }
+
+    /// `n` base `seed(X)` facts and a rule copying the first `derive` of them.
+    fn seeded(n: usize, derive: usize) -> (Vec<DatalogRule>, FactSet) {
+        let mut facts = FactSet::new();
+        let ids: Vec<Uuid> = (0..n).map(|_| Uuid::new_v4()).collect();
+        for id in &ids {
+            facts.insert("seed", vec![Term::Const(*id)]);
+        }
+        for id in ids.iter().take(derive) {
+            facts.insert("pick", vec![Term::Const(*id)]);
+        }
+        let rules = vec![parse_rule("copy(X, X) :- seed(X), pick(X).").unwrap()];
+        (rules, facts)
+    }
+
+    /// Base facts do not spend the allowance. A store far larger than
+    /// `max_facts` whose rules derive little settles; the old check compared
+    /// the WHOLE fact set to the allowance and cut it short at once.
+    #[test]
+    fn a_large_base_does_not_spend_the_derived_fact_allowance() {
+        let (rules, facts) = seeded(200, 3);
+        let (all, derived, completeness) =
+            evaluate_checked(&rules, &facts, 100, 5, chrono::Utc::now()).unwrap();
+        assert_eq!(completeness, Completeness::Settled);
+        assert_eq!(derived.len(), 3);
+        assert_eq!(all.get("copy").map_or(0, |s| s.len()), 3);
+    }
+
+    /// Spending the allowance exactly is settled, not truncated.
+    #[test]
+    fn deriving_exactly_the_allowance_settles() {
+        let (rules, facts) = seeded(10, 4);
+        let (_, derived, completeness) =
+            evaluate_checked(&rules, &facts, 100, 4, chrono::Utc::now()).unwrap();
+        assert_eq!(completeness, Completeness::Settled);
+        assert_eq!(derived.len(), 4);
+    }
+
+    /// One over is truncated, and the refused round contributes nothing: the
+    /// derived list and the fact set agree about what was derived.
+    #[test]
+    fn a_refused_round_is_reported_and_left_out_of_the_answer() {
+        let (rules, facts) = seeded(10, 4);
+        let (all, derived, completeness) =
+            evaluate_checked(&rules, &facts, 100, 3, chrono::Utc::now()).unwrap();
+        assert_eq!(
+            completeness,
+            Completeness::Truncated {
+                exhausted: Budget::Facts,
+                stratum: 0
+            }
+        );
+        assert!(derived.is_empty(), "refused facts leaked: {derived:?}");
+        assert!(all.get("copy").is_none());
+    }
+
+    /// A fixpoint confirmed on the last permitted iteration is settled.
+    #[test]
+    fn a_fixpoint_on_the_last_iteration_settles() {
+        let (rules, facts) = seeded(5, 2);
+        // Round 1 derives, round 2 confirms nothing new.
+        let (_, _, completeness) =
+            evaluate_checked(&rules, &facts, 2, 100, chrono::Utc::now()).unwrap();
+        assert_eq!(completeness, Completeness::Settled);
+        let (_, _, completeness) =
+            evaluate_checked(&rules, &facts, 1, 100, chrono::Utc::now()).unwrap();
+        assert_eq!(
+            completeness,
+            Completeness::Truncated {
+                exhausted: Budget::Iterations,
+                stratum: 0
+            }
         );
     }
 
@@ -4000,7 +5230,7 @@ mod tests {
         // analyzer (Task M3) which catches cross-rule recursion too. The
         // rule now parses cleanly; evaluate-time rejection is asserted in
         // tests in Tasks M3 and M5.
-        let rule = parse_rule("loop(X) :- count(loop(Y), N), N > 0.").unwrap();
+        let rule = parse_rule("loop(X) :- count(loop(X), N), N > 0.").unwrap();
         assert_eq!(rule.aggregates.len(), 1);
     }
 
@@ -4189,7 +5419,7 @@ mod tests {
 
     #[test]
     fn stratify_rejects_intra_rule_recursion_through_aggregate() {
-        let r = parse_rule("loop(X) :- count(loop(Y), N), N > 0.").unwrap();
+        let r = parse_rule("loop(X) :- count(loop(X), N), N > 0.").unwrap();
         let err = stratify(&[r]).unwrap_err();
         match err {
             crate::types::StratifyError::RecursionThroughAggregate { cycle } => {
@@ -4202,7 +5432,7 @@ mod tests {
     #[test]
     fn stratify_rejects_cross_rule_recursion_through_aggregate() {
         let r1 = parse_rule("a(X) :- b(X).").unwrap();
-        let r2 = parse_rule("b(X) :- count(a(Y), N), N > 0.").unwrap();
+        let r2 = parse_rule("b(X) :- count(a(X), N), N > 0.").unwrap();
         let err = stratify(&[r1, r2]).unwrap_err();
         match err {
             crate::types::StratifyError::RecursionThroughAggregate { cycle } => {
@@ -4307,18 +5537,65 @@ mod tests {
     }
 
     #[test]
-    fn evaluator_recursion_through_aggregate_emits_warn_and_no_facts() {
-        let rule = parse_rule("loop(X) :- count(loop(Y), N), N > 0.").unwrap();
+    /// Was `..._emits_warn_and_no_facts`, which pinned the fail-open: the
+    /// initial facts came back as if nothing had matched. A refusal is now an
+    /// error the caller must handle (t_c16aac9a).
+    fn evaluator_recursion_through_aggregate_is_an_error_not_an_empty_answer() {
+        let rule = parse_rule("loop(X) :- count(loop(X), N), N > 0.").unwrap();
         let mut facts = FactSet::new();
         let x = Uuid::new_v4();
         facts.insert("loop", vec![Term::Const(x)]);
 
-        let (derived, _) = evaluate(&[rule], &facts, 100, 1000);
-        let derived_loop_count = derived.get("loop").map(|v| v.len()).unwrap_or(0);
-        assert_eq!(
-            derived_loop_count, 1,
-            "stratification rejection must leave only the base fact"
+        let refused = super::evaluate(&[rule], &facts, 100, 1000)
+            .expect_err("an unstratifiable rule set must be refused, not evaluated");
+        assert!(matches!(
+            refused,
+            crate::types::StratifyError::RecursionThroughAggregate { .. }
+        ));
+        assert!(
+            refused.to_string().starts_with("unstratifiable_rule_set"),
+            "{refused}"
         );
+    }
+
+    #[test]
+    fn checked_evaluation_of_an_unstratifiable_set_is_an_error() {
+        let rule = parse_rule("p(X) :- q(X), not p(X).").unwrap();
+        let mut facts = FactSet::new();
+        facts.insert("q", vec![Term::Const(Uuid::new_v4())]);
+        assert!(matches!(
+            evaluate_checked(
+                std::slice::from_ref(&rule),
+                &facts,
+                100,
+                1000,
+                chrono::Utc::now()
+            ),
+            Err(crate::types::StratifyError::RecursionThroughNegation { .. })
+        ));
+        assert!(matches!(
+            evaluate_for_decision("test", &[rule], &facts, 100, 1000, chrono::Utc::now()),
+            Err(DecisionRefused::Unstratifiable(_))
+        ));
+    }
+
+    #[test]
+    fn a_truncated_evaluation_is_refused_for_a_decision() {
+        let rule = parse_rule("r(X, Y) :- e(X, Y).").unwrap();
+        let mut facts = FactSet::new();
+        for _ in 0..10 {
+            facts.insert(
+                "e",
+                vec![Term::Const(Uuid::new_v4()), Term::Const(Uuid::new_v4())],
+            );
+        }
+        // Ten derived facts against an allowance of nine. (The allowance counts
+        // derived facts only; this used to read 12 because the ten base facts
+        // were counted too.)
+        assert!(matches!(
+            evaluate_for_decision("test", &[rule], &facts, 100, 9, chrono::Utc::now()),
+            Err(DecisionRefused::Incomplete { .. })
+        ));
     }
 
     // ─── M5: Acceptance tests ─────────────────────────────────────
@@ -4348,13 +5625,12 @@ mod tests {
 
     #[test]
     fn acceptance_recursion_rejected_at_load_time() {
-        let rule = parse_rule("loop(X) :- count(loop(Y), N), N > 0.").unwrap();
+        let rule = parse_rule("loop(X) :- count(loop(X), N), N > 0.").unwrap();
         let mut facts = FactSet::new();
         let x = Uuid::new_v4();
         facts.insert("loop", vec![Term::Const(x)]);
-        let (derived, _) = evaluate(&[rule], &facts, 100, 1000);
-        assert_eq!(derived.get("loop").map(|v| v.len()).unwrap_or(0), 1);
-        // No new facts should be derived from an unstratifiable rule set
+        // Rejected as an error, not answered with the base facts (t_c16aac9a).
+        assert!(super::evaluate(&[rule], &facts, 100, 1000).is_err());
     }
 
     #[test]
@@ -4391,6 +5667,8 @@ mod tests {
         use proptest::prelude::*;
 
         async fn register_approved_rule(store: &MockStorage, ctx: &TenantContext, rule_id: &str) {
+            // The server installed its mode at startup; loading reads it.
+            crate::enhanced_security::install_single_approver_for_tests();
             let now = chrono::Utc::now();
             store
                 .rule_put(
@@ -4430,6 +5708,7 @@ mod tests {
                             ArtifactKind::Rule,
                             rule_id,
                         ),
+                        reviewed_version: Some(1),
                         created_at: now,
                     },
                 )
@@ -4503,6 +5782,7 @@ mod tests {
 
 #[cfg(test)]
 mod negation_tests {
+    use super::settled_eval::evaluate;
     use super::*;
     use crate::types::{DatalogRule, Term};
 
@@ -4900,6 +6180,7 @@ mod negation_tests {
 
 #[cfg(test)]
 mod aggregate_grammar_tests {
+    use super::settled_eval::evaluate;
     use super::*;
     use crate::types::AggregateKind;
 
@@ -5145,6 +6426,7 @@ mod aggregate_grammar_tests {
 
 #[cfg(test)]
 mod grammar_tests {
+    use super::settled_eval::{evaluate, evaluate_at};
     use super::*;
 
     fn facts(rows: &[(&str, Vec<Term>)]) -> FactSet {
@@ -5841,11 +7123,16 @@ mod grammar_tests {
     #[test]
     fn equals_still_compares_and_does_not_bind() {
         // Redefining `=` would silently change the meaning of stored rules.
-        // `X = W + 1` remains a comparison, and with X unbound it is
-        // undecidable, so it passes — exactly as before.
-        let rule = parse_rule("q(X) :- p(X, V), Y = V + 1.").unwrap();
+        // `Y = V + 1` remains a comparison.
+        let rule = parse_rule("q(X) :- p(X, V), r(X, Y), Y = V + 1.").unwrap();
         assert!(rule.bindings.is_empty(), "`=` binds nothing");
         assert_eq!(rule.filters.len(), 1, "`=` is still a comparison");
+        // With Y unbound it could never be decided. It used to pass as
+        // Unbound; under Q-DLOG-05 it is refused, pointing at `:=`.
+        let err = parse_rule("q(X) :- p(X, V), Y = V + 1.")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains('Y') && err.contains(":="), "{err}");
     }
 
     #[test]
@@ -6830,13 +8117,14 @@ mod grammar_tests {
     }
 
     #[test]
-    fn an_unbound_variable_still_passes_the_filter() {
-        // The other half of the split: "cannot be decided yet" keeps the
-        // legacy semantics that partial bindings rely on.
-        let rule = parse_rule("ok(X) :- num(X, _), Unbound > 5.").unwrap();
-        let corpus = facts(&[("num", vec![s("a"), n(4.0)])]);
-        let (all, _) = evaluate(&[rule], &corpus, 100, 10_000);
-        assert_eq!(derived_keys(&all, "ok"), vec!["a"]);
+    fn a_filter_on_an_unbound_variable_is_refused_at_load() {
+        // Q-DLOG-05. This used to load, evaluate `Unbound > 5` to Unbound,
+        // pass, and derive `ok(a)` though 4 > 5 was never asked.
+        let err = parse_rule("ok(X) :- num(X, _), Unbound > 5.")
+            .expect_err("a filter nothing binds must not load")
+            .to_string();
+        assert!(err.contains("Unbound"), "must name the variable: {err}");
+        assert!(err.contains("ok(X)"), "must name the rule: {err}");
     }
 
     #[test]
@@ -6869,5 +8157,1055 @@ mod numeric_harm_measurement {
         let limit = (2f64).powi(53);
         assert_eq!(limit + 1.0, limit, "2^53 is where exactness ends");
         assert!(limit > 9.0e15, "and that is far past any count here");
+    }
+}
+
+/// Invariants of the budgeted evaluator, the fact loader and the derived
+/// cache, tested in the crate so they run where the evaluator lives.
+///
+/// Each test states one claim the code makes and observes it the way a
+/// caller or an operator would: the returned completeness, the load report,
+/// the cache rows and heat telemetry in `MockStorage`, and the log line a
+/// designed fallback must emit.
+#[cfg(test)]
+mod evaluation_invariants {
+    use super::*;
+    use crate::storage::mock::MockStorage;
+    use crate::test_log;
+    use crate::types::{ApprovalDecision, ArtifactKind, EntityEntry, RuleEntry, TypedEdge};
+    use serde_json::Value;
+    use std::sync::atomic::Ordering;
+
+    fn test_ctx() -> TenantContext {
+        TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "test".into(),
+        }
+    }
+
+    /// Store `body` as an active registry rule and approve it the way a
+    /// person on the control channel does, so the effective loader runs it.
+    async fn approved_rule(store: &MockStorage, ctx: &TenantContext, rule_id: &str, body: &str) {
+        // The server installed its mode at startup; approving reads it.
+        crate::enhanced_security::install_single_approver_for_tests();
+        let family = body.split('(').next().unwrap().trim().to_string();
+        store
+            .rule_put(
+                ctx,
+                &RuleEntry {
+                    tenant_id: ctx.tenant_id,
+                    rule_id: rule_id.into(),
+                    version: 1,
+                    name: rule_id.into(),
+                    family,
+                    state: RuleState::Active,
+                    rule_body: body.into(),
+                    rule_weight: 1.0,
+                    incremental: false,
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        crate::expert_system::record_approval(
+            store,
+            ctx,
+            ArtifactKind::Rule,
+            rule_id,
+            ApprovalDecision::Proposed,
+            None,
+            "test".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        crate::expert_system::record_human_approval(
+            store,
+            ctx,
+            &crate::expert_system::HumanApprover::control_device(Uuid::new_v4()),
+            crate::expert_system::ApprovalTarget::Rule {
+                rule_id,
+                version: 1,
+            },
+            ApprovalDecision::Approved,
+            "approved in test",
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn typed_edge(store: &MockStorage, ctx: &TenantContext, session_id: Uuid, kind: &str) {
+        store
+            .typed_edge_put(
+                ctx,
+                &TypedEdge {
+                    tenant_id: ctx.tenant_id,
+                    session_id,
+                    src_id: Uuid::new_v4(),
+                    edge_type: kind.into(),
+                    dst_id: Uuid::new_v4(),
+                    weight: 1.0,
+                    metadata: None,
+                    created_at: chrono::Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn heat(store: &MockStorage, predicate: &str) -> (usize, usize) {
+        let records = store.heat_records.lock().await;
+        let mine = records.iter().filter(|(p, _, _)| p == predicate);
+        let hits = mine.clone().filter(|(_, hit, _)| *hit).count();
+        (hits, mine.count() - hits)
+    }
+
+    // ── 1. A round that does not fit the remaining allowance ─────────
+
+    /// The allowance is spent across rounds. A chain a→b→c: round one derives
+    /// `reach(a,b)` and `reach(b,c)`, spending an allowance of two exactly;
+    /// round two would add `reach(a,c)` with nothing left. That round is
+    /// refused, reported as truncated by the fact budget, kept out of the
+    /// derived list, and logged; with one more fact allowed it settles.
+    #[test]
+    fn a_round_exceeding_the_remaining_fact_allowance_is_refused_and_logged() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut facts = FactSet::new();
+        facts.insert("link", vec![Term::Const(a), Term::Const(b)]);
+        facts.insert("link", vec![Term::Const(b), Term::Const(c)]);
+        let rules = vec![
+            parse_rule("reach(X, Y) :- link(X, Y).").unwrap(),
+            parse_rule("reach(X, Z) :- reach(X, Y), link(Y, Z).").unwrap(),
+        ];
+
+        let (log, _guard) = test_log::capture();
+        let (all, derived, completeness) =
+            evaluate_checked(&rules, &facts, 100, 2, chrono::Utc::now()).unwrap();
+        assert_eq!(
+            completeness,
+            Completeness::Truncated {
+                exhausted: Budget::Facts,
+                stratum: 0
+            }
+        );
+        assert_eq!(derived.len(), 2, "only the round that fit: {derived:?}");
+        assert!(!all.contains("reach", &[Term::Const(a), Term::Const(c)]));
+        let refusal = log.at("WARN", "max_facts allowance exhausted; refusing the round");
+        assert_eq!(refusal.len(), 1, "{:?}", log.lines());
+        assert!(refusal[0].contains("delta=1") && refusal[0].contains("remaining=0"));
+        assert_eq!(log.at("WARN", "fact set is a prefix").len(), 1);
+
+        let (all, _, completeness) =
+            evaluate_checked(&rules, &facts, 100, 3, chrono::Utc::now()).unwrap();
+        assert_eq!(completeness, Completeness::Settled);
+        assert!(all.contains("reach", &[Term::Const(a), Term::Const(c)]));
+    }
+
+    // ── 2. Entity properties that are not an object ──────────────────
+
+    async fn entity_with(store: &MockStorage, ctx: &TenantContext, session_id: Uuid, p: Value) {
+        store
+            .entity_put(
+                ctx,
+                &EntityEntry {
+                    tenant_id: ctx.tenant_id,
+                    entity_id: Uuid::new_v4(),
+                    session_id,
+                    entity_name: "e".into(),
+                    entity_type: "thing".into(),
+                    context_snippet: "c".into(),
+                    confidence: 1.0,
+                    created_at: chrono::Utc::now(),
+                    properties: p,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// An array, a string and a number where an attrs object belongs each
+    /// yield no `attr` fact and are counted; `null` (no attrs) is neither a
+    /// fact nor a skip. The unreported loader logs the count once.
+    #[tokio::test]
+    async fn non_object_properties_are_counted_not_projected_and_null_is_neither() {
+        use serde_json::json;
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session_id = Uuid::new_v4();
+        for properties in [json!(["kvm"]), json!("kvm"), json!(8), Value::Null] {
+            entity_with(&store, &ctx, session_id, properties).await;
+        }
+
+        let (facts, report) = load_session_facts_reported(&store, &ctx, session_id)
+            .await
+            .unwrap();
+        assert!(facts.get("attr").is_none(), "{:?}", facts.get("attr"));
+        assert_eq!(facts.get("node").map_or(0, |n| n.len()), 4);
+        assert_eq!(
+            report,
+            FactLoadReport {
+                non_object_attrs: 3,
+                ..FactLoadReport::default()
+            }
+        );
+
+        let (log, _guard) = test_log::capture();
+        load_session_facts(&store, &ctx, session_id).await.unwrap();
+        let warned = log.at("WARN", "have no fact form and were not loaded");
+        assert_eq!(warned.len(), 1, "{:?}", log.lines());
+        assert!(warned[0].contains("non_object_attrs: 3"), "{}", warned[0]);
+    }
+
+    /// A clean load logs nothing about skipped values.
+    #[tokio::test]
+    async fn a_clean_load_logs_no_skip_warning() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session_id = Uuid::new_v4();
+        entity_with(&store, &ctx, session_id, Value::Null).await;
+        let (log, _guard) = test_log::capture();
+        load_session_facts(&store, &ctx, session_id).await.unwrap();
+        assert!(
+            log.at("WARN", "no fact form").is_empty(),
+            "{:?}",
+            log.lines()
+        );
+    }
+
+    // ── 3. A closure that reads the clock is never cached ────────────
+
+    /// `leased` does not read the clock itself; it reads `fresh`, which does.
+    /// Its derivations carry no clock marker, so the decision has to be made
+    /// on the closure: the cache is never read or written for it, and both
+    /// queries are evaluated.
+    #[tokio::test]
+    async fn a_closure_that_reads_the_clock_never_touches_the_cache() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session_id = Uuid::new_v4();
+        approved_rule(
+            &store,
+            &ctx,
+            "fresh",
+            r#"fresh(X, X) :- lease(X, _), now() > date("2000-01-01T00:00:00Z")."#,
+        )
+        .await;
+        approved_rule(&store, &ctx, "leased", "leased(X, X) :- fresh(X, _).").await;
+        typed_edge(&store, &ctx, session_id, "lease").await;
+
+        let (log, _guard) = test_log::capture();
+        let config = DatalogConfig::default();
+        for _ in 0..2 {
+            let results = query_predicate(&store, &ctx, session_id, "leased", &config)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), 1);
+            assert!(
+                results[0].is_cacheable(),
+                "the dependent's own fact carries no clock marker, which is why \
+                 the closure decides"
+            );
+        }
+        assert!(store.derived_cache.lock().await.is_empty());
+        assert_eq!(store.derived_cache_get_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            heat(&store, "leased").await,
+            (0, 2),
+            "two evaluations, no hit"
+        );
+        assert_eq!(
+            log.at("DEBUG", "rule closure reads the clock").len(),
+            2,
+            "{:?}",
+            log.lines()
+        );
+    }
+
+    // ── 4. A budget-truncated query ───────────────────────────────────
+
+    /// Refused with the incomplete decision named, and nothing cached, so a
+    /// later query with an adequate budget is not served the prefix.
+    #[tokio::test]
+    async fn a_truncated_query_is_an_error_naming_the_incomplete_decision_and_caches_nothing() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session_id = Uuid::new_v4();
+        approved_rule(&store, &ctx, "trail", "trail(X, X) :- audited_by(X, _).").await;
+        for _ in 0..3 {
+            typed_edge(&store, &ctx, session_id, "audited_by").await;
+        }
+        let tight = DatalogConfig {
+            max_facts: 2,
+            ..DatalogConfig::default()
+        };
+
+        let error = query_predicate(&store, &ctx, session_id, "trail", &tight)
+            .await
+            .expect_err("three derivations do not fit two");
+        let message = error.to_string();
+        assert!(
+            message.starts_with("trail: incomplete_evaluation: Facts budget exhausted"),
+            "{message}"
+        );
+        assert!(store.derived_cache.lock().await.is_empty());
+
+        let full = query_predicate(&store, &ctx, session_id, "trail", &DatalogConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 3);
+    }
+
+    // ── 5. All or nothing ─────────────────────────────────────────────
+
+    /// A settled, wholly cacheable answer is stored, and the next identical
+    /// query returns what was stored. The stored row is marked after the
+    /// first query, so a re-evaluation could not return the mark.
+    #[tokio::test]
+    async fn a_cacheable_answer_is_cached_and_the_next_identical_query_is_served_from_it() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session_id = Uuid::new_v4();
+        approved_rule(&store, &ctx, "trail", "trail(X, X) :- audited_by(X, _).").await;
+        typed_edge(&store, &ctx, session_id, "audited_by").await;
+        let config = DatalogConfig::default();
+
+        let first = query_predicate(&store, &ctx, session_id, "trail", &config)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        {
+            let mut cache = store.derived_cache.lock().await;
+            assert_eq!(cache.len(), 1, "one answer, one row");
+            let (key, rows) = cache.iter_mut().next().unwrap();
+            assert!(key.starts_with(&format!("trail:{session_id}:")), "{key}");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (&rows[0].src_id, &rows[0].pred, &rows[0].dst_id),
+                (&first[0].src_id, &first[0].pred, &first[0].dst_id)
+            );
+            rows[0].confidence = 0.125;
+        }
+        let second = query_predicate(&store, &ctx, session_id, "trail", &config)
+            .await
+            .unwrap();
+        assert_eq!(second[0].confidence, 0.125, "served from the cache");
+        assert_eq!(heat(&store, "trail").await, (1, 1));
+    }
+
+    /// When one derivation of an answer cannot be cached, none of it is: a
+    /// hit returns only what was stored, so storing the cacheable part would
+    /// serve it alone as the whole answer.
+    #[tokio::test]
+    async fn an_answer_holding_an_uncacheable_derivation_is_never_cached_even_in_part() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session_id = Uuid::new_v4();
+        approved_rule(&store, &ctx, "flag-a", "flagged(X, X) :- reported(X, _).").await;
+        approved_rule(
+            &store,
+            &ctx,
+            "flag-b",
+            "flagged(X, X) :- subject_of(X, _), not cleared(X, _).",
+        )
+        .await;
+        typed_edge(&store, &ctx, session_id, "reported").await;
+        typed_edge(&store, &ctx, session_id, "subject_of").await;
+
+        let (log, _guard) = test_log::capture();
+        for _ in 0..2 {
+            let results = query_predicate(
+                &store,
+                &ctx,
+                session_id,
+                "flagged",
+                &DatalogConfig::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(results.len(), 2);
+            assert_eq!(results.iter().filter(|f| f.is_cacheable()).count(), 1);
+        }
+        assert!(store.derived_cache.lock().await.is_empty());
+        assert_eq!(heat(&store, "flagged").await, (0, 2));
+        let skipped = log.at("DEBUG", "answer holds derivations the cache cannot hold");
+        assert_eq!(skipped.len(), 2, "{:?}", log.lines());
+        assert!(skipped[0].contains("uncacheable=1"), "{}", skipped[0]);
+    }
+}
+
+/// Invariants of the `evaluate` tool's rule preparation and rendering:
+/// every bound refuses with the offending item named, every boundary value
+/// is accepted, and every term renders as JSON a caller cannot mistake for
+/// another kind of value.
+#[cfg(test)]
+mod caller_rule_invariants {
+    use super::*;
+    use crate::test_log;
+    use serde_json::json;
+
+    fn derive_each(names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .map(|name| format!("{name}(X, X) :- node(X)."))
+            .collect()
+    }
+
+    fn names(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("p{i}")).collect()
+    }
+
+    fn invalid(result: Result<Vec<DatalogRule>, EvaluateError>) -> String {
+        match result {
+            Err(EvaluateError::Invalid(message)) => message,
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    fn test_ctx() -> TenantContext {
+        TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "test".into(),
+        }
+    }
+
+    // ── 6. Bounds, named, with the boundary accepted ─────────────────
+
+    #[test]
+    fn the_predicate_count_is_bounded_and_exactly_the_maximum_is_accepted() {
+        let rules = derive_each(&names(EVALUATE_MAX_PREDICATES + 1));
+        let message = invalid(prepare_caller_rules(&rules, &[]));
+        assert!(
+            message.contains("predicates must hold 1 to 64 names, got 0"),
+            "{message}"
+        );
+        let message = invalid(prepare_caller_rules(
+            &rules,
+            &names(EVALUATE_MAX_PREDICATES + 1),
+        ));
+        assert!(message.contains("got 65"), "{message}");
+
+        let at_max = names(EVALUATE_MAX_PREDICATES);
+        let closure = prepare_caller_rules(&derive_each(&at_max), &at_max).unwrap();
+        assert_eq!(closure.len(), EVALUATE_MAX_PREDICATES);
+    }
+
+    #[test]
+    fn the_rule_count_is_bounded_and_exactly_the_maximum_is_accepted() {
+        let wanted = vec!["p0".to_string()];
+        let message = invalid(prepare_caller_rules(&[], &wanted));
+        assert!(
+            message.contains("rules must hold 1 to 256 rule texts, got 0"),
+            "{message}"
+        );
+        let too_many = derive_each(&names(EVALUATE_MAX_RULES + 1));
+        let message = invalid(prepare_caller_rules(&too_many, &wanted));
+        assert!(message.contains("got 257"), "{message}");
+
+        let at_max = derive_each(&names(EVALUATE_MAX_RULES));
+        let closure = prepare_caller_rules(&at_max, &wanted).unwrap();
+        assert_eq!(closure.len(), 1, "only p0's closure");
+    }
+
+    /// A valid rule exactly `len` bytes long: its string literal is padded.
+    fn rule_of_len(len: usize) -> String {
+        let frame = r#"q(X, X) :- node(X), node_name(X, "")."#;
+        let padded = format!("\"{}\"", "a".repeat(len - frame.len()));
+        let rule = frame.replace(r#""""#, &padded);
+        assert_eq!(rule.len(), len);
+        rule
+    }
+
+    #[test]
+    fn a_rule_text_over_the_byte_limit_is_refused_by_index_and_exactly_the_limit_is_accepted() {
+        let wanted = vec!["q".to_string()];
+        let ok = "q(X, X) :- node(X).".to_string();
+
+        let over = vec![ok.clone(), rule_of_len(EVALUATE_MAX_RULE_BYTES + 1)];
+        let message = invalid(prepare_caller_rules(&over, &wanted));
+        assert!(
+            message.contains("rules[1] is 16385 bytes, more than the 16384 allowed"),
+            "{message}"
+        );
+
+        let at_limit = vec![ok, rule_of_len(EVALUATE_MAX_RULE_BYTES)];
+        assert_eq!(prepare_caller_rules(&at_limit, &wanted).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_rule_that_does_not_parse_is_refused_by_index() {
+        let rules = vec!["q(X, X) :- node(X).".to_string(), "not a rule".into()];
+        let message = invalid(prepare_caller_rules(&rules, &["q".to_string()]));
+        assert!(message.starts_with("rules[1]: "), "{message}");
+    }
+
+    // ── 7. A requested predicate no rule derives ─────────────────────
+
+    #[test]
+    fn a_requested_predicate_no_supplied_rule_derives_is_invalid_and_named() {
+        let rules = vec!["q(X, X) :- node(X).".to_string()];
+        let error = prepare_caller_rules(&rules, &["q".into(), "missing".into()]).unwrap_err();
+        let shown = error.to_string();
+        assert!(
+            shown.starts_with("invalid_request: no supplied rule derives missing;"),
+            "{shown}"
+        );
+        assert!(matches!(error, EvaluateError::Invalid(_)));
+    }
+
+    /// The same check through the async entry point.
+    #[tokio::test]
+    async fn evaluate_caller_rules_refuses_an_underived_predicate() {
+        let store = crate::storage::mock::MockStorage::new();
+        let error = evaluate_caller_rules(
+            &store,
+            &test_ctx(),
+            Uuid::new_v4(),
+            &["q(X, X) :- node(X).".into()],
+            &["missing".into()],
+            &DatalogConfig::default(),
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&error, EvaluateError::Invalid(m) if m.contains("no supplied rule derives missing")),
+            "{error}"
+        );
+    }
+
+    /// Values with no fact form are reported and logged, and a predicate the
+    /// rules read that nothing provides is named rather than matching nothing
+    /// in silence.
+    #[tokio::test]
+    async fn evaluate_caller_rules_reports_skipped_values_and_unresolved_predicates() {
+        let store = crate::storage::mock::MockStorage::new();
+        let ctx = test_ctx();
+        let session_id = Uuid::new_v4();
+        store
+            .entity_put(
+                &ctx,
+                &crate::types::EntityEntry {
+                    tenant_id: ctx.tenant_id,
+                    entity_id: Uuid::new_v4(),
+                    session_id,
+                    entity_name: "e".into(),
+                    entity_type: "thing".into(),
+                    context_snippet: "c".into(),
+                    confidence: 1.0,
+                    created_at: chrono::Utc::now(),
+                    properties: json!(["not", "an", "object"]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (log, _guard) = test_log::capture();
+        let evaluation = evaluate_caller_rules(
+            &store,
+            &ctx,
+            session_id,
+            &["q(X, X) :- node(X), nod_label(X, _).".into()],
+            &["q".into()],
+            &DatalogConfig::default(),
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(evaluation.report.non_object_attrs, 1);
+        assert_eq!(
+            evaluation.unresolved_predicates,
+            vec!["nod_label".to_string()]
+        );
+        assert!(evaluation.results["q"].tuples.is_empty());
+        let warned = log.at("WARN", "evaluate: some stored values have no fact form");
+        assert_eq!(warned.len(), 1, "{:?}", log.lines());
+    }
+
+    // ── 8. term_to_json ───────────────────────────────────────────────
+
+    #[test]
+    fn every_term_renders_as_json_that_cannot_pass_for_another_kind() {
+        let id = Uuid::new_v4();
+        let at = chrono::DateTime::parse_from_rfc3339("2026-10-08T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(term_to_json(&Term::Const(id)), json!(id.to_string()));
+        assert_eq!(term_to_json(&Term::ConstStr("lax".into())), json!("lax"));
+        assert_eq!(term_to_json(&Term::float(2.5)), json!(2.5));
+        assert_eq!(term_to_json(&Term::float(f64::NAN)), json!("NaN"));
+        assert_eq!(term_to_json(&Term::float(f64::INFINITY)), json!("inf"));
+        assert_eq!(term_to_json(&Term::float(f64::NEG_INFINITY)), json!("-inf"));
+        assert_eq!(
+            term_to_json(&Term::ConstTime(at)),
+            json!("2026-10-08T12:00:00+00:00")
+        );
+        assert_eq!(term_to_json(&Term::ConstNull), serde_json::Value::Null);
+        assert_eq!(
+            term_to_json(&Term::Var("X".into())),
+            json!({"unbound_variable": "X"})
+        );
+    }
+}
+
+/// Filter and range-restriction semantics: a type error poisons, an unbound
+/// filter or head variable is refused at load, and the connectives keep
+/// `Unbound` consistently (Q-DLOG-05, SF-13).
+#[cfg(test)]
+mod filter_semantics_tests {
+    use super::settled_eval::evaluate;
+    use super::*;
+
+    fn facts(rows: &[(&str, Vec<Term>)]) -> FactSet {
+        let mut fs = FactSet::new();
+        for (pred, args) in rows {
+            fs.insert(pred, args.clone());
+        }
+        fs
+    }
+
+    fn s(v: &str) -> Term {
+        Term::ConstStr(v.to_string())
+    }
+
+    fn n(v: f64) -> Term {
+        Term::ConstFloat(OrderedFloat(v))
+    }
+
+    fn var(v: &str) -> Term {
+        Term::Var(v.to_string())
+    }
+
+    fn atom(predicate: &str, args: Vec<Term>) -> Atom {
+        Atom {
+            predicate: predicate.to_string(),
+            args,
+        }
+    }
+
+    /// `hit(X) :- num(X, V)` with `filter` on top, built directly because the
+    /// legacy filter variants are no longer emitted by the parser.
+    fn rule_with_filter(filter: BuiltinFilter) -> DatalogRule {
+        DatalogRule {
+            head: atom("hit", vec![var("X")]),
+            body: vec![atom("num", vec![var("X"), var("V")])],
+            filters: vec![filter],
+            aggregates: Vec::new(),
+            negated: Vec::new(),
+            head_exprs: Vec::new(),
+            bindings: Vec::new(),
+        }
+    }
+
+    // ── GAP-146: a type error in a legacy comparison poisons ──────
+
+    #[test]
+    fn a_legacy_threshold_on_a_bound_non_number_derives_nothing() {
+        let corpus = facts(&[
+            ("num", vec![s("a"), s("not-a-number")]),
+            ("num", vec![s("b"), n(9.0)]),
+        ]);
+        for filter in [
+            BuiltinFilter::GreaterThan("V".into(), 5.0),
+            BuiltinFilter::LessThan("V".into(), 50.0),
+        ] {
+            let (all, _) = evaluate(&[rule_with_filter(filter.clone())], &corpus, 10, 1_000);
+            let hits = all.get("hit").cloned().unwrap_or_default();
+            assert!(
+                !hits.contains(&vec![s("a")]),
+                "{filter:?} on a string must be Undefined and fail, got {hits:?}"
+            );
+            assert!(
+                hits.contains(&vec![s("b")]),
+                "{filter:?} on a number still decides"
+            );
+        }
+    }
+
+    // ── GAP-147: Unbound is sticky through && and || (SF-13) ──────
+
+    fn gt5(v: &str) -> BuiltinFilter {
+        use crate::types::{CmpOp, FilterExpr};
+        BuiltinFilter::Compare {
+            op: CmpOp::Gt,
+            lhs: FilterExpr::Var(v.into()),
+            rhs: FilterExpr::LitNum(OrderedFloat(5.0)),
+        }
+    }
+
+    fn constant(holds: bool) -> BuiltinFilter {
+        use crate::types::{CmpOp, FilterExpr};
+        BuiltinFilter::Compare {
+            op: if holds { CmpOp::Eq } else { CmpOp::Ne },
+            lhs: FilterExpr::LitNum(OrderedFloat(1.0)),
+            rhs: FilterExpr::LitNum(OrderedFloat(1.0)),
+        }
+    }
+
+    fn not(f: BuiltinFilter) -> BuiltinFilter {
+        BuiltinFilter::Not(Box::new(f))
+    }
+
+    #[test]
+    fn x_and_x_and_true_agree_under_negation() {
+        // `X` and `X && true` must be interchangeable everywhere, including
+        // under `!`. With `&&` collapsing Unbound into True they were not:
+        // `!(X > 5)` passed and `!(X > 5 && true)` failed.
+        let unbound = HashMap::new();
+        let plain = not(gt5("X"));
+        let conj = not(BuiltinFilter::All(vec![gt5("X"), constant(true)]));
+        let disj = not(BuiltinFilter::Any(vec![gt5("X"), constant(false)]));
+        assert_eq!(eval_filter(&plain, &unbound), Verdict::Unbound);
+        assert_eq!(eval_filter(&conj, &unbound), eval_filter(&plain, &unbound));
+        assert_eq!(eval_filter(&disj, &unbound), eval_filter(&plain, &unbound));
+        assert_eq!(
+            check_one_filter(&conj, &unbound),
+            check_one_filter(&plain, &unbound)
+        );
+        assert_eq!(
+            check_one_filter(&disj, &unbound),
+            check_one_filter(&plain, &unbound)
+        );
+    }
+
+    #[test]
+    fn the_connectives_follow_the_kleene_precedence_tables() {
+        // `&&`: Undefined > False > Unknown > Unbound > True.
+        // `||`: Undefined > True > Unknown > Unbound > False.
+        // (FerrosaFormal.Memory.Kleene `vand` / `vor`.)
+        use Verdict::*;
+        let all = [True, False, Unknown, Undefined, Unbound];
+        let rank_and = |v: Verdict| match v {
+            Undefined => 4,
+            False => 3,
+            Unknown => 2,
+            Unbound => 1,
+            True => 0,
+        };
+        let rank_or = |v: Verdict| match v {
+            Undefined => 4,
+            True => 3,
+            Unknown => 2,
+            Unbound => 1,
+            False => 0,
+        };
+        for a in all {
+            for b in all {
+                let expect_and = if rank_and(a) >= rank_and(b) { a } else { b };
+                let expect_or = if rank_or(a) >= rank_or(b) { a } else { b };
+                assert_eq!(combine_all(&[a, b]), expect_and, "{a:?} && {b:?}");
+                assert_eq!(combine_any(&[a, b]), expect_or, "{a:?} || {b:?}");
+            }
+        }
+    }
+
+    // ── GAP-148: every head variable must be range-restricted ─────
+
+    #[test]
+    fn a_head_variable_no_body_atom_binds_is_refused_at_load() {
+        // This loaded and derived `p(a, Y)` with Y a variable: a non-ground
+        // fact that matches everything downstream.
+        let err = parse_rule("p(X, Y) :- q(X).")
+            .expect_err("a head variable nothing binds must not load")
+            .to_string();
+        assert!(err.contains('Y'), "must name the variable: {err}");
+        assert!(err.contains("p(X, Y)"), "must name the rule: {err}");
+    }
+
+    #[test]
+    fn an_anonymous_head_variable_is_refused_at_load() {
+        let err = parse_rule("p(X, _) :- q(X).").unwrap_err().to_string();
+        assert!(err.contains("p(X, _)"), "{err}");
+    }
+
+    #[test]
+    fn a_head_variable_only_an_aggregate_groups_by_is_refused_beside_a_body_atom() {
+        // With a positive atom present the evaluator never binds an
+        // aggregate's group variables, so X here would reach the head unbound.
+        let err = parse_rule("p(X, N) :- item(Y), count(edge(X, Y), N).")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains('X'), "{err}");
+    }
+
+    #[test]
+    fn range_restricted_heads_still_load_and_derive_ground_facts() {
+        for text in [
+            "p(X, Y) :- q(X), r(X, Y).",
+            "p(X, D) :- q(X, V), D := V * 2.",
+            "p(X, N) :- count(edge(X, _), N).",
+            "p(X, N) :- node(X), count(edge(X, _), N).",
+            "p(X, \"k\") :- q(X).",
+            "p(X, V + 1) :- q(X, V).",
+        ] {
+            parse_rule(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        }
+        let corpus = facts(&[
+            ("q", vec![s("a"), n(1.0)]),
+            ("edge", vec![s("a"), s("b")]),
+            ("node", vec![s("a")]),
+        ]);
+        let rules = vec![
+            parse_rule("d(X, D) :- q(X, V), D := V * 2.").unwrap(),
+            parse_rule("c(X, N) :- node(X), count(edge(X, _), N).").unwrap(),
+            parse_rule("g(X, N) :- count(edge(X, _), N).").unwrap(),
+        ];
+        let (all, _) = evaluate(&rules, &corpus, 10, 1_000);
+        for pred in ["d", "c", "g"] {
+            assert_ground(&all, pred);
+        }
+    }
+
+    fn assert_ground(all: &FactSet, pred: &str) {
+        let rows = all.get(pred).cloned().unwrap_or_default();
+        assert!(!rows.is_empty(), "{pred} derived nothing");
+        for row in rows {
+            assert!(
+                row.iter().all(|t| !matches!(t, Term::Var(_))),
+                "{pred} derived a non-ground fact {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_computed_head_argument_over_an_aggregate_is_computed() {
+        // The aggregate path built its head with `instantiate`, skipping head
+        // expressions, so this derived e(a, "_headexpr_1") — the parser's
+        // placeholder string — instead of e(a, 2).
+        let corpus = facts(&[("edge", vec![s("a"), s("b")]), ("node", vec![s("a")])]);
+        let rule = parse_rule("e(X, N + 1) :- node(X), count(edge(X, _), N).").unwrap();
+        let (all, _) = evaluate(&[rule], &corpus, 10, 1_000);
+        let rows = all.get("e").cloned().unwrap_or_default();
+        assert_eq!(
+            rows.into_iter().collect::<Vec<_>>(),
+            vec![vec![s("a"), n(2.0)]]
+        );
+    }
+
+    // ── GAP-150: provenance is the union over ALL derivations ─────
+
+    fn cited(fact: &DerivedFact) -> std::collections::BTreeSet<(String, String)> {
+        fact.provenance
+            .iter()
+            .map(|p| (p.parent_pred.clone(), p.parent_src.clone()))
+            .collect()
+    }
+
+    fn derived_one<'a>(derived: &'a [DerivedFact], pred: &str) -> &'a DerivedFact {
+        let matching: Vec<&DerivedFact> = derived.iter().filter(|d| d.pred == pred).collect();
+        assert_eq!(matching.len(), 1, "one DerivedFact per fact: {matching:?}");
+        matching[0]
+    }
+
+    #[test]
+    fn a_second_derivation_in_the_same_round_adds_its_provenance() {
+        // v(x) has two derivations, from a finance row and from an
+        // engineering row. Keeping only the first would let a caller cleared
+        // for one see a fact the other also supports (D11.3, Q-IFLOW-05).
+        let corpus = facts(&[("finance", vec![s("x")]), ("eng", vec![s("x")])]);
+        let rules = vec![
+            parse_rule("v(X, X) :- finance(X).").unwrap(),
+            parse_rule("v(X, X) :- eng(X).").unwrap(),
+        ];
+        let (_, derived) = evaluate(&rules, &corpus, 10, 1_000);
+        let v = derived_one(&derived, "v");
+        assert!(cited(v).contains(&("finance".into(), "x".into())), "{v:?}");
+        assert!(cited(v).contains(&("eng".into(), "x".into())), "{v:?}");
+        assert_eq!(v.support_count as usize, v.provenance.len());
+    }
+
+    #[test]
+    fn a_derivation_found_in_a_later_round_adds_its_provenance() {
+        // v(x) is derived in round 1 from `finance`; its second derivation
+        // goes through w(x), which only exists after round 1.
+        let corpus = facts(&[("finance", vec![s("x")]), ("eng", vec![s("x")])]);
+        let rules = vec![
+            parse_rule("v(X, X) :- finance(X).").unwrap(),
+            parse_rule("w(X, X) :- eng(X).").unwrap(),
+            parse_rule("v(X, Y) :- w(X, Y).").unwrap(),
+            // A dependant: it cites v(x), whose provenance now names both.
+            parse_rule("u(X, Y) :- v(X, Y).").unwrap(),
+        ];
+        let (_, derived) = evaluate(&rules, &corpus, 10, 1_000);
+        let v = derived_one(&derived, "v");
+        assert!(cited(v).contains(&("finance".into(), "x".into())), "{v:?}");
+        assert!(cited(v).contains(&("w".into(), "x".into())), "{v:?}");
+        let u = derived_one(&derived, "u");
+        assert!(cited(u).contains(&("v".into(), "x".into())), "{u:?}");
+    }
+
+    #[test]
+    fn the_provenance_union_does_not_depend_on_rule_order() {
+        let corpus = facts(&[
+            ("finance", vec![s("x")]),
+            ("eng", vec![s("x")]),
+            ("ops", vec![s("x")]),
+        ]);
+        let texts = [
+            "v(X, X) :- finance(X).",
+            "v(X, X) :- eng(X).",
+            "v(X, X) :- ops(X).",
+        ];
+        let forward: Vec<DatalogRule> = texts.iter().map(|t| parse_rule(t).unwrap()).collect();
+        let reversed: Vec<DatalogRule> = forward.iter().rev().cloned().collect();
+        let (_, a) = evaluate(&forward, &corpus, 10, 1_000);
+        let (_, b) = evaluate(&reversed, &corpus, 10, 1_000);
+        assert_eq!(cited(derived_one(&a, "v")), cited(derived_one(&b, "v")));
+        assert_eq!(cited(derived_one(&a, "v")).len(), 3);
+    }
+
+    #[test]
+    fn re_deriving_the_same_way_every_round_does_not_duplicate_provenance() {
+        // A derivation can be found more than once — through several body
+        // positions, or again in a later round. Finding it again must not
+        // grow the provenance.
+        let corpus = facts(&[
+            ("edge", vec![s("a"), s("b")]),
+            ("edge", vec![s("b"), s("c")]),
+        ]);
+        let rules = vec![
+            parse_rule("r(X, Y) :- edge(X, Y).").unwrap(),
+            parse_rule("r(X, Z) :- r(X, Y), edge(Y, Z).").unwrap(),
+        ];
+        let (_, derived) = evaluate(&rules, &corpus, 10, 1_000);
+        for fact in &derived {
+            let unique: std::collections::BTreeSet<_> = fact
+                .provenance
+                .iter()
+                .map(|p| (&p.parent_src, &p.parent_pred, &p.parent_dst, &p.parent_kind))
+                .collect();
+            assert_eq!(unique.len(), fact.provenance.len(), "{fact:?}");
+        }
+    }
+}
+
+/// GAP-149: semi-naive evaluation must give exactly the naive answer — the
+/// same facts, and for every derived fact the same rule id, the same merged
+/// provenance, support count and confidence, and the same completeness.
+#[cfg(test)]
+mod semi_naive_equivalence {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const DOMAIN: [&str; 4] = ["a", "b", "c", "d"];
+    const BODY_PREDS: [&str; 5] = ["e0", "e1", "p0", "p1", "p2"];
+    const VARS: [&str; 3] = ["X", "Y", "Z"];
+
+    /// One generated rule: a head predicate, body atoms as (predicate, var,
+    /// var) indexes, head variable picks, and an optional negated base atom.
+    type RuleSpec = (
+        usize,
+        Vec<(usize, usize, usize)>,
+        (usize, usize),
+        Option<(usize, usize)>,
+    );
+
+    fn rule_text((head, body, (h0, h1), negated): &RuleSpec) -> String {
+        let atoms: Vec<String> = body
+            .iter()
+            .map(|(p, a, b)| format!("{}({}, {})", BODY_PREDS[*p], VARS[*a], VARS[*b]))
+            .collect();
+        // Head and negated variables come from the body, so every generated
+        // rule is range-restricted.
+        let bound: Vec<&str> = body
+            .iter()
+            .flat_map(|(_, a, b)| [VARS[*a], VARS[*b]])
+            .collect();
+        let pick = |i: usize| bound[i % bound.len()];
+        let mut parts = atoms;
+        if let Some((n0, n1)) = negated {
+            parts.push(format!("not e1({}, {})", pick(*n0), pick(*n1)));
+        }
+        format!(
+            "p{head}({}, {}) :- {}.",
+            pick(*h0),
+            pick(*h1),
+            parts.join(", ")
+        )
+    }
+
+    fn rule_spec() -> impl Strategy<Value = RuleSpec> {
+        (
+            0usize..3,
+            prop::collection::vec((0usize..5, 0usize..3, 0usize..3), 1..4),
+            (0usize..6, 0usize..6),
+            prop::option::of((0usize..6, 0usize..6)),
+        )
+    }
+
+    type Answer = (
+        BTreeSet<(String, Vec<String>)>,
+        BTreeMap<(String, String, String), (String, BTreeSet<StepKey>, i32, u64)>,
+        String,
+    );
+
+    fn answer(strategy: Fixpoint, rules: &[DatalogRule], base: &FactSet) -> Answer {
+        let now = chrono::Utc::now();
+        let (facts, derived, completeness) =
+            evaluate_with(strategy, rules, base, 100, 10_000, now).expect("stratifies");
+        let facts = facts
+            .facts
+            .iter()
+            .flat_map(|(pred, rows)| {
+                rows.iter()
+                    .map(move |row| (pred.clone(), row.iter().map(term_to_string).collect()))
+            })
+            .collect();
+        let derived = derived
+            .iter()
+            .map(|d| {
+                (
+                    (d.pred.clone(), d.src_id.clone(), d.dst_id.clone()),
+                    (
+                        d.rule_id.clone(),
+                        d.provenance.iter().map(step_key).collect(),
+                        d.support_count,
+                        d.confidence.to_bits(),
+                    ),
+                )
+            })
+            .collect();
+        (facts, derived, format!("{completeness:?}"))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn semi_naive_matches_naive_on_facts_and_provenance(
+            base in prop::collection::vec((0usize..2, 0usize..4, 0usize..4), 0..12),
+            specs in prop::collection::vec(rule_spec(), 1..7),
+        ) {
+            let mut facts = FactSet::new();
+            for (p, x, y) in &base {
+                facts.insert(
+                    &format!("e{p}"),
+                    vec![
+                        Term::ConstStr(DOMAIN[*x].into()),
+                        Term::ConstStr(DOMAIN[*y].into()),
+                    ],
+                );
+            }
+            let rules: Vec<DatalogRule> = specs
+                .iter()
+                .map(|spec| parse_rule(&rule_text(spec)).expect("generated rule parses"))
+                .collect();
+            let naive = answer(Fixpoint::Naive, &rules, &facts);
+            let semi = answer(Fixpoint::SemiNaive, &rules, &facts);
+            prop_assert_eq!(naive, semi);
+        }
+    }
+
+    #[test]
+    fn the_generator_produces_recursion_and_negation() {
+        // Non-vacuity: the programs above are not all trivial.
+        let recursive: RuleSpec = (0, vec![(2, 0, 1), (0, 1, 2)], (0, 3), None);
+        assert_eq!(rule_text(&recursive), "p0(X, Z) :- p0(X, Y), e0(Y, Z).");
+        let negated: RuleSpec = (1, vec![(0, 0, 1)], (0, 1), Some((1, 0)));
+        assert_eq!(rule_text(&negated), "p1(X, Y) :- e0(X, Y), not e1(Y, X).");
     }
 }

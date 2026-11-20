@@ -1,0 +1,138 @@
+#!/bin/sh
+# ferrosa-memory-setup — what /ferrosa-memory:setup runs (harness-plugins D13).
+#
+# Step 1, install: download the binaries releases.lock pins for this platform
+# into <plugin data>/bin, verify each against its sha256, and install them only
+# when every one verified. A row that is UNPINNED refuses the whole install:
+# nothing unverified is ever downloaded, let alone run.
+#
+# Steps 2-4 of D13 (start a supervised single node, provision the tenant, store
+# the credential in the keychain) are not implemented here yet. After step 1
+# this reports what the MCP launcher still needs and exits 3, so a caller can
+# tell "installed, not configured" from success (0) and failure (1).
+#
+# PLUGIN_VARIANT (libexec/plugin.sh) decides what is needed: the local plugin
+# runs the server itself (fmem, ferrosa-memory-mcp, ferrosa and a stdio
+# config); the remote plugin reaches a server over HTTP and needs only fmem,
+# for its hooks.
+#
+#   ferrosa-memory-setup            install, then report
+#   ferrosa-memory-setup --check    report only: what resolves, what is missing
+set -eu
+
+PLUGIN_ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+. "$PLUGIN_ROOT/libexec/plugin.sh"
+LOCK="$PLUGIN_ROOT/releases.lock"
+case "${PLUGIN_VARIANT:?}" in
+  local) BINARIES="fmem ferrosa-memory-mcp ferrosa" ;;
+  remote) BINARIES="fmem" ;;
+  *) echo "ferrosa-memory-setup: unknown PLUGIN_VARIANT $PLUGIN_VARIANT" >&2; exit 1 ;;
+esac
+
+fail() {
+  plugin_say "$*"
+  exit 1
+}
+
+platform() {
+  os=$(uname -s)
+  arch=$(uname -m)
+  case "$os/$arch" in
+    Darwin/arm64) echo darwin-arm64 ;;
+    Linux/x86_64) echo linux-x86_64 ;;
+    Linux/aarch64 | Linux/arm64) echo linux-aarch64 ;;
+    Darwin/*) fail "Ferrosa Memory is built for Apple Silicon only; this Mac is $arch." ;;
+    *) fail "no Ferrosa Memory build for $os/$arch." ;;
+  esac
+}
+
+sha256_of() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    fail "neither shasum nor sha256sum is installed, so a download cannot be verified."
+  fi
+}
+
+report() {
+  missing=0
+  for name in $BINARIES; do
+    if resolve_bin "$name"; then
+      plugin_say "  $name: $RESOLVED (from $RESOLVED_FROM)"
+    else
+      plugin_say "  $name: missing"
+      missing=1
+    fi
+  done
+  [ "$PLUGIN_VARIANT" = local ] || return $missing
+  config=${FERROSA_MEMORY_CONFIG:-${FERROSA_HOME:-$HOME/.ferrosa}/config/ferrosa-memory-stdio.toml}
+  if [ -f "$config" ]; then
+    plugin_say "  config: $config"
+  else
+    plugin_say "  config: missing ($config)"
+    missing=1
+  fi
+  return $missing
+}
+
+install_pinned() {
+  plat=$(platform)
+  data=$(plugin_data_dir) || fail "no plugin data directory: run this from the harness that installed the plugin, or set FERROSA_PLUGIN_DATA."
+  [ -f "$LOCK" ] || fail "$LOCK is missing; the plugin is incomplete."
+  version=$(awk '$1 == "version" { print $2; exit }' "$LOCK")
+
+  unpinned=
+  for name in $BINARIES; do
+    row=$(awk -v p="$plat" -v b="$name" '$1 == p && $2 == b { print $3 " " $4; exit }' "$LOCK")
+    [ -n "$row" ] || fail "releases.lock has no $name for $plat."
+    case "$row" in UNPINNED*) unpinned="$unpinned $name" ;; esac
+  done
+  if [ -n "$unpinned" ]; then
+    fail "no verified release is pinned for Ferrosa Memory $version on $plat (unpinned:$unpinned). Nothing was downloaded. Until the public build publishes a release, use an existing install (~/.ferrosa/bin or Homebrew) or point FERROSA_MEMORY_BIN_DIR at a local build."
+  fi
+
+  command -v curl >/dev/null 2>&1 || fail "curl is not installed."
+  stage="$data/bin.staging.$$"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  trap 'rm -rf "$stage"' EXIT
+  for name in $BINARIES; do
+    set -- $(awk -v p="$plat" -v b="$name" '$1 == p && $2 == b { print $3, $4; exit }' "$LOCK")
+    want=$1
+    url=$2
+    plugin_say "downloading $name $version for $plat"
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$stage/$name" "$url" || fail "download of $name from $url failed."
+    got=$(sha256_of "$stage/$name")
+    [ "$got" = "$want" ] || fail "$name from $url has sha256 $got, but releases.lock pins $want. Nothing was installed."
+    chmod 0755 "$stage/$name"
+  done
+  mkdir -p "$data/bin"
+  for name in $BINARIES; do
+    mv -f "$stage/$name" "$data/bin/$name"
+  done
+  plugin_say "installed Ferrosa Memory $version into $data/bin"
+}
+
+case "${1:-}" in
+  --check)
+    plugin_say "Ferrosa Memory plugin, as resolved now:"
+    report && exit 0
+    exit 3
+    ;;
+  '')
+    if ! report >/dev/null 2>&1 || [ -n "${FERROSA_MEMORY_SETUP_FORCE:-}" ]; then
+      install_pinned
+    fi
+    plugin_say "Ferrosa Memory plugin, as resolved now:"
+    if report; then
+      exit 0
+    fi
+    plugin_say "Not done: starting a supervised local node, provisioning a tenant and storing its credential (harness-plugins D13 steps 2-4) are not automated yet. Use an existing Ferrosa Memory install, or set the plugin's config_file option to a stdio config."
+    exit 3
+    ;;
+  *)
+    fail "usage: ferrosa-memory-setup [--check]"
+    ;;
+esac

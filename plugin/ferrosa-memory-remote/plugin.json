@@ -1,0 +1,30 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ferrosa-memory-remote",
+  "version": "0.59.2",
+  "description": "Ferrosa Memory on a server you reach over HTTP: turn-recording hooks and the memory skills. Add the server itself to the harness as a Streamable HTTP MCP server.",
+  "author": {
+    "name": "Ferrosa",
+    "url": "https://www.ferrosa.ai"
+  },
+  "homepage": "https://www.ferrosa.ai",
+  "repository": "https://github.com/ferrosadb/ferrosa-memory",
+  "license": "Apache-2.0",
+  "keywords": ["memory", "mcp", "knowledge-graph", "ferrosa", "agent-memory", "remote"],
+  "extensions": {
+    "com.openai": {
+      "hooks": "./hooks/codex-hooks.json",
+      "onboardingSkill": "./skills/setup/SKILL.md",
+      "interface": {
+        "displayName": "Ferrosa Memory (remote server)",
+        "shortDescription": "Durable agent memory on a Ferrosa server you reach over HTTP",
+        "developerName": "Ferrosa",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"]
+      }
+    },
+    "ai.ferrosa": {
+      "portableMcp": "none: Agent Plugins 1.0.0 mcp.json has no per-user values, so a server URL each user chooses cannot be shipped in it"
+    }
+  }
+}

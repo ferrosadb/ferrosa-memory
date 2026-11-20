@@ -34,6 +34,43 @@ pub fn tenant_global_session_uuid(tenant_id: Uuid) -> Uuid {
     Uuid::new_v5(&FMEM_GLOBAL_SESSION_NS, tenant_id.as_bytes())
 }
 
+/// The default session a server owns when nobody gave it one.
+///
+/// Used when there is no `[server] session_id`, no
+/// `FERROSA_MEMORY_SESSION_ID` and no agent session in the environment — the
+/// installed desktop service, `fmem`, and any MCP client without a
+/// session-start hook. It used to be `Uuid::new_v4()` per process start, which
+/// stranded every session-scoped entity at each restart (DT-44): an upgrade,
+/// a reboot or a crash moved the server to a new, empty partition while the
+/// old one stayed listed but unsearchable.
+///
+/// Deterministic, so every process for the same workspace lands in the same
+/// partition. The workspace is empty for a service; tenants stay separate
+/// because the partition key is `(tenant_id, session_id)`.
+pub fn server_owned_session_uuid(workspace: &str) -> Uuid {
+    let workspace = if workspace.is_empty() {
+        "unknown-workspace"
+    } else {
+        workspace
+    };
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("ferrosa-memory:server-session:v1:{workspace}").as_bytes(),
+    )
+}
+
+/// Whether a session id looks like one a server minted at random before
+/// [`server_owned_session_uuid`] existed.
+///
+/// Every session a first-party path derives is a v5 UUID (agent sessions,
+/// non-UUID session ids, the tenant global sentinel, the server-owned
+/// session); nil is the no-session partition. A random v4 id came from a
+/// server's per-process default, a `session_start` with no agent id, or a
+/// client that minted its own.
+pub fn is_random_session(session_id: Uuid) -> bool {
+    session_id.get_version() == Some(uuid::Version::Random)
+}
+
 /// Namespace UUID for deriving tag entity_ids (UUID v5) from
 /// `(tenant_id, normalized_tag_name)`.
 ///

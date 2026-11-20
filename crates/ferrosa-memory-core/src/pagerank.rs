@@ -117,6 +117,7 @@ pub async fn update_pagerank_scores(
                     access_count: 0,
                     decay_zone: DecayZone::Knowledge,
                     updated_at: chrono::Utc::now(),
+                    decayed_at: None,
                 };
                 storage.warmth_put(ctx, &entry).await?;
             }
@@ -155,6 +156,7 @@ pub async fn update_reputation_scores(
                     access_count: 0,
                     decay_zone: DecayZone::Knowledge,
                     updated_at: chrono::Utc::now(),
+                    decayed_at: None,
                 };
                 storage.warmth_put(ctx, &entry).await?;
             }
@@ -299,6 +301,7 @@ mod tests {
             access_count: 3,
             decay_zone: DecayZone::Identity,
             updated_at: chrono::Utc::now(),
+            decayed_at: None,
         };
         storage.warmth_put(&ctx, &existing).await.unwrap();
 
@@ -410,6 +413,7 @@ mod tests {
             access_count: 7,
             decay_zone: DecayZone::Identity,
             updated_at: chrono::Utc::now(),
+            decayed_at: None,
         };
         storage.warmth_put(&ctx, &existing).await.unwrap();
 

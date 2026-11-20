@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "ferrosa-memory": {
+      "type": "stdio",
+      "command": "./bin/ferrosa-memory-mcp-launch",
+      "env": {
+        "FERROSA_PLUGIN_DATA": "${PLUGIN_DATA}",
+        "FERROSA_MEMORY_AGENT": "codex"
+      }
+    }
+  }
+}

@@ -1,0 +1,31 @@
+# Single-node Ferrosa for the OSS eval VM. Rendered by vm/oss/guest/provision.sh.
+# Every listener is guest-loopback; lima.yaml forwards only CQL and the web port.
+
+[cql]
+bind = "127.0.0.1:9042"
+auth_enabled = true
+
+[internode]
+bind = "127.0.0.1:17000"
+cluster_name = "ferrosa-oss-eval"
+
+[storage]
+data_dir = "@STATE@/ferrosa/data"
+
+[graph]
+enabled = true
+bind = "127.0.0.1:7474"
+bolt_port = 7687
+
+[sparql]
+enabled = true
+bind = "127.0.0.1:8080"
+
+[postgres]
+bind = "127.0.0.1:5432"
+
+[web]
+bind = "127.0.0.1:9090"
+
+[logging]
+directory = "@STATE@/ferrosa/logs"

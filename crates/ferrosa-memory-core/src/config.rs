@@ -14,6 +14,11 @@
 //! - `[routing]` — guideline version and batch schedule
 //! - `[rmh]` — Resonant Memory Hierarchy warmth and exploration parameters
 //! - `[datalog]` — Datalog inference engine limits and caching
+//! - `[ontology]` — validated base ontology package content
+
+//!
+//! Last revised: 2026-10-20
+//! Last changed: Added persistent search review and reserved relevant skills.
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +32,8 @@ pub struct Config {
     pub ferrosa: FerrosaCqlConfig,
     #[serde(default)]
     pub memory: MemoryConfig,
+    #[serde(default)]
+    pub ontology: OntologyConfig,
     #[serde(default)]
     pub embeddings: EmbeddingConfig,
     #[serde(default)]
@@ -57,6 +64,48 @@ pub struct Config {
     pub forget: ForgetConfig,
     #[serde(default)]
     pub consolidation: ConsolidationConfig,
+    /// Credentials for re-checking gateway assertions against the control
+    /// plane's grant rows (`memory-tenant-grants/v1`). Required when the auth
+    /// file has a `kind = "gateway"` principal.
+    #[serde(default)]
+    pub control_plane_grants: Option<ControlPlaneGrantsConfig>,
+}
+
+/// `[control_plane_grants]`: the login the memory server reads the control
+/// plane's tenant grant rows as. It must hold the `memory_grant_reader` role
+/// (ferrosa-dbaas migrations 44 and 45: SELECT on the nine contract tables,
+/// MODIFY on `audit.memory_access_events` only) and nothing else. It connects
+/// to the same cluster as `[ferrosa]`, with the same TLS settings, as its own
+/// session — never the runtime role's.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlPlaneGrantsConfig {
+    pub username: String,
+    /// The password inline. Prefer `password_env`.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// The name of an environment variable holding the password.
+    #[serde(default)]
+    pub password_env: Option<String>,
+}
+
+impl ControlPlaneGrantsConfig {
+    /// The password, from exactly one of `password` or `password_env`.
+    /// Anything else is a configuration error naming the fix.
+    pub fn resolve_password(&self) -> anyhow::Result<String> {
+        if self.username.trim().is_empty() {
+            anyhow::bail!("[control_plane_grants] username is empty");
+        }
+        match (&self.password, &self.password_env) {
+            (Some(password), None) => Ok(password.clone()),
+            (None, Some(var)) => std::env::var(var).map_err(|_| {
+                anyhow::anyhow!("[control_plane_grants] password_env names {var}, which is not set")
+            }),
+            _ => anyhow::bail!(
+                "[control_plane_grants] needs exactly one of password or password_env"
+            ),
+        }
+    }
 }
 
 /// Cross-replica consolidation coordination settings.
@@ -83,9 +132,17 @@ pub struct ConsolidationConfig {
     /// Days after which unreinforced CO_OCCURS edges are pruned. 0 = never (default: 0).
     #[serde(default)]
     pub stale_edge_max_days: u64,
-    /// Decay factor applied to CO_OCCURS edge weights each cycle (default: 0.95).
+    /// Decay factor applied to CO_OCCURS edge weights per
+    /// `edge_decay_period_seconds` without reinforcement (default: 0.95).
     #[serde(default = "default_decay_factor")]
     pub edge_decay_factor: f64,
+    /// The period `edge_decay_factor` applies over (default: 86400, one day).
+    ///
+    /// Decay used to apply the factor once per consolidation run, to every
+    /// edge of the tenant, so the rate followed how many runs happened and two
+    /// overlapping runs decayed twice. It is now a rate over elapsed time.
+    #[serde(default = "default_edge_decay_period_seconds")]
+    pub edge_decay_period_seconds: u64,
     /// Run interval between tenant-scoped consolidation attempts, even when idle.
     /// Keeps the prior "idle_seconds" behavior without relying on actual inactivity.
     #[serde(default = "default_consolidation_min_interval_seconds")]
@@ -101,9 +158,14 @@ impl Default for ConsolidationConfig {
             lease_seconds: default_consolidation_lease_seconds(),
             stale_edge_max_days: 0,
             edge_decay_factor: default_decay_factor(),
+            edge_decay_period_seconds: default_edge_decay_period_seconds(),
             min_interval_seconds: default_consolidation_min_interval_seconds(),
         }
     }
+}
+
+fn default_edge_decay_period_seconds() -> u64 {
+    86_400
 }
 
 fn default_consolidation_poll_idle_max_seconds() -> u64 {
@@ -132,6 +194,9 @@ pub struct GraphDbConfig {
     pub password: String,
     #[serde(default = "default_http_graph_url")]
     pub http_url: String,
+    /// Additional PEM CA trust for the graph HTTPS endpoint; verification remains enabled.
+    #[serde(default)]
+    pub tls_ca_path: Option<String>,
 }
 
 impl Default for GraphDbConfig {
@@ -141,6 +206,7 @@ impl Default for GraphDbConfig {
             username: default_graph_user(),
             password: default_graph_pass(),
             http_url: default_http_graph_url(),
+            tls_ca_path: None,
         }
     }
 }
@@ -435,6 +501,12 @@ fn default_retrieval_limit() -> usize {
 /// preserve the original hardcoded behaviour exactly.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 pub struct SearchConfig {
+    /// Minimum bounded skill relevance (0..1). This is a heuristic, not a probability.
+    #[serde(default = "default_skill_min_relevance")]
+    pub skill_min_relevance: f64,
+    /// Global skills reserved at the top of default searches; zero disables them.
+    #[serde(default = "default_skill_limit")]
+    pub skill_limit: usize,
     /// Minimum number of candidates required before the LLM judge reranks.
     #[serde(default = "default_rerank_min_candidates")]
     pub rerank_min_candidates: usize,
@@ -458,6 +530,8 @@ pub struct SearchConfig {
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
+            skill_min_relevance: default_skill_min_relevance(),
+            skill_limit: default_skill_limit(),
             rerank_min_candidates: default_rerank_min_candidates(),
             rerank_max_candidates: default_rerank_max_candidates(),
             rerank_min_score_coverage: default_rerank_min_score_coverage(),
@@ -465,6 +539,13 @@ impl Default for SearchConfig {
             fusion: FusionTuningConfig::default(),
         }
     }
+}
+
+fn default_skill_min_relevance() -> f64 {
+    0.6
+}
+fn default_skill_limit() -> usize {
+    1
 }
 
 /// Fusion weight overrides (`[search.fusion]` section).
@@ -802,6 +883,22 @@ pub struct FerrosaCqlConfig {
     pub admin_username: Option<String>,
     #[serde(default)]
     pub admin_password: Option<String>,
+    /// Explicitly declare that the CQL cluster enforces role authentication.
+    ///
+    /// When `true`, startup bootstraps the schema as the ADMIN role above,
+    /// then grants the runtime role (`username`) what it needs on the
+    /// keyspace, then serves as `username` only. When `false`, the auth
+    /// bootstrap path is not taken at all and no admin credentials are used —
+    /// byte-identical to a cluster without auth.
+    ///
+    /// `None` (unset) keeps the historical behaviour: the auth bootstrap runs
+    /// when `FERROSA_AUTH_ENABLED` asks for it, or when an admin pair is
+    /// configured (an admin pair on a cluster without auth does nothing).
+    /// The env var still wins over a `None` here, but never over an explicit
+    /// `false` — a config that says "no auth" is not silently overridden by
+    /// the environment.
+    #[serde(default)]
+    pub auth_enabled: Option<bool>,
     /// Path to the PEM CA bundle signing the Ferrosa cluster's CQL
     /// certificate. `Some` enables TLS and verifies the server against this
     /// CA; `None` connects in plaintext.
@@ -837,6 +934,18 @@ pub struct MemoryConfig {
     pub max_entities: u32,
 }
 
+/// The immutable, versioned ontology package available to the server.
+///
+/// Validation happens during startup when this is configured. A missing or
+/// tampered package therefore fails closed instead of silently falling back to
+/// the server's built-in vocabulary.
+#[derive(Debug, Default, Deserialize)]
+pub struct OntologyConfig {
+    /// Directory containing `manifest.json` and its relative resources.
+    #[serde(default)]
+    pub package_dir: Option<PathBuf>,
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
@@ -853,6 +962,14 @@ impl Default for MemoryConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbeddingConfig {
+    /// Explicit private file containing the caller's local bearer token.
+    /// Used by both health and embedding requests; never a worker credential.
+    #[serde(default)]
+    pub api_key_file: Option<std::path::PathBuf>,
+    /// HTTP request deadline, 1..=300 seconds. Pool profiles can set 60 to
+    /// cover a bounded queue plus peer work. Existing profiles keep 10.
+    #[serde(default = "default_embedding_request_timeout_seconds")]
+    pub request_timeout_seconds: u64,
     /// Which runtime serves embeddings.
     ///
     /// `ollama` speaks Ollama's own `/api/embed`. Everything else in the
@@ -881,6 +998,26 @@ pub struct EmbeddingConfig {
     pub max_input_chars: usize,
     #[serde(default = "default_ner_model")]
     pub ner_model: String,
+    /// Prefix prepended to text being STORED, before embedding.
+    ///
+    /// Model-specific, which is why it is configuration and not code:
+    ///   nomic-embed-text-*  "search_document: "
+    ///   e5 / multilingual-e5 "passage: "
+    ///   gte, bge-m3          none
+    ///
+    /// Defaults to empty, so a model that wants no prefix behaves exactly as
+    /// before and switching providers needs no code change. A model that DOES
+    /// want one and does not get it produces no error — inputs simply land off
+    /// the distribution it was trained on and retrieval quietly degrades.
+    #[serde(default)]
+    pub document_prefix: String,
+    /// Prefix prepended to text being SEARCHED WITH, before embedding.
+    ///
+    /// The counterpart to `document_prefix` — "search_query: " for nomic,
+    /// "query: " for e5, empty for models that do not use prefixes. Set
+    /// independently: a model may want one and not the other.
+    #[serde(default)]
+    pub query_prefix: String,
 }
 
 impl EmbeddingConfig {
@@ -903,6 +1040,8 @@ impl EmbeddingConfig {
 impl Default for EmbeddingConfig {
     fn default() -> Self {
         Self {
+            api_key_file: None,
+            request_timeout_seconds: default_embedding_request_timeout_seconds(),
             provider: default_provider(),
             base_url: String::new(),
             ollama_base_url: default_ollama_url(),
@@ -910,8 +1049,16 @@ impl Default for EmbeddingConfig {
             dimensions: default_dimensions(),
             max_input_chars: default_embedding_max_input_chars(),
             ner_model: default_ner_model(),
+            // Empty by default: a model that wants no prefix (gte, bge-m3) is
+            // unaffected, and one that does (nomic, e5) is configured for.
+            document_prefix: String::new(),
+            query_prefix: String::new(),
         }
     }
+}
+
+fn default_embedding_request_timeout_seconds() -> u64 {
+    10
 }
 
 #[derive(Debug, Deserialize)]
@@ -924,6 +1071,18 @@ pub struct SecurityConfig {
     pub anomaly_sigma_threshold: f64,
     #[serde(default = "default_true")]
     pub anomaly_alerts_enabled: bool,
+    /// Require TWO distinct person approvals of the same rule or claim
+    /// version before the runtime loads it (U45, D10). Default: off — the
+    /// single-approver flow of PR #100.
+    ///
+    /// Read ONCE at startup and logged with the source that decided it. The
+    /// `FERROSA_MEMORY_ENHANCED_SECURITY_MODE` environment variable can turn
+    /// the mode on but never off: the strictest of the two sources wins, and
+    /// an unrecognised environment value refuses startup. Changing the mode
+    /// is an operator action that requires a restart, and disabling it later
+    /// does not cancel artifacts approved while it was on.
+    #[serde(default)]
+    pub enhanced_security_mode: bool,
 }
 
 impl Default for SecurityConfig {
@@ -933,6 +1092,7 @@ impl Default for SecurityConfig {
             anomaly_detection_enabled: true,
             anomaly_sigma_threshold: default_sigma(),
             anomaly_alerts_enabled: true,
+            enhanced_security_mode: false,
         }
     }
 }
@@ -1131,31 +1291,173 @@ fn default_reuse_factor() -> f64 {
     1.0
 }
 
-/// Resolve the config file path. Checks, in order:
-/// 1. `FERROSA_MEMORY_CONFIG` env var
-/// 2. `./ferrosa-memory.toml` (current directory)
-/// 3. `~/.config/ferrosa/memory.toml`
+/// Why a config file could not be located. Every variant names the cause so the
+/// process can exit with one clear line instead of falling back to defaults.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ConfigLocateError {
+    /// `--config <path>` named a file that is missing or unreadable.
+    #[error("--config {}: {reason}", path.display())]
+    ExplicitUnusable { path: PathBuf, reason: String },
+    /// `FERROSA_MEMORY_CONFIG` is set but its file is missing or unreadable.
+    #[error("FERROSA_MEMORY_CONFIG is set to {} but {reason}", path.display())]
+    EnvUnusable { path: PathBuf, reason: String },
+    /// A default-location candidate exists but cannot be inspected.
+    #[error("cannot inspect config candidate {}: {reason}", path.display())]
+    CandidateUnreadable { path: PathBuf, reason: String },
+    /// Nothing was named and no default location holds a config file.
+    #[error("no memory config found; tried: {tried}")]
+    NotFound { tried: String },
+}
+
+/// Every input to config resolution, so the order can be tested without
+/// touching the process environment or working directory.
+#[derive(Debug, Clone, Copy)]
+pub struct LocateInputs<'a> {
+    /// Value of `--config`, if given.
+    pub explicit: Option<&'a Path>,
+    /// Value of `FERROSA_MEMORY_CONFIG`, if the variable is set (even empty).
+    pub env: Option<&'a std::ffi::OsStr>,
+    /// `./ferrosa-memory.toml`.
+    pub cwd_file: &'a Path,
+    /// `~/.ferrosa/config/ferrosa-memory.toml`, when a home directory is known.
+    ///
+    /// This is the path the installer writes on a host it installed. A host the
+    /// installer set up has no other config file, so leaving this out of the
+    /// search reports a working installation as "no memory config found" —
+    /// which is what a binary run bare, or doctor, does on an installed host.
+    pub install_file: Option<&'a Path>,
+    /// `~/.config/ferrosa/memory.toml`, when the config dir is known.
+    pub user_file: Option<&'a Path>,
+}
+
+enum Probe {
+    Usable,
+    Missing,
+    Bad(String),
+}
+
+fn probe_config_file(path: &Path) -> Probe {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => match std::fs::File::open(path) {
+            Ok(_) => Probe::Usable,
+            Err(e) => Probe::Bad(format!("cannot be read: {e}")),
+        },
+        Ok(_) => Probe::Bad("is not a regular file".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Probe::Missing,
+        Err(e) => Probe::Bad(format!("cannot be read: {e}")),
+    }
+}
+
+fn required_file(path: &Path) -> Result<(), String> {
+    match probe_config_file(path) {
+        Probe::Usable => Ok(()),
+        Probe::Missing => Err("the file does not exist".to_string()),
+        Probe::Bad(reason) => Err(reason),
+    }
+}
+
+/// Locate the config file. Precedence, highest first:
+/// 1. `--config <path>`
+/// 2. `FERROSA_MEMORY_CONFIG`
+/// 3. `./ferrosa-memory.toml`
+/// 4. `~/.config/ferrosa/memory.toml`
+///
+/// A path that was NAMED (1, 2) must be usable; it never falls through. Only
+/// when nothing is named do the default locations get searched, and finding
+/// none is [`ConfigLocateError::NotFound`] listing every location tried.
+pub fn locate_config(inputs: &LocateInputs<'_>) -> Result<PathBuf, ConfigLocateError> {
+    if let Some(path) = inputs.explicit {
+        required_file(path).map_err(|reason| ConfigLocateError::ExplicitUnusable {
+            path: path.to_path_buf(),
+            reason,
+        })?;
+        return Ok(path.to_path_buf());
+    }
+    if let Some(raw) = inputs.env {
+        let path = PathBuf::from(raw);
+        let checked = if raw.is_empty() {
+            Err("the variable is empty".to_string())
+        } else {
+            required_file(&path)
+        };
+        checked.map_err(|reason| ConfigLocateError::EnvUnusable {
+            path: path.clone(),
+            reason,
+        })?;
+        return Ok(path);
+    }
+    let mut candidates = vec![inputs.cwd_file];
+    candidates.extend(inputs.install_file);
+    candidates.extend(inputs.user_file);
+    for candidate in &candidates {
+        match probe_config_file(candidate) {
+            Probe::Usable => return Ok(candidate.to_path_buf()),
+            Probe::Missing => {}
+            Probe::Bad(reason) => {
+                return Err(ConfigLocateError::CandidateUnreadable {
+                    path: candidate.to_path_buf(),
+                    reason,
+                });
+            }
+        }
+    }
+    let mut tried = vec![
+        "--config (not given)".to_string(),
+        "FERROSA_MEMORY_CONFIG (not set)".to_string(),
+    ];
+    tried.extend(candidates.iter().map(|c| c.display().to_string()));
+    if inputs.user_file.is_none() {
+        tried.push("~/.config/ferrosa/memory.toml (no config directory known)".to_string());
+    }
+    Err(ConfigLocateError::NotFound {
+        tried: tried.join(", "),
+    })
+}
+
+static CONFIG_PATH_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Record the `--config` path for this process. Everything that later resolves
+/// the config (load, describe, migrate) then sees the same file. Errors if an
+/// override was already set.
+pub fn set_config_path_override(path: PathBuf) -> anyhow::Result<()> {
+    CONFIG_PATH_OVERRIDE
+        .set(path)
+        .map_err(|prior| anyhow::anyhow!("config path override already set to {}", prior.display()))
+}
+
+/// Locate the config from the real process environment.
+pub fn locate_config_path() -> Result<PathBuf, ConfigLocateError> {
+    let env = std::env::var_os("FERROSA_MEMORY_CONFIG");
+    let user_file = dirs::config_dir().map(|d| d.join("ferrosa").join("memory.toml"));
+    // The layout the installer writes. `install_paths` owns this on the writing
+    // side; resolution has to know it too, or every binary invoked outside the
+    // installer's own environment (doctor, a bare MCP server) decides the host is
+    // unconfigured.
+    let install_file = dirs::home_dir().map(|home| {
+        home.join(".ferrosa")
+            .join("config")
+            .join("ferrosa-memory.toml")
+    });
+    locate_config(&LocateInputs {
+        explicit: CONFIG_PATH_OVERRIDE.get().map(PathBuf::as_path),
+        env: env.as_deref(),
+        cwd_file: Path::new("ferrosa-memory.toml"),
+        install_file: install_file.as_deref(),
+        user_file: user_file.as_deref(),
+    })
+}
+
+/// The config path in use, for reporting. `None` when nothing resolves; any
+/// other failure is logged at ERROR rather than swallowed.
 pub fn resolve_config_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("FERROSA_MEMORY_CONFIG") {
-        let path = PathBuf::from(p);
-        if path.exists() {
-            return Some(path);
+    match locate_config_path() {
+        Ok(path) => Some(path),
+        Err(ConfigLocateError::NotFound { .. }) => None,
+        Err(e) => {
+            tracing::error!("config path resolution failed: {e}");
+            None
         }
     }
-
-    let cwd = Path::new("ferrosa-memory.toml");
-    if cwd.exists() {
-        return Some(cwd.to_path_buf());
-    }
-
-    if let Some(config_dir) = dirs::config_dir() {
-        let path = config_dir.join("ferrosa").join("memory.toml");
-        if path.exists() {
-            return Some(path);
-        }
-    }
-
-    None
 }
 
 /// Load and parse config from the given TOML string.
@@ -1415,7 +1717,7 @@ pub const RATE_LIMIT_UNLIMITED: i64 = -1;
 impl ServerConfig {
     /// Per-IP budget overrides, parsed into addresses.
     ///
-    /// An unparseable address or a zero budget is an ERROR, not a skipped
+    /// An unparsable address or a zero budget is an ERROR, not a skipped
     /// entry: a tier that silently disappears rations a client at the wrong
     /// rate, and the operator sees a working server doing the wrong thing.
     pub fn resolved_rate_limit_overrides(
@@ -1628,17 +1930,197 @@ pub fn load_config_with_dbaas() -> anyhow::Result<Config> {
     Ok(config)
 }
 
-/// Load config from the resolved path, or return an error if not found.
+/// Resolve and INSTALL the enhanced-security mode a server binary runs
+/// under: the strictest of the environment variable and the config-file key,
+/// so neither can switch off what the other switched on; neither set is the
+/// single-approver default. Called once at startup, after the config loads;
+/// the value is final for the process and logged with its source. Every
+/// server binary calls this so the mode can never disagree between binaries
+/// on one machine.
+///
+/// An unrecognised environment value or a conflicting second install is an
+/// error, and the caller must exit with it rather than serve under a guessed
+/// approval policy.
+pub fn install_enhanced_security_mode(config: &Config) -> anyhow::Result<()> {
+    let settings = crate::enhanced_security::resolve_env_or_config(
+        crate::enhanced_security::read_env()?,
+        config.security.enhanced_security_mode,
+    )?;
+    crate::enhanced_security::install(settings)?;
+    Ok(())
+}
+
+/// Load config from the resolved path. Fails with [`ConfigLocateError`] (as the
+/// `anyhow` source) when no usable file is found.
 pub fn load_config() -> anyhow::Result<Config> {
-    let path = resolve_config_path().ok_or_else(|| {
-        anyhow::anyhow!(
-            "no config file found; set FERROSA_MEMORY_CONFIG or create ferrosa-memory.toml"
-        )
-    })?;
+    let path = locate_config_path()?;
     let content = std::fs::read_to_string(&path)
         .map_err(|e| anyhow::anyhow!("failed to read config at {}: {}", path.display(), e))?;
-    parse_config(&content)
-        .map_err(|e| anyhow::anyhow!("failed to parse config at {}: {}", path.display(), e))
+    let config = parse_config(&content)
+        .map_err(|e| anyhow::anyhow!("failed to parse config at {}: {}", path.display(), e))?;
+    if let Some(package_dir) = config.ontology.package_dir.as_deref() {
+        let manifest = crate::ontology::load_manifest(package_dir.join("manifest.json"))?;
+        crate::ontology::validate_package(package_dir, manifest)?;
+    }
+    Ok(config)
+}
+
+#[cfg(test)]
+mod locate_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn touch(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, "[ferrosa]\ncontact_points = [\"h:1\"]\n").expect("write fixture");
+        p
+    }
+
+    fn inputs<'a>(
+        explicit: Option<&'a Path>,
+        env: Option<&'a OsStr>,
+        cwd_file: &'a Path,
+        user_file: Option<&'a Path>,
+    ) -> LocateInputs<'a> {
+        inputs_with_install(explicit, env, cwd_file, None, user_file)
+    }
+
+    fn inputs_with_install<'a>(
+        explicit: Option<&'a Path>,
+        env: Option<&'a OsStr>,
+        cwd_file: &'a Path,
+        install_file: Option<&'a Path>,
+        user_file: Option<&'a Path>,
+    ) -> LocateInputs<'a> {
+        LocateInputs {
+            explicit,
+            env,
+            cwd_file,
+            install_file,
+            user_file,
+        }
+    }
+
+    /// The clean-install case: the installer wrote
+    /// `~/.ferrosa/config/ferrosa-memory.toml`, there is no `./ferrosa-memory.toml`
+    /// and no `~/Library/Application Support/ferrosa/memory.toml`. Before this
+    /// path was searched, every binary that did not inherit the harness's
+    /// `FERROSA_MEMORY_CONFIG` declared the host unconfigured — including
+    /// `ferrosa-memory doctor`, on the machines it was written to diagnose.
+    #[test]
+    fn install_layout_config_is_found_when_nothing_else_exists() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path().join("ferrosa-memory.toml");
+        let install = touch(d.path(), "installed.toml");
+        let got = locate_config(&inputs_with_install(None, None, &cwd, Some(&install), None));
+        assert_eq!(got, Ok(install));
+    }
+
+    /// A repository carrying `./ferrosa-memory.toml` keeps using it: the install
+    /// file is a fallback for installed hosts, not an override for developers.
+    /// This is the negative control for the test above.
+    #[test]
+    fn cwd_still_beats_the_install_layout() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = touch(d.path(), "cwd.toml");
+        let install = touch(d.path(), "installed.toml");
+        let got = locate_config(&inputs_with_install(None, None, &cwd, Some(&install), None));
+        assert_eq!(got, Ok(cwd));
+    }
+
+    #[test]
+    fn explicit_beats_env_and_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        let flag = touch(d.path(), "flag.toml");
+        let env = touch(d.path(), "env.toml");
+        let cwd = touch(d.path(), "cwd.toml");
+        let got = locate_config(&inputs(Some(&flag), Some(env.as_os_str()), &cwd, None));
+        assert_eq!(got, Ok(flag));
+    }
+
+    #[test]
+    fn missing_explicit_is_an_error_not_a_fallthrough() {
+        let d = tempfile::tempdir().unwrap();
+        let env = touch(d.path(), "env.toml");
+        let cwd = touch(d.path(), "cwd.toml");
+        let gone = d.path().join("gone.toml");
+        let err = locate_config(&inputs(Some(&gone), Some(env.as_os_str()), &cwd, None))
+            .expect_err("missing --config must fail");
+        assert!(matches!(err, ConfigLocateError::ExplicitUnusable { .. }));
+        assert!(
+            err.to_string().contains(&gone.display().to_string()),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn env_set_but_missing_is_an_error_naming_variable_and_path() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = touch(d.path(), "cwd.toml");
+        let gone = d.path().join("gone.toml");
+        let err = locate_config(&inputs(None, Some(gone.as_os_str()), &cwd, None))
+            .expect_err("env pointing at a missing file must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("FERROSA_MEMORY_CONFIG"), "{msg}");
+        assert!(msg.contains(&gone.display().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn env_set_to_a_directory_or_empty_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path().join("none.toml");
+        for raw in [d.path().as_os_str(), OsStr::new("")] {
+            let got = locate_config(&inputs(None, Some(raw), &cwd, None));
+            assert!(
+                matches!(got, Err(ConfigLocateError::EnvUnusable { .. })),
+                "{got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_env_file_still_resolves() {
+        let d = tempfile::tempdir().unwrap();
+        let env = touch(d.path(), "env.toml");
+        let cwd = d.path().join("none.toml");
+        let got = locate_config(&inputs(None, Some(env.as_os_str()), &cwd, None));
+        assert_eq!(got, Ok(env));
+    }
+
+    #[test]
+    fn defaults_are_searched_cwd_then_user() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path().join("none.toml");
+        let user = touch(d.path(), "user.toml");
+        assert_eq!(
+            locate_config(&inputs(None, None, &cwd, Some(&user))),
+            Ok(user.clone())
+        );
+        let cwd = touch(d.path(), "cwd.toml");
+        assert_eq!(
+            locate_config(&inputs(None, None, &cwd, Some(&user))),
+            Ok(cwd)
+        );
+    }
+
+    #[test]
+    fn nothing_found_lists_every_location_tried() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path().join("ferrosa-memory.toml");
+        let user = d.path().join("memory.toml");
+        let err = locate_config(&inputs(None, None, &cwd, Some(&user))).expect_err("not found");
+        let ConfigLocateError::NotFound { tried } = &err else {
+            panic!("wrong variant: {err:?}");
+        };
+        for needle in [
+            "--config",
+            "FERROSA_MEMORY_CONFIG",
+            &cwd.display().to_string(),
+            &user.display().to_string(),
+        ] {
+            assert!(tried.contains(needle), "missing {needle} in {tried}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1914,6 +2396,24 @@ contact_points = ["localhost:9042"]
             Some("/etc/ssl/cert.pem")
         );
         assert_eq!(config.server.key_path.as_deref(), Some("/etc/ssl/key.pem"));
+    }
+
+    #[test]
+    fn ontology_package_dir_is_optional_and_parsed_when_present() {
+        let config = parse_config(
+            r#"
+[ferrosa]
+contact_points = ["localhost:9042"]
+
+[ontology]
+package_dir = "/usr/share/ferrosa/ontology/ferrosa.first-run"
+"#,
+        )
+        .expect("ontology config should parse");
+        assert_eq!(
+            config.ontology.package_dir.as_deref(),
+            Some(Path::new("/usr/share/ferrosa/ontology/ferrosa.first-run"))
+        );
     }
 
     #[test]
@@ -2366,6 +2866,30 @@ http_url = "http://remote:7474"
     }
 
     #[test]
+    fn graph_ca_config_is_optional_and_parses_an_explicit_path() {
+        let omitted = parse_config("[ferrosa]\ncontact_points = ['localhost:9042']")
+            .expect("existing config parses");
+        assert_eq!(omitted.graph.tls_ca_path, None);
+        assert_eq!(GraphDbConfig::default().tls_ca_path, None);
+        let empty_section = parse_config("[ferrosa]\ncontact_points = ['localhost:9042']\n[graph]")
+            .expect("empty graph section parses");
+        assert_eq!(empty_section.graph.tls_ca_path, None);
+
+        let explicit = parse_config(
+            "[ferrosa]\ncontact_points = ['localhost:9042']\n[graph]\ntls_ca_path = '/private/graph-ca.pem'",
+        )
+        .expect("graph CA config parses");
+        assert_eq!(
+            explicit.graph.tls_ca_path.as_deref(),
+            Some("/private/graph-ca.pem")
+        );
+        assert_eq!(
+            explicit.ferrosa.tls_ca_path, None,
+            "graph trust is independent of CQL trust"
+        );
+    }
+
+    #[test]
     fn graph_config_defaults() {
         let cfg = GraphDbConfig::default();
         assert_eq!(cfg.bolt_uri, "bolt://localhost:7687");
@@ -2722,6 +3246,69 @@ reuse_factor = 1.5
 
         unsafe { std::env::remove_var("FERROSA_DBAAS_MODE") }
         assert!(!is_dbaas_mode(), "absent var must not enable DBaaS mode");
+    }
+
+    /// The grant-reader credentials parse, and the password comes from
+    /// exactly one source.
+    #[test]
+    #[serial]
+    fn control_plane_grant_credentials_resolve_from_exactly_one_source() {
+        let parse = |section: &str| {
+            parse_config(&format!(
+                "[ferrosa]\ncontact_points = [\"127.0.0.1:9042\"]\n\n[control_plane_grants]\n{section}"
+            ))
+            .expect("config parses")
+            .control_plane_grants
+            .expect("section present")
+        };
+        let inline = parse("username = \"fmem_grants\"\npassword = \"p1\"\n");
+        assert_eq!(inline.username, "fmem_grants");
+        assert_eq!(inline.resolve_password().unwrap(), "p1");
+
+        unsafe { std::env::set_var("FMEM_TEST_GRANTS_PASSWORD", "p2") };
+        let from_env = parse("username = \"u\"\npassword_env = \"FMEM_TEST_GRANTS_PASSWORD\"\n");
+        assert_eq!(from_env.resolve_password().unwrap(), "p2");
+        unsafe { std::env::remove_var("FMEM_TEST_GRANTS_PASSWORD") };
+        let error = from_env.resolve_password().unwrap_err().to_string();
+        assert!(error.contains("FMEM_TEST_GRANTS_PASSWORD"), "{error}");
+
+        let both = parse("username = \"u\"\npassword = \"a\"\npassword_env = \"B\"\n");
+        assert!(
+            both.resolve_password()
+                .unwrap_err()
+                .to_string()
+                .contains("exactly one")
+        );
+        let neither = parse("username = \"u\"\n");
+        assert!(
+            neither
+                .resolve_password()
+                .unwrap_err()
+                .to_string()
+                .contains("exactly one")
+        );
+        let blank = parse("username = \" \"\npassword = \"a\"\n");
+        assert!(
+            blank
+                .resolve_password()
+                .unwrap_err()
+                .to_string()
+                .contains("username")
+        );
+
+        assert!(
+            parse_config(
+                "[ferrosa]\ncontact_points = [\"h:9042\"]\n\n[control_plane_grants]\nusername = \"u\"\npasword = \"typo\"\n"
+            )
+            .is_err(),
+            "an unknown key in the section is refused, not ignored"
+        );
+        assert!(
+            parse_config("[ferrosa]\ncontact_points = [\"h:9042\"]\n")
+                .unwrap()
+                .control_plane_grants
+                .is_none()
+        );
     }
 
     fn minimal_config_with_proxy() -> Config {

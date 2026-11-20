@@ -1,0 +1,113 @@
+{
+  "@context": {
+    "fo": "https://ferrosa.ai/ontology/v1#",
+    "id": "@id",
+    "type": "@type",
+    "label": "http://www.w3.org/2004/02/skos/core#prefLabel",
+    "definition": "http://www.w3.org/2004/02/skos/core#definition",
+    "subclass_of": { "@id": "fo:subclass_of", "@type": "@id" },
+    "domain": { "@id": "fo:domain", "@type": "@id" },
+    "range": { "@id": "fo:range", "@type": "@id" },
+    "characteristic": "fo:characteristic",
+    "predicate_kind": "fo:predicate_kind",
+    "annotates": { "@id": "fo:annotates", "@type": "@id" },
+    "constrains": { "@id": "fo:constrains", "@type": "@id" }
+  },
+  "@graph": [
+    {
+      "id": "fo:Ontology",
+      "type": "fo:Class",
+      "label": "Ontology",
+      "definition": "A versioned set of concepts, relationships, properties, constraints, and annotations."
+    },
+    {
+      "id": "fo:Vocabulary",
+      "type": "fo:Class",
+      "label": "Vocabulary",
+      "definition": "A named, reusable subset of an ontology."
+    },
+    {
+      "id": "fo:Class",
+      "type": "fo:Class",
+      "label": "Class",
+      "definition": "A concept whose instances may be classified."
+    },
+    {
+      "id": "fo:Instance",
+      "type": "fo:Class",
+      "label": "Instance",
+      "definition": "A particular member of one or more classes."
+    },
+    {
+      "id": "fo:Relationship",
+      "type": "fo:Class",
+      "label": "Relationship",
+      "definition": "A named, typed connection between entities."
+    },
+    {
+      "id": "fo:Property",
+      "type": "fo:Class",
+      "label": "Property",
+      "definition": "A named attribute with a declared domain and range."
+    },
+    {
+      "id": "fo:Constraint",
+      "type": "fo:Class",
+      "label": "Constraint",
+      "definition": "A rule that reports whether ontology assertions are valid."
+    },
+    {
+      "id": "fo:Annotation",
+      "type": "fo:Class",
+      "label": "Annotation",
+      "definition": "Metadata attached to an ontology term or assertion."
+    },
+    {
+      "id": "fo:Profile",
+      "type": "fo:Class",
+      "label": "Profile",
+      "definition": "A named selection of identities, attributes, and disclosure rules."
+    },
+    {
+      "id": "fo:subclass_of",
+      "type": "fo:Relationship",
+      "label": "is a subclass of",
+      "domain": "fo:Class",
+      "range": "fo:Class",
+      "predicate_kind": "base",
+      "characteristic": ["transitive", "irreflexive"]
+    },
+    {
+      "id": "fo:instance_of",
+      "type": "fo:Relationship",
+      "label": "is an instance of",
+      "domain": "fo:Instance",
+      "range": "fo:Class",
+      "predicate_kind": "base"
+    },
+    {
+      "id": "fo:has_property",
+      "type": "fo:Relationship",
+      "label": "has property",
+      "domain": "fo:Class",
+      "range": "fo:Property",
+      "predicate_kind": "base"
+    },
+    {
+      "id": "fo:constrains",
+      "type": "fo:Relationship",
+      "label": "constrains",
+      "domain": "fo:Constraint",
+      "range": "fo:Class",
+      "predicate_kind": "base"
+    },
+    {
+      "id": "fo:annotates",
+      "type": "fo:Relationship",
+      "label": "annotates",
+      "domain": "fo:Annotation",
+      "range": "fo:Class",
+      "predicate_kind": "base"
+    }
+  ]
+}

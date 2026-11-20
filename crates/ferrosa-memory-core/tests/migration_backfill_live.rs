@@ -2,55 +2,58 @@
 #![allow(deprecated)]
 //! Live round-trip for the streaming SELECT-INTO backfill (uuid -> text endpoints).
 //!
-//! Run with a healthy 3-node dev cluster on :19042:
-//!   FERROSA_TEST_CONTAINERS=1 cargo test -p ferrosa-memory-core \
-//!     --test migration_backfill_live -- --ignored --nocapture
+//! Run against the isolated cluster selected by FERROSA_TEST_CQL_PORT:
+//!   FERROSA_TEST_CONTAINERS=1 FERROSA_TEST_CQL_PORT=19542 \
+//!     cargo nextest run --profile needs_cluster \
+//!     -p ferrosa-memory-core --test migration_backfill_live
 
-use ferrosa_memory_core::migration_backfill_cql::backfill_derived_cache_endpoints;
-use scylla::frame::response::result::CqlValue;
-use scylla::{LegacySession, SessionBuilder};
-use std::collections::HashSet;
-use uuid::Uuid;
+mod needs_cluster {
+    use ferrosa_memory_core::migration_backfill_cql::backfill_derived_cache_endpoints;
+    use ferrosa_memory_core::test_cluster::TestClusterConfig;
+    use scylla::frame::response::result::CqlValue;
+    use scylla::{LegacySession, SessionBuilder};
+    use std::collections::HashSet;
+    use uuid::Uuid;
 
-async fn connect() -> LegacySession {
-    SessionBuilder::new()
-        .known_node("127.0.0.1:19042")
-        .user("ferrosa_admin", "ferrosa_admin")
-        .build_legacy()
-        .await
-        .expect("session build failed")
-}
-
-async fn run(session: &LegacySession, cql: String) {
-    session
-        .query_unpaged(cql.as_str(), ())
-        .await
-        .unwrap_or_else(|e| panic!("DDL/DML failed: {cql}\n{e}"));
-}
-
-#[tokio::test]
-#[ignore = "requires live Ferrosa cluster; run with --ignored and FERROSA_TEST_CONTAINERS=1"]
-async fn derived_cache_uuid_to_text_round_trip() {
-    if std::env::var("FERROSA_TEST_CONTAINERS").ok().as_deref() != Some("1") {
-        panic!("set FERROSA_TEST_CONTAINERS=1; needs a live Ferrosa cluster on :19042");
+    async fn connect() -> LegacySession {
+        let cluster = TestClusterConfig::from_env_or_panic();
+        SessionBuilder::new()
+            .known_node(cluster.contact_point())
+            .user("ferrosa_admin", "ferrosa_admin")
+            .build_legacy()
+            .await
+            .expect("session build failed")
     }
-    let session = connect().await;
-    let ks = "backfill_live_test";
 
-    // Clean slate.
-    let _ = session
-        .query_unpaged(format!("DROP KEYSPACE IF EXISTS {ks}"), ())
-        .await;
-    run(
-        &session,
-        format!(
-            "CREATE KEYSPACE {ks} WITH replication = \
+    async fn run(session: &LegacySession, cql: String) {
+        session
+            .query_unpaged(cql.as_str(), ())
+            .await
+            .unwrap_or_else(|e| panic!("DDL/DML failed: {cql}\n{e}"));
+    }
+
+    #[tokio::test]
+    async fn derived_cache_uuid_to_text_round_trip() {
+        if std::env::var("FERROSA_TEST_CONTAINERS").ok().as_deref() != Some("1") {
+            panic!(
+                "set FERROSA_TEST_CONTAINERS=1; needs the configured isolated Ferrosa test cluster"
+            );
+        }
+        let session = connect().await;
+        let ks = "backfill_live_test";
+
+        // Clean slate.
+        run(&session, format!("DROP KEYSPACE IF EXISTS {ks}")).await;
+        run(
+            &session,
+            format!(
+                "CREATE KEYSPACE {ks} WITH replication = \
              {{'class': 'SimpleStrategy', 'replication_factor': 1}}"
-        ),
-    )
-    .await;
-    // Source (uuid endpoints), dest v2 (text endpoints), and the progress table.
-    run(
+            ),
+        )
+        .await;
+        // Source (uuid endpoints), dest v2 (text endpoints), and the progress table.
+        run(
         &session,
         format!(
             "CREATE TABLE {ks}.derived_cache_by_query (tenant_id uuid, cache_key text, seq int, \
@@ -59,7 +62,7 @@ async fn derived_cache_uuid_to_text_round_trip() {
         ),
     )
     .await;
-    run(
+        run(
         &session,
         format!(
             "CREATE TABLE {ks}.derived_cache_by_query_v2 (tenant_id uuid, cache_key text, seq int, \
@@ -68,117 +71,121 @@ async fn derived_cache_uuid_to_text_round_trip() {
         ),
     )
     .await;
-    run(
-        &session,
-        format!(
-            "CREATE TABLE {ks}.migration_backfill_progress \
+        run(
+            &session,
+            format!(
+                "CREATE TABLE {ks}.migration_backfill_progress \
          (job text PRIMARY KEY, cursor blob, updated_at timestamp)"
-        ),
-    )
-    .await;
+            ),
+        )
+        .await;
 
-    // Seed source rows with uuid endpoints (a few partitions × clustering).
-    let tenant = Uuid::new_v4();
-    let n = 50i32;
-    let mut expected: HashSet<(String, String)> = HashSet::new();
-    let insert = session
-        .prepare(format!(
-            "INSERT INTO {ks}.derived_cache_by_query \
+        // Seed source rows with uuid endpoints (a few partitions × clustering).
+        let tenant = Uuid::new_v4();
+        let n = 50i32;
+        let mut expected: HashSet<(String, String)> = HashSet::new();
+        let insert = session
+            .prepare(format!(
+                "INSERT INTO {ks}.derived_cache_by_query \
              (tenant_id, cache_key, seq, src_id, pred, dst_id, confidence, rule_id, computed_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        ))
-        .await
-        .unwrap();
-    for i in 0..n {
-        let src = Uuid::new_v4();
-        let dst = Uuid::new_v4();
-        session
-            .execute_unpaged(
-                &insert,
-                (
-                    tenant,
-                    format!("ck{}", i % 5),
-                    i,
-                    src,
-                    "isa",
-                    dst,
-                    0.9f64,
-                    "isa:-instance_of",
-                    chrono::Utc::now(),
-                ),
+            ))
+            .await
+            .unwrap();
+        for i in 0..n {
+            let src = Uuid::new_v4();
+            let dst = Uuid::new_v4();
+            session
+                .execute_unpaged(
+                    &insert,
+                    (
+                        tenant,
+                        format!("ck{}", i % 5),
+                        i,
+                        src,
+                        "isa",
+                        dst,
+                        0.9f64,
+                        "isa:-instance_of",
+                        chrono::Utc::now(),
+                    ),
+                )
+                .await
+                .unwrap();
+            expected.insert((src.to_string(), dst.to_string()));
+        }
+
+        // First run: copies all rows, rewriting uuid endpoints to text.
+        let report = backfill_derived_cache_endpoints(&session, ks)
+            .await
+            .expect("backfill failed");
+        assert_eq!(report.rows_copied, n as u64, "should copy every source row");
+        assert!(!report.resumed, "first run starts fresh");
+
+        // Verify v2: same count, and every endpoint is the source uuid in text form.
+        let res = session
+            .query_unpaged(
+                format!("SELECT src_id, dst_id FROM {ks}.derived_cache_by_query_v2"),
+                (),
             )
             .await
             .unwrap();
-        expected.insert((src.to_string(), dst.to_string()));
-    }
-
-    // First run: copies all rows, rewriting uuid endpoints to text.
-    let report = backfill_derived_cache_endpoints(&session, ks)
-        .await
-        .expect("backfill failed");
-    assert_eq!(report.rows_copied, n as u64, "should copy every source row");
-    assert!(!report.resumed, "first run starts fresh");
-
-    // Verify v2: same count, and every endpoint is the source uuid in text form.
-    let res = session
-        .query_unpaged(
-            format!("SELECT src_id, dst_id FROM {ks}.derived_cache_by_query_v2"),
-            (),
-        )
-        .await
-        .unwrap();
-    let rows = res.rows_or_empty();
-    assert_eq!(rows.len(), n as usize, "v2 must hold every row");
-    let mut got: HashSet<(String, String)> = HashSet::new();
-    for row in &rows {
-        let src = match &row.columns[0] {
-            Some(CqlValue::Text(s)) => s.clone(),
-            other => panic!("v2 src_id must be text, got {other:?}"),
-        };
-        let dst = match &row.columns[1] {
-            Some(CqlValue::Text(s)) => s.clone(),
-            other => panic!("v2 dst_id must be text, got {other:?}"),
-        };
-        // round-trips to a valid uuid
-        assert!(
-            Uuid::parse_str(&src).is_ok(),
-            "src_id text must be a uuid: {src}"
+        let rows = res.rows_or_empty();
+        assert_eq!(rows.len(), n as usize, "v2 must hold every row");
+        let mut got: HashSet<(String, String)> = HashSet::new();
+        for row in &rows {
+            let src = match &row.columns[0] {
+                Some(CqlValue::Text(s)) => s.clone(),
+                other => panic!("v2 src_id must be text, got {other:?}"),
+            };
+            let dst = match &row.columns[1] {
+                Some(CqlValue::Text(s)) => s.clone(),
+                other => panic!("v2 dst_id must be text, got {other:?}"),
+            };
+            // round-trips to a valid uuid
+            assert!(
+                Uuid::parse_str(&src).is_ok(),
+                "src_id text must be a uuid: {src}"
+            );
+            assert!(
+                Uuid::parse_str(&dst).is_ok(),
+                "dst_id text must be a uuid: {dst}"
+            );
+            got.insert((src, dst));
+        }
+        assert_eq!(
+            got, expected,
+            "v2 endpoints must match the source uuids exactly"
         );
-        assert!(
-            Uuid::parse_str(&dst).is_ok(),
-            "dst_id text must be a uuid: {dst}"
+
+        // Idempotent resume: a second run loads the checkpoint, seeks past everything,
+        // and copies nothing new — proving the cursor persisted and resume works.
+        let report2 = backfill_derived_cache_endpoints(&session, ks)
+            .await
+            .expect("resume run failed");
+        assert!(report2.resumed, "second run resumes from the checkpoint");
+        assert_eq!(report2.rows_copied, 0, "everything already copied");
+        // Re-read the rows (full SELECT, not COUNT(*) — ferrosa's COUNT(*) returns a
+        // partial per-page count here) to confirm no duplicates after the resume.
+        let res2 = session
+            .query_unpaged(
+                format!("SELECT src_id, dst_id FROM {ks}.derived_cache_by_query_v2"),
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res2.rows_or_empty().len(),
+            n as usize,
+            "no duplicate rows after resume"
         );
-        got.insert((src, dst));
+
+        // Cleanup. A failed drop is reported; the next run's clean slate drops it.
+        if let Err(error) = session
+            .query_unpaged(format!("DROP KEYSPACE {ks}"), ())
+            .await
+        {
+            eprintln!("cleanup: DROP KEYSPACE {ks} failed: {error}");
+        }
     }
-    assert_eq!(
-        got, expected,
-        "v2 endpoints must match the source uuids exactly"
-    );
-
-    // Idempotent resume: a second run loads the checkpoint, seeks past everything,
-    // and copies nothing new — proving the cursor persisted and resume works.
-    let report2 = backfill_derived_cache_endpoints(&session, ks)
-        .await
-        .expect("resume run failed");
-    assert!(report2.resumed, "second run resumes from the checkpoint");
-    assert_eq!(report2.rows_copied, 0, "everything already copied");
-    // Re-read the rows (full SELECT, not COUNT(*) — ferrosa's COUNT(*) returns a
-    // partial per-page count here) to confirm no duplicates after the resume.
-    let res2 = session
-        .query_unpaged(
-            format!("SELECT src_id, dst_id FROM {ks}.derived_cache_by_query_v2"),
-            (),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        res2.rows_or_empty().len(),
-        n as usize,
-        "no duplicate rows after resume"
-    );
-
-    // Cleanup.
-    let _ = session
-        .query_unpaged(format!("DROP KEYSPACE {ks}"), ())
-        .await;
 }

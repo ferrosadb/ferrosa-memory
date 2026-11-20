@@ -7,14 +7,89 @@
         "predicate": {
           "description": "Derived predicate to query (e.g., 'related', 'reachable', 'isa', 'cluster')",
           "type": "string"
-        },
-        "session_id": {
-          "description": "Session UUID",
-          "type": "string"
         }
       },
       "required": [
         "predicate"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "properties": {
+        "duration_ms": {
+          "description": "Server-side tool execution duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "is_error": {
+          "description": "False for successful tool results.",
+          "type": "boolean"
+        },
+        "requested_tool": {
+          "description": "Tool name requested by the client, after alias resolution.",
+          "type": "string"
+        },
+        "tool": {
+          "description": "Canonical tool name that handled the call.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "requested_tool",
+        "duration_ms",
+        "is_error"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "evaluate",
+    "description": "Evaluate YOUR Datalog rules over stored facts, read-only.\n\nCALL WHEN:\n- You have rules of your own (an ontology, a policy check) to run over the graph\n- You need every tuple of a derived predicate, at any arity\n\nDO NOT CALL:\n- For the server's built-in or registered rules (use query_derived)\n\nRuns only the rules you pass, plus nothing else: not the built-ins, not the registry. Loads the dependency closure of `predicates`. Base facts: node/1, node_name/2, node_label/2, instance_of/2, tag/2, confidence/2, active|dormant|silent|unavailable/1, warmth/2, edge(S, Type, D), <edge_type>(S, D), attr(E, Key, Value) for entity attrs, and edge_attr(S, Type, D, Key, Value) for edge metadata. now(), date(S), days(N) are available. A budget-truncated evaluation is an error (incomplete_evaluation), never a partial answer. Writes nothing: no cache, telemetry or rule rows.\n\nCost: one read of the partition plus the evaluation; never cached.",
+    "inputSchema": {
+      "properties": {
+        "max_facts": {
+          "description": "Lower the server's derived-fact budget (never raise it)",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_iterations": {
+          "description": "Lower the server's iteration budget (never raise it)",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "predicates": {
+          "description": "Head predicates to return; each must be the head of a supplied rule",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "type": "array"
+        },
+        "rules": {
+          "description": "Rule texts, e.g. 'can_host(X, X) :- attr(X, \"kvm\", true).'",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "type": "array"
+        },
+        "scope": {
+          "description": "'tenant' reads the tenant-wide partition (where writes with scope 'tenant' land); 'session' reads session_id",
+          "enum": [
+            "tenant",
+            "session"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope",
+        "rules",
+        "predicates"
       ],
       "type": "object"
     },
@@ -55,10 +130,6 @@
       "properties": {
         "predicate": {
           "description": "Predicate to promote (e.g., 'related', 'isa', 'reachable')",
-          "type": "string"
-        },
-        "session_id": {
-          "description": "Session UUID",
           "type": "string"
         }
       },
@@ -107,15 +178,9 @@
           "maximum": 500,
           "minimum": 1,
           "type": "integer"
-        },
-        "tenant_id": {
-          "description": "Tenant UUID",
-          "type": "string"
         }
       },
-      "required": [
-        "tenant_id"
-      ],
+      "required": [],
       "type": "object"
     },
     "outputSchema": {

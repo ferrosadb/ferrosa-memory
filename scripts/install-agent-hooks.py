@@ -4,7 +4,12 @@
 The installer is intentionally conservative:
 - it always writes executable wrapper scripts under ~/.config/ferrosa-memory/hooks
 - it patches Claude Code and Codex settings JSON when available
-- it patches Hermes YAML only when the existing hooks block is empty
+- it patches Hermes YAML only when the block it owns is literally empty, and
+  otherwise writes a snippet instead of rewriting a hand-edited config
+- for the Hermes harness it also installs the ferrosa MemoryProvider plugin, sets
+  memory.provider, registers the ferrosa-memory MCP server, and appends the
+  checkout's skills/ directory to skills.external_dirs — all idempotently, so a
+  fresh install is fully wired rather than half wired
 - it writes snippets for anything it cannot safely patch automatically
 """
 
@@ -28,6 +33,20 @@ DEFAULT_MCP_URL = "http://127.0.0.1:18765/mcp"
 DEFAULT_INSTALL_DIR = Path.home() / ".config" / "ferrosa-memory" / "hooks"
 KNOWN_HARNESSES = ("codex", "claude", "goose", "hermes", "pi")
 GOOSE_EXTENSION_NAME = "ferrosa-memory"
+# Hermes wiring: the memory provider name, the MCP server name under
+# ``mcp_servers``, and the provider plugin files (ferrosa-hermes/setup.sh copies
+# the same three).
+HERMES_MEMORY_PROVIDER = "ferrosa"
+HERMES_MCP_SERVER_NAME = "ferrosa-memory"
+HERMES_PLUGIN_FILES = ("__init__.py", "plugin.yaml", "README.md")
+# The three surfaces Hermes is wired on apart from hooks and MCP, with the label the
+# run log prints for each. One list, so the outcome that carries them, the paths that
+# skip them, and the reporter that prints them cannot drift apart.
+HERMES_WIRING_SURFACES = (
+    ("provider plugin", "provider_registration"),
+    ("memory.provider", "memory_provider_registration"),
+    ("skills.external_dirs", "skills_registration"),
+)
 
 
 def log(message: str) -> None:
@@ -184,6 +203,9 @@ def write_hook_env(
             "# export FERROSA_MEMORY_MCP_PASSWORD='ferrosa_user'",
             "# Set FERROSA_MEMORY_AUTH_HEADER to your full Authorization header value if the endpoint requires it.",
             "# Set FERROSA_MEMORY_HOOK_EMBED_MISSING=true after configuring an embedding provider.",
+            "# Memory capture: every capture is announced before it happens, and can be stopped",
+            "# with FERROSA_MEMORY_CAPTURE=off (below) or by creating a NO_CAPTURE file in the",
+            "# directory named by FERROSA_MEMORY_HOOK_DIR. Nothing is captured without an announcement.",
         ]
     ensure_env_line(lines, "FERROSA_MEMORY_MCP_URL", f"export FERROSA_MEMORY_MCP_URL={shell_quote(mcp_url)}", replace=True)
     if auth_header is not None:
@@ -212,6 +234,21 @@ def write_hook_env(
     ensure_env_line(lines, "FERROSA_MEMORY_HOOK_MIN_QUERY_TERMS", "export FERROSA_MEMORY_HOOK_MIN_QUERY_TERMS=${FERROSA_MEMORY_HOOK_MIN_QUERY_TERMS:-2}")
     ensure_env_line(lines, "FERROSA_MEMORY_HOOK_ALLOWED_KINDS", "export FERROSA_MEMORY_HOOK_ALLOWED_KINDS=${FERROSA_MEMORY_HOOK_ALLOWED_KINDS:-episodic,procedural,semantic}")
     ensure_env_line(lines, "FERROSA_MEMORY_HOOK_CAPTURE_SEGMENTS", "export FERROSA_MEMORY_HOOK_CAPTURE_SEGMENTS=${FERROSA_MEMORY_HOOK_CAPTURE_SEGMENTS:-true}")
+    # The hooks' own state directory: the wrappers live here, so this is where
+    # the capture stop switch (NO_CAPTURE) and the per-turn capture notices go.
+    # It is written out rather than derived from the wrapper's own path, because
+    # the hook is also run by hand and by the installer's --verify, and both need
+    # to find the same switch.
+    ensure_env_line(
+        lines,
+        "FERROSA_MEMORY_HOOK_DIR",
+        f'export FERROSA_MEMORY_HOOK_DIR="${{FERROSA_MEMORY_HOOK_DIR:-{env_path.parent}}}"',
+    )
+    # Every capture is announced before it happens; this stops them. `on` is
+    # written rather than left unset so the switch is discoverable in the file
+    # the operator will open.
+    ensure_env_line(lines, "FERROSA_MEMORY_CAPTURE", "export FERROSA_MEMORY_CAPTURE=${FERROSA_MEMORY_CAPTURE:-on}")
+    ensure_env_line(lines, "FERROSA_MEMORY_NOTICE", "export FERROSA_MEMORY_NOTICE=${FERROSA_MEMORY_NOTICE:-on}")
     ensure_env_line(lines, "FERROSA_MEMORY_HOOK_EMBED_MISSING", "export FERROSA_MEMORY_HOOK_EMBED_MISSING=${FERROSA_MEMORY_HOOK_EMBED_MISSING:-false}")
     if not any("FERROSA_MEMORY_HOOK_EMBED_MISSING=true" in line for line in lines):
         lines.append("# Set FERROSA_MEMORY_HOOK_EMBED_MISSING=true after configuring an embedding provider.")
@@ -277,8 +314,13 @@ def create_wrappers(
         write_executable(
             ingest,
             common
-            + "exec python3 \"$HOOK\" "
-            + f"--harness {harness} --format plain --mode ingest-turn --event turn-end \"$@\"\n",
+            + "# Announce, then capture. The operator is told exactly what this turn will\n"
+            + "# write to memory before it is written, and the ingest step refuses to write\n"
+            + "# without the notice this leaves. Both steps get the SAME payload, so the\n"
+            + "# notice is about this turn and no other.\n"
+            + 'payload="$(cat)"\n'
+            + f"printf '%s' \"$payload\" | python3 \"$HOOK\" --harness {harness} --format plain --mode announce --event turn-end || true\n"
+            + f"exec python3 \"$HOOK\" --harness {harness} --format plain --mode ingest-turn --event turn-end \"$@\" <<<\"$payload\"\n",
         )
         wrappers[harness] = {
             "session_start": str(start),
@@ -310,6 +352,44 @@ def codex_hook_entry(
     return {"type": "command", "command": command, "timeout": timeout, "statusMessage": status_message}
 
 
+def hook_command_target(command: str) -> str:
+    """Resolve a hook command to the file path it runs, for comparison.
+
+    The same script appears in config three ways — absolute, ``"$HOME/..."`` and
+    ``"~/..."`` — so identity is the resolved path, not the text. Without this,
+    porting an installed entry to the portable form looks like a new hook and
+    the installer adds a second copy that fires alongside the first.
+    """
+    text = command.strip()
+    if len(text) > 1 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1]
+    home = str(Path.home())
+    text = text.replace("${HOME}", home).replace("$HOME", home)
+    if text == "~" or text.startswith("~/"):
+        text = home + text[1:]
+    return os.path.normpath(text)
+
+
+def portable_hook_command(path: str, home: Path | None = None) -> str:
+    """Render a hook command without naming one machine's home directory.
+
+    Hook config is a shared artifact: it is committed in a repo, synced between
+    machines, or copied to another host. An absolute home path is correct on the
+    machine that wrote it and fails everywhere else with a missing-script error
+    that the harness reports as "Blocked by hook" rather than as a config bug.
+    A path under the home directory becomes ``"$HOME/<relative>"`` (quoted, so a
+    home with spaces still works). Anything else stays absolute: it cannot be
+    expressed relative to ``$HOME``.
+    """
+    target = Path(path).expanduser()
+    base = (home or Path.home()).expanduser()
+    try:
+        relative = target.relative_to(base)
+    except ValueError:
+        return path
+    return f'"$HOME/{relative.as_posix()}"'
+
+
 def ensure_hook(settings: dict[str, object], event: str, command: str, matcher: str | None = None) -> bool:
     hooks = settings.setdefault("hooks", {})
     if not isinstance(hooks, dict):
@@ -321,16 +401,24 @@ def ensure_hook(settings: dict[str, object], event: str, command: str, matcher: 
         if not isinstance(entry, dict):
             continue
         for hook in entry.get("hooks", []) or []:
-            if isinstance(hook, dict) and hook.get("command") == command:
-                if hook.get("timeout") != DEFAULT_HOOK_TIMEOUT_SECONDS:
-                    hook["timeout"] = DEFAULT_HOOK_TIMEOUT_SECONDS
-                    return True
-                return False
+            if not isinstance(hook, dict):
+                continue
+            if hook_command_target(str(hook.get("command", ""))) != hook_command_target(command):
+                continue
+            changed = False
+            if hook.get("command") != command:
+                hook["command"] = command
+                changed = True
+            if hook.get("timeout") != DEFAULT_HOOK_TIMEOUT_SECONDS:
+                hook["timeout"] = DEFAULT_HOOK_TIMEOUT_SECONDS
+                changed = True
+            return changed
     new_entry: dict[str, object] = {"hooks": [hook_entry(command)]}
     if matcher is not None:
         new_entry["matcher"] = matcher
     event_entries.append(new_entry)
     return True
+
 
 
 def ensure_hook_with_entry(
@@ -350,13 +438,16 @@ def ensure_hook_with_entry(
         if not isinstance(existing, dict):
             continue
         for hook in existing.get("hooks", []) or []:
-            if isinstance(hook, dict) and hook.get("command") == command:
-                changed = False
-                for key, value in entry.items():
-                    if hook.get(key) != value:
-                        hook[key] = value
-                        changed = True
-                return changed
+            if not isinstance(hook, dict):
+                continue
+            if hook_command_target(str(hook.get("command", ""))) != hook_command_target(command):
+                continue
+            changed = False
+            for key, value in entry.items():
+                if hook.get(key) != value:
+                    hook[key] = value
+                    changed = True
+            return changed
     new_entry: dict[str, object] = {"hooks": [entry]}
     if matcher is not None:
         new_entry["matcher"] = matcher
@@ -432,11 +523,30 @@ def configure_claude(
         settings: dict[str, object] = {}
 
     hooks_changed = False
-    hooks_changed |= ensure_hook(settings, "SessionStart", wrappers["session_start"])
-    hooks_changed |= ensure_hook(settings, "UserPromptSubmit", wrappers["recall"])
-    hooks_changed |= ensure_hook(settings, "Stop", wrappers["ingest_turn"])
-    hooks_changed |= ensure_hook(settings, "SubagentStop", wrappers["ingest_turn"])
-    hooks_changed |= ensure_hook(settings, "PreCompact", wrappers["ingest_turn"])
+    session_start = portable_hook_command(wrappers["session_start"])
+    recall = portable_hook_command(wrappers["recall"])
+    ingest_turn = portable_hook_command(wrappers["ingest_turn"])
+    hooks_changed |= ensure_hook(settings, "SessionStart", session_start)
+    hooks_changed |= ensure_hook(settings, "UserPromptSubmit", recall)
+    hooks_changed |= ensure_hook(settings, "Stop", ingest_turn)
+    hooks_changed |= ensure_hook(settings, "SubagentStop", ingest_turn)
+    hooks_changed |= ensure_hook(settings, "PreCompact", ingest_turn)
+
+    # Elevation. Two events, and only one of them installed is a flow broken in
+    # a way that looks like nothing: without PreToolUse the agent hangs on a
+    # password prompt, without Stop it files requests into a void.
+    elevation_dir = Path(wrappers["ingest_turn"]).parent
+    if install_elevation_hooks(elevation_dir, dry_run=False):
+        hooks_changed = True
+    hooks_changed |= ensure_hook(
+        settings, "Stop", portable_hook_command(str(elevation_dir / "elevation-admit.py"))
+    )
+    hooks_changed |= ensure_hook(
+        settings,
+        "PreToolUse",
+        portable_hook_command(str(elevation_dir / "elevation-required.sh")),
+        matcher="Bash",
+    )
 
     mcp_changed = False
     mcp_result = registration_result("not_applicable", "Claude MCP registration was not requested")
@@ -521,41 +631,44 @@ def patch_codex(hooks_path: Path, wrappers: dict[str, str], dry_run: bool) -> st
     else:
         settings = {}
     changed = False
+    session_start = portable_hook_command(wrappers["session_start"])
+    recall = portable_hook_command(wrappers["recall"])
+    ingest_turn = portable_hook_command(wrappers["ingest_turn"])
     changed |= ensure_hook_with_entry(
         settings,
         "SessionStart",
-        wrappers["session_start"],
-        codex_hook_entry(wrappers["session_start"], "Starting Ferrosa Memory session"),
+        session_start,
+        codex_hook_entry(session_start, "Starting Ferrosa Memory session"),
     )
     changed |= ensure_hook_with_entry(
         settings,
         "UserPromptSubmit",
-        wrappers["recall"],
-        codex_hook_entry(wrappers["recall"], "Loading Ferrosa Memory context"),
+        recall,
+        codex_hook_entry(recall, "Loading Ferrosa Memory context"),
     )
     changed |= ensure_hook_with_entry(
         settings,
         "Stop",
-        wrappers["ingest_turn"],
-        codex_hook_entry(wrappers["ingest_turn"], "Saving Ferrosa Memory turn"),
+        ingest_turn,
+        codex_hook_entry(ingest_turn, "Saving Ferrosa Memory turn"),
     )
     changed |= ensure_hook_with_entry(
         settings,
         "SubagentStop",
-        wrappers["ingest_turn"],
-        codex_hook_entry(wrappers["ingest_turn"], "Saving Ferrosa Memory subagent turn"),
+        ingest_turn,
+        codex_hook_entry(ingest_turn, "Saving Ferrosa Memory subagent turn"),
     )
     changed |= ensure_hook_with_entry(
         settings,
         "PreCompact",
-        wrappers["ingest_turn"],
-        codex_hook_entry(wrappers["ingest_turn"], "Saving Ferrosa Memory context before compaction"),
+        ingest_turn,
+        codex_hook_entry(ingest_turn, "Saving Ferrosa Memory context before compaction"),
     )
 
     # Install the Forge-first PreToolUse hook for Bash commands. This nudges
     # agents toward Forge MCP tools (project_summary, test_summary, cargo, etc.)
     # instead of raw shell output that wastes tokens.
-    forge_first_changed = install_forge_first_hook(hooks_path, dry_run)
+    forge_first_changed = install_forge_first_hook(settings, hooks_path, dry_run)
 
     # Install the AGENTS.md template with the Forge-first decision table.
     agents_md_changed = install_agents_template(hooks_path.parent / "AGENTS.md", dry_run)
@@ -580,13 +693,55 @@ def patch_codex(hooks_path: Path, wrappers: dict[str, str], dry_run: bool) -> st
     return f"{detail} at {hooks_path}"
 
 
-def install_forge_first_hook(hooks_path: Path, dry_run: bool) -> bool:
-    """Install forge-first.sh into ~/.codex/hooks/ and register it in hooks.json.
+def install_elevation_hooks(install_dir: Path, dry_run: bool) -> bool:
+    """Install the two hooks that turn a needed sudo into a request a human sees.
 
-    Returns True if the hook script or the hooks.json PreToolUse entry changed.
-    The caller is responsible for writing hooks.json after this returns — this
-    function only installs the script file and reports whether a PreToolUse
-    entry is needed.
+    They ship in this repo so an image or an installer carries them. A hook that
+    exists only on the machine it was authored on protects that machine and
+    nothing else -- and an agent on a fresh guest hangs on a password prompt
+    instead of asking.
+
+    `elevation-required.sh` (PreToolUse on Bash) blocks a sudo and tells the
+    agent how to ask. `elevation-admit.py` (Stop) admits the requests filed
+    during the turn and reports any it rejected.
+
+    `elevation.py` goes with them: the admit hook imports it, and a hook whose
+    module is missing fails on every turn end.
+
+    Returns True if anything changed, so a repeat run of setup.sh is quiet.
+    """
+    source = Path(__file__).resolve().parent
+    wanted = [
+        (source / "hooks" / "elevation-required.sh", True),
+        (source / "hooks" / "elevation-admit.py", True),
+        (source / "elevation.py", False),
+    ]
+    changed = False
+    for src, executable in wanted:
+        if not src.exists():
+            continue
+        dst = install_dir / src.name
+        if dst.exists() and dst.read_text() == src.read_text():
+            continue
+        changed = True
+        if not dry_run:
+            install_dir.mkdir(parents=True, exist_ok=True)
+            if executable:
+                write_executable(dst, src.read_text())
+            else:
+                dst.write_text(src.read_text())
+    return changed
+
+
+def install_forge_first_hook(
+    settings: dict[str, object], hooks_path: Path, dry_run: bool
+) -> bool:
+    """Install forge-first.sh into hooks_path.parent/hooks/ and register it.
+
+    Returns True if the hook script or the PreToolUse entry changed. The caller
+    owns the hooks.json write and passes the settings it is already editing:
+    this function must not read-modify-write the same file, because the caller's
+    later write would discard the entry — which re-added it on every run.
     """
     codex_hooks_dir = hooks_path.parent / "hooks"
     script_src = Path(__file__).resolve().parent / "hooks" / "forge-first.sh"
@@ -600,30 +755,14 @@ def install_forge_first_hook(hooks_path: Path, dry_run: bool) -> bool:
             write_executable(script_dst, script_src.read_text())
         script_changed = True
 
-    # Register PreToolUse matcher for Bash in hooks.json.
-    # The caller (patch_codex) writes hooks.json after we return, so we
-    # only need to report whether the entry should be added. The actual
-    # ensure_hook call is done by the caller via the return signal.
-    # However, since patch_codex already handles the hooks.json write,
-    # we add the PreToolUse entry here directly.
-    settings: dict[str, object]
-    if hooks_path.exists():
-        settings = json.loads(hooks_path.read_text())
-        if not isinstance(settings, dict):
-            return script_changed
-    else:
-        return script_changed
-
+    command = portable_hook_command(str(script_dst))
     entry_changed = ensure_hook_with_entry(
         settings,
         "PreToolUse",
-        str(script_dst),
-        codex_hook_entry(str(script_dst), "Checking Forge-first policy"),
+        command,
+        codex_hook_entry(command, "Checking Forge-first policy"),
         matcher="Bash",
     )
-    if entry_changed and not dry_run:
-        # Write immediately so the caller's read-modify-write doesn't lose this.
-        hooks_path.write_text(json.dumps(settings, indent=2) + "\n")
     return script_changed or entry_changed
 
 
@@ -672,22 +811,662 @@ def hermes_block(wrappers: dict[str, str]) -> str:
     )
 
 
-def patch_hermes(config_path: Path, wrappers: dict[str, str], dry_run: bool) -> str:
-    block = hermes_block(wrappers)
-    if not config_path.exists():
-        if dry_run:
-            return f"Dry run: would create Hermes config at {config_path}"
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(block + "hooks_auto_accept: false\n")
-        return f"Created Hermes config at {config_path}"
-    text = config_path.read_text()
-    if "hooks: {}" not in text:
-        return f"Hermes config has a non-empty or custom hooks block; snippet written only: {config_path}"
+# ── Hermes wiring ────────────────────────────────────────────────────────────
+# A fresh install has to leave Hermes fully wired. The hook block alone is not
+# that: Hermes also has to reach the memory provider (plugin + memory.provider),
+# the MCP server (mcp_servers), and this checkout's skill tree. skills.external_dirs
+# must be a YAML LIST — a scalar there is read as no entries at all, so no external
+# skill directory would ever load.
+#
+# The repo ships no YAML dependency on purpose, so these edits are text surgery with
+# the same conservative contract as the Goose patcher: we touch only the keys we own,
+# we back up before writing, and anything we cannot parse we leave alone and hand the
+# operator a snippet instead of guessing.
+
+
+def hermes_skills_dir() -> Path:
+    """This checkout's ``skills/`` directory — the copy versioned with the product."""
+    return repo_root() / "skills"
+
+
+def hermes_plugin_source(explicit: Path | None = None) -> Path | None:
+    """Locate the ``ferrosa-hermes`` MemoryProvider plugin source (a sibling checkout).
+
+    ``None`` means the plugin cannot be installed from here — e.g. this script was
+    bundled into an app payload without its sibling — which the caller records as a
+    skip rather than failing the whole install.
+    """
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(explicit.expanduser())
+    candidates.append(repo_root().parent / "ferrosa-hermes" / "plugin")
+    candidates.append(repo_root() / "ferrosa-hermes" / "plugin")
+    for candidate in candidates:
+        if (candidate / "__init__.py").is_file():
+            return candidate
+    return None
+
+
+def hermes_plugin_layout(hermes_home: Path) -> tuple[str, Path]:
+    """Detect the Hermes layout exactly as ``ferrosa-hermes/setup.sh`` does.
+
+    host      — installer-style tree at ``$HERMES_HOME/hermes-agent``; plugins live
+                under ``.../plugins/memory/<name>``.
+    container — official image: read-only agent at ``/opt/hermes`` with the ``hermes``
+                CLI on PATH, writable plugins at ``$HERMES_HOME/plugins/<name>``.
+    """
+    if (hermes_home / "hermes-agent").is_dir():
+        return "host", hermes_home / "hermes-agent" / "plugins" / "memory" / HERMES_MEMORY_PROVIDER
+    if command_exists("hermes"):
+        return "container", hermes_home / "plugins" / HERMES_MEMORY_PROVIDER
+    return "unknown", hermes_home / "plugins" / HERMES_MEMORY_PROVIDER
+
+
+def hermes_provider_config_path(hermes_home: Path) -> Path:
+    """Where the provider plugin reads its saved MCP URL.
+
+    Layout-independent: ``plugin/__init__.py::_load_saved_config`` always reads
+    ``$HERMES_HOME/plugins/ferrosa/config.json``, so that path is written in the host
+    layout too (as ``setup.sh`` also does).
+    """
+    return hermes_home / "plugins" / HERMES_MEMORY_PROVIDER / "config.json"
+
+
+def install_hermes_provider_plugin(
+    hermes_home: Path,
+    mcp_url: str,
+    dry_run: bool,
+    plugin_src: Path | None = None,
+) -> dict[str, str | None]:
+    """Install or refresh the ferrosa MemoryProvider plugin into the detected layout."""
+    layout, plugin_dir = hermes_plugin_layout(hermes_home)
+    source = hermes_plugin_source(plugin_src)
+    if source is None:
+        return registration_result(
+            "skipped",
+            "the ferrosa-hermes/plugin source was not found next to this checkout, so the "
+            "memory provider plugin cannot be installed from here",
+            error="plugin source not found",
+        )
+    if layout == "unknown":
+        return registration_result(
+            "requires_manual_action",
+            f"Hermes layout not detected under {hermes_home}: no "
+            f"{hermes_home / 'hermes-agent'} directory and no 'hermes' on PATH. "
+            "Install Hermes first, then re-run the installer.",
+        )
     if dry_run:
-        return f"Dry run: would replace empty Hermes hooks block in {config_path}"
-    backup_path = backup(config_path)
-    config_path.write_text(text.replace("hooks: {}", block.rstrip(), 1))
-    return f"Patched Hermes config at {config_path} (backup: {backup_path})"
+        return registration_result(
+            "dry_run",
+            f"Dry run: would install the {layout}-layout provider plugin to {plugin_dir}",
+        )
+
+    fresh_install = not any((plugin_dir / name).is_file() for name in HERMES_PLUGIN_FILES) and not (
+        hermes_provider_config_path(hermes_home).is_file()
+    )
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    refreshed: list[str] = []
+    for name in HERMES_PLUGIN_FILES:
+        src = source / name
+        if not src.is_file():
+            continue
+        dst = plugin_dir / name
+        desired = src.read_text()
+        if dst.is_file() and dst.read_text() == desired:
+            continue
+        if dst.is_file():
+            backup(dst)
+        dst.write_text(desired)
+        refreshed.append(name)
+
+    # The plugin resolves its MCP URL from this file (env var first, then here).
+    config_path = hermes_provider_config_path(hermes_home)
+    desired_config = json.dumps({"url": mcp_url}, indent=2) + "\n"
+    config_changed = not (config_path.is_file() and config_path.read_text() == desired_config)
+    if config_changed:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        if config_path.is_file():
+            backup(config_path)
+        config_path.write_text(desired_config)
+
+    if refreshed or config_changed:
+        detail = f"Installed provider plugin ({layout} layout) at {plugin_dir}"
+        if refreshed:
+            detail += f" [refreshed: {', '.join(refreshed)}]"
+        return registration_result(
+            "created" if fresh_install else "updated",
+            detail + f"; wrote {config_path}",
+        )
+    return registration_result(
+        "already_registered",
+        f"Provider plugin ({layout} layout) already current at {plugin_dir}",
+    )
+
+
+def redact_url_credentials(url: str) -> str:
+    """``http://user:pass@host/mcp`` -> ``http://***@host/mcp`` for logs and messages."""
+    return re.sub(r"^(?P<scheme>[a-z][a-z0-9+.-]*://)[^@/]*@", r"\g<scheme>***@", url, flags=re.IGNORECASE)
+
+
+def _disable_ssl_verify(url: str) -> bool:
+    """True for a loopback HTTPS endpoint, where a self-signed cert is expected.
+
+    A remote endpoint keeps verification on: silently downgrading TLS for a server we
+    do not control would be worse than an install that needs one manual edit.
+    """
+    match = re.match(r"^https://(?:[^@/]*@)?(?P<host>[^:/?#]+)", url.strip(), re.IGNORECASE)
+    if match is None:
+        return False
+    host = match.group("host").strip("[]").lower()
+    return host in {"localhost", "127.0.0.1", "::1"} or host.startswith("127.")
+
+
+def _append_top_level(text: str, block: str) -> str:
+    prefix = text.rstrip()
+    if prefix:
+        prefix += "\n"
+    return prefix + block
+
+
+def _top_level_block(lines: list[str], key: str) -> tuple[int, int] | None:
+    """Span ``[start, end)`` of a top-level ``key:`` mapping, else ``None``.
+
+    A one-line inline value (``key: {}``, ``key: value``) is its own span. Deliberately
+    narrow rather than a general YAML parser: the same contract as the Goose patcher —
+    we edit only the mappings we document and refuse rather than guess at a form we were
+    not written for.
+    """
+    exact = re.compile(rf"^{re.escape(key)}:\s*(?:#.*)?$")
+    for index, raw in enumerate(lines):
+        value = raw.rstrip("\r\n")
+        if exact.fullmatch(value):
+            end = index + 1
+            while end < len(lines):
+                candidate = lines[end]
+                stripped = candidate.strip()
+                if not stripped or candidate.lstrip().startswith("#") or candidate[0].isspace():
+                    end += 1
+                    continue
+                break
+            return index, end
+        if value.startswith(f"{key}:"):
+            return index, index + 1
+    return None
+
+
+def _indented_block(lines: list[str], start: int, end: int, key: str, indent: int) -> tuple[int, int] | None:
+    """Span of a ``key:`` entry indented ``indent`` spaces inside ``[start, end)``."""
+    pad = " " * indent
+    exact = re.compile(rf"^{pad}{re.escape(key)}:\s*(?:#.*)?$")
+    inline = re.compile(rf"^{pad}{re.escape(key)}:\s*\S")
+    deeper = " " * (indent + 1)
+    for index in range(start + 1, end):
+        raw = lines[index].rstrip("\r\n")
+        if exact.fullmatch(raw):
+            stop = index + 1
+            while stop < end:
+                candidate = lines[stop]
+                stripped = candidate.strip()
+                if not stripped or candidate.lstrip().startswith("#") or candidate.startswith(deeper):
+                    stop += 1
+                    continue
+                break
+            return index, stop
+        if inline.match(raw):
+            return index, index + 1
+    return None
+
+
+def _insert_index(lines: list[str], start: int, end: int) -> int:
+    """Where to append a new child inside a block: after its last content line."""
+    index = end
+    while index - 1 > start and not lines[index - 1].strip():
+        index -= 1
+    return index
+
+
+def _inline_value(line: str, key: str, indent: int = 0) -> str:
+    """Value of an inline ``key: value`` line, with a trailing comment removed."""
+    text = line.rstrip("\r\n")
+    prefix = " " * indent + f"{key}:"
+    if not text.startswith(prefix):
+        return ""
+    remainder = text[len(prefix):].strip()
+    if "#" in remainder and not remainder.startswith(("'", '"', "[")):
+        remainder = remainder.split("#", 1)[0].strip()
+    return remainder
+
+
+def _scalar_tokens(value: str) -> list[str] | None:
+    """A scalar or flow-sequence value as tokens; ``None`` when it cannot be safely rewritten."""
+    text = value.strip()
+    if text in ("", "{}", "[]"):
+        return []
+    if text.startswith("["):
+        if not text.endswith("]"):
+            return None
+        inner = text[1:-1].strip()
+        return [] if not inner else [token.strip().strip("\"'") for token in inner.split(",")]
+    if text.startswith("{") or "&" in text or "*" in text:
+        return None
+    return [text.strip("\"'")]
+
+
+def _normalize_path_entry(value: str) -> str:
+    text = value.strip().strip("\"'")
+    return os.path.normpath(os.path.expanduser(text)) if text else ""
+
+
+def _edit_hermes_hooks(text: str, wrappers: dict[str, str]) -> tuple[str, str]:
+    """Own the hooks block only when it is absent or literally empty.
+
+    A second run must not report a change (or ask for a manual merge) because of the
+    block this installer itself wrote, so an existing block that already carries every
+    wrapper command counts as registered. Anything else non-empty is the operator's.
+    """
+    block = hermes_block(wrappers)
+    wanted = [json.dumps(wrappers[key]) for key in ("session_start", "recall", "ingest_turn")]
+    if "hooks: {}" in text:
+        return text.replace("hooks: {}", block.rstrip(), 1), "updated"
+    lines = text.splitlines(keepends=True)
+    span = _top_level_block(lines, "hooks")
+    if span is None:
+        return _append_top_level(text, block), "created"
+    start, end = span
+    content = [
+        line for line in lines[start + 1 : end] if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not content:
+        return "".join(lines[:start] + block.splitlines(keepends=True) + lines[end:]), "updated"
+    if all(any(needle in line for line in content) for needle in wanted):
+        return text, "already_registered"
+    return text, "requires_manual_action"
+
+
+def _edit_memory_provider(text: str) -> tuple[str, str]:
+    """Set ``memory.provider`` without disturbing a provider the operator chose."""
+    lines = text.splitlines(keepends=True)
+    block = _top_level_block(lines, "memory")
+    if block is None:
+        return _append_top_level(text, f"memory:\n  provider: {HERMES_MEMORY_PROVIDER}\n"), "created"
+    start, end = block
+    if _inline_value(lines[start], "memory") == "{}":
+        rendered = ["memory:\n", f"  provider: {HERMES_MEMORY_PROVIDER}\n"]
+        return "".join(lines[:start] + rendered + lines[end:]), "created"
+    child = _indented_block(lines, start, end, "provider", 2)
+    if child is None:
+        index = _insert_index(lines, start, end)
+        rendered = [f"  provider: {HERMES_MEMORY_PROVIDER}\n"]
+        return "".join(lines[:index] + rendered + lines[index:]), "created"
+    child_start, child_end = child
+    current = _inline_value(lines[child_start], "provider", 2).strip("\"'")
+    if current == HERMES_MEMORY_PROVIDER:
+        return text, "already_registered"
+    if current in ("", "null", "~"):
+        # An empty value is the built-in default, not a hand-picked backend.
+        rendered = [f"  provider: {HERMES_MEMORY_PROVIDER}\n"]
+        return "".join(lines[:child_start] + rendered + lines[child_end:]), "updated"
+    return text, "requires_manual_action"
+
+
+def _edit_external_dirs(text: str, directory: Path) -> tuple[str, str]:
+    """Ensure ``skills.external_dirs`` is a YAML LIST containing ``directory``.
+
+    Hermes reads this key through a list parser, so a scalar value is silently ignored
+    and no external skill directory would ever load. A scalar is therefore upgraded to a
+    one-element list rather than left in place; existing entries are never dropped.
+    """
+    entry = str(directory)
+    wanted = _normalize_path_entry(entry)
+    lines = text.splitlines(keepends=True)
+    block = _top_level_block(lines, "skills")
+    if block is None:
+        return _append_top_level(text, f"skills:\n  external_dirs:\n    - {entry}\n"), "created"
+    start, end = block
+    child = _indented_block(lines, start, end, "external_dirs", 2)
+    if child is None:
+        index = _insert_index(lines, start, end)
+        rendered = ["  external_dirs:\n", f"    - {entry}\n"]
+        return "".join(lines[:index] + rendered + lines[index:]), "created"
+
+    child_start, child_end = child
+    raw_value = _inline_value(lines[child_start], "external_dirs", 2)
+    if child_end == child_start + 1:
+        tokens = _scalar_tokens(raw_value)
+        if tokens is None:
+            return text, "requires_manual_action"
+        tokens = [token for token in tokens if token]
+        if not tokens:
+            rendered = ["  external_dirs:\n", f"    - {entry}\n"]
+            return "".join(lines[:child_start] + rendered + lines[child_end:]), "created"
+        is_flow = raw_value.strip().startswith("[")
+        present = wanted in (_normalize_path_entry(token) for token in tokens)
+        if is_flow and present:
+            return text, "already_registered"
+        rendered = ["  external_dirs:\n"] + [f"    - {token}\n" for token in tokens]
+        if not present:
+            rendered.append(f"    - {entry}\n")
+        return "".join(lines[:child_start] + rendered + lines[child_end:]), "appended" if is_flow else "upgraded_scalar"
+
+    items: list[str] = []
+    for line in lines[child_start + 1 : child_end]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = re.fullmatch(r"-\s*(?P<value>.+?)\s*", stripped)
+        if match is None:
+            return text, "requires_manual_action"
+        items.append(re.split(r"\s+#", match.group("value"), maxsplit=1)[0].strip())
+    if wanted in (_normalize_path_entry(item) for item in items):
+        return text, "already_registered"
+    index = _insert_index(lines, child_start, child_end)
+    return "".join(lines[:index] + [f"    - {entry}\n"] + lines[index:]), "appended"
+
+
+def _mcp_entry_lines(mcp_url: str, headers: dict[str, str], ssl_verify: bool) -> list[str]:
+    """The ``mcp_servers`` entry for the ferrosa-memory HTTP endpoint (two-space indent)."""
+    lines = [
+        f"  {HERMES_MCP_SERVER_NAME}:\n",
+        f"    url: {json.dumps(mcp_url)}\n",
+        "    supports_parallel_tool_calls: true\n",
+    ]
+    if ssl_verify:
+        lines.append("    ssl_verify: false\n")
+    if headers:
+        lines.append("    headers:\n")
+        lines.extend(f"      {name}: {json.dumps(value)}\n" for name, value in headers.items())
+    return lines
+
+
+def _set_entry_scalar(
+    lines: list[str],
+    entry_start: int,
+    entry_end: int,
+    key: str,
+    rendered: str,
+) -> tuple[list[str], bool]:
+    """Set a four-space-indented scalar inside one MCP server entry."""
+    desired = f"    {key}: {rendered}\n"
+    child = _indented_block(lines, entry_start, entry_end, key, 4)
+    if child is None:
+        index = _insert_index(lines, entry_start, entry_end)
+        return lines[:index] + [desired] + lines[index:], True
+    child_start, child_end = child
+    if lines[child_start:child_end] == [desired]:
+        return lines, False
+    return lines[:child_start] + [desired] + lines[child_end:], True
+
+
+def _merge_entry_headers(
+    lines: list[str],
+    entry_start: int,
+    entry_end: int,
+    headers: dict[str, str],
+) -> tuple[list[str], bool]:
+    """Upsert the Authorization header, keeping header names we do not own."""
+    if not headers:
+        return lines, False
+    desired = [f"      {name}: {json.dumps(value)}\n" for name, value in headers.items()]
+    child = _indented_block(lines, entry_start, entry_end, "headers", 4)
+    if child is None:
+        index = _insert_index(lines, entry_start, entry_end)
+        return lines[:index] + ["    headers:\n"] + desired + lines[index:], True
+    child_start, child_end = child
+    if child_end == child_start + 1:
+        if _inline_value(lines[child_start], "headers", 4) != "{}":
+            raise ValueError(
+                f"mcp_servers.{HERMES_MCP_SERVER_NAME}.headers is inline and cannot be safely "
+                "merged; add the Authorization header by hand instead"
+            )
+        return lines[:child_start] + ["    headers:\n"] + desired + lines[child_end:], True
+
+    owned = set(headers)
+
+    def header_name(line: str) -> str | None:
+        match = re.match(r"^      (?P<name>[^:#]+):", line)
+        return match.group("name").strip() if match else None
+
+    merged = (
+        ["    headers:\n"]
+        + [line for line in lines[child_start + 1 : child_end] if header_name(line) not in owned]
+        + desired
+    )
+    if merged == lines[child_start:child_end]:
+        return lines, False
+    return lines[:child_start] + merged + lines[child_end:], True
+
+
+def _edit_mcp_server(
+    text: str,
+    mcp_url: str,
+    headers: dict[str, str],
+    ssl_verify: bool,
+) -> tuple[str, str]:
+    """Register the ferrosa-memory MCP server under ``mcp_servers`` idempotently."""
+    lines = text.splitlines(keepends=True)
+    entry = _mcp_entry_lines(mcp_url, headers, ssl_verify)
+    block = _top_level_block(lines, "mcp_servers")
+    if block is None:
+        return _append_top_level(text, "mcp_servers:\n" + "".join(entry)), "created"
+    start, end = block
+    if _inline_value(lines[start], "mcp_servers") == "{}":
+        return "".join(lines[:start] + ["mcp_servers:\n"] + entry + lines[end:]), "created"
+    child = _indented_block(lines, start, end, HERMES_MCP_SERVER_NAME, 2)
+    if child is None:
+        index = _insert_index(lines, start, end)
+        return "".join(lines[:index] + entry + lines[index:]), "created"
+
+    def entry_span() -> tuple[int, int]:
+        current = _top_level_block(lines, "mcp_servers")
+        assert current is not None
+        found = _indented_block(lines, current[0], current[1], HERMES_MCP_SERVER_NAME, 2)
+        assert found is not None
+        return found
+
+    # A stdio entry of the same name is not ours to convert to an HTTP one.
+    entry_start, entry_end = entry_span()
+    if (
+        _indented_block(lines, entry_start, entry_end, "command", 4) is not None
+        and _indented_block(lines, entry_start, entry_end, "url", 4) is None
+    ):
+        raise ValueError(
+            f"mcp_servers.{HERMES_MCP_SERVER_NAME} is a stdio (command:) entry this installer "
+            "did not write; leaving it untouched"
+        )
+
+    changed = False
+    for key, rendered in (
+        ("url", json.dumps(mcp_url)),
+        ("supports_parallel_tool_calls", "true"),
+    ):
+        entry_start, entry_end = entry_span()
+        lines, touched = _set_entry_scalar(lines, entry_start, entry_end, key, rendered)
+        changed = changed or touched
+    if ssl_verify:
+        entry_start, entry_end = entry_span()
+        lines, touched = _set_entry_scalar(lines, entry_start, entry_end, "ssl_verify", "false")
+        changed = changed or touched
+    entry_start, entry_end = entry_span()
+    lines, touched = _merge_entry_headers(lines, entry_start, entry_end, headers)
+    changed = changed or touched
+
+    return ("".join(lines), "updated") if changed else (text, "already_registered")
+
+
+def hermes_config_snippet(
+    mcp_url: str,
+    headers: dict[str, str],
+    skills_dir: Path,
+    wrappers: dict[str, str] | None = None,
+) -> str:
+    """The exact Hermes config fragments this installer wanted to apply."""
+    parts = [
+        "# Ferrosa Memory — Hermes config fragments.",
+        "# Merge these into $HERMES_HOME/config.yaml, then verify with:",
+        "#   hermes mcp test ferrosa-memory",
+        "#   hermes memory status",
+        "",
+    ]
+    if wrappers:
+        parts.extend([hermes_block(wrappers).rstrip(), ""])
+    parts.extend(
+        [
+            f"memory:\n  provider: {HERMES_MEMORY_PROVIDER}",
+            "",
+            f"skills:\n  external_dirs:\n    - {skills_dir}",
+            "",
+            "mcp_servers:\n"
+            + "".join(_mcp_entry_lines(mcp_url, headers, _disable_ssl_verify(mcp_url))).rstrip(),
+            "",
+        ]
+    )
+    return "\n".join(parts)
+
+
+_HERMES_CHANGED_STATUSES = ("created", "updated", "appended", "upgraded_scalar")
+
+
+def configure_hermes(
+    config_path: Path,
+    hermes_home: Path,
+    install_dir: Path,
+    wrappers: dict[str, str],
+    mcp_url: str,
+    skills_dir: Path,
+    dry_run: bool,
+    plugin_src: Path | None = None,
+    auth_header: str | None = None,
+    mcp_user: str | None = None,
+    mcp_password: str | None = None,
+) -> dict[str, object]:
+    """Wire the Hermes harness up completely, idempotently.
+
+    Installs the provider plugin, owns the hooks block, sets ``memory.provider``,
+    registers the MCP server, and appends this checkout's ``skills/`` directory to
+    ``skills.external_dirs``. A key the installer does not own is never clobbered:
+    the operator gets a snippet with the exact fragment to paste plus a
+    ``required_action`` naming what to do, and nothing is rewritten in place.
+    """
+    layout, plugin_dir = hermes_plugin_layout(hermes_home)
+    plugin = install_hermes_provider_plugin(hermes_home, mcp_url, dry_run, plugin_src)
+    headers = mcp_auth_headers(auth_header, mcp_user, mcp_password)
+    display_url = redact_url_credentials(mcp_url)
+
+    existed = config_path.exists()
+    original = config_path.read_text() if existed else ""
+    if existed:
+        text, hooks_status = _edit_hermes_hooks(original, wrappers)
+    else:
+        text, hooks_status = hermes_block(wrappers) + "hooks_auto_accept: false\n", "created"
+
+    text, provider_status = _edit_memory_provider(text)
+    text, dirs_status = _edit_external_dirs(text, skills_dir)
+    try:
+        text, mcp_status = _edit_mcp_server(text, mcp_url, headers, _disable_ssl_verify(mcp_url))
+        mcp_error: str | None = None
+    except ValueError as exc:
+        mcp_status, mcp_error = "requires_manual_action", str(exc)
+
+    would_change = text != original
+    backup_path: Path | None = None
+    if would_change and not dry_run:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        if existed:
+            backup_path = backup(config_path)
+        config_path.write_text(text)
+
+    def report(status_value: str, detail: str) -> dict[str, str | None]:
+        if dry_run and would_change and status_value in _HERMES_CHANGED_STATUSES:
+            return registration_result("dry_run", f"Dry run: would update {config_path}")
+        return registration_result(status_value, detail)
+
+    hook_detail = {
+        "created": f"Wrote the Hermes hook block to {config_path}",
+        "updated": f"Replaced the empty Hermes hooks block in {config_path}",
+        "already_registered": f"The Ferrosa hook block is already installed in {config_path}",
+        "requires_manual_action": (
+            f"Hermes config has a non-empty or custom hooks block; snippet written only: {config_path}"
+        ),
+    }[hooks_status]
+    provider_detail = {
+        "already_registered": f"memory.provider is already {HERMES_MEMORY_PROVIDER} in {config_path}",
+        "requires_manual_action": (
+            f"memory.provider holds another value in {config_path}; snippet written only (set "
+            f"memory.provider: {HERMES_MEMORY_PROVIDER} by hand to switch backends)"
+        ),
+    }.get(provider_status) or f"Set memory.provider: {HERMES_MEMORY_PROVIDER} in {config_path}"
+    dirs_detail = {
+        "created": f"Added skills.external_dirs with {skills_dir} in {config_path}",
+        "appended": f"Appended {skills_dir} to skills.external_dirs in {config_path}",
+        "upgraded_scalar": (
+            f"Upgraded the scalar skills.external_dirs to a YAML list including {skills_dir} in "
+            f"{config_path} (a scalar is ignored by Hermes, so no external skill dir would load)"
+        ),
+        "already_registered": f"{skills_dir} is already in skills.external_dirs in {config_path}",
+        "requires_manual_action": (
+            f"skills.external_dirs in {config_path} is not a form this installer can edit safely; "
+            f"snippet written only (it must be a YAML list containing {skills_dir})"
+        ),
+    }[dirs_status]
+    mcp_detail = {
+        "created": f"Registered the {HERMES_MCP_SERVER_NAME} MCP server in {config_path} (url: {display_url})",
+        "updated": f"Updated the {HERMES_MCP_SERVER_NAME} MCP server in {config_path} (url: {display_url})",
+        "already_registered": f"{HERMES_MCP_SERVER_NAME} is already registered in {config_path}",
+    }.get(mcp_status) or (
+        f"{mcp_error or 'the mcp_servers entry could not be edited safely'}; snippet written only. "
+        f"Register it with `hermes mcp add {HERMES_MCP_SERVER_NAME} --url {display_url}` (interactive) "
+        "or by pasting the mcp_servers fragment from the snippet instead."
+    )
+
+    manual: list[str] = []
+    if hooks_status == "requires_manual_action":
+        manual.append(f"the existing hooks block in {config_path} is not empty, so the Ferrosa hook block was not applied")
+    if provider_status == "requires_manual_action":
+        manual.append(f"memory.provider in {config_path} is set to another provider")
+    if dirs_status == "requires_manual_action":
+        manual.append(f"skills.external_dirs in {config_path} could not be edited safely")
+    if mcp_status == "requires_manual_action":
+        manual.append(mcp_error or "the mcp_servers entry could not be edited safely")
+
+    snippet_path = install_dir / "hermes-config-snippet.yaml"
+    if manual:
+        install_dir.mkdir(parents=True, exist_ok=True)
+        snippet_path.write_text(
+            hermes_config_snippet(
+                mcp_url,
+                headers,
+                skills_dir,
+                wrappers=wrappers if hooks_status == "requires_manual_action" else None,
+            )
+        )
+
+    required_action: str | None = None
+    if manual:
+        required_action = (
+            f"Merge the Ferrosa Memory fragments into {config_path} by hand: "
+            + "; ".join(manual)
+            + f". Snippet: {snippet_path}. Then verify with: hermes mcp test {HERMES_MCP_SERVER_NAME}"
+        )
+    elif str(plugin["status"]) in ("skipped", "requires_manual_action"):
+        required_action = (
+            f"Install the ferrosa MemoryProvider plugin into {plugin_dir} from the ferrosa-hermes "
+            "checkout (plugin/__init__.py, plugin.yaml, README.md) and write "
+            f'{hermes_provider_config_path(hermes_home)} as {{"url": "{display_url}"}}. '
+            "Then verify with: hermes memory status"
+        )
+
+    return {
+        "layout": layout,
+        "plugin_dir": str(plugin_dir),
+        "provider_registration": report(str(plugin["status"]), str(plugin["detail"])),
+        "hook_registration": report(hooks_status, hook_detail),
+        "memory_provider_registration": report(provider_status, provider_detail),
+        "skills_registration": report(dirs_status, dirs_detail),
+        "mcp_registration": report(mcp_status, mcp_detail),
+        "config_backup": str(backup_path) if backup_path else None,
+        "snippet": str(snippet_path) if manual else None,
+        "required_action": required_action,
+    }
 
 
 def goose_extension_block(mcp_url: str, headers: dict[str, str]) -> str:
@@ -909,16 +1688,22 @@ def patch_goose(
 
 
 def write_snippets(install_dir: Path, wrappers: dict[str, dict[str, str]]) -> None:
+    # Snippets are pasted into a config by hand, so they are held to the same
+    # rule as the config the installer writes: no absolute home directory.
+    portable = {
+        harness: {key: portable_hook_command(value) for key, value in commands.items()}
+        for harness, commands in wrappers.items()
+    }
     if "claude" in wrappers:
         (install_dir / "claude-settings-snippet.json").write_text(
             json.dumps(
                 {
                     "hooks": {
-                        "SessionStart": [{"hooks": [hook_entry(wrappers["claude"]["session_start"])]}],
-                        "UserPromptSubmit": [{"hooks": [hook_entry(wrappers["claude"]["recall"])]}],
-                        "Stop": [{"hooks": [hook_entry(wrappers["claude"]["ingest_turn"])]}],
-                        "SubagentStop": [{"hooks": [hook_entry(wrappers["claude"]["ingest_turn"])]}],
-                        "PreCompact": [{"hooks": [hook_entry(wrappers["claude"]["ingest_turn"])]}],
+                        "SessionStart": [{"hooks": [hook_entry(portable["claude"]["session_start"])]}],
+                        "UserPromptSubmit": [{"hooks": [hook_entry(portable["claude"]["recall"])]}],
+                        "Stop": [{"hooks": [hook_entry(portable["claude"]["ingest_turn"])]}],
+                        "SubagentStop": [{"hooks": [hook_entry(portable["claude"]["ingest_turn"])]}],
+                        "PreCompact": [{"hooks": [hook_entry(portable["claude"]["ingest_turn"])]}],
                     }
                 },
                 indent=2,
@@ -926,7 +1711,7 @@ def write_snippets(install_dir: Path, wrappers: dict[str, dict[str, str]]) -> No
             + "\n"
         )
     if "hermes" in wrappers:
-        (install_dir / "hermes-hooks-snippet.yaml").write_text(hermes_block(wrappers["hermes"]))
+        (install_dir / "hermes-hooks-snippet.yaml").write_text(hermes_block(portable["hermes"]))
     if "codex" in wrappers:
         (install_dir / "codex-hooks-snippet.json").write_text(
             json.dumps(
@@ -936,7 +1721,7 @@ def write_snippets(install_dir: Path, wrappers: dict[str, dict[str, str]]) -> No
                             {
                                 "hooks": [
                                     codex_hook_entry(
-                                        wrappers["codex"]["session_start"],
+                                        portable["codex"]["session_start"],
                                         "Starting Ferrosa Memory session",
                                     )
                                 ]
@@ -946,7 +1731,7 @@ def write_snippets(install_dir: Path, wrappers: dict[str, dict[str, str]]) -> No
                             {
                                 "hooks": [
                                     codex_hook_entry(
-                                        wrappers["codex"]["recall"],
+                                        portable["codex"]["recall"],
                                         "Loading Ferrosa Memory context",
                                     )
                                 ]
@@ -956,7 +1741,7 @@ def write_snippets(install_dir: Path, wrappers: dict[str, dict[str, str]]) -> No
                             {
                                 "hooks": [
                                     codex_hook_entry(
-                                        wrappers["codex"]["ingest_turn"],
+                                        portable["codex"]["ingest_turn"],
                                         "Saving Ferrosa Memory turn",
                                     )
                                 ]
@@ -966,7 +1751,7 @@ def write_snippets(install_dir: Path, wrappers: dict[str, dict[str, str]]) -> No
                             {
                                 "hooks": [
                                     codex_hook_entry(
-                                        wrappers["codex"]["ingest_turn"],
+                                        portable["codex"]["ingest_turn"],
                                         "Saving Ferrosa Memory subagent turn",
                                     )
                                 ]
@@ -976,7 +1761,7 @@ def write_snippets(install_dir: Path, wrappers: dict[str, dict[str, str]]) -> No
                             {
                                 "hooks": [
                                     codex_hook_entry(
-                                        wrappers["codex"]["ingest_turn"],
+                                        portable["codex"]["ingest_turn"],
                                         "Saving Ferrosa Memory context before compaction",
                                     )
                                 ]
@@ -1199,6 +1984,24 @@ def harness_outcome(detected: bool, selection: str) -> dict[str, object]:
     }
 
 
+def hermes_outcome(detected: bool, selection: str) -> dict[str, object]:
+    """The Hermes outcome shape, including every surface ``configure_hermes`` reports.
+
+    Held here rather than added on the success path only: a run that skips harness
+    configuration, and a run whose Hermes configuration FAILS, both come back through
+    the same reporter. When those keys were set only when ``configure_hermes``
+    returned, the reporter raised ``KeyError: 'provider_registration'`` after the
+    manifest was already on disk -- turning a finished install (or a config error it
+    was about to describe) into a failed one.
+    """
+    outcome = harness_outcome(detected, selection)
+    outcome["hermes_layout"] = None
+    outcome["config_backup"] = None
+    for _, key in HERMES_WIRING_SURFACES:
+        outcome[key] = registration_result("pending", "Not attempted")
+    return outcome
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1229,6 +2032,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--claude-settings", type=Path)
     parser.add_argument("--goose-config", type=Path)
     parser.add_argument("--hermes-config", type=Path)
+    parser.add_argument(
+        "--hermes-plugin-src",
+        type=Path,
+        help="Path to the ferrosa-hermes MemoryProvider plugin source directory "
+        "(default: the ferrosa-hermes/plugin sibling checkout).",
+    )
     parser.add_argument("--codex-hooks", type=Path)
     parser.add_argument("--no-apply-config", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -1293,16 +2102,21 @@ def main(argv: list[str] | None = None) -> int:
     outcomes: dict[str, dict[str, object]] = {}
     for harness in harnesses:
         selection = "auto" if args.harness == "auto" else "explicit"
-        outcomes[harness] = harness_outcome(harness in detected_harnesses, selection)
+        detected = harness in detected_harnesses
+        outcomes[harness] = (
+            hermes_outcome(detected, selection)
+            if harness == "hermes"
+            else harness_outcome(detected, selection)
+        )
 
     if args.no_apply_config:
-        for outcome in outcomes.values():
-            outcome["hook_registration"] = registration_result(
-                "skipped", "Skipped because --no-apply-config was set"
-            )
-            outcome["mcp_registration"] = registration_result(
-                "skipped", "Skipped because --no-apply-config was set"
-            )
+        for harness, outcome in outcomes.items():
+            skipped = "Skipped because --no-apply-config was set"
+            outcome["hook_registration"] = registration_result("skipped", skipped)
+            outcome["mcp_registration"] = registration_result("skipped", skipped)
+            if harness == "hermes":
+                for _, key in HERMES_WIRING_SURFACES:
+                    outcome[key] = registration_result("skipped", skipped)
             outcome["required_action"] = "Re-run without --no-apply-config to register harness configuration."
     else:
         for harness, outcome in outcomes.items():
@@ -1345,14 +2159,27 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     outcome["required_action"] = "Register the Ferrosa Memory MCP server with Codex separately."
                 elif harness == "hermes":
-                    outcome["hook_registration"] = legacy_registration(
-                        patch_hermes(hermes_config, wrappers[harness], args.dry_run)
+                    hermes = configure_hermes(
+                        hermes_config,
+                        hermes_config.parent,
+                        install_dir,
+                        wrappers[harness],
+                        args.mcp_url,
+                        skills_dir=hermes_skills_dir(),
+                        dry_run=args.dry_run,
+                        plugin_src=args.hermes_plugin_src,
+                        auth_header=args.auth_header,
+                        mcp_user=args.mcp_user,
+                        mcp_password=args.mcp_password,
                     )
-                    outcome["mcp_registration"] = registration_result(
-                        "not_configured",
-                        "This installer does not manage Hermes MCP registration.",
-                    )
-                    outcome["required_action"] = "Register the Ferrosa Memory MCP server with Hermes separately."
+                    outcome["hermes_layout"] = hermes["layout"]
+                    outcome["provider_registration"] = hermes["provider_registration"]
+                    outcome["hook_registration"] = hermes["hook_registration"]
+                    outcome["memory_provider_registration"] = hermes["memory_provider_registration"]
+                    outcome["skills_registration"] = hermes["skills_registration"]
+                    outcome["mcp_registration"] = hermes["mcp_registration"]
+                    outcome["config_backup"] = hermes["config_backup"]
+                    outcome["required_action"] = hermes["required_action"]
                 elif harness == "pi":
                     outcome["hook_registration"] = legacy_registration(
                         install_pi_extension(wrappers[harness], args.dry_run, extensions_dir=pi_extensions)
@@ -1374,6 +2201,9 @@ def main(argv: list[str] | None = None) -> int:
                 message = f"{harness} configuration failed: {exc}"
                 outcome["hook_registration"] = registration_result("error", message, error=str(exc))
                 outcome["mcp_registration"] = registration_result("error", message, error=str(exc))
+                if harness == "hermes":
+                    for _, key in HERMES_WIRING_SURFACES:
+                        outcome[key] = registration_result("error", message, error=str(exc))
                 outcome["required_action"] = "Repair the harness configuration file, then rerun the installer."
                 outcome["error"] = str(exc)
 
@@ -1394,6 +2224,11 @@ def main(argv: list[str] | None = None) -> int:
         assert isinstance(hooks, dict)
         assert isinstance(mcp, dict)
         log(f"{harness}: hooks={hooks['status']}; mcp={mcp['status']}")
+        if harness == "hermes":
+            for label, key in HERMES_WIRING_SURFACES:
+                entry = outcome[key]
+                assert isinstance(entry, dict)
+                log(f"hermes: {label}={entry['status']}")
         if outcome["required_action"]:
             log(f"{harness}: required action: {outcome['required_action']}")
     if args.verify:

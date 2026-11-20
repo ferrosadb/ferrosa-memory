@@ -59,9 +59,12 @@ def test_t_i_002_live_and_ready_probes_diverge_correctly():
     assert ('("GET", "/healthz/live")') in http
     assert ('("GET", "/healthz/ready")') in http
     assert 'text_response("200 OK", "ok")' in http
-    assert 'text_response("503 Service Unavailable", "not ready")' in http
-    assert 'text_response("200 OK", "ready")' in http
-    assert "if readiness_checker()" in http
+    # The 503 body names the unmet condition after a "not ready" prefix
+    # (t_8056ef46); callers match on the prefix.
+    assert '"503 Service Unavailable",' in http
+    assert 'format!("not ready: {reason}")' in http
+    assert 'Ok(()) => Ok(text_response("200 OK", "ready"))' in http
+    assert "match readiness_checker()" in http
 
 
 def test_t_i_003_shared_public_endpoint_excludes_viz_by_default():
@@ -84,7 +87,14 @@ def test_t_i_004_registry_and_evaluator_use_same_effective_rules():
     assert "handle_get_effective_rule_set" in dispatch
     assert '"source": match rule.source' in dispatch
     assert "query_predicate" in datalog
-    assert "load_effective_rules(storage, ctx, Some(predicate))" in datalog
+    # A query loads the effective rules of every family (built-ins + approved
+    # registry rules, the same source the registry tools serve) and keeps the
+    # queried predicate's dependency closure, so a rule's dependencies in other
+    # families are evaluated too (t_f04fee14).
+    assert "load_rules_for_predicates(storage, ctx, &[predicate])" in datalog
+    assert "load_effective_rules(storage, ctx, None)" in datalog
+    assert "loaded.refuse_if_withheld(predicates)?" in datalog
+    assert "dependency_closure(&loaded.rules, predicates)" in datalog
     assert "load_effective_rule_entries(storage, ctx, family)" in datalog
     assert "RuleSource::Builtin" in datalog
     assert "RuleSource::Registry" in datalog

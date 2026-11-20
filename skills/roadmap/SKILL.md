@@ -63,14 +63,25 @@ Supporting reference: `../defer/references/deferred-work-conventions.md`.
 
 6. **Theme & prioritize.** Group by theme (subsystem/area). Rank with a blend of: DB
    `priority`, TODO severity (FIXME/BUG > HACK > TODO/NOTE), and staleness (older =
-   higher). **Prioritize shipping all WIP first**: ship-now branches and merged-leftover
+   higher). Age comes from `created_at`, never `updated_at` — a comment bumps
+   `updated_at`, so it reports attention, not progress (see the conventions'
+   "Age and staleness").
+   Age cuts two different ways depending on the source, so do not blend them:
+   a **code TODO** that is old is more entrenched, so older genuinely ranks higher;
+   a **board task** that is old and untouched is only *unexamined* — it may be dead,
+   or it may be real work everyone forgot. Rank those on their own merits and let the
+   age annotation prompt the keep-or-drop question rather than answering it. **Prioritize shipping all WIP first**: ship-now branches and merged-leftover
    cleanup go in **Now** ahead of new work — finished-but-unmerged work is sunk cost left
    stranded, and the longer it sits the more it conflicts with main. Stale WIP needing a
    rebase-or-abandon call goes in **Next**. Then bucket the rest: **Now** (blockers/high),
    **Next** (medium), **Later** (low/nice).
 
 7. **Output** a markdown roadmap: per theme, the bucketed items with source tags
-   (`task:<id>`, `<file>:<line>`, or `branch:<name>`), priority, and age. Start with a
+   (`task:<id>`, `<file>:<line>`, or `branch:<name>`), priority, and age. Render age
+   as `12d`, suffixed `!` when stale by the priority-scaled bands (`<50` → 21d,
+   `50-79` → 45d, `>=80` → never stale) and `·untouched` when `updated_at ==
+   created_at`. Never drop a stale item from the roadmap and never archive or close
+   one for being old — the annotation is a prompt for a human, not a disposition. Start with a
    2–3 line summary (counts, top risks). Call out unshipped WIP and merged-leftover
    branches explicitly. End with the biggest gaps and what's unowned.
 

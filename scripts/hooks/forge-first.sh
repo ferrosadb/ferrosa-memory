@@ -6,8 +6,12 @@
 # handles with compact structured output instead of large raw text.
 #
 # Installed by ferrosa-memory setup.sh / install-agent-hooks.py.
-# Exit codes: 0 = allow (with optional system message), 2 = block.
-# Set CODEX_FORGE_FIRST_BLOCK=1 to hard-block the worst patterns.
+# Exit codes: 0 = allow without adding context, 2 = block.
+#
+# AGENTS.md already carries the Forge-first policy. Repeating a shorter copy on
+# every matching Bash call grows the prompt without teaching the agent anything
+# new. This hook is silent by default. Set CODEX_FORGE_FIRST_BLOCK=1 to
+# hard-block only the worst raw-output patterns.
 set -euo pipefail
 
 payload="$(cat)"
@@ -26,30 +30,24 @@ fi
 
 norm="$(printf '%s' "$cmd" | tr '\n' ' ' | tr -s ' ')"
 
+if [ "${CODEX_FORGE_FIRST_BLOCK:-0}" != "1" ]; then
+  exit 0
+fi
+
 block_pattern() {
   local suggestion="$1"
   local pattern="$2"
   if printf '%s' "$norm" | grep -Eq "$pattern"; then
-    if [ "${CODEX_FORGE_FIRST_BLOCK:-0}" = "1" ]; then
-      echo "BLOCKED: This command produces large raw output that should use a Forge MCP tool instead." >&2
-      echo "$suggestion" >&2
-      echo "" >&2
-      echo "Set CODEX_FORGE_FIRST_BLOCK=0 to allow with a warning, or use the Forge tool directly." >&2
-      exit 2
-    else
-      echo "{\"systemMessage\":\"Forge-first reminder: $suggestion Use the Forge MCP tool instead of piping raw output. Set CODEX_FORGE_FIRST_BLOCK=1 to hard-block this pattern.\"}"
-      exit 0
-    fi
+    echo "BLOCKED: This command produces large raw output that should use a Forge MCP tool instead." >&2
+    echo "$suggestion" >&2
+    echo "" >&2
+    echo "Set CODEX_FORGE_FIRST_BLOCK=0 to allow it, or use the Forge tool directly." >&2
+    exit 2
   fi
 }
 
 remind_pattern() {
-  local suggestion="$1"
-  local pattern="$2"
-  if printf '%s' "$norm" | grep -Eq "$pattern"; then
-    echo "{\"systemMessage\":\"Forge-first: $suggestion A Forge MCP tool can do this with compact structured output instead of raw shell.\"}"
-    exit 0
-  fi
+  return 0
 }
 
 # 1. cargo test/build/clippy piped through head/tail/grep

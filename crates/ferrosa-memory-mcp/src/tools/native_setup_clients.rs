@@ -115,6 +115,7 @@ pub const FULL_TOOLS: &[&str] = &[
     "duplicates",
     "recurse",
     "derive",
+    "evaluate",
     "rules",
     "claims",
     "approvals",
@@ -734,5 +735,46 @@ mod tests {
         assert_eq!(previews.len(), 2);
         assert_eq!(previews[0].client, Client::ClaudeCode);
         assert_eq!(previews[1].client, Client::Hermes);
+    }
+
+    /// Every `--flag` token quoted in a snippet.
+    fn quoted_flags(snippet: &str) -> Vec<String> {
+        snippet
+            .split('"')
+            .filter(|t| t.starts_with("--"))
+            .map(|t| t.split('=').next().unwrap_or(t).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn quoted_flags_finds_flags_and_ignores_paths() {
+        let found = quoted_flags("args = [\"--config\", \"/x/--not-a-flag\", \"--bogus=1\"]");
+        assert_eq!(found, vec!["--config", "--bogus"]);
+    }
+
+    /// A preview must never render an argument the server does not accept: the
+    /// server rejects unknown arguments, so such a preview would be a config
+    /// that fails at launch.
+    #[test]
+    fn every_preview_only_uses_flags_the_server_accepts() {
+        use ferrosa_memory_core::mcp_cli::{META_FLAGS, SWITCH_FLAGS, VALUE_FLAGS};
+        let previews = preview_client_configs(supported_clients(), &request(ToolProfile::Full))
+            .expect("all previews should render");
+        assert!(!previews.is_empty());
+        let mut seen_config = false;
+        for preview in &previews {
+            for flag in quoted_flags(&preview.snippet) {
+                let accepted = [VALUE_FLAGS, SWITCH_FLAGS, META_FLAGS]
+                    .iter()
+                    .any(|set| set.contains(&flag.as_str()));
+                assert!(
+                    accepted,
+                    "{:?} renders `{flag}`, which the server rejects",
+                    preview.client
+                );
+                seen_config |= flag == "--config";
+            }
+        }
+        assert!(seen_config, "previews are expected to pass --config");
     }
 }

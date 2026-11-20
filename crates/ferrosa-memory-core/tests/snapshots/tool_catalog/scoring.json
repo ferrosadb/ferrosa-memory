@@ -7,9 +7,6 @@
         "entity_id": {
           "format": "uuid",
           "type": "string"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [

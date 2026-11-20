@@ -18,9 +18,6 @@
           "description": "The fact to record",
           "maxLength": 4096,
           "type": "string"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [
@@ -66,9 +63,6 @@
       "properties": {
         "entity_id": {
           "format": "uuid",
-          "type": "string"
-        },
-        "session_id": {
           "type": "string"
         }
       },

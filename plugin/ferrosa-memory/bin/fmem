@@ -1,0 +1,13 @@
+#!/bin/sh
+# fmem — while the plugin is enabled, the Bash tool finds `fmem` as this file.
+# It resolves the real fmem (libexec/resolve.sh) and execs it unchanged.
+set -eu
+
+PLUGIN_ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+. "$PLUGIN_ROOT/libexec/plugin.sh"
+
+if ! resolve_bin fmem; then
+  plugin_say "$RESOLVE_ERROR"
+  exit 127
+fi
+exec "$RESOLVED" "$@"

@@ -1,7 +1,7 @@
 [
   {
     "name": "stats",
-    "description": "Returns memory system statistics. Entity/node and edge counts are tenant-wide by default. Use scope=session with session_id to scope both counts to one session.\n\nCALL WHEN: For health monitoring, debugging, or when the user asks about memory usage.\nCost: ~5ms (runs count queries).",
+    "description": "Returns memory system statistics. Entity/node and edge counts are tenant-wide by default. Use scope=session to scope both counts to the active server session.\n\nCALL WHEN: For health monitoring, debugging, or when the user asks about memory usage.\nCost: ~5ms (runs count queries).",
     "inputSchema": {
       "properties": {
         "scope": {
@@ -10,10 +10,6 @@
             "tenant",
             "session"
           ],
-          "type": "string"
-        },
-        "session_id": {
-          "description": "Session UUID required when scope=session. Supplying it alone does not change the tenant-wide default.",
           "type": "string"
         }
       },
@@ -168,10 +164,6 @@
             "management-safe"
           ],
           "type": "string"
-        },
-        "session_id": {
-          "description": "Session to scope the statistics section to (defaults to the nil session).",
-          "type": "string"
         }
       },
       "required": [],
@@ -257,9 +249,6 @@
             "type": "string"
           },
           "type": "array"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [],
@@ -343,7 +332,7 @@
   },
   {
     "name": "type_counts",
-    "description": "Return an entity histogram broken down by entity_type, by state, and by the joint (type,state) buckets. Counts are tenant-wide by default. Use scope=session with session_id to scope the histogram to one session.\n\nCALL WHEN: You need status/diagnostic counts like 'how many bugs are active in this session?' without coupling the client to entity_store columns.\nCost: ~5-10ms.",
+    "description": "Return an entity histogram broken down by entity_type, by state, and by the joint (type,state) buckets. Counts are tenant-wide by default. Use scope=session to scope the histogram to the active server session.\n\nCALL WHEN: You need status/diagnostic counts like 'how many bugs are active in this session?' without coupling the client to entity_store columns.\nCost: ~5-10ms.",
     "inputSchema": {
       "properties": {
         "scope": {
@@ -352,10 +341,6 @@
             "tenant",
             "session"
           ],
-          "type": "string"
-        },
-        "session_id": {
-          "description": "Session UUID required when scope=session. Supplying it alone does not change the tenant-wide default.",
           "type": "string"
         }
       },

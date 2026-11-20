@@ -1,0 +1,19 @@
+# Release binaries /ferrosa-memory:setup may install, pinned by sha256.
+#
+# One row per (platform, binary): platform  binary  sha256  url
+# Platforms: darwin-arm64, linux-x86_64, linux-aarch64 (no Intel Mac, by design).
+#
+# The public ferrosadb/ferrosa-memory build has not published a release yet,
+# so every row is UNPINNED and setup refuses to download anything. Replace a
+# row's sha256 and url from the release's SHA256SUMS when it exists; setup
+# verifies every download against this file and installs nothing on a mismatch.
+version 0.59.2
+darwin-arm64   fmem                UNPINNED  UNPUBLISHED
+darwin-arm64   ferrosa-memory-mcp  UNPINNED  UNPUBLISHED
+darwin-arm64   ferrosa             UNPINNED  UNPUBLISHED
+linux-x86_64   fmem                UNPINNED  UNPUBLISHED
+linux-x86_64   ferrosa-memory-mcp  UNPINNED  UNPUBLISHED
+linux-x86_64   ferrosa             UNPINNED  UNPUBLISHED
+linux-aarch64  fmem                UNPINNED  UNPUBLISHED
+linux-aarch64  ferrosa-memory-mcp  UNPINNED  UNPUBLISHED
+linux-aarch64  ferrosa             UNPINNED  UNPUBLISHED

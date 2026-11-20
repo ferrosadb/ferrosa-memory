@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "${PLUGIN_ROOT}/bin/ferrosa-memory-hook session-start --harness codex", "timeout": 10 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "${PLUGIN_ROOT}/bin/ferrosa-memory-hook prompt-submit --harness codex", "timeout": 10 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "${PLUGIN_ROOT}/bin/ferrosa-memory-hook turn-end --harness codex", "timeout": 10 }] }
+    ],
+    "PreCompact": [
+      { "hooks": [{ "type": "command", "command": "${PLUGIN_ROOT}/bin/ferrosa-memory-hook pre-compact --harness codex", "timeout": 10 }] }
+    ]
+  }
+}

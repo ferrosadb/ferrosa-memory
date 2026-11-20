@@ -69,13 +69,29 @@ pub struct NativeSetupPlan {
 }
 
 pub fn plan_native_setup(options: NativeSetupOptions) -> io::Result<NativeSetupPlan> {
+    plan_native_setup_with(options, localhost_port_available)
+}
+
+/// `plan_native_setup` with the "is this fixed port free?" probe injected.
+///
+/// The probe is a bind, so a test that frees a port and then plans with it
+/// races every other test binding ephemeral ports in the same process; the
+/// injected probe lets the planning rules be tested without that race.
+fn plan_native_setup_with(
+    options: NativeSetupOptions,
+    port_free: impl Fn(u16) -> bool,
+) -> io::Result<NativeSetupPlan> {
     let root = options
         .root
         .unwrap_or_else(|| default_root_for_data_scope(options.data_scope));
     let directories = native_setup_directories(root);
-    let database_port = next_available_localhost_port(options.database_port)?;
-    let control_port =
-        next_available_localhost_port_excluding(options.control_port, &[database_port])?;
+    let database_port =
+        next_available_localhost_port_excluding(options.database_port, &[], &port_free)?;
+    let control_port = next_available_localhost_port_excluding(
+        options.control_port,
+        &[database_port],
+        &port_free,
+    )?;
 
     Ok(NativeSetupPlan {
         install_scope: options.install_scope,
@@ -126,13 +142,8 @@ pub fn default_system_root() -> PathBuf {
     }
 }
 
-#[allow(dead_code)]
 pub fn localhost_port_available(port: u16) -> bool {
     bind_localhost_port(port).is_ok()
-}
-
-pub fn next_available_localhost_port(start_port: u16) -> io::Result<u16> {
-    next_available_localhost_port_excluding(start_port, &[])
 }
 
 pub fn native_setup_config_toml(database_port: u16, control_port: u16) -> String {
@@ -154,7 +165,11 @@ password = "ferrosa"
     )
 }
 
-fn next_available_localhost_port_excluding(start_port: u16, excluded: &[u16]) -> io::Result<u16> {
+fn next_available_localhost_port_excluding(
+    start_port: u16,
+    excluded: &[u16],
+    port_free: &impl Fn(u16) -> bool,
+) -> io::Result<u16> {
     if start_port == 0 {
         for _ in 0..64 {
             let listener = bind_localhost_port(0)?;
@@ -174,7 +189,7 @@ fn next_available_localhost_port_excluding(start_port: u16, excluded: &[u16]) ->
         if excluded.contains(&port) {
             continue;
         }
-        if bind_localhost_port(port).is_ok() {
+        if port_free(port) {
             return Ok(port);
         }
     }
@@ -235,7 +250,9 @@ mod tests {
         let occupied = TcpListener::bind((LOCALHOST, 0)).expect("bind occupied test port");
         let occupied_port = occupied.local_addr().unwrap().port();
 
-        let chosen = next_available_localhost_port(occupied_port).expect("fallback port");
+        let chosen =
+            next_available_localhost_port_excluding(occupied_port, &[], &localhost_port_available)
+                .expect("fallback port");
 
         assert_ne!(chosen, occupied_port);
         assert!(chosen > occupied_port);
@@ -244,21 +261,41 @@ mod tests {
 
     #[test]
     fn plan_uses_next_control_port_when_database_claims_preferred_control_port() {
-        let probe = TcpListener::bind((LOCALHOST, 0)).expect("bind probe port");
-        let preferred = probe.local_addr().unwrap().port();
-        drop(probe);
-
-        let plan = plan_native_setup(NativeSetupOptions {
-            root: Some(PathBuf::from("/tmp/ferrosa-native-test")),
-            database_port: preferred,
-            control_port: preferred,
-            ..NativeSetupOptions::default()
-        })
+        // Every port free by construction. Freeing a real ephemeral port and
+        // planning with it raced the other tests binding port 0: one took the
+        // port in between and the planner rightly moved the database off it.
+        let preferred = 40_000;
+        let plan = plan_native_setup_with(
+            NativeSetupOptions {
+                root: Some(PathBuf::from("/tmp/ferrosa-native-test")),
+                database_port: preferred,
+                control_port: preferred,
+                ..NativeSetupOptions::default()
+            },
+            |_| true,
+        )
         .expect("native setup plan");
 
         assert_eq!(plan.database_port, preferred);
-        assert_ne!(plan.control_port, plan.database_port);
-        assert!(plan.control_port > plan.database_port);
+        assert_eq!(plan.control_port, preferred + 1);
+    }
+
+    #[test]
+    fn plan_moves_a_database_port_that_is_taken() {
+        let taken = 40_000;
+        let plan = plan_native_setup_with(
+            NativeSetupOptions {
+                root: Some(PathBuf::from("/tmp/ferrosa-native-test")),
+                database_port: taken,
+                control_port: taken + 10,
+                ..NativeSetupOptions::default()
+            },
+            |port| port != taken,
+        )
+        .expect("native setup plan");
+
+        assert_eq!(plan.database_port, taken + 1);
+        assert_eq!(plan.control_port, taken + 10);
     }
 
     #[test]

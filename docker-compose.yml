@@ -15,7 +15,7 @@ services:
   # --- S3-compatible object storage (MinIO — supports conditional PUT/CAS) ---
 
   minio:
-    image: minio/minio:latest
+    image: quay.io/minio/minio:latest
     # Cap memory so a runaway MinIO can't take out the Ferrosa nodes.
     # MinIO steady-state is <200MB for this workload; 1G leaves headroom
     # and fails loud if we blow past it (cgroup OOM = container OOMKilled=true
@@ -42,7 +42,7 @@ services:
       start_period: 10s
 
   minio-init:
-    image: minio/mc
+    image: quay.io/minio/mc
     depends_on:
       minio:
         condition: service_healthy

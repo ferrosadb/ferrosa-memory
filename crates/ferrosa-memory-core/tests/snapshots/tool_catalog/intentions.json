@@ -108,10 +108,6 @@
           "maxLength": 4096,
           "type": "string"
         },
-        "session_id": {
-          "description": "Session UUID to scope the fact to (defaults to the current session)",
-          "type": "string"
-        },
         "valid_from": {
           "description": "RFC3339 timestamp; the fact becomes active at this time (optional — omit for 'active now')",
           "type": "string"

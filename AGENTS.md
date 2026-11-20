@@ -11,6 +11,24 @@ Migrations must be automatic, ordered, and data-preserving:
 - If a primary-key or incompatible type change requires table recreation, use a staging/copy/swap migration with row-count verification and a recoverable failure mode.
 - Startup migration logic must fail loud on schema drift or copy mismatch rather than continuing with a partially migrated schema.
 
+## Tests That Need Something
+
+Run tests with `cargo nextest run --workspace --all-features`; its default
+profile is what CI runs. Plain `cargo test` also runs the tests below, and they
+fail without their requirement.
+
+- Never `#[ignore]` a test, skip it, or return early when its environment is
+  missing.
+- A test that needs something the default run cannot provide goes in a module
+  named for the requirement: `needs_cluster`, `needs_auth_node`,
+  `needs_loopback_net`, `needs_tmux`, `needs_object_store`, `needs_db_restart`,
+  `needs_embed_server`, or `slow`. Each has a profile in `.config/nextest.toml`
+  that runs exactly its tests (`cargo nextest run --profile needs_loopback_net`).
+- Without its requirement, the test FAILS naming the missing variable
+  (`TestClusterConfig::from_env_or_panic` for the test cluster).
+- CI runs the default and `needs_loopback_net` profiles. The others need a
+  Ferrosa cluster or another service; run them locally against one.
+
 ## Graph Boundary
 
 Ferrosa Memory is a client of Ferrosa graph APIs, not an owner of graph backing-table encodings.

@@ -122,7 +122,8 @@ git clone https://github.com/ferrosadb/ferrosa.git ferrosa
 # If it already exists:
 git -C ferrosa fetch --all --prune
 
-git clone https://github.com/ferrosadb/ferrosa-memory.git ferrosa-memory
+# FERROSA_MEMORY_GIT: the clone URL of the repository this guide came from.
+git clone "$FERROSA_MEMORY_GIT" ferrosa-memory
 # If it already exists:
 git -C ferrosa-memory fetch --all --prune
 ```
@@ -136,12 +137,8 @@ git -C ~/src/ferrosa-suite/ferrosa status --short --branch
 git -C ~/src/ferrosa-suite/ferrosa-memory status --short --branch
 ```
 
-Expected remotes:
-
-```text
-https://github.com/ferrosadb/ferrosa.git
-https://github.com/ferrosadb/ferrosa-memory.git
-```
+Expected remotes: `https://github.com/ferrosadb/ferrosa.git` for `ferrosa`, and
+`$FERROSA_MEMORY_GIT` for `ferrosa-memory`.
 
 ---
 
@@ -191,7 +188,7 @@ your installed version `$VER`:
 
 ```bash
 VER=$(curl -fsSL https://www.ferrosa.ai/LATEST | tr -d '[:space:]')
-RAW="https://raw.githubusercontent.com/ferrosadb/ferrosa-memory/${VER}"
+RAW="https://raw.githubusercontent.com/ferrosadb/ferrosa-memory-private/${VER}"
 DEST="$HOME/.ferrosa/share/ferrosa-memory"
 mkdir -p "$DEST/scripts/hooks"
 curl -fsSL "$RAW/scripts/install-agent-hooks.py"            -o "$DEST/scripts/install-agent-hooks.py"
@@ -739,7 +736,7 @@ cp -R skills/* ~/.claude/skills/
 ```
 
 Then invoke them in your agent: `/memory-session-start`, `/set-foresight`,
-`/consolidate-wrapup` (and `/defer`, `/whats-next`, `/roadmap` with the
+`/consolidate-wrapup` (and `/forge`, `/defer`, `/whats-next`, `/roadmap` with the
 [`forge`](https://github.com/ferrosadb/forge) task board).
 See [`skills/README.md`](skills/README.md).
 

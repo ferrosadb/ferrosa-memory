@@ -71,13 +71,23 @@ pub async fn batch_materialize(
 
     // Load and evaluate
     let facts = datalog::load_session_facts(storage, ctx, session_id).await?;
-    let rules = datalog::load_effective_rules(storage, ctx, None).await?;
-    let (_all_facts, derived) = datalog::evaluate(
+    let loaded = datalog::load_effective_rules(storage, ctx, None).await?;
+    // Withheld means a rule it depends on no longer loads. Evaluating anyway
+    // would clear the materialized set and write back a partial one.
+    loaded.refuse_if_withheld(&[predicate])?;
+    let rules = loaded.rules;
+    // Materializing CLEARS the previous set before writing, so a refused or
+    // truncated evaluation must not reach that step: it would replace a whole
+    // answer with an empty one or a prefix (t_c16aac9a).
+    let (_all_facts, derived) = datalog::evaluate_for_decision(
+        "promotion materialize",
         &rules,
         &facts,
         datalog_config.max_iterations,
         datalog_config.max_facts,
-    );
+        chrono::Utc::now(),
+    )
+    .map_err(|refused| anyhow::anyhow!("materializing {predicate} refused: {refused}"))?;
 
     // Filter to target predicate
     let target_facts: Vec<&DerivedFact> = derived.iter().filter(|d| d.pred == predicate).collect();
