@@ -314,17 +314,23 @@ mod tests {
                 "t1",
                 "gh pr create --base main --title \"fix(sync): bound the wait\" --body x",
             ),
-            tool_result("t1", "https://github.com/ferrosadb/ferrosa-memory/pull/234"),
+            tool_result(
+                "t1",
+                "https://github.com/ferrosadb/ferrosa-memory-private/pull/234",
+            ),
             pr_link(
-                "https://github.com/ferrosadb/ferrosa-memory/pull/234",
-                "ferrosadb/ferrosa-memory",
+                "https://github.com/ferrosadb/ferrosa-memory-private/pull/234",
+                "ferrosadb/ferrosa-memory-private",
                 "2026-08-25T12:00:00.000Z",
             ),
         ]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "fix(sync): bound the wait");
         assert_eq!(found[0].kind, "pull_request");
-        assert_eq!(found[0].repo.as_deref(), Some("ferrosadb/ferrosa-memory"));
+        assert_eq!(
+            found[0].repo.as_deref(),
+            Some("ferrosadb/ferrosa-memory-private")
+        );
         assert!(
             found[0].session_id.is_some(),
             "feedback needs somewhere to go"

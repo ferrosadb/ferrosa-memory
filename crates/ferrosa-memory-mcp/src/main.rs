@@ -1,7 +1,7 @@
 //! # ferrosa-memory-mcp
 //!
-//! Last revised: 2026-08-24
-//! Last changed: Kept HTTP consolidation workers aligned with auth reload tenant sets.
+//! Last revised: 2026-10-13
+//! Last changed: A SIGHUP auth reload starts the workers of tenants it ADDED.
 //!
 //! MCP server binary that exposes Ferrosa's memory tools via stdio or HTTP+SSE.
 //!
@@ -10,8 +10,12 @@
 //! that returns errors, while a background task retries with exponential backoff.
 //! Never falls back to mock storage — mock silently loses data.
 //!
-//! Last revised: 2026-08-24
-//! Last changed: Streams pending consolidation work with bounded backpressure.
+//! Last revised: 2026-11-19
+//! Last changed: The stdio endpoint serves runtime-registered capabilities (brokered).
+
+mod brokered;
+mod graph_outage_backoff;
+mod mcp_mux;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,6 +43,17 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 const SPARQL_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Shared graph health gate for the tenant-scoped consolidation workers.
+///
+/// The client and the breaker state are grouped so that every replica in one
+/// process shares a single outage transition: a multi-tenant deployment probes
+/// the graph once per interval and logs one warning per outage, not one per
+/// tenant. The mutex is taken only on this low-rate maintenance path.
+struct ConsolidationGraphGate {
+    client: Option<Arc<GraphClient>>,
+    backoff: tokio::sync::Mutex<graph_outage_backoff::GraphOutageBackoff>,
+}
 
 /// Generate a 32-byte random key for signing stateless `forget` tokens.
 ///
@@ -110,7 +125,99 @@ impl Drop for MigrationRunGuard {
     }
 }
 
+/// Resource policy defaults; deployment performance qualification is separate.
+#[derive(Debug, Clone, Copy)]
+struct RegistryPolicy {
+    page_size: usize,
+    max_new_workers: usize,
+}
+
+impl Default for RegistryPolicy {
+    fn default() -> Self {
+        Self {
+            page_size: 32,
+            max_new_workers: 32,
+        }
+    }
+}
+
+impl RegistryPolicy {
+    fn parse(page: Option<&str>, batch: Option<&str>) -> anyhow::Result<Self> {
+        fn number(
+            name: &str,
+            value: Option<&str>,
+            default: usize,
+            maximum: usize,
+        ) -> anyhow::Result<usize> {
+            let parsed = value
+                .map(str::parse::<usize>)
+                .transpose()
+                .map_err(|_| anyhow::anyhow!("{name} must be a positive integer"))?
+                .unwrap_or(default);
+            anyhow::ensure!(
+                (1..=maximum).contains(&parsed),
+                "{name} must be between 1 and {maximum}"
+            );
+            Ok(parsed)
+        }
+        let default = Self::default();
+        Ok(Self {
+            page_size: number(
+                "FERROSA_REGISTRY_PAGE_SIZE",
+                page,
+                default.page_size,
+                ferrosa_memory_core::tenant_registry::MAX_REGISTRY_PAGE_SIZE,
+            )?,
+            max_new_workers: number(
+                "FERROSA_REGISTRY_MAX_NEW_WORKERS",
+                batch,
+                default.max_new_workers,
+                32,
+            )?,
+        })
+    }
+
+    fn from_env() -> anyhow::Result<Self> {
+        fn read(name: &str) -> anyhow::Result<Option<String>> {
+            match std::env::var(name) {
+                Ok(value) => Ok(Some(value)),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{name} must be UTF-8"),
+            }
+        }
+        let page = read("FERROSA_REGISTRY_PAGE_SIZE")?;
+        let batch = read("FERROSA_REGISTRY_MAX_NEW_WORKERS")?;
+        Self::parse(page.as_deref(), batch.as_deref())
+    }
+}
+
+struct ReadinessObservation {
+    phase_since: std::time::Instant,
+    next_probe: Option<std::time::Instant>,
+    phase: ferrosa_memory_core::readiness::ProbeStage,
+    checks: ferrosa_memory_core::readiness::ProbeChecks,
+    failure_class: Option<&'static str>,
+}
+
+impl Default for ReadinessObservation {
+    fn default() -> Self {
+        Self {
+            phase_since: std::time::Instant::now(),
+            next_probe: None,
+            phase: ferrosa_memory_core::readiness::ProbeStage::RuntimeSession,
+            checks: ferrosa_memory_core::readiness::ProbeChecks {
+                runtime_session: Some(false),
+                ..Default::default()
+            },
+            failure_class: None,
+        }
+    }
+}
+
 struct ReconnectingStorage {
+    registry_policy: RegistryPolicy,
+    registry_coverage: std::sync::Mutex<Option<ferrosa_memory_core::readiness::RegistryCoverage>>,
+    readiness_observation: std::sync::Mutex<ReadinessObservation>,
     inner: RwLock<Option<Arc<CqlStorage>>>,
     /// Last bounded CQL probe result. `inner.is_some()` means a session exists;
     /// this flag means the session has answered a cheap read recently.
@@ -133,11 +240,20 @@ struct ReconnectingStorage {
     /// gating on that endpoint — the workbench installer does — treated a
     /// broken install as a finished one.
     migrations_complete: AtomicBool,
+    /// Why the last migration run failed, one bounded line; `None` once a run
+    /// succeeds. `/healthz/ready` names it (t_8056ef46). Lock-free: the
+    /// readiness probe reads it on every request.
+    migration_failure: arc_swap::ArcSwapOption<String>,
     /// Monotonically increasing generation — bumped on every `set_connected`.
     /// Prevents stale errors from disconnecting a fresh session.
     generation: AtomicU64,
+    /// Reserved under the observation lock before a probe performs IO.
+    probe_sequence: AtomicU64,
     /// Signalled when a connection error is detected, waking the reconnect loop.
     reconnect_signal: tokio::sync::Notify,
+    probe_signal: tokio::sync::Notify,
+    /// Signalled when a migration run fails, waking `migration_retry_loop`.
+    migration_retry_signal: tokio::sync::Notify,
     /// Config needed to reconnect (stashed at creation time).
     cql_config: FerrosaCqlConfig,
     /// Whether this storage owner is responsible for schema migrations before
@@ -417,13 +533,20 @@ impl ReconnectingStorage {
     ) -> Self {
         Self {
             inner: RwLock::new(None),
+            registry_policy: RegistryPolicy::default(),
+            registry_coverage: std::sync::Mutex::new(None),
+            readiness_observation: std::sync::Mutex::new(ReadinessObservation::default()),
             cql_probe_ready: AtomicBool::new(false),
             // False until a migration run reports success. Starting true would
             // reopen the exact window this closes.
             migration_in_flight: AtomicBool::new(false),
             migrations_complete: AtomicBool::new(false),
+            migration_failure: arc_swap::ArcSwapOption::empty(),
             generation: AtomicU64::new(0),
+            probe_sequence: AtomicU64::new(0),
             reconnect_signal: tokio::sync::Notify::new(),
+            probe_signal: tokio::sync::Notify::new(),
+            migration_retry_signal: tokio::sync::Notify::new(),
             cql_config: config,
             run_migrations_on_connect,
             graph,
@@ -431,12 +554,26 @@ impl ReconnectingStorage {
         }
     }
 
+    fn with_registry_policy(mut self, policy: RegistryPolicy) -> Self {
+        self.registry_policy = policy;
+        self
+    }
+
     /// Swap in a newly connected CQL backend and bump the generation.
     async fn set_connected(&self, cql: CqlStorage) {
         let mut guard = self.inner.write().await;
         *guard = Some(Arc::new(cql));
-        self.cql_probe_ready.store(true, Ordering::Release);
+        let mut observation = self
+            .readiness_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The report's generation and observations change under both locks.
+        self.cql_probe_ready.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);
+        *observation = ReadinessObservation::default();
+        observation.checks.runtime_session = Some(true);
+        observation.phase = ferrosa_memory_core::readiness::ProbeStage::DatabaseTransport;
+        self.probe_signal.notify_one();
     }
 
     /// Read the current generation (captured before a query, checked after).
@@ -455,22 +592,68 @@ impl ReconnectingStorage {
         })
     }
 
+    #[cfg(test)]
     fn is_ready(&self) -> bool {
+        self.readiness().is_ok()
+    }
+
+    /// `Ok` when `/healthz/ready` may answer 200, otherwise the first unmet
+    /// condition, named for the 503 body (t_8056ef46).
+    fn readiness(&self) -> Result<(), String> {
+        let observation = self
+            .readiness_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.readiness_with_observation(&observation)
+    }
+
+    fn readiness_with_observation(
+        &self,
+        _observation: &std::sync::MutexGuard<'_, ReadinessObservation>,
+    ) -> Result<(), String> {
         if !self.cql_probe_ready.load(Ordering::Acquire) {
-            return false;
+            return Err(
+                "CQL readiness probe has not answered a cheap read within its budget".into(),
+            );
         }
         // A session that cannot serve the schema is not ready, however
         // healthy the socket looks.
         if !self.migrations_complete() {
-            return false;
+            return Err(match self.migration_failure.load_full() {
+                Some(failure) => format!("schema migrations incomplete (last failure: {failure})"),
+                None => "schema migrations incomplete (no run has finished yet)".into(),
+            });
         }
-        self.inner
-            .try_read()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false)
+        // A writer holding the lock is a reconnect swapping the session in.
+        match self.inner.try_read() {
+            Ok(guard) if guard.is_some() => Ok(()),
+            Ok(_) => Err("no CQL session".into()),
+            Err(_) => Err("CQL session is being replaced".into()),
+        }
     }
 
+    /// Record a migration run's outcome: completion for readiness, and the
+    /// failure's first line for the 503 body.
+    fn record_migration_outcome(&self, outcome: Result<(), String>) {
+        match outcome {
+            Ok(()) => {
+                self.migration_failure.store(None);
+                self.set_migrations_complete(true);
+            }
+            Err(failure) => {
+                self.migration_failure
+                    .store(Some(Arc::new(readiness_reason_line(&failure))));
+                self.set_migrations_complete(false);
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn set_cql_probe_ready(&self, ready: bool) {
+        let _observation = self
+            .readiness_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.cql_probe_ready.store(ready, Ordering::Release);
     }
 
@@ -480,16 +663,33 @@ impl ReconnectingStorage {
     /// schema up to date, and a queued duplicate would only re-run everything
     /// against a moving target — which is the collision this prevents.
     fn begin_migration_run(self: &std::sync::Arc<Self>) -> Option<MigrationRunGuard> {
+        let mut observation = self
+            .readiness_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.migration_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| MigrationRunGuard {
-                storage: self.clone(),
-            })
+            .ok()?;
+        self.migrations_complete.store(false, Ordering::Release);
+        observation.phase = ferrosa_memory_core::readiness::ProbeStage::SchemaMigrations;
+        observation.phase_since = std::time::Instant::now();
+        observation.failure_class = None;
+        Some(MigrationRunGuard {
+            storage: self.clone(),
+        })
     }
 
     fn migrations_complete(&self) -> bool {
         self.migrations_complete.load(Ordering::Acquire)
+    }
+
+    /// Retain an observed runtime owner, waking its worker for an unmet gate.
+    fn hand_off_migration_retry(&self, runtime_present: bool) -> bool {
+        let needed = runtime_present && !self.migrations_complete();
+        if needed {
+            self.migration_retry_signal.notify_one();
+        }
+        runtime_present
     }
 
     /// Record the outcome of a migration run. `false` on failure, so a daemon
@@ -497,28 +697,144 @@ impl ReconnectingStorage {
     /// letting a caller mistake a live socket for a usable database.
     fn set_migrations_complete(&self, complete: bool) {
         self.migrations_complete.store(complete, Ordering::Release);
+        if complete {
+            self.probe_signal.notify_one();
+        }
+    }
+
+    fn record_runtime_connect_phase(&self) {
+        let mut observation = self
+            .readiness_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        observation.phase = ferrosa_memory_core::readiness::ProbeStage::RuntimeSession;
+        observation.phase_since = std::time::Instant::now();
+        observation.failure_class = None;
+    }
+
+    fn readiness_report(&self) -> ferrosa_memory_core::readiness::ReadinessReport {
+        use ferrosa_memory_core::readiness::{ProbeStage, ReadinessReport};
+        let observation = self
+            .readiness_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ready = self.readiness_with_observation(&observation).is_ok();
+        ReadinessReport {
+            ready,
+            generation: self.current_generation(),
+            phase: if observation.phase == ProbeStage::Ready && !self.migrations_complete() {
+                ProbeStage::SchemaMigrations
+            } else {
+                observation.phase
+            },
+            phase_elapsed_ms: observation
+                .phase_since
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128) as u64,
+            checks: observation.checks.clone(),
+            schema_migrations_complete: self.migrations_complete(),
+            schema_migrations_in_flight: self.migration_in_flight.load(Ordering::Acquire),
+            failure_class: observation.failure_class,
+            retry_after_ms: observation.next_probe.map(|deadline| {
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis() as u64
+            }),
+            tenant_registry: self
+                .registry_coverage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
+    }
+
+    fn reserve_probe_sequence(&self) -> u64 {
+        let _observation = self
+            .readiness_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.probe_sequence
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
     }
 
     async fn probe_cql_readiness(&self, budget: Duration) -> bool {
-        let conn_gen = self.current_generation();
-        let Some(cql) = self.current_cql().await else {
-            return false;
+        let (conn_gen, probe_sequence, cql) = {
+            let guard = self.inner.read().await;
+            let Some(cql) = guard.as_ref() else {
+                return false;
+            };
+            (
+                self.current_generation(),
+                self.reserve_probe_sequence(),
+                Arc::clone(cql),
+            )
         };
-
-        #[allow(deprecated)]
-        let probe = cql
-            .session()
-            .query_unpaged("SELECT peer FROM system.local", ());
-        match tokio::time::timeout(budget, probe).await {
-            Ok(Ok(_)) => true,
-            Ok(Err(e)) => {
-                if is_connection_error(&e) {
-                    self.mark_disconnected(conn_gen).await;
-                }
-                false
-            }
-            Err(_) => false,
+        let outcome = ferrosa_memory_core::readiness::probe_cql_readiness(
+            &cql.typed_session(),
+            &self.cql_config,
+            budget,
+        )
+        .await;
+        if let Some(ferrosa_memory_core::readiness::ProbeError::Query(error)) = &outcome.error
+            && is_connection_error(error)
+        {
+            self.mark_disconnected(conn_gen).await;
         }
+        self.publish_cql_probe(conn_gen, probe_sequence, outcome)
+            .await
+    }
+
+    async fn publish_cql_probe(
+        &self,
+        conn_gen: u64,
+        probe_sequence: u64,
+        outcome: ferrosa_memory_core::readiness::ProbeOutcome,
+    ) -> bool {
+        let ready = outcome.is_ready();
+        let _guard = self.inner.read().await;
+        let mut observation = self
+            .readiness_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.current_generation() != conn_gen
+            || self.probe_sequence.load(Ordering::Acquire) != probe_sequence
+        {
+            return false;
+        }
+        self.cql_probe_ready.store(ready, Ordering::Release);
+        let published_phase = if outcome.stage == ferrosa_memory_core::readiness::ProbeStage::Ready
+            && !self.migrations_complete()
+        {
+            ferrosa_memory_core::readiness::ProbeStage::SchemaMigrations
+        } else {
+            outcome.stage
+        };
+        if observation.phase != published_phase {
+            observation.phase_since = std::time::Instant::now();
+        }
+        observation.phase = published_phase;
+        observation.checks = outcome.checks;
+        observation.failure_class = outcome.error.map(|error| match error {
+            ferrosa_memory_core::readiness::ProbeError::Timeout => "timeout",
+            ferrosa_memory_core::readiness::ProbeError::Query(error) => {
+                if ferrosa_memory_core::startup_retry::is_transient_startup_error(
+                    &anyhow::Error::new(error),
+                ) {
+                    "transient"
+                } else {
+                    "permanent"
+                }
+            }
+        });
+        let retry_delay = if observation.failure_class == Some("permanent") {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(5)
+        };
+        observation.next_probe = Some(std::time::Instant::now() + retry_delay);
+        ready
     }
 
     async fn current_cql(&self) -> Option<Arc<CqlStorage>> {
@@ -542,9 +858,17 @@ impl ReconnectingStorage {
         if guard.is_some() {
             tracing::warn!("CQL connection lost — entering reconnecting mode");
             *guard = None;
+            let mut observation = self
+                .readiness_observation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.cql_probe_ready.store(false, Ordering::Release);
+            self.generation.fetch_add(1, Ordering::Release);
+            *observation = ReadinessObservation::default();
             // Signal while lock is held: even if this future is cancelled after
             // the signal, the None state is already visible to readers.
             self.reconnect_signal.notify_one();
+            self.probe_signal.notify_one();
         }
     }
 }
@@ -697,39 +1021,74 @@ fn configured_session_id(config: &Config) -> anyhow::Result<Option<uuid::Uuid>> 
         .transpose()
 }
 
-fn startup_default_session_id(config: &Config, repo: &str) -> anyhow::Result<uuid::Uuid> {
+/// Where the process's default session came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultSessionSource {
+    /// `[server] session_id` or `FERROSA_MEMORY_SESSION_ID`.
+    Configured,
+    /// Derived from an agent session in the environment.
+    Agent,
+    /// Nobody supplied one: the server's own stable session.
+    ServerOwned,
+}
+
+fn startup_default_session_id(
+    config: &Config,
+    repo: &str,
+) -> anyhow::Result<(uuid::Uuid, DefaultSessionSource)> {
     if let Some(session_id) = configured_or_env_session_id(config)? {
-        return Ok(session_id);
+        return Ok((session_id, DefaultSessionSource::Configured));
     }
 
     let external = std::env::var("FERROSA_MEMORY_AGENT_SESSION_ID")
         .ok()
         .or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok())
-        .or_else(|| std::env::var("CODEX_THREAD_ID").ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    if let Some(external) = external {
-        let agent = std::env::var("FERROSA_MEMORY_AGENT")
+        .or_else(|| std::env::var("CODEX_THREAD_ID").ok());
+    let agent = std::env::var("FERROSA_MEMORY_AGENT").ok().or_else(|| {
+        std::env::var("CLAUDECODE")
             .ok()
-            .or_else(|| {
-                std::env::var("CLAUDECODE")
-                    .ok()
-                    .map(|_| "claude".to_string())
-            })
-            .unwrap_or_else(|| "unknown-agent".to_string());
-        let workspace = if repo.is_empty() {
-            "unknown-workspace"
-        } else {
-            repo
-        };
-        return Ok(uuid::Uuid::new_v5(
+            .map(|_| "claude".to_string())
+    });
+    Ok(unconfigured_default_session_id(
+        external.as_deref(),
+        agent.as_deref(),
+        repo,
+    ))
+}
+
+/// The default session when none is configured, from the agent environment.
+///
+/// Pure so it can be tested without mutating the process environment.
+///
+/// With no agent session this is [`ferrosa_memory_core::scope::server_owned_session_uuid`], the
+/// same id on every start. It was `Uuid::new_v4()`, which moved the server to
+/// a new, empty partition on every restart and stranded everything stored
+/// before it (DT-44).
+fn unconfigured_default_session_id(
+    external: Option<&str>,
+    agent: Option<&str>,
+    repo: &str,
+) -> (uuid::Uuid, DefaultSessionSource) {
+    let external = external.map(str::trim).filter(|s| !s.is_empty());
+    let Some(external) = external else {
+        return (
+            ferrosa_memory_core::scope::server_owned_session_uuid(repo),
+            DefaultSessionSource::ServerOwned,
+        );
+    };
+    let agent = agent.unwrap_or("unknown-agent");
+    let workspace = if repo.is_empty() {
+        "unknown-workspace"
+    } else {
+        repo
+    };
+    (
+        uuid::Uuid::new_v5(
             &uuid::Uuid::NAMESPACE_URL,
             format!("ferrosa-memory:agent-session:v1:{agent}:{workspace}:{external}").as_bytes(),
-        ));
-    }
-
-    Ok(uuid::Uuid::new_v4())
+        ),
+        DefaultSessionSource::Agent,
+    )
 }
 
 #[cfg(test)]
@@ -772,6 +1131,15 @@ macro_rules! delegate {
 
 /// Delegate all Storage methods through the `RwLock<Option<CqlStorage>>`.
 impl Storage for ReconnectingStorage {
+    async fn search_task_board(
+        &self,
+        ctx: &TenantContext,
+        query: &str,
+        k: usize,
+    ) -> anyhow::Result<Vec<ferrosa_memory_core::task_board_search::TaskBoardHit>> {
+        delegate!(self, search_task_board, ctx, query, k)
+    }
+
     async fn memo_get(
         &self,
         ctx: &TenantContext,
@@ -794,8 +1162,86 @@ impl Storage for ReconnectingStorage {
         delegate!(self, memo_put, ctx, entry)
     }
 
+    async fn proposal_put(
+        &self,
+        ctx: &TenantContext,
+        proposal: &ferrosa_memory_core::types::EntityProposal,
+    ) -> anyhow::Result<()> {
+        delegate!(self, proposal_put, ctx, proposal)
+    }
+
+    async fn proposal_get(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        proposal_id: Uuid,
+    ) -> anyhow::Result<Option<ferrosa_memory_core::types::EntityProposal>> {
+        delegate!(self, proposal_get, ctx, session_id, proposal_id)
+    }
+
+    async fn proposal_list_session(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        status: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<ferrosa_memory_core::types::EntityProposal>> {
+        delegate!(self, proposal_list_session, ctx, session_id, status, limit)
+    }
+
     fn note_share_persistence_enabled(&self) -> bool {
         true
+    }
+
+    async fn tenant_registry_insert_if_absent(
+        &self,
+        entry: &ferrosa_memory_core::tenant_registry::TenantRegistration,
+    ) -> anyhow::Result<ferrosa_memory_core::tenant_registry::RegistryInsert> {
+        delegate!(self, tenant_registry_insert_if_absent, entry)
+    }
+
+    async fn tenant_registry_get(
+        &self,
+        tenant_id: Uuid,
+    ) -> anyhow::Result<Option<ferrosa_memory_core::tenant_registry::TenantRegistration>> {
+        delegate!(self, tenant_registry_get, tenant_id)
+    }
+
+    async fn tenant_registry_list(
+        &self,
+    ) -> anyhow::Result<Vec<ferrosa_memory_core::tenant_registry::TenantRegistration>> {
+        delegate!(self, tenant_registry_list)
+    }
+
+    async fn tenant_registry_page(
+        &self,
+        cursor: Option<ferrosa_memory_core::tenant_registry::RegistryCursor>,
+        page_size: usize,
+    ) -> anyhow::Result<ferrosa_memory_core::tenant_registry::RegistryPage> {
+        delegate!(self, tenant_registry_page, cursor, page_size)
+    }
+
+    async fn tenant_registry_promote_legacy(
+        &self,
+        tenant_id: Uuid,
+        to: ferrosa_memory_core::tenant_registry::TenantKind,
+    ) -> anyhow::Result<bool> {
+        delegate!(self, tenant_registry_promote_legacy, tenant_id, to)
+    }
+
+    async fn tenant_registry_mark_adoption(
+        &self,
+        adoption: &str,
+        tenants_seen: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        delegate!(
+            self,
+            tenant_registry_mark_adoption,
+            adoption,
+            tenants_seen,
+            now
+        )
     }
 
     async fn note_share_persist(
@@ -1103,6 +1549,7 @@ impl Storage for ReconnectingStorage {
         session_id: uuid::Uuid,
         lease_owner: &str,
         result: ferrosa_memory_core::types::ConsolidationResult,
+        open_run: Option<ferrosa_memory_core::types::OpenRun>,
     ) -> anyhow::Result<()> {
         delegate!(
             self,
@@ -1110,7 +1557,8 @@ impl Storage for ReconnectingStorage {
             ctx,
             session_id,
             lease_owner,
-            result
+            result,
+            open_run
         )
     }
 
@@ -1401,6 +1849,14 @@ impl Storage for ReconnectingStorage {
         delegate!(self, entity_get_by_id, ctx, session_id, entity_id)
     }
 
+    async fn entity_find_session(
+        &self,
+        ctx: &TenantContext,
+        entity_id: uuid::Uuid,
+    ) -> anyhow::Result<Option<uuid::Uuid>> {
+        delegate!(self, entity_find_session, ctx, entity_id)
+    }
+
     async fn entity_get_batch(
         &self,
         ctx: &TenantContext,
@@ -1474,11 +1930,45 @@ impl Storage for ReconnectingStorage {
     async fn entity_text_scan_bounded(
         &self,
         ctx: &TenantContext,
-        session_id: uuid::Uuid,
+        session_id: Uuid,
         query: &str,
         cap: usize,
-    ) -> anyhow::Result<Vec<EntityEntry>> {
-        delegate!(self, entity_text_scan_bounded, ctx, session_id, query, cap)
+        budget: ferrosa_memory_core::storage::TextScanBudget,
+    ) -> anyhow::Result<ferrosa_memory_core::storage::TextScan> {
+        delegate!(
+            self,
+            entity_text_scan_bounded,
+            ctx,
+            session_id,
+            query,
+            cap,
+            budget
+        )
+    }
+
+    async fn entity_session_counts(
+        &self,
+        ctx: &TenantContext,
+        budget: ferrosa_memory_core::storage::TextScanBudget,
+    ) -> anyhow::Result<ferrosa_memory_core::storage::SessionCountScan> {
+        delegate!(self, entity_session_counts, ctx, budget)
+    }
+
+    async fn entity_session_partitions(
+        &self,
+        ctx: &TenantContext,
+        budget: ferrosa_memory_core::storage::TextScanBudget,
+        progress_every: usize,
+        progress: &mut (dyn FnMut(&ferrosa_memory_core::storage::SessionPartitionScan) + Send),
+    ) -> anyhow::Result<ferrosa_memory_core::storage::SessionPartitionScan> {
+        delegate!(
+            self,
+            entity_session_partitions,
+            ctx,
+            budget,
+            progress_every,
+            progress
+        )
     }
 
     async fn entity_stream_session(
@@ -1562,10 +2052,11 @@ impl Storage for ReconnectingStorage {
     async fn entity_update_state(
         &self,
         ctx: &TenantContext,
+        session_id: uuid::Uuid,
         entity_id: uuid::Uuid,
         state: MemoryState,
     ) -> anyhow::Result<()> {
-        delegate!(self, entity_update_state, ctx, entity_id, state)
+        delegate!(self, entity_update_state, ctx, session_id, entity_id, state)
     }
 
     async fn entity_delete(
@@ -1618,6 +2109,14 @@ impl Storage for ReconnectingStorage {
         delegate!(self, forget_journal_put, ctx, entry)
     }
 
+    async fn forget_journal_insert_if_absent(
+        &self,
+        ctx: &TenantContext,
+        entry: &ForgetJournalEntry,
+    ) -> anyhow::Result<bool> {
+        delegate!(self, forget_journal_insert_if_absent, ctx, entry)
+    }
+
     async fn forget_journal_update_status(
         &self,
         ctx: &TenantContext,
@@ -1634,6 +2133,27 @@ impl Storage for ReconnectingStorage {
             status,
             step_states_json,
             updated_at
+        )
+    }
+
+    async fn forget_journal_claim(
+        &self,
+        ctx: &TenantContext,
+        created_at: chrono::DateTime<chrono::Utc>,
+        forget_id: uuid::Uuid,
+        observed: Option<i32>,
+        next_version: i32,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        delegate!(
+            self,
+            forget_journal_claim,
+            ctx,
+            created_at,
+            forget_id,
+            observed,
+            next_version,
+            expires_at
         )
     }
 
@@ -1731,6 +2251,22 @@ impl Storage for ReconnectingStorage {
         chunk: &DocumentChunk,
     ) -> anyhow::Result<()> {
         delegate!(self, document_chunk_put, ctx, chunk)
+    }
+
+    async fn item_locate(
+        &self,
+        ctx: &TenantContext,
+        item_id: uuid::Uuid,
+    ) -> anyhow::Result<Vec<ferrosa_memory_core::types::ItemLocation>> {
+        delegate!(self, item_locate, ctx, item_id)
+    }
+
+    async fn board_task_get(
+        &self,
+        ctx: &TenantContext,
+        task_id: &str,
+    ) -> anyhow::Result<Option<ferrosa_memory_core::task_board_search::BoardTask>> {
+        delegate!(self, board_task_get, ctx, task_id)
     }
 
     async fn document_chunk_get(
@@ -1939,20 +2475,34 @@ impl Storage for ReconnectingStorage {
         Ok(pruned)
     }
 
-    async fn edge_decay_weights(&self, ctx: &TenantContext, factor: f64) -> anyhow::Result<usize> {
+    async fn edge_decay_weights(
+        &self,
+        ctx: &TenantContext,
+        factor: f64,
+        period_secs: u64,
+        as_of: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<usize> {
         let graph = self.graph_client()?;
         let edges = graph.list_co_occurs_edges(ctx.tenant_id).await?;
         let mut decayed = 0;
         for edge in edges {
+            let strength = ferrosa_memory_core::graph::decayed_co_occurs_strength(
+                &edge,
+                as_of,
+                factor,
+                period_secs,
+            )?;
+            // An edge with no clock yet starts one at its current strength.
             graph
-                .set_co_occurs_strength(
+                .set_co_occurs_decayed(
                     ctx.tenant_id,
                     edge.src_id,
                     edge.dst_id,
-                    (f64::from(edge.strength) * factor) as f32,
+                    strength.unwrap_or(edge.strength),
+                    as_of,
                 )
                 .await?;
-            decayed += 1;
+            decayed += usize::from(strength.is_some());
         }
         Ok(decayed)
     }
@@ -2122,6 +2672,22 @@ impl Storage for ReconnectingStorage {
         delegate!(self, edge_count, ctx)
     }
 
+    /// A disconnected storage has no count to report, and must not imply one:
+    /// the snapshot comes back stale so callers see "unknown", not zero.
+    async fn stats_edge_count_snapshot(
+        &self,
+        ctx: &TenantContext,
+        session_id: Option<uuid::Uuid>,
+    ) -> ferrosa_memory_core::storage::EdgeCountSnapshot {
+        match self.current_cql().await {
+            Some(cql) => cql.stats_edge_count_snapshot(ctx, session_id).await,
+            None => ferrosa_memory_core::storage::EdgeCountSnapshot {
+                stale: true,
+                ..Default::default()
+            },
+        }
+    }
+
     async fn edge_counts_by_bucket(
         &self,
         ctx: &TenantContext,
@@ -2169,9 +2735,9 @@ impl Storage for ReconnectingStorage {
         &self,
         ctx: &TenantContext,
         session_id: uuid::Uuid,
-        elapsed_hours: f64,
+        as_of: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<usize> {
-        delegate!(self, warmth_decay_all, ctx, session_id, elapsed_hours)
+        delegate!(self, warmth_decay_all, ctx, session_id, as_of)
     }
 
     async fn warmth_delete(
@@ -2713,6 +3279,173 @@ impl Storage for ReconnectingStorage {
             .delete_entity_node(ctx.tenant_id, session_id, entity_id)
             .await
     }
+
+    async fn entity_edges_set_retracted(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        entity_id: uuid::Uuid,
+        mark: Option<uuid::Uuid>,
+    ) -> anyhow::Result<()> {
+        self.graph_client()?
+            .set_entity_edges_retracted(ctx.tenant_id, session_id, entity_id, mark)
+            .await
+    }
+
+    async fn supersedes_set_retracted(
+        &self,
+        ctx: &TenantContext,
+        entity_id: uuid::Uuid,
+        mark: Option<uuid::Uuid>,
+    ) -> anyhow::Result<()> {
+        self.graph_client()?
+            .set_supersedes_retracted(ctx.tenant_id, entity_id, mark)
+            .await
+    }
+
+    async fn temporal_set_retracted(
+        &self,
+        ctx: &TenantContext,
+        entity_id: uuid::Uuid,
+        mark: Option<uuid::Uuid>,
+    ) -> anyhow::Result<()> {
+        delegate!(self, temporal_set_retracted, ctx, entity_id, mark)
+    }
+
+    async fn edge_supersedes_list_for_entity(
+        &self,
+        ctx: &TenantContext,
+        entity_id: uuid::Uuid,
+    ) -> anyhow::Result<Vec<(uuid::Uuid, uuid::Uuid)>> {
+        delegate!(self, edge_supersedes_list_for_entity, ctx, entity_id)
+    }
+
+    async fn edge_supersedes_delete(
+        &self,
+        ctx: &TenantContext,
+        new_event_id: uuid::Uuid,
+        old_event_id: uuid::Uuid,
+    ) -> anyhow::Result<()> {
+        self.graph_client()?
+            .delete_supersedes_edge(ctx.tenant_id, new_event_id, old_event_id)
+            .await
+    }
+
+    async fn application_revision_get(
+        &self,
+        ctx: &TenantContext,
+        application_id: &str,
+        revision_id: &str,
+    ) -> anyhow::Result<Option<ApplicationRevision>> {
+        delegate!(
+            self,
+            application_revision_get,
+            ctx,
+            application_id,
+            revision_id
+        )
+    }
+
+    async fn application_revision_head_get(
+        &self,
+        ctx: &TenantContext,
+        application_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        delegate!(self, application_revision_head_get, ctx, application_id)
+    }
+
+    async fn application_revision_append(
+        &self,
+        ctx: &TenantContext,
+        request: &ApplicationRevisionAppend,
+    ) -> anyhow::Result<ApplicationRevisionAppendResult> {
+        delegate!(self, application_revision_append, ctx, request)
+    }
+
+    async fn learner_pack_applied_get(
+        &self,
+        ctx: &TenantContext,
+        pack_id: Uuid,
+    ) -> anyhow::Result<Option<ferrosa_memory_core::learner_pack::LearnerPackPointer>> {
+        delegate!(self, learner_pack_applied_get, ctx, pack_id)
+    }
+
+    async fn learner_pack_applied_cas(
+        &self,
+        ctx: &TenantContext,
+        pack_id: Uuid,
+        expected_version: Option<u64>,
+        next: &ferrosa_memory_core::learner_pack::LearnerPackPointer,
+    ) -> anyhow::Result<bool> {
+        delegate!(
+            self,
+            learner_pack_applied_cas,
+            ctx,
+            pack_id,
+            expected_version,
+            next
+        )
+    }
+
+    async fn learner_pack_applied_page(
+        &self,
+        ctx: &TenantContext,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(Uuid, ferrosa_memory_core::learner_pack::LearnerPackPointer)>> {
+        delegate!(self, learner_pack_applied_page, ctx, after, limit)
+    }
+
+    async fn learner_pack_stage_put(
+        &self,
+        ctx: &TenantContext,
+        stage: &ferrosa_memory_core::learner_pack::LearnerPackStage,
+    ) -> anyhow::Result<()> {
+        delegate!(self, learner_pack_stage_put, ctx, stage)
+    }
+
+    async fn learner_pack_stage_chunk_put(
+        &self,
+        ctx: &TenantContext,
+        key: &ferrosa_memory_core::learner_pack::LearnerPackKey,
+        index: u32,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        delegate!(self, learner_pack_stage_chunk_put, ctx, key, index, bytes)
+    }
+
+    async fn learner_pack_stage_get(
+        &self,
+        ctx: &TenantContext,
+        key: &ferrosa_memory_core::learner_pack::LearnerPackKey,
+    ) -> anyhow::Result<Option<ferrosa_memory_core::learner_pack::LearnerPackStage>> {
+        delegate!(self, learner_pack_stage_get, ctx, key)
+    }
+
+    async fn learner_pack_stage_chunk_get(
+        &self,
+        ctx: &TenantContext,
+        key: &ferrosa_memory_core::learner_pack::LearnerPackKey,
+        index: u32,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        delegate!(self, learner_pack_stage_chunk_get, ctx, key, index)
+    }
+
+    async fn learner_pack_stage_list(
+        &self,
+        ctx: &TenantContext,
+        pack_id: Uuid,
+    ) -> anyhow::Result<Vec<ferrosa_memory_core::learner_pack::LearnerPackStage>> {
+        delegate!(self, learner_pack_stage_list, ctx, pack_id)
+    }
+
+    async fn learner_pack_stage_delete(
+        &self,
+        ctx: &TenantContext,
+        key: &ferrosa_memory_core::learner_pack::LearnerPackKey,
+    ) -> anyhow::Result<()> {
+        delegate!(self, learner_pack_stage_delete, ctx, key)
+    }
 }
 
 impl http::OperatorQuerySurface for ReconnectingStorage {
@@ -2874,32 +3607,104 @@ async fn ensure_required_indexes(
     ];
 
     let mut attempted = 0usize;
+
+    // The board's own text columns, when this deployment has a board at all.
+    //
+    // `agent_memory.tasks` belongs to forge and is OPTIONAL here, so this asks
+    // whether the table exists before creating anything on it. Probing beats
+    // matching an error string: a memory system without a board is a normal
+    // deployment, and one whose schema pass fails because a table it does not
+    // need is missing is not.
+    //
+    // What this buys: the board leg tokenises title/body/summary/block_reason/
+    // created_by for every search. Without a full-text index that is a scan of the
+    // tenant's whole partition — measured at 6.3 s of a 7.5 s search over 9,244
+    // rows (t_505478a0).
+    //
+    // NOT ANN: a vector index needs a vector column, and a task row has none.
+    // Adding one means deciding who writes the embeddings, which is a design
+    // question rather than an index, so it is not pretended here.
+    #[allow(deprecated)]
+    let board_present = session
+        .query_unpaged(
+            format!("SELECT task_id FROM {keyspace}.tasks LIMIT 1").as_str(),
+            (),
+        )
+        .await
+        .is_ok();
+    if board_present {
+        for (name, column) in [
+            ("idx_tasks_title_fts", "title"),
+            ("idx_tasks_body_fts", "body"),
+            ("idx_tasks_summary_fts", "summary"),
+            ("idx_tasks_block_reason_fts", "block_reason"),
+            ("idx_tasks_created_by_fts", "created_by"),
+        ] {
+            let stmt = format!(
+                "CREATE INDEX IF NOT EXISTS {name} ON {keyspace}.tasks ({column}) USING 'fulltext'"
+            );
+            #[allow(deprecated)]
+            session
+                .query_unpaged(stmt.as_str(), ())
+                .await
+                .map_err(|error| anyhow::anyhow!("creating {name}: {error}"))?;
+            // The driver waits for schema agreement after every SCHEMA_CHANGE
+            // response and fails the query above if it times out, so a second
+            // wait here only doubled each index's cost (t_6fd6a7d7).
+            attempted += 1;
+        }
+    } else {
+        tracing::info!("board full-text indexes skipped: {keyspace}.tasks is not present");
+    }
+
     for stmt in statements {
         #[allow(deprecated)]
         session.query_unpaged(stmt.as_str(), ()).await?;
         attempted += 1;
-        if let Err(e) = session.await_schema_agreement().await {
-            tracing::warn!(error = %e, statement = %stmt, "schema agreement timed out after required index ensure");
-        }
     }
     Ok(attempted)
 }
 
-/// Returns whether the schema is safe to serve.
+/// `Ok` when the schema is safe to serve, otherwise why not, for the 503 body.
 ///
-/// `true` also for the disabled case: an externally managed keyspace (DBaaS)
+/// `Ok` also for the disabled case: an externally managed keyspace (DBaaS)
 /// is not this process's to vouch for, and reporting it permanently not-ready
 /// would be a different lie.
-async fn run_schema_migrations_if_enabled(config: &FerrosaCqlConfig) -> bool {
+async fn run_schema_migrations_if_enabled(config: &FerrosaCqlConfig) -> Result<(), String> {
+    // Decide once, before any DDL: does this deployment use CQL role auth, and
+    // which role will serve? The migration runner has no config of its own, so
+    // it reads both from here. `OnceLock`s inside `migration` mean a reconnect
+    // cannot change the answer mid-process.
+    let admin_configured = config.admin_username.is_some() && config.admin_password.is_some();
+    let auth_requested = ferrosa_memory_core::migration::resolve_auth_bootstrap(
+        config.auth_enabled,
+        std::env::var("FERROSA_AUTH_ENABLED").ok().as_deref(),
+        admin_configured,
+    );
+    ferrosa_memory_core::migration::set_auth_bootstrap_enabled(auth_requested);
+    ferrosa_memory_core::migration::set_runtime_role(&config.username);
+    if auth_requested {
+        tracing::info!(
+            role = %config.username,
+            admin_session = admin_configured,
+            "CQL role auth is enabled: schema and grants are applied as the admin role, \
+             then the serving role is verified by reading every required table"
+        );
+    }
+
     if !migrations_enabled() {
         tracing::info!(
             "FERROSA_MIGRATIONS_ENABLED is disabled; skipping schema migrations. \
              Ensure the keyspace schema is managed externally (DBaaS mode) or manually applied."
         );
-        return true;
+        return Ok(());
     }
 
-    match ferrosa_memory_core::cql_storage::connect_admin_session(config).await {
+    // Auth off → this is the same session the daemon serves with, exactly as
+    // before this change: no admin login is attempted. Auth on → the admin
+    // login does the DDL and the GRANTs and is then dropped; the serving path
+    // opens its own runtime session afterwards.
+    match ferrosa_memory_core::cql_storage::connect_ddl_session(config, auth_requested).await {
         Ok(admin_session) => {
             let migrated = match ferrosa_memory_core::migration::run_migrations(
                 &admin_session,
@@ -2909,21 +3714,74 @@ async fn run_schema_migrations_if_enabled(config: &FerrosaCqlConfig) -> bool {
             {
                 Ok(0) => {
                     tracing::debug!("schema up to date");
-                    true
+                    Ok(())
                 }
                 Ok(n) => {
                     tracing::info!(applied = n, "schema migrations applied");
-                    true
+                    Ok(())
                 }
                 Err(e) => {
+                    // The migration errors redact their own statement echoes;
+                    // this covers any driver error that quotes a statement.
+                    let e = ferrosa_memory_core::migration::redact_cql_secrets(&format!("{e:#}"));
                     tracing::error!(
                         "schema migration failed: {e}. The keyspace may be out of sync with this binary. \
                              Investigate the failing DDL and restart. This daemon will report NOT READY on \
                              /healthz/ready until migrations succeed, so installers and orchestrators do not \
                              mistake a live socket for a usable schema."
                     );
-                    false
+                    Err(format!("schema migration failed: {e}"))
                 }
+            };
+            // Migration 075's data half: rows written before the item locator
+            // existed must be locatable before `get`/`chunk_ctx` can be trusted,
+            // so a failed backfill keeps the daemon NOT READY like a failed DDL.
+            let migrated = match migrated {
+                Ok(()) => match ferrosa_memory_core::item_locator::backfill(
+                    &admin_session,
+                    &config.keyspace,
+                )
+                .await
+                {
+                    Ok(outcomes) => {
+                        tracing::debug!(?outcomes, "item locator backfill checked");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "item locator backfill failed: {e}. Items stored before migration 075 \
+                             cannot be fetched by id until it completes; it resumes on the next \
+                             start. This daemon will report NOT READY on /healthz/ready."
+                        );
+                        Err(format!("item locator backfill failed: {e}"))
+                    }
+                },
+                Err(failure) => Err(failure),
+            };
+            // Migration 080's data half: claims filed before the review index
+            // existed are in no review partition until this runs, and the
+            // claims views refuse to list until it has finished.
+            let migrated = match migrated {
+                Ok(()) => match ferrosa_memory_core::knowledge::backfill_review_index(
+                    &admin_session,
+                    &config.keyspace,
+                )
+                .await
+                {
+                    Ok(indexed) => {
+                        tracing::debug!(?indexed, "knowledge review index backfill checked");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "knowledge review index backfill failed: {e:#}. The Review inbox \
+                             refuses to list claims until it completes; it resumes on the next \
+                             start. This daemon will report NOT READY on /healthz/ready."
+                        );
+                        Err(format!("knowledge review index backfill failed: {e:#}"))
+                    }
+                },
+                Err(failure) => Err(failure),
             };
             match ferrosa_memory_core::migration::migration_status(&admin_session, &config.keyspace)
                 .await
@@ -2968,7 +3826,53 @@ async fn run_schema_migrations_if_enabled(config: &FerrosaCqlConfig) -> bool {
                      lexical search may be degraded if FTS is unavailable."
                 ),
             }
-            migrated
+            // LAST: prove the role that will serve can read the schema the
+            // admin session just created. The DDL log above says the schema is
+            // correct; it says nothing about privileges, and "schema applied,
+            // runtime role denied" is exactly the state that used to sit at 503
+            // with no named cause. Only run when auth is in play — on an
+            // auth-disabled cluster the runtime session has always been the
+            // only one, and this check would report nothing new.
+            let served = if auth_requested {
+                match ferrosa_memory_core::migration::prove_serving_role(config).await {
+                    Ok(report) => match report.failure_message() {
+                        None => {
+                            tracing::info!(
+                                role = %report.role,
+                                tables = report.checked(),
+                                "serving role verified: every required table is readable"
+                            );
+                            Ok(())
+                        }
+                        Some(message) => {
+                            tracing::error!(
+                                "FATAL: the serving role cannot read the schema an admin session \
+                                 just created. {message} /healthz/ready stays 503 until this is fixed; \
+                                 retrying startup will re-apply the same grants and produce the same \
+                                 refusal unless the cause above is addressed."
+                            );
+                            Err(format!(
+                                "the serving role `{}` cannot read the schema: {message}",
+                                report.role
+                            ))
+                        }
+                    },
+                    Err(e) => {
+                        tracing::error!(
+                            "could not open a session as the serving role `{}` to verify grants: \
+                             {e}. Startup is not vouching for the schema. /healthz/ready stays 503.",
+                            config.username
+                        );
+                        Err(format!(
+                            "could not open a session as the serving role `{}`: {e}",
+                            config.username
+                        ))
+                    }
+                }
+            } else {
+                Ok(())
+            };
+            migrated.and(served)
         }
         Err(e) => {
             tracing::warn!(
@@ -2976,7 +3880,7 @@ async fn run_schema_migrations_if_enabled(config: &FerrosaCqlConfig) -> bool {
             );
             // Unknown, so not vouched for. The next reconnect attempt runs
             // migrations again and can promote it.
-            false
+            Err(format!("admin CQL session unavailable: {e}"))
         }
     }
 }
@@ -2995,6 +3899,11 @@ async fn run_schema_migrations_if_enabled(config: &FerrosaCqlConfig) -> bool {
 /// call at the top is cancel-safe per tokio docs. After successful
 /// reconnection the inner state is checked to avoid spurious retry
 /// cycles from stale permits.
+/// Extracted reconnect termination policy; also used for delayed notifications.
+fn reconnect_cycle_complete(session_published: bool, migrations_complete: bool) -> bool {
+    session_published && migrations_complete
+}
+
 async fn cql_reconnect_watcher(storage: Arc<ReconnectingStorage>) {
     loop {
         // Wait until someone signals that reconnection is needed.
@@ -3005,8 +3914,13 @@ async fn cql_reconnect_watcher(storage: Arc<ReconnectingStorage>) {
         // or by a second error while we were already reconnecting.
         {
             let guard = storage.inner.read().await;
-            if guard.is_some() {
+            if reconnect_cycle_complete(guard.is_some(), storage.migrations_complete()) {
                 tracing::debug!("reconnect watcher: spurious signal, already connected");
+                continue;
+            }
+            if storage.hand_off_migration_retry(guard.is_some()) {
+                // The runtime owner is healthy. The dedicated migration worker
+                // repairs its unmet gate without starting a second retry loop.
                 continue;
             }
         }
@@ -3030,8 +3944,8 @@ async fn cql_reconnect_watcher(storage: Arc<ReconnectingStorage>) {
                 // retrying migration 35 forever.
                 match storage.begin_migration_run() {
                     Some(_guard) => {
-                        let migrated = run_schema_migrations_if_enabled(&storage.cql_config).await;
-                        storage.set_migrations_complete(migrated);
+                        let outcome = run_schema_migrations_if_enabled(&storage.cql_config).await;
+                        storage.record_migration_outcome(outcome);
                     }
                     None => tracing::info!(
                         "schema migrations already running; this reconnect will not start a \
@@ -3047,11 +3961,21 @@ async fn cql_reconnect_watcher(storage: Arc<ReconnectingStorage>) {
                 storage.set_migrations_complete(true);
             }
 
+            // Preserve a published runtime owner. The dedicated worker retries
+            // an unmet migration gate without rebuilding its prepared statements
+            // and pool, and the shared migration guard still excludes overlap.
+            let runtime_present = storage.current_cql().await.is_some();
+            if runtime_present {
+                storage.hand_off_migration_retry(runtime_present);
+                break;
+            }
+            storage.record_runtime_connect_phase();
             match CqlStorage::connect(&storage.cql_config).await {
                 Ok(cql) => {
                     tracing::info!("CQL reconnection successful");
                     storage.set_connected(cql).await;
-                    break; // back to waiting for next signal
+                    storage.hand_off_migration_retry(true);
+                    break; // back to waiting for the next connection-loss signal
                 }
                 Err(e) => {
                     attempt = attempt.saturating_add(1);
@@ -3077,16 +4001,126 @@ async fn cql_reconnect_watcher(storage: Arc<ReconnectingStorage>) {
 /// TCP/session handle exists but every query blocks long enough to make MCP
 /// tools unusable.
 async fn cql_readiness_probe_loop(storage: Arc<ReconnectingStorage>) {
-    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    let mut last_readiness = None;
     loop {
-        interval.tick().await;
         let ready = storage.probe_cql_readiness(Duration::from_secs(2)).await;
-        storage.set_cql_probe_ready(ready);
         if !ready {
             tracing::warn!(
                 "CQL readiness probe failed or timed out; /healthz/ready will report not ready"
             );
         }
+        match readiness_edge(&mut last_readiness, &storage.readiness()) {
+            Some(Ok(())) => tracing::info!("/healthz/ready is now ready"),
+            Some(Err(reason)) => tracing::warn!(%reason, "/healthz/ready is now not ready"),
+            None => {}
+        }
+        let deadline = storage
+            .readiness_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_probe
+            .unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(5));
+        tokio::select! {
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {},
+            _ = storage.probe_signal.notified() => {},
+        }
+    }
+}
+
+/// Longest readiness reason the 503 body carries.
+const READINESS_REASON_MAX_BYTES: usize = 300;
+
+/// The first line of `failure`, cut to [`READINESS_REASON_MAX_BYTES`] on a
+/// char boundary. The whole error, statement echo included, is already in the
+/// log; an unauthenticated body gets only enough to name the cause.
+fn readiness_reason_line(failure: &str) -> String {
+    let line = failure.lines().next().unwrap_or("").trim();
+    if line.len() <= READINESS_REASON_MAX_BYTES {
+        return line.to_string();
+    }
+    let mut cut = READINESS_REASON_MAX_BYTES;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}...", &line[..cut])
+}
+
+/// The readiness state to log, if `now` differs from the last one seen.
+///
+/// Edges, not ticks: the probe runs every five seconds, and an outage of
+/// hours must be two lines, not thousands. Ready at the first look is the
+/// expected state and not worth a line.
+fn readiness_edge(
+    last: &mut Option<Result<(), String>>,
+    now: &Result<(), String>,
+) -> Option<Result<(), String>> {
+    let changed = match last.as_ref() {
+        None => now.is_err(),
+        Some(previous) => previous != now,
+    };
+    *last = Some(now.clone());
+    changed.then(|| now.clone())
+}
+
+/// Re-runs schema migrations until a run succeeds; returns the attempts made.
+///
+/// The reconnect watcher only migrates when a connection is lost. A run that
+/// fails on a transient error while the runtime session still connects
+/// (t_0db508eb: migration 75, "Data lane timeout" during a rolling restart)
+/// therefore never ran again, and `/healthz/ready` stayed 503 over a daemon
+/// serving every query. This loop is what retries it. It shares the watcher's
+/// single-run guard, so it never starts a run beside one already in flight.
+async fn migrate_until_complete<F, Fut>(
+    storage: &Arc<ReconnectingStorage>,
+    run: F,
+    backoff: fn(u32) -> Duration,
+) -> u32
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut attempt: u32 = 0;
+    while !storage.migrations_complete() {
+        tokio::time::sleep(backoff(attempt)).await;
+        let Some(_guard) = storage.begin_migration_run() else {
+            tracing::debug!("a schema migration run is in flight; the retry waits for it");
+            continue;
+        };
+        // The run that held the guard may have finished the job.
+        if storage.migrations_complete() {
+            break;
+        }
+        attempt = attempt.saturating_add(1);
+        let outcome = run().await;
+        let migrated = outcome.is_ok();
+        storage.record_migration_outcome(outcome);
+        if migrated {
+            tracing::info!(
+                attempt,
+                "schema migrations completed on retry; readiness can recover"
+            );
+        } else {
+            tracing::warn!(
+                attempt,
+                retry_in_secs = backoff(attempt).as_secs(),
+                "schema migrations still incomplete; /healthz/ready stays 503 until a retry succeeds"
+            );
+        }
+    }
+    attempt
+}
+
+/// Waits for a failed migration run and retries it until one succeeds.
+async fn migration_retry_loop(storage: Arc<ReconnectingStorage>) {
+    loop {
+        storage.migration_retry_signal.notified().await;
+        let cfg = storage.cql_config.clone();
+        migrate_until_complete(
+            &storage,
+            || run_schema_migrations_if_enabled(&cfg),
+            next_backoff,
+        )
+        .await;
     }
 }
 
@@ -3103,6 +4137,7 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
     lease_owner: String,
     cfg: ConsolidationConfig,
     metrics: Arc<ferrosa_memory_core::metrics::MemoryMetrics>,
+    graph_gate: Arc<ConsolidationGraphGate>,
 ) {
     let poll_secs = cfg.poll_seconds.max(1);
     let lease_secs = cfg.lease_seconds.max(poll_secs * 2);
@@ -3121,14 +4156,94 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
     // scaffolding it removes: that design keeps "a bounded low-frequency sweep
     // as the correctness backstop" because the CDC bus is lossy with no
     // replay. A sweep that slows down when idle is that backstop.
+    //
+    // The ceiling is bounded by the LEASE as well as by config: a replica can
+    // only reclaim a dead holder's lease on a pass that happens after it
+    // expires, so a sweep allowed to sleep longer than a lease makes takeover
+    // as slow as the sweep rather than as slow as the lease.
+    let idle_max_secs = ferrosa_memory_core::poll_backoff::idle_ceiling_seconds(
+        poll_secs,
+        lease_secs,
+        cfg.poll_idle_max_seconds,
+    );
     let mut backoff = ferrosa_memory_core::poll_backoff::IdleBackoff::new(
         Duration::from_secs(poll_secs),
-        Duration::from_secs(cfg.poll_idle_max_seconds.max(poll_secs)),
+        Duration::from_secs(idle_max_secs),
     );
 
+    // All tenant workers share one breaker because the graph endpoint is a
+    // process-wide dependency. Keep the mutex limited to this low-rate
+    // maintenance path; it serializes the probe and the state transition, so a
+    // multi-tenant outage produces one warning and one probe at a time.
     loop {
-        tokio::time::sleep(backoff.delay()).await;
+        let normal_delay = backoff.delay();
+        let delay = {
+            let circuit = graph_gate.backoff.lock().await;
+            match circuit.decision(Instant::now()) {
+                graph_outage_backoff::ProbeDecision::Wait(delay) => delay,
+                graph_outage_backoff::ProbeDecision::Probe
+                | graph_outage_backoff::ProbeDecision::Healthy => normal_delay,
+            }
+        };
+        tokio::time::sleep(delay).await;
+
+        // Probe the graph before scanning or claiming work. During an outage the
+        // durable queue is left untouched, and a later pass processes it once a
+        // probe succeeds. Holding the mutex only across the bounded read-only
+        // health request keeps each tenant worker from probing or logging the
+        // same outage independently.
+        let mut circuit = graph_gate.backoff.lock().await;
+        match circuit.decision(Instant::now()) {
+            graph_outage_backoff::ProbeDecision::Wait(delay) => {
+                drop(circuit);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            graph_outage_backoff::ProbeDecision::Probe => {
+                let probe = match graph_gate.client.as_ref() {
+                    Some(graph) => {
+                        tokio::time::timeout(Duration::from_secs(2), graph.health_check())
+                            .await
+                            .map_err(|_| anyhow::anyhow!("graph health probe timed out"))
+                            .and_then(|result| result)
+                    }
+                    None => Err(anyhow::anyhow!(
+                        "graph client is unavailable; check the [graph] configuration"
+                    )),
+                };
+                match probe {
+                    Ok(()) => {
+                        if circuit.probe_succeeded(Instant::now())
+                            == graph_outage_backoff::Transition::Recovered
+                        {
+                            tracing::info!("graph engine recovered; resuming consolidation");
+                        }
+                    }
+                    Err(error) => {
+                        match circuit.probe_failed(Instant::now()) {
+                            graph_outage_backoff::Transition::OutageStarted { retry_after } => {
+                                tracing::warn!(
+                                    error = %error,
+                                    retry_after_seconds = retry_after.as_secs(),
+                                    "graph engine unavailable; pausing consolidation until a health probe succeeds"
+                                );
+                            }
+                            graph_outage_backoff::Transition::OutageContinues { .. }
+                            | graph_outage_backoff::Transition::Healthy
+                            | graph_outage_backoff::Transition::Recovered => {}
+                        }
+                        drop(circuit);
+                        continue;
+                    }
+                }
+            }
+            graph_outage_backoff::ProbeDecision::Healthy => {}
+        }
+        drop(circuit);
+
         let mut found_work = false;
+        // A pass that could not scan is not a pass that found nothing.
+        let mut pass_failed = false;
 
         // Stream the outstanding sessions rather than fetching a batch.
         //
@@ -3156,6 +4271,9 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
                 Ok(sid) => sid,
                 Err(e) => {
                     // Fail loud and abandon this pass; the next tick retries.
+                    // Mark it FAILED rather than idle — the queue was never
+                    // read, so it is not evidence there is nothing in it.
+                    pass_failed = true;
                     tracing::warn!("consolidation pending stream failed: {e}");
                     break;
                 }
@@ -3201,19 +4319,29 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
                 connections_created: 0,
                 error: None,
             };
+            let open_run = ferrosa_memory_core::types::OpenRun {
+                run_id,
+                started_at: run.started_at,
+            };
             if let Err(e) = storage.consolidation_run_insert(&ctx, &run).await {
                 tracing::warn!(session = %sid, "consolidation run log insert failed: {e}");
             }
             dispatch::record_consolidation_running(&session, sid).await;
 
-            // Run the actual consolidation work under the lease.
-            let result = run_consolidation_with_lease(
+            // Run the actual consolidation work under the lease. The run
+            // finishes even if the lease is lost partway: every write it makes
+            // is an upsert, so overlapping runs leave the state one run leaves
+            // (MEM-18), and stopping midway would only waste the work done.
+            let LeasedRun { result, lost } = run_consolidation_with_lease(
                 storage.as_ref(),
                 &ctx,
-                sid,
-                &lease_owner,
-                lease_secs,
-                renew_threshold,
+                HeldLease {
+                    session_id: sid,
+                    owner: &lease_owner,
+                    lease_secs,
+                    renew_every: renew_threshold,
+                    confirmed_until: lease_expires,
+                },
                 &cfg,
             )
             .await;
@@ -3233,11 +4361,45 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
                 },
             };
 
+            // Completion is a compare-and-set on the holder, so a replica that
+            // lost the lease cannot close a request another replica now holds.
+            // When it is refused, close only this run's own audit row.
             if let Err(e) = storage
-                .consolidation_request_complete(&ctx, sid, &lease_owner, consolidation_result)
+                .consolidation_request_complete(
+                    &ctx,
+                    sid,
+                    &lease_owner,
+                    consolidation_result,
+                    Some(open_run),
+                )
                 .await
             {
-                tracing::warn!(session = %sid, "consolidation complete failed: {e}");
+                let status = if lost.is_some() {
+                    "lease_lost"
+                } else {
+                    "complete_failed"
+                };
+                tracing::warn!(
+                    session = %sid,
+                    status,
+                    "consolidation finished but its request was not completed: {e:#}"
+                );
+                let closed = ferrosa_memory_core::types::ConsolidationRun {
+                    finished_at: Some(chrono::Utc::now()),
+                    status: status.to_string(),
+                    error: Some(format!("{e:#}")),
+                    ..run
+                };
+                if let Err(e) = storage.consolidation_run_insert(&ctx, &closed).await {
+                    tracing::warn!(session = %sid, "consolidation run log close failed: {e}");
+                }
+                dispatch::record_consolidation_finished(&session, sid, Err(&format!("{e:#}")))
+                    .await;
+                metrics
+                    .consolidation_runs
+                    .with_label_values(&[&tenant_label, status])
+                    .inc();
+                continue;
             }
 
             match result {
@@ -3277,13 +4439,26 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
         // Report the EDGES, not the ticks. A line per idle pass is what let
         // the original scan hide for two months: it ran the whole time,
         // found nothing, cost full price, and looked exactly like work.
-        match backoff.record(found_work) {
+        let transition = if pass_failed {
+            backoff.record_failed_pass()
+        } else {
+            backoff.record(found_work)
+        };
+        match transition {
             ferrosa_memory_core::poll_backoff::Transition::BeganBackingOff => {
                 tracing::info!(
                     tenant = %tenant_label,
                     base_seconds = poll_secs,
-                    max_seconds = cfg.poll_idle_max_seconds,
+                    max_seconds = idle_max_secs,
                     "consolidation queue is empty; slowing the sweep until there is work"
+                );
+            }
+            ferrosa_memory_core::poll_backoff::Transition::ResetAfterFailure => {
+                tracing::warn!(
+                    tenant = %tenant_label,
+                    base_seconds = poll_secs,
+                    "consolidation sweep could not read the queue; back to the base \
+                     interval so a lease whose holder died is not left unclaimed"
                 );
             }
             ferrosa_memory_core::poll_backoff::Transition::Resumed => {
@@ -3298,35 +4473,79 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
     }
 }
 
+/// The lease a worker holds for one consolidation run.
+struct HeldLease<'a> {
+    session_id: uuid::Uuid,
+    owner: &'a str,
+    lease_secs: u64,
+    /// How often the holder renews; well inside `lease_secs`.
+    renew_every: Duration,
+    /// The expiry the database last CONFIRMED for this holder.
+    confirmed_until: chrono::DateTime<chrono::Utc>,
+}
+
+/// Why a holder stopped holding its lease.
+#[derive(Debug)]
+struct ConsolidationLeaseLost {
+    session_id: uuid::Uuid,
+    reason: String,
+}
+
+impl std::fmt::Display for ConsolidationLeaseLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "consolidation lease for session {} lost: {}",
+            self.session_id, self.reason
+        )
+    }
+}
+
+/// A consolidation run's result, and whether its lease was lost during it.
+struct LeasedRun<T> {
+    result: anyhow::Result<T>,
+    lost: Option<ConsolidationLeaseLost>,
+}
+
 /// Runs decay, dream consolidation, and optional stale-edge pruning while
-/// renewing the DB lease before it expires.
+/// renewing this replica's lease.
 async fn run_consolidation_with_lease<S: Storage>(
     storage: &S,
     ctx: &TenantContext,
-    session_id: uuid::Uuid,
-    lease_owner: &str,
-    lease_secs: u64,
-    renew_threshold: Duration,
+    lease: HeldLease<'_>,
     cfg: &ConsolidationConfig,
-) -> anyhow::Result<ferrosa_memory_core::dream::DreamResult> {
-    let mut last_renew = Instant::now();
+) -> LeasedRun<ferrosa_memory_core::dream::DreamResult> {
+    let session_id = lease.session_id;
+    let steps = consolidation_steps(storage, ctx, session_id, cfg, chrono::Utc::now());
+    hold_lease_while(storage, ctx, lease, steps).await
+}
 
-    // 1. Decay existing edge weights so unreinforced edges lose strength.
+/// One consolidation run, every step measured at `as_of`: edge decay, warmth
+/// decay and the stale-edge cutoff all use the instant the run started at.
+async fn consolidation_steps<S: Storage>(
+    storage: &S,
+    ctx: &TenantContext,
+    session_id: uuid::Uuid,
+    cfg: &ConsolidationConfig,
+    as_of: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<ferrosa_memory_core::dream::DreamResult> {
+    // 1. Decay edge weights by the time since each was last reinforced or
+    //    decayed, so unreinforced edges lose strength at a fixed rate however
+    //    many runs there are.
     if cfg.edge_decay_factor < 1.0 {
-        renew_lease_if_due(
-            storage,
-            ctx,
-            session_id,
-            lease_owner,
-            lease_secs,
-            renew_threshold,
-            &mut last_renew,
-        )
-        .await;
-        match storage.edge_decay_weights(ctx, cfg.edge_decay_factor).await {
+        match storage
+            .edge_decay_weights(
+                ctx,
+                cfg.edge_decay_factor,
+                cfg.edge_decay_period_seconds,
+                as_of,
+            )
+            .await
+        {
             Ok(n) if n > 0 => tracing::info!(
                 decayed = n,
                 factor = cfg.edge_decay_factor,
+                period_seconds = cfg.edge_decay_period_seconds,
                 "edge decay applied"
             ),
             Err(e) => tracing::warn!("edge decay failed: {e}"),
@@ -3335,31 +4554,12 @@ async fn run_consolidation_with_lease<S: Storage>(
     }
 
     // 2. Run consolidation — rediscovered edges get fresh weights.
-    renew_lease_if_due(
-        storage,
-        ctx,
-        session_id,
-        lease_owner,
-        lease_secs,
-        renew_threshold,
-        &mut last_renew,
-    )
-    .await;
-    let result = ferrosa_memory_core::dream::run_consolidation(storage, ctx, session_id).await;
+    let result =
+        ferrosa_memory_core::dream::run_consolidation_at(storage, ctx, session_id, as_of).await;
 
     // 3. Optionally prune stale edges (0 = disabled).
     if cfg.stale_edge_max_days > 0 {
-        renew_lease_if_due(
-            storage,
-            ctx,
-            session_id,
-            lease_owner,
-            lease_secs,
-            renew_threshold,
-            &mut last_renew,
-        )
-        .await;
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(cfg.stale_edge_max_days as i64);
+        let cutoff = as_of - chrono::Duration::days(cfg.stale_edge_max_days as i64);
         match storage.edge_prune_stale(ctx, cutoff).await {
             Ok(pruned) if pruned > 0 => {
                 tracing::info!(pruned, "edge pruning complete")
@@ -3372,33 +4572,113 @@ async fn run_consolidation_with_lease<S: Storage>(
     result
 }
 
-async fn renew_lease_if_due<S: Storage>(
+/// Drive `work` to completion while renewing the lease beside it.
+///
+/// Renewal used to happen only BETWEEN steps, so dream consolidation — one
+/// long await — could outlive its lease unseen. Now the lease is confirmed
+/// once before the work starts, then a heartbeat renews it on a fixed cadence
+/// while the work runs.
+///
+/// A lost lease does NOT stop the work (decision Q-SYNC-07/08). The loss is
+/// logged once and renewal stops; the work finishes. That is safe because
+/// every write consolidation makes is an upsert that converges — content-
+/// addressed folds, deterministic scenes, `MERGE`d edges, and decays measured
+/// from the last decay — so another replica running the same session at the
+/// same time leaves the state one run leaves (MEM-18). What the lost holder
+/// may NOT do is complete the request: that is a compare-and-set on the
+/// holder, which the caller attempts and which refuses it.
+async fn hold_lease_while<S: Storage, T>(
     storage: &S,
     ctx: &TenantContext,
-    session_id: uuid::Uuid,
-    lease_owner: &str,
-    lease_secs: u64,
-    renew_threshold: Duration,
-    last_renew: &mut Instant,
-) {
-    if last_renew.elapsed() >= renew_threshold {
-        let expires = chrono::Utc::now() + chrono::Duration::seconds(lease_secs as i64);
-        match storage
-            .consolidation_request_renew(ctx, session_id, lease_owner, expires)
-            .await
-        {
-            Ok(true) => {
-                *last_renew = Instant::now();
-                tracing::debug!(session = %session_id, "consolidation lease renewed");
+    mut lease: HeldLease<'_>,
+    work: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> LeasedRun<T> {
+    let session_id = lease.session_id;
+    let first = renew_lease(storage, ctx, &mut lease).await;
+    let (result, lost) = match first {
+        Err(lost) => {
+            log_lease_lost(&lost);
+            (work.await, Some(lost))
+        }
+        Ok(()) => {
+            tokio::pin!(work);
+            tokio::select! {
+                // Heartbeat first, so a loss is reported as soon as it is seen.
+                biased;
+                lost = renew_until_lost(storage, ctx, lease) => {
+                    log_lease_lost(&lost);
+                    ((&mut work).await, Some(lost))
+                }
+                result = &mut work => (result, None),
             }
-            Ok(false) => tracing::warn!(
+        }
+    };
+    tracing::debug!(session = %session_id, lease_lost = lost.is_some(), "consolidation run finished");
+    LeasedRun { result, lost }
+}
+
+fn log_lease_lost(lost: &ConsolidationLeaseLost) {
+    tracing::warn!(
+        session = %lost.session_id,
+        reason = %lost.reason,
+        "consolidation lease lost; the run finishes but will not complete the request"
+    );
+}
+
+/// Renew the lease on a fixed cadence; return only when it is lost.
+async fn renew_until_lost<S: Storage>(
+    storage: &S,
+    ctx: &TenantContext,
+    mut lease: HeldLease<'_>,
+) -> ConsolidationLeaseLost {
+    loop {
+        tokio::time::sleep(lease.renew_every).await;
+        if let Err(lost) = renew_lease(storage, ctx, &mut lease).await {
+            return lost;
+        }
+    }
+}
+
+/// One renewal. `Err` means this replica no longer holds the lease.
+async fn renew_lease<S: Storage>(
+    storage: &S,
+    ctx: &TenantContext,
+    lease: &mut HeldLease<'_>,
+) -> Result<(), ConsolidationLeaseLost> {
+    let session_id = lease.session_id;
+    let expires = chrono::Utc::now() + chrono::Duration::seconds(lease.lease_secs as i64);
+    match storage
+        .consolidation_request_renew(ctx, session_id, lease.owner, expires)
+        .await
+    {
+        Ok(true) => {
+            lease.confirmed_until = expires;
+            tracing::debug!(session = %session_id, "consolidation lease renewed");
+            Ok(())
+        }
+        Ok(false) => Err(ConsolidationLeaseLost {
+            session_id,
+            reason: "renewal refused: another replica holds the lease".to_string(),
+        }),
+        Err(e) => {
+            let cadence = chrono::Duration::milliseconds(lease.renew_every.as_millis() as i64);
+            if chrono::Utc::now() + cadence >= lease.confirmed_until {
+                // Give up BEFORE the confirmed expiry, not after: past it,
+                // another replica may legitimately take the lease over.
+                return Err(ConsolidationLeaseLost {
+                    session_id,
+                    reason: format!(
+                        "could not renew before the lease expires at {}: {e:#}",
+                        lease.confirmed_until
+                    ),
+                });
+            }
+            tracing::warn!(
                 session = %session_id,
-                "consolidation lease renew lost"
-            ),
-            Err(e) => tracing::warn!(
-                session = %session_id,
-                "consolidation lease renew failed: {e}"
-            ),
+                confirmed_until = %lease.confirmed_until,
+                "consolidation lease renew failed; retrying before it expires: {e:#}"
+            );
+            Ok(())
         }
     }
 }
@@ -3463,6 +4743,305 @@ where
     })
 }
 
+/// The tenants that already have a consolidation worker, and everything needed
+/// to start one for a tenant that does not.
+///
+/// This is the ONLY place a consolidation worker is created. The boot path
+/// starts one per tenant in the auth file; a SIGHUP reload starts the tenants the
+/// reload ADDED, so onboarding a tenant no longer needs a restart. The set of
+/// started tenants is what stops a reload from starting a SECOND worker for a
+/// tenant it did not touch — two pollers for one tenant would double-claim its
+/// consolidation work.
+#[derive(Default)]
+struct TenantWorkerState {
+    started: std::collections::HashSet<Uuid>,
+    tasks: std::collections::HashMap<Uuid, tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for TenantWorkerState {
+    fn drop(&mut self) {
+        for handle in self.tasks.values() {
+            handle.abort();
+        }
+    }
+}
+
+struct TenantWorkers {
+    policy: RegistryPolicy,
+    session: Arc<dispatch::SessionState>,
+    storage: Arc<ReconnectingStorage>,
+    cfg: ConsolidationConfig,
+    metrics: Arc<ferrosa_memory_core::metrics::MemoryMetrics>,
+    graph_gate: Arc<ConsolidationGraphGate>,
+    state: std::sync::Mutex<TenantWorkerState>,
+}
+
+impl TenantWorkers {
+    fn coverage(&self, eligible: &[Uuid]) -> ferrosa_memory_core::readiness::WorkerCoverage {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let is_running = |tenant: &Uuid| {
+            state
+                .tasks
+                .get(tenant)
+                .is_some_and(|task| !task.is_finished())
+        };
+        let running = state
+            .tasks
+            .values()
+            .filter(|task| !task.is_finished())
+            .count();
+        ferrosa_memory_core::readiness::WorkerCoverage {
+            enabled: true,
+            running_owned_tasks: running,
+            claimed_without_task: state
+                .started
+                .iter()
+                .filter(|tenant| !state.tasks.contains_key(tenant))
+                .count(),
+            eligible_in_poll: eligible.len(),
+            pending_eligible_in_poll: Some(
+                eligible.iter().filter(|tenant| !is_running(tenant)).count(),
+            ),
+            max_new_workers_per_poll: self.policy.max_new_workers,
+        }
+    }
+
+    fn new(
+        session: Arc<dispatch::SessionState>,
+        storage: Arc<ReconnectingStorage>,
+        cfg: ConsolidationConfig,
+        metrics: Arc<ferrosa_memory_core::metrics::MemoryMetrics>,
+        graph_gate: Arc<ConsolidationGraphGate>,
+    ) -> Self {
+        let policy = storage.registry_policy;
+        Self {
+            policy,
+            session,
+            storage,
+            cfg,
+            metrics,
+            graph_gate,
+            state: std::sync::Mutex::new(TenantWorkerState::default()),
+        }
+    }
+
+    /// The tenants in `tenants` that have no worker yet, recorded as started.
+    /// A live worker is never returned twice. A completed tracked worker can
+    /// be reclaimed; a cached UUID alone is not proof of liveness.
+    fn claim(&self, tenants: &[Uuid]) -> Vec<Uuid> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let TenantWorkerState { started, tasks } = &mut *state;
+        tasks.retain(|tenant, handle| {
+            if handle.is_finished() {
+                started.remove(tenant);
+                false
+            } else {
+                true
+            }
+        });
+        let mut claimed = Vec::with_capacity(tenants.len().min(self.policy.max_new_workers));
+        for tenant in tenants {
+            if started.contains(tenant) {
+                continue;
+            }
+            if claimed.len() >= self.policy.max_new_workers {
+                break;
+            }
+            started.insert(*tenant);
+            claimed.push(*tenant);
+        }
+        claimed
+    }
+
+    /// Start a worker for every tenant in `tenants` that does not have one, and
+    /// return the tenants that were just started.
+    fn start(&self, tenants: &[Uuid]) -> Vec<Uuid> {
+        self.start_with(tenants, |tenant| self.spawn_worker(tenant))
+    }
+
+    /// `start` with the spawn action injected, so a test can count the workers
+    /// that were started without running a consolidation loop.
+    fn start_with(&self, tenants: &[Uuid], mut spawn: impl FnMut(Uuid)) -> Vec<Uuid> {
+        let started = self.claim(tenants);
+        for tenant in &started {
+            spawn(*tenant);
+        }
+        started
+    }
+
+    /// Own the task so liveness and later recovery are observable.
+    fn record_worker_handle(&self, tenant: Uuid, handle: tokio::task::JoinHandle<()>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = state.tasks.insert(tenant, handle) {
+            previous.abort();
+        }
+    }
+
+    fn spawn_worker(&self, tenant: Uuid) {
+        let lease_owner = format!("{}@{}", Uuid::new_v4(), std::process::id());
+        let handle = spawn_critical(
+            "consolidation_worker_loop",
+            consolidation_worker_loop(
+                Arc::clone(&self.session),
+                Arc::clone(&self.storage),
+                Arc::new(auth::authenticate_stdio(tenant)),
+                lease_owner,
+                self.cfg.clone(),
+                Arc::clone(&self.metrics),
+                Arc::clone(&self.graph_gate),
+            ),
+        );
+        self.record_worker_handle(tenant, handle);
+    }
+}
+
+/// The gateway authorizer for an HTTP server.
+///
+/// With `[control_plane_grants]` credentials, gateway assertions are
+/// re-checked against the control plane's grant rows by
+/// [`CqlControlPlaneGrants`], connected as that login (which must hold the
+/// `memory_grant_reader` role). It connects lazily: an unreachable cluster
+/// refuses gateway requests (503) instead of stopping the server.
+///
+/// A gateway principal WITHOUT those credentials refuses to start: such a
+/// server could never authorize a gateway request. With neither, the gateway
+/// path is [`UnwiredControlPlaneGrants`] (closed) and tenant principals are
+/// served as always.
+///
+/// [`CqlControlPlaneGrants`]: ferrosa_memory_core::control_plane_cql::CqlControlPlaneGrants
+/// [`UnwiredControlPlaneGrants`]: ferrosa_memory_core::control_plane_grants::UnwiredControlPlaneGrants
+fn gateway_auth_for(
+    validator: Arc<auth::FileAuthValidator>,
+    config: &Config,
+) -> anyhow::Result<ferrosa_memory_core::gateway_auth::GatewayAuth> {
+    let gateway = validator.gateway_assertion();
+    let grants: Arc<dyn ferrosa_memory_core::control_plane_grants::ControlPlaneGrants> =
+        match (&config.control_plane_grants, &gateway) {
+            (Some(credentials), _) => {
+                let password = credentials.resolve_password()?;
+                tracing::info!(
+                    username = %credentials.username,
+                    gateway_principal = gateway.is_some(),
+                    "gateway assertions are re-checked against the control plane's grant rows"
+                );
+                Arc::new(
+                    ferrosa_memory_core::control_plane_cql::CqlControlPlaneGrants::new(
+                        config.ferrosa.clone(),
+                        credentials.username.clone(),
+                        password,
+                    ),
+                )
+            }
+            (None, Some(_)) => anyhow::bail!(
+                "the auth file configures a kind = \"gateway\" principal, but the server config \
+                 has no [control_plane_grants] section. Gateway requests must be re-checked \
+                 against the control plane's grant rows as a login holding the \
+                 memory_grant_reader role: add [control_plane_grants] with username and \
+                 password_env (or password), or remove the gateway principal."
+            ),
+            (None, None) => {
+                Arc::new(ferrosa_memory_core::control_plane_grants::UnwiredControlPlaneGrants)
+            }
+        };
+    Ok(ferrosa_memory_core::gateway_auth::GatewayAuth::new(
+        validator, grants,
+    ))
+}
+
+/// One registry poll on this replica: every tenant the registry (or the auth
+/// file) says should be consolidated, started through the one [`TenantWorkers`].
+async fn start_registered_tenants<S: Storage>(
+    sync: &mut ferrosa_memory_core::tenant_registry::RegistrySync,
+    storage: &S,
+    auth_tenants: &[Uuid],
+    workers: &TenantWorkers,
+    spawn: impl FnMut(Uuid),
+) -> Vec<Uuid> {
+    let wanted = sync
+        .tick_page(storage, auth_tenants, chrono::Utc::now())
+        .await;
+    let started = workers.start_with(&wanted, spawn);
+    *workers
+        .storage
+        .registry_coverage
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) =
+        Some(ferrosa_memory_core::readiness::RegistryCoverage {
+            observed_at: chrono::Utc::now(),
+            registry: sync.observation(),
+            workers: workers.coverage(&wanted),
+        });
+    if !started.is_empty() {
+        tracing::info!(
+            started = ?started,
+            eligible = wanted.len(),
+            "tenant registry: started consolidation workers"
+        );
+    }
+    started
+}
+
+/// Poll the tenant registry for the life of the process, so a tenant
+/// registered on ANY replica gets a worker on this one without an auth-file
+/// edit or a SIGHUP. The first poll runs immediately; every poll also adopts
+/// auth-file tenants not yet in the registry.
+///
+/// Runs with consolidation disabled too (`workers` is `None`): adoption is what
+/// puts the auth-file tenants into the registry the gateway path checks.
+async fn tenant_registry_loop(
+    storage: Arc<ReconnectingStorage>,
+    validator: Arc<auth::FileAuthValidator>,
+    workers: Option<Arc<TenantWorkers>>,
+) {
+    let mut sync = ferrosa_memory_core::tenant_registry::RegistrySync::with_page_size(
+        storage.registry_policy.page_size,
+    )
+    .expect("registry page policy validated before startup");
+    let mut poll =
+        tokio::time::interval(ferrosa_memory_core::tenant_registry::REGISTRY_POLL_INTERVAL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        poll.tick().await;
+        let auth_tenants = validator.tenants();
+        match &workers {
+            Some(workers) => {
+                start_registered_tenants(
+                    &mut sync,
+                    storage.as_ref(),
+                    &auth_tenants,
+                    workers,
+                    |tenant| workers.spawn_worker(tenant),
+                )
+                .await;
+            }
+            None => {
+                let eligible = sync
+                    .tick_page(storage.as_ref(), &auth_tenants, chrono::Utc::now())
+                    .await;
+                *storage
+                    .registry_coverage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(ferrosa_memory_core::readiness::RegistryCoverage {
+                        observed_at: chrono::Utc::now(),
+                        registry: sync.observation(),
+                        workers: ferrosa_memory_core::readiness::WorkerCoverage {
+                            enabled: false,
+                            running_owned_tasks: 0,
+                            claimed_without_task: 0,
+                            eligible_in_poll: eligible.len(),
+                            pending_eligible_in_poll: None,
+                            max_new_workers_per_poll: storage.registry_policy.max_new_workers,
+                        },
+                    });
+            }
+        }
+    }
+}
+
 /// The text `--version` / `--help` should print, or `None` to start the server.
 ///
 /// Pure so it can be tested without spawning a process.
@@ -3479,8 +5058,14 @@ fn cli_meta_output(args: impl IntoIterator<Item = String>) -> Option<String> {
             "--help" | "-h" => {
                 return Some(format!(
                     "{version}\n\n\
-The Ferrosa Memory MCP server. Configuration comes from the TOML file named by\n\
-FERROSA_MEMORY_CONFIG (or ferrosa-memory.toml in the working directory).\n\n\
+The Ferrosa Memory MCP server. Configuration is the first of: --config, the file\n\
+named by FERROSA_MEMORY_CONFIG, ./ferrosa-memory.toml, ~/.config/ferrosa/memory.toml.\n\
+A named file that is missing is an error; finding no config at all is an error.\n\
+Unknown arguments are rejected.\n\n\
+  --config <path>  config file (also --config=<path>); highest precedence\n\
+  --allow-default-config\n\
+                   DEVELOPMENT ONLY: when no config is found anywhere, start with\n\
+                   the built-in localhost:19042 defaults and log a WARN saying so\n\
   --debug          verbose logging\n\
   -V, --version    print the version and exit\n\
   -h, --help       print this help and exit"
@@ -3492,8 +5077,55 @@ FERROSA_MEMORY_CONFIG (or ferrosa-memory.toml in the working directory).\n\n\
     None
 }
 
+/// Built-in config used ONLY under `--allow-default-config`.
+const DEV_DEFAULT_CONFIG: &str = "[ferrosa]\ncontact_points = [\"localhost:19042\"]\n";
+
+/// Resolve the startup config. A named config (`--config`, or
+/// `FERROSA_MEMORY_CONFIG`) that is unusable is always an error. Finding no
+/// config anywhere is an error unless `--allow-default-config` opted in to the
+/// dev defaults, in which case the reason is logged at WARN.
+fn load_startup_config(cli: &ferrosa_memory_core::mcp_cli::McpArgs) -> anyhow::Result<Config> {
+    use ferrosa_memory_core::config::{self, ConfigLocateError};
+    if let Some(path) = &cli.config {
+        config::set_config_path_override(path.clone())?;
+    }
+    let err = match config::load_config() {
+        Ok(loaded) => return Ok(loaded),
+        Err(err) => err,
+    };
+    let not_found = matches!(
+        err.downcast_ref::<ConfigLocateError>(),
+        Some(ConfigLocateError::NotFound { .. })
+    );
+    if !(not_found && cli.allow_default_config) {
+        return Err(err);
+    }
+    // Both channels: the tracing sink may be a file or Sentry rather than the
+    // terminal, and this fallback must be visible to whoever launched it.
+    let warning = format!(
+        "--allow-default-config: starting with the built-in default config \
+         (localhost:19042) because {err}. DEVELOPMENT ONLY; an agent using this \
+         server may be talking to the wrong one"
+    );
+    eprintln!("ferrosa-memory-mcp: WARN {warning}");
+    tracing::warn!("{warning}");
+    Ok(config::parse_config(DEV_DEFAULT_CONFIG)?)
+}
+
+/// Entry point: any startup failure is one line on stderr and a non-zero exit,
+/// not a `Debug`-formatted error chain or a panic backtrace.
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!(
+            "ferrosa-memory-mcp: startup error: {}",
+            format!("{e:#}").replace('\n', " ")
+        );
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     // Before tracing init and before any config/storage work, so the output is
     // a single clean line a caller can parse rather than log-interleaved.
     if let Some(output) = cli_meta_output(std::env::args().skip(1)) {
@@ -3501,7 +5133,8 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let debug = std::env::args().any(|a| a == "--debug");
+    let cli = ferrosa_memory_core::mcp_cli::parse_args(std::env::args().skip(1))?;
+    let debug = cli.debug;
 
     let default_filter = if debug {
         "debug,scylla=warn,hyper=info,reqwest=info"
@@ -3524,19 +5157,17 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("ferrosa-memory-mcp starting (debug mode)");
     }
 
-    let config = match ferrosa_memory_core::config::load_config() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!("config not found ({e}), using defaults");
-            ferrosa_memory_core::config::parse_config(
-                "[ferrosa]\ncontact_points = [\"localhost:19042\"]\n",
-            )?
-        }
-    };
+    let config = load_startup_config(&cli)?;
+    let registry_policy = RegistryPolicy::from_env()?;
 
     if config.server.transport == "http" {
         validate_shared_http_config(&config)?;
     }
+
+    // The approval mode is read once, here, and logged with the source that
+    // decided it (env var, config key, or default). An unrecognised value
+    // exits here rather than serving under a guessed policy.
+    ferrosa_memory_core::config::install_enhanced_security_mode(&config)?;
 
     let tenant_id = stdio_tenant_id(&config);
 
@@ -3546,12 +5177,21 @@ async fn main() -> anyhow::Result<()> {
     // from their session-start hook to rotate the runtime session.
     let repo = std::env::var("CLAUDE_PROJECT_DIR").unwrap_or_else(|_| String::new());
     if repo.is_empty() {
-        tracing::warn!("CLAUDE_PROJECT_DIR not set — intentions will require explicit repo param");
+        tracing::debug!("CLAUDE_PROJECT_DIR not set; intentions take an explicit repo param");
     } else {
         tracing::info!(repo = %repo, "intention scoping: repo from CLAUDE_PROJECT_DIR");
     }
 
-    let default_session_id = startup_default_session_id(&config, &repo)?;
+    let (default_session_id, default_session_source) = startup_default_session_id(&config, &repo)?;
+    // Only the server's own session adopts the partitions earlier processes
+    // stranded; a configured or agent session keeps exactly its own scope.
+    let server_owned_session_id =
+        (default_session_source == DefaultSessionSource::ServerOwned).then_some(default_session_id);
+    tracing::info!(
+        session_id = %default_session_id,
+        source = ?default_session_source,
+        "default session resolved"
+    );
 
     // Immutable startup snapshot for the `system_describe` management tool.
     // Captured here, while the full effective config and resolved identity are
@@ -3575,13 +5215,14 @@ async fn main() -> anyhow::Result<()> {
     // Build the graph client without a startup health check. Graph operations
     // still fail loudly per request if Ferrosa's graph endpoint is unavailable,
     // but MCP initialize must not wait on backend probes.
-    let graph_client = match ferrosa_memory_core::graph::GraphClient::from_config(
+    let graph_client = match ferrosa_memory_core::graph::GraphClient::from_config_with_ca(
         &ferrosa_memory_core::graph::GraphConfig {
             http_url: config.graph.http_url.clone(),
             username: config.graph.username.clone(),
             password: config.graph.password.clone(),
             keyspace: config.ferrosa.keyspace.clone(),
         },
+        config.graph.tls_ca_path.as_deref(),
     ) {
         Ok(graph) => Some(Arc::new(graph)),
         Err(e) => {
@@ -3590,14 +5231,29 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // One breaker for the whole process: the graph endpoint is a process-wide
+    // dependency, not a per-tenant one. The floor of 10s keeps a fast
+    // consolidation poll from turning a sick graph into a probe storm, and the
+    // 300s ceiling bounds how long consolidation pauses after a long outage.
+    let graph_gate = Arc::new(ConsolidationGraphGate {
+        client: graph_client.clone(),
+        backoff: tokio::sync::Mutex::new(graph_outage_backoff::GraphOutageBackoff::new(
+            Duration::from_secs(config.consolidation.poll_seconds.max(10)),
+            Duration::from_secs(300),
+        )),
+    });
+
     // Start disconnected and let the watcher perform migrations plus runtime
     // CQL connect in the background. This keeps MCP initialize independent of
     // CQL availability while preserving the migration-before-prepare invariant.
-    let storage = Arc::new(ReconnectingStorage::disconnected(
-        config.ferrosa.clone(),
-        graph_client.clone(),
-        sparql.clone(),
-    ));
+    let storage = Arc::new(
+        ReconnectingStorage::disconnected(
+            config.ferrosa.clone(),
+            graph_client.clone(),
+            sparql.clone(),
+        )
+        .with_registry_policy(registry_policy),
+    );
 
     // Always spawn the reconnect watcher — it handles both initial failure
     // and mid-operation connection loss (rolling restarts, network blips).
@@ -3608,6 +5264,10 @@ async fn main() -> anyhow::Result<()> {
     spawn_critical(
         "cql_readiness_probe_loop",
         cql_readiness_probe_loop(Arc::clone(&storage)),
+    );
+    spawn_critical(
+        "migration_retry_loop",
+        migration_retry_loop(Arc::clone(&storage)),
     );
     storage.reconnect_signal.notify_one();
 
@@ -3663,30 +5323,61 @@ async fn main() -> anyhow::Result<()> {
 
     // Embedding provider health check is non-fatal and must not block MCP
     // initialize. Tool calls still fail clearly if embeddings are unavailable.
+    //
+    // It runs FOR THE LIFE OF THE PROCESS, because the provider's availability
+    // changes after startup. It used to try ten times three seconds apart and
+    // stop: that covered llama-server losing the race to bind, but on a fresh
+    // install llama-server first downloads its model and appears ~45 minutes
+    // later, so the "unavailable" warning stood for the life of the process
+    // and described nothing true. `EmbeddingProbe` owns the schedule (startup
+    // grace, then capped backoff, then a slow healthy interval) and says which
+    // outcomes are transitions; only transitions reach INFO/WARN.
     let embeddings_config = config.embeddings.clone();
     tokio::spawn(async move {
+        use ferrosa_memory_core::embedding::{EmbeddingProbe, ProbeTransition};
+
         let embed_health = ferrosa_memory_core::embedding::EmbeddingClient::new(&embeddings_config);
-        match embed_health.health_check().await {
-            Ok(()) => tracing::info!(
-                provider = %embeddings_config.provider,
-                url = %embeddings_config.resolved_base_url(),
-                model = %embeddings_config.model,
-                "embedding provider reachable and model loaded"
-            ),
-            Err(e) => tracing::warn!(
-                provider = %embeddings_config.provider,
-                url = %embeddings_config.resolved_base_url(),
-                model = %embeddings_config.model,
-                error = %e,
-                "embedding provider check failed — tools that require embeddings \
-                 (smart_ingest, hybrid_search, retrieve_fold_context, retrieve_entities) \
-                 will continue with lexical/phonetic/graph fallback where possible; \
-                 semantic ANN quality will be degraded and advertised eval results may \
-                 not be reproducible. Start Ollama and ensure '{}' is pulled: \
-                 `ollama pull {}`",
-                embeddings_config.model,
-                embeddings_config.model
-            ),
+        let mut probe = EmbeddingProbe::new();
+        // A monitor loop: it ends with the runtime. Each iteration is one
+        // local GET followed by a sleep of at least MIN_DELAY, so it cannot
+        // spin.
+        loop {
+            let outcome = embed_health.health_check().await;
+            match (probe.observe(outcome.is_ok()), &outcome) {
+                (ProbeTransition::BecameAvailable, _) => tracing::info!(
+                    provider = %embeddings_config.provider,
+                    url = %embeddings_config.resolved_base_url(),
+                    model = %embeddings_config.model,
+                    "embedding provider reachable"
+                ),
+                (ProbeTransition::BecameUnavailable, Err(e)) => tracing::warn!(
+                    provider = %embeddings_config.provider,
+                    url = %embeddings_config.resolved_base_url(),
+                    model = %embeddings_config.model,
+                    failures = probe.consecutive_failures(),
+                    error = %e,
+                    "embedding provider check failed — tools that require embeddings \
+                     (smart_ingest, hybrid_search, retrieve_fold_context, retrieve_entities) \
+                     will continue with lexical/phonetic/graph fallback where possible; \
+                     semantic ANN quality will be degraded and advertised eval results may \
+                     not be reproducible. This build embeds with llama-server, not Ollama: \
+                     check that it is running and serving the URL above, and that '{}' is \
+                     the model it loaded. Still probing; recovery will be logged.",
+                    embeddings_config.model
+                ),
+                (_, Err(e)) => {
+                    // Per-attempt at DEBUG: a line per probe for a server that
+                    // is down for an hour is how the one that matters gets
+                    // skipped. The edges are what get reported.
+                    tracing::debug!(
+                        failures = probe.consecutive_failures(),
+                        error = %e,
+                        "embedding provider not ready"
+                    );
+                }
+                (_, Ok(())) => {}
+            }
+            tokio::time::sleep(probe.next_delay()).await;
         }
     });
 
@@ -3840,8 +5531,11 @@ async fn main() -> anyhow::Result<()> {
             let session = Arc::new(dispatch::SessionState {
                 event_bus: Arc::clone(&shared_event_bus),
                 default_session_id: Some(default_session_id),
+                server_owned_session_id,
                 repo: repo_lock,
                 embed_provider: config.embeddings.provider.clone(),
+                embed_api_key_file: config.embeddings.api_key_file.clone(),
+                embed_request_timeout_seconds: config.embeddings.request_timeout_seconds,
                 ollama_base_url: config.embeddings.resolved_base_url().to_owned(),
                 ner_model: config.embeddings.ner_model.clone(),
                 embed_model: config.embeddings.model.clone(),
@@ -3860,10 +5554,19 @@ async fn main() -> anyhow::Result<()> {
                 forget: Arc::new(tokio::sync::Mutex::new(config.forget.clone())),
                 forget_token_key: random_forget_token_key(),
                 config_path: ferrosa_memory_core::config::resolve_config_path(),
+                metrics: Some(Arc::clone(&metrics)),
                 ..dispatch::SessionState::default()
             });
             session.set_debug_stop(config.server.debug_stop);
             spawn_debug_stop_monitor(&config, &session);
+            // Searches from the server-owned session read the partitions
+            // earlier processes stranded; this discovers them in the
+            // background so no search waits for it (DT-44).
+            ferrosa_memory_core::legacy_sessions::spawn_discovery_worker(
+                Arc::clone(&storage),
+                Arc::clone(&session.legacy_sessions),
+                ferrosa_memory_core::legacy_sessions::DiscoveryLimits::default(),
+            )?;
             tracing::info!(session_id = %default_session_id, "using server-owned default session_id");
 
             // Load persisted intentions from CQL (repo-scoped).
@@ -3887,15 +5590,56 @@ async fn main() -> anyhow::Result<()> {
                 });
             }
             let session_ref = Arc::clone(&session);
+            let mux = if std::env::var("FERROSA_MEMORY_DISABLE_MUX").as_deref() == Ok("1") {
+                None
+            } else {
+                std::env::var("FERROSA_MEMORY_HARNESS_ID")
+                    .ok()
+                    .map(mcp_mux::Mux::new)
+                    .transpose()?
+                    .map(Arc::new)
+            };
+            if mux.is_some() {
+                tracing::info!(
+                    "serving harness-scoped memory fan-out through the existing MCP server"
+                );
+            }
+            // Outermost, around the mux or plain dispatch, so a brokered tool
+            // is listed once. The mux's local child is started with the broker
+            // off for the same reason.
+            let brokered = brokered::Brokered::for_stdio(
+                &fmem_cli::settings::root(),
+                std::env::var(brokered::DISABLE_ENV).as_deref() == Ok("1"),
+                std::env::var("FERROSA_MEMORY_HARNESS_ID").ok(),
+            )
+            .map(Arc::new);
 
             let handler: transport::Handler = Box::new(move |method: &str, params| {
                 let storage = Arc::clone(&storage_ref);
                 let ctx = Arc::clone(&ctx_ref);
                 let session = Arc::clone(&session_ref);
+                let mux = mux.clone();
+                let brokered = brokered.clone();
                 let method = method.to_string();
                 Box::pin(async move {
-                    dispatch::dispatch(&method, params, storage.as_ref(), ctx.as_ref(), &session)
-                        .await
+                    let inner = move |method: String, params: serde_json::Value| async move {
+                        if let Some(mux) = mux {
+                            mux.call(&method, params).await
+                        } else {
+                            dispatch::dispatch(
+                                &method,
+                                params,
+                                storage.as_ref(),
+                                ctx.as_ref(),
+                                &session,
+                            )
+                            .await
+                        }
+                    };
+                    match brokered {
+                        Some(brokered) => brokered.handle(&method, params, inner).await,
+                        None => inner(method, params).await,
+                    }
                 })
             });
 
@@ -3914,6 +5658,7 @@ async fn main() -> anyhow::Result<()> {
                         lease_owner,
                         config.consolidation.clone(),
                         Arc::clone(&metrics),
+                        Arc::clone(&graph_gate),
                     ),
                 );
                 tracing::info!(
@@ -3939,26 +5684,10 @@ async fn main() -> anyhow::Result<()> {
                 let v = Arc::clone(&auth_validator);
                 move |user: &str, pass: &str| v.validate(user, pass)
             });
-
-            let sighup_validator = Arc::clone(&auth_validator);
-            #[cfg(unix)]
-            tokio::spawn(async move {
-                use tokio::signal::unix::{SignalKind, signal};
-                let mut stream =
-                    signal(SignalKind::hangup()).expect("failed to install SIGHUP handler");
-                loop {
-                    stream.recv().await;
-                    tracing::info!(path = %sighup_validator.path(), "SIGHUP received, reloading auth file");
-                    match sighup_validator.reload_preserving_tenants() {
-                        Ok(count) => tracing::info!(principals = count, "auth file reloaded"),
-                        Err(e) => {
-                            tracing::error!(error = %e, "failed to reload auth file, keeping old principals")
-                        }
-                    }
-                }
-            });
+            let gateway_auth = Arc::new(gateway_auth_for(Arc::clone(&auth_validator), &config)?);
 
             let readiness_storage = Arc::clone(&storage);
+            let report_storage = Arc::clone(&storage);
             let repo_lock = std::sync::OnceLock::new();
             if !repo.is_empty() {
                 let _ = repo_lock.set(repo.clone());
@@ -3966,8 +5695,11 @@ async fn main() -> anyhow::Result<()> {
             let session = Arc::new(dispatch::SessionState {
                 event_bus: Arc::clone(&shared_event_bus),
                 default_session_id: Some(default_session_id),
+                server_owned_session_id,
                 repo: repo_lock,
                 embed_provider: config.embeddings.provider.clone(),
+                embed_api_key_file: config.embeddings.api_key_file.clone(),
+                embed_request_timeout_seconds: config.embeddings.request_timeout_seconds,
                 ollama_base_url: config.embeddings.resolved_base_url().to_owned(),
                 ner_model: config.embeddings.ner_model.clone(),
                 embed_model: config.embeddings.model.clone(),
@@ -3986,10 +5718,20 @@ async fn main() -> anyhow::Result<()> {
                 forget: Arc::new(tokio::sync::Mutex::new(config.forget.clone())),
                 forget_token_key: random_forget_token_key(),
                 config_path: ferrosa_memory_core::config::resolve_config_path(),
+                metrics: Some(Arc::clone(&metrics)),
+                gateway: Some(gateway_auth),
                 ..dispatch::SessionState::default()
             });
             session.set_debug_stop(config.server.debug_stop);
             spawn_debug_stop_monitor(&config, &session);
+            // Searches from the server-owned session read the partitions
+            // earlier processes stranded; this discovers them in the
+            // background so no search waits for it (DT-44).
+            ferrosa_memory_core::legacy_sessions::spawn_discovery_worker(
+                Arc::clone(&storage),
+                Arc::clone(&session.legacy_sessions),
+                ferrosa_memory_core::legacy_sessions::DiscoveryLimits::default(),
+            )?;
 
             // Spawn the cross-replica consolidation worker for HTTP too.
             //
@@ -4011,45 +5753,89 @@ async fn main() -> anyhow::Result<()> {
             // The same fallback also left 63 orphan tenants in entity_store,
             // one per server boot.
             //
-            // In HTTP mode the auth principals ARE the tenant list; there is no
-            // other source of truth. If it is empty the worker is not started
-            // and says so, rather than inventing an identity to poll with.
-            if config.consolidation.enabled {
+            // The tenant list is the auth file's tenant principals PLUS every
+            // active tenant in the tenant registry (ddl/073). Auth-file tenants
+            // start here, at boot, exactly as before; the registry loop adopts
+            // them into the registry and starts every registered tenant —
+            // including ones registered on another replica — on its polls.
+            // Nothing is ever invented: no tenant, no worker.
+            let tenant_workers = config.consolidation.enabled.then(|| {
+                Arc::new(TenantWorkers::new(
+                    Arc::clone(&session),
+                    Arc::clone(&storage),
+                    config.consolidation.clone(),
+                    Arc::clone(&metrics),
+                    Arc::clone(&graph_gate),
+                ))
+            });
+            if let Some(workers) = &tenant_workers {
                 let tenants = auth_validator.tenants();
+                let started = workers.start(&tenants);
                 if tenants.is_empty() {
-                    tracing::error!(
+                    tracing::warn!(
                         auth_file = ?config.server.auth_file,
-                        "consolidation is enabled but no tenant could be resolved from the \
-                         auth file; NOT starting the worker. Pending consolidation requests \
-                         will accumulate unprocessed until a principal is configured."
-                    );
-                } else {
-                    for tenant in &tenants {
-                        let lease_owner = format!("{}@{}", Uuid::new_v4(), std::process::id());
-                        spawn_critical(
-                            "consolidation_worker_loop",
-                            consolidation_worker_loop(
-                                Arc::clone(&session),
-                                Arc::clone(&storage),
-                                Arc::new(auth::authenticate_stdio(*tenant)),
-                                lease_owner,
-                                config.consolidation.clone(),
-                                Arc::clone(&metrics),
-                            ),
-                        );
-                    }
-                    tracing::info!(
-                        tenants = tenants.len(),
-                        poll_seconds = config.consolidation.poll_seconds,
-                        lease_seconds = config.consolidation.lease_seconds,
-                        decay_factor = config.consolidation.edge_decay_factor,
-                        prune_days = config.consolidation.stale_edge_max_days,
-                        "consolidation worker enabled (http transport)"
+                        "the auth file names no tenant principal; consolidation workers will \
+                         start only for tenants in the tenant registry"
                     );
                 }
+                tracing::info!(
+                    auth_file_tenants = tenants.len(),
+                    workers_started = started.len(),
+                    registry_poll_seconds =
+                        ferrosa_memory_core::tenant_registry::REGISTRY_POLL_INTERVAL.as_secs(),
+                    poll_seconds = config.consolidation.poll_seconds,
+                    lease_seconds = config.consolidation.lease_seconds,
+                    decay_factor = config.consolidation.edge_decay_factor,
+                    prune_days = config.consolidation.stale_edge_max_days,
+                    "consolidation worker enabled (http transport)"
+                );
             }
+            spawn_critical(
+                "tenant_registry_loop",
+                tenant_registry_loop(
+                    Arc::clone(&storage),
+                    Arc::clone(&auth_validator),
+                    tenant_workers.clone(),
+                ),
+            );
 
-            http::serve_http(
+            // SIGHUP applies an auth-file change to the RUNNING server. A reload
+            // that ADDS a tenant starts that tenant's worker — through the same
+            // `TenantWorkers` the boot path used, never a second spawn loop — and a
+            // reload that REMOVES one is refused, leaving the serving tenant set
+            // untouched (`auth::reload_preserving_tenants`). This is what makes
+            // onboarding an enterprise tenant possible without a restart.
+            let sighup_validator = Arc::clone(&auth_validator);
+            let sighup_workers = tenant_workers.clone();
+            #[cfg(unix)]
+            tokio::spawn(async move {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut stream =
+                    signal(SignalKind::hangup()).expect("failed to install SIGHUP handler");
+                loop {
+                    stream.recv().await;
+                    tracing::info!(path = %sighup_validator.path(), "SIGHUP received, reloading auth file");
+                    match sighup_validator.reload_preserving_tenants() {
+                        Ok(outcome) => {
+                            let started = sighup_workers
+                                .as_ref()
+                                .map(|workers| workers.start(&outcome.added_tenants))
+                                .unwrap_or_default();
+                            tracing::info!(
+                                principals = outcome.principals,
+                                added_tenants = outcome.added_tenants.len(),
+                                workers_started = started.len(),
+                                "auth file reloaded"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "failed to reload auth file, keeping old principals")
+                        }
+                    }
+                }
+            });
+
+            http::serve_http_with_readiness_report(
                 http::HttpConfig {
                     bind_addr: config.server.bind_addr.clone(),
                     port: config.server.http_port,
@@ -4067,7 +5853,7 @@ async fn main() -> anyhow::Result<()> {
                         .server
                         .resolved_rate_limit_overrides()
                         .expect("validated at startup by validate_shared_http_config"),
-                    readiness_checker: Arc::new(move || readiness_storage.is_ready()),
+                    readiness_checker: Arc::new(move || readiness_storage.readiness()),
                     shell_routes: http::ShellRouteConfig {
                         workbench_scheme: if config.server.require_tls {
                             "https".into()
@@ -4086,6 +5872,7 @@ async fn main() -> anyhow::Result<()> {
                 storage,
                 metrics,
                 closure_validator,
+                Some(Arc::new(move || report_storage.readiness_report())),
             )
             .await?;
         }
@@ -4100,6 +5887,491 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn older_probe_in_same_generation_cannot_overwrite_newer_denial() {
+        use ferrosa_memory_core::readiness::{ProbeChecks, ProbeOutcome, ProbeStage};
+        let storage = Arc::new(ReconnectingStorage::disconnected(
+            ferrosa_memory_core::config::parse_config(
+                "[ferrosa]\ncontact_points = [\"127.0.0.1:1\"]\n",
+            )
+            .unwrap()
+            .ferrosa,
+            None,
+            None,
+        ));
+        let generation = storage.current_generation();
+        let old_sequence = storage.reserve_probe_sequence();
+        let old_success = ProbeOutcome {
+            stage: ProbeStage::Ready,
+            checks: ProbeChecks {
+                runtime_session: Some(true),
+                database_transport: Some(true),
+                metadata: Some(true),
+                application_read: Some(true),
+                registry_read: Some(true),
+            },
+            error: None,
+        };
+        let mut newer_denial = old_success.clone();
+        newer_denial.stage = ProbeStage::RegistryRead;
+        newer_denial.checks.registry_read = Some(false);
+        newer_denial.error = Some(ferrosa_memory_core::readiness::ProbeError::Query(
+            scylla::transport::errors::QueryError::DbError(
+                scylla::transport::errors::DbError::Unauthorized,
+                "denied".into(),
+            ),
+        ));
+        let (release, delayed) = tokio::sync::oneshot::channel();
+        let old_storage = Arc::clone(&storage);
+        let old = tokio::spawn(async move {
+            delayed.await.unwrap();
+            old_storage
+                .publish_cql_probe(generation, old_sequence, old_success)
+                .await
+        });
+        let newer_sequence = storage.reserve_probe_sequence();
+        assert!(
+            !storage
+                .publish_cql_probe(generation, newer_sequence, newer_denial)
+                .await
+        );
+        release.send(()).unwrap();
+        assert!(
+            !old.await.unwrap(),
+            "an earlier probe must not publish success after a newer same-generation denial"
+        );
+        assert_eq!(storage.readiness_report().checks.registry_read, Some(false));
+        assert!(!storage.cql_probe_ready.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn migration_phase_is_published_before_runtime_session_exists() {
+        use ferrosa_memory_core::readiness::ProbeStage;
+        let storage = Arc::new(ReconnectingStorage::disconnected(
+            ferrosa_memory_core::config::parse_config(
+                "[ferrosa]\ncontact_points = [\"127.0.0.1:1\"]\n",
+            )
+            .unwrap()
+            .ferrosa,
+            None,
+            None,
+        ));
+        assert_eq!(storage.readiness_report().phase, ProbeStage::RuntimeSession);
+        let run = storage.begin_migration_run().unwrap();
+        assert!(storage.migration_in_flight.load(Ordering::Acquire));
+        assert_eq!(
+            storage.readiness_report().phase,
+            ProbeStage::SchemaMigrations,
+            "actual migration owner must publish its in-flight phase before any runtime session exists"
+        );
+        assert!(!storage.readiness_report().ready);
+        assert_eq!(
+            serde_json::to_value(storage.readiness_report()).unwrap()["schema_migrations_in_flight"],
+            true
+        );
+        storage.set_migrations_complete(false);
+        drop(run);
+        assert!(!storage.migration_in_flight.load(Ordering::Acquire));
+        assert_eq!(
+            storage.readiness_report().failure_class,
+            None,
+            "the bool migration runner does not provide a typed failure cause"
+        );
+        assert!(!storage.readiness_report().schema_migrations_in_flight);
+        storage.record_runtime_connect_phase();
+        assert_eq!(storage.readiness_report().phase, ProbeStage::RuntimeSession);
+    }
+
+    /// GAP-22 (Q-SYNC-07/08): a run whose lease was taken over FINISHES, and
+    /// its holder cannot complete the request the new holder owns.
+    #[tokio::test]
+    async fn a_run_that_loses_its_lease_finishes_but_cannot_complete() {
+        use ferrosa_memory_core::storage::mock::MockStorage;
+        use ferrosa_memory_core::types::{ConsolidationRequestState, ConsolidationResult};
+
+        let storage = MockStorage::new();
+        let ctx = TenantContext {
+            tenant_id: uuid::Uuid::new_v4(),
+            session_origin: "gap-22".into(),
+        };
+        let sid = uuid::Uuid::new_v4();
+        storage
+            .consolidation_request_upsert(&ctx, sid)
+            .await
+            .unwrap();
+        // Replica A claimed, then stalled past its lease; replica B took over.
+        let lapsed = chrono::Utc::now() - chrono::Duration::minutes(5);
+        assert!(
+            storage
+                .consolidation_request_claim(&ctx, sid, "replica-a", lapsed)
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .consolidation_request_claim(
+                    &ctx,
+                    sid,
+                    "replica-b",
+                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+        );
+
+        let LeasedRun { result, lost } = run_consolidation_with_lease(
+            &storage,
+            &ctx,
+            HeldLease {
+                session_id: sid,
+                owner: "replica-a",
+                lease_secs: 300,
+                renew_every: Duration::from_secs(150),
+                confirmed_until: lapsed,
+            },
+            &ConsolidationConfig::default(),
+        )
+        .await;
+
+        result.expect("a run that lost its lease still finishes its work");
+        assert!(lost.is_some(), "the loss must be reported to the worker");
+        let refused = storage
+            .consolidation_request_complete(
+                &ctx,
+                sid,
+                "replica-a",
+                ConsolidationResult {
+                    status: "success".into(),
+                    entities_processed: 0,
+                    connections_created: 0,
+                    error: None,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            refused.is_err(),
+            "a holder that lost its lease must not complete the request"
+        );
+        let request = storage
+            .consolidation_request_get(&ctx, sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.state, ConsolidationRequestState::Leased);
+        assert_eq!(
+            request.lease_owner.as_deref(),
+            Some("replica-b"),
+            "the new holder's lease must be left alone"
+        );
+    }
+
+    /// GAP-22: the lease is watched DURING a step, and losing it there is
+    /// reported without cutting the step short.
+    #[tokio::test]
+    async fn losing_the_lease_mid_step_is_reported_and_the_step_finishes() {
+        use ferrosa_memory_core::storage::mock::MockStorage;
+
+        let storage = MockStorage::new();
+        let ctx = TenantContext {
+            tenant_id: uuid::Uuid::new_v4(),
+            session_origin: "gap-22".into(),
+        };
+        let sid = uuid::Uuid::new_v4();
+        storage
+            .consolidation_request_upsert(&ctx, sid)
+            .await
+            .unwrap();
+        let expires = chrono::Utc::now() + chrono::Duration::minutes(5);
+        assert!(
+            storage
+                .consolidation_request_claim(&ctx, sid, "replica-a", expires)
+                .await
+                .unwrap()
+        );
+
+        // A long step — dream's single await. Partway through it, another
+        // replica takes the lease.
+        let thief = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut requests = storage.consolidation_requests.lock().await;
+            let request = requests
+                .iter_mut()
+                .find(|r| r.session_id == sid)
+                .expect("the request exists");
+            request.lease_owner = Some("replica-b".to_string());
+        };
+        let step = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            anyhow::Ok(42)
+        };
+        let held = hold_lease_while(
+            &storage,
+            &ctx,
+            HeldLease {
+                session_id: sid,
+                owner: "replica-a",
+                lease_secs: 300,
+                renew_every: Duration::from_millis(10),
+                confirmed_until: expires,
+            },
+            step,
+        );
+        let (LeasedRun { result, lost }, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(held, thief) })
+                .await
+                .expect("the run must finish");
+        assert_eq!(result.expect("the step finishes"), 42);
+        let lost = lost.expect("the heartbeat must see the lease go");
+        assert!(lost.reason.contains("another replica"), "{lost}");
+    }
+
+    /// The state a consolidation run leaves, with wall-clock stamps and
+    /// per-run audit rows left out: they record WHEN, not WHAT.
+    #[derive(Debug, PartialEq)]
+    struct ConsolidatedState {
+        folds: Vec<(uuid::Uuid, String, Option<uuid::Uuid>, Option<String>)>,
+        edges: Vec<(uuid::Uuid, uuid::Uuid, String, uuid::Uuid)>,
+        co_occurs: Vec<(uuid::Uuid, uuid::Uuid, i64)>,
+        warmth: Vec<(uuid::Uuid, i64, i64)>,
+        scenes: Vec<(uuid::Uuid, Vec<uuid::Uuid>, String)>,
+        profiles: Vec<(uuid::Uuid, String)>,
+    }
+
+    /// Round to six significant decimals: a run takes milliseconds, and an
+    /// hour of warmth decay or a day of edge decay moves these in the second
+    /// or third place, so a double decay cannot hide in the rounding.
+    fn micro(value: f64) -> i64 {
+        (value * 1_000_000.0).round() as i64
+    }
+
+    async fn consolidated_state(
+        storage: &ferrosa_memory_core::storage::mock::MockStorage,
+    ) -> ConsolidatedState {
+        let mut folds: Vec<_> = storage
+            .folds
+            .lock()
+            .await
+            .iter()
+            .map(|f| {
+                (
+                    f.fold_id,
+                    format!("{:?}", f.status),
+                    f.parent_fold_id,
+                    f.fold_summary.clone(),
+                )
+            })
+            .collect();
+        folds.sort();
+        let mut edges: Vec<_> = storage
+            .edges
+            .lock()
+            .await
+            .iter()
+            .map(|e| (e.source, e.target, e.edge_type.clone(), e.session_id))
+            .collect();
+        edges.sort();
+        let mut co_occurs: Vec<_> = storage
+            .co_occurs
+            .lock()
+            .await
+            .iter()
+            .map(|w| (w.row.src_id, w.row.dst_id, micro(f64::from(w.row.strength))))
+            .collect();
+        co_occurs.sort();
+        let mut warmth: Vec<_> = storage
+            .warmth_entries
+            .lock()
+            .await
+            .iter()
+            .map(|w| (w.entity_id, micro(w.warmth), micro(w.pagerank)))
+            .collect();
+        warmth.sort();
+        let mut scenes: Vec<_> = storage
+            .scenes
+            .lock()
+            .await
+            .iter()
+            .map(|s| (s.scene_id, s.member_ids.clone(), s.summary.clone()))
+            .collect();
+        scenes.sort();
+        let mut profiles: Vec<_> = storage
+            .profiles
+            .lock()
+            .await
+            .iter()
+            .map(|p| (p.session_id, p.summary.clone()))
+            .collect();
+        profiles.sort();
+        ConsolidatedState {
+            folds,
+            edges,
+            co_occurs,
+            warmth,
+            scenes,
+            profiles,
+        }
+    }
+
+    /// One tenant: a session of four related entities that were last touched
+    /// ten hours ago, and an edge in another session last reinforced two days
+    /// ago. Ids are fixed so two stores seeded alike are comparable.
+    async fn seed_session_for_consolidation(
+        storage: &ferrosa_memory_core::storage::mock::MockStorage,
+        ctx: &TenantContext,
+        sid: uuid::Uuid,
+        base: chrono::DateTime<chrono::Utc>,
+    ) {
+        use ferrosa_memory_core::storage::mock::{MockCoOccurs, MockEdge};
+        use ferrosa_memory_core::types::{DecayZone, EntityEntry, WarmthEntry};
+
+        let touched = base - chrono::Duration::hours(10);
+        for (n, name) in ["alpha", "beta", "gamma", "delta"].iter().enumerate() {
+            let entity_id = uuid::Uuid::from_u128(0xe000 + n as u128);
+            storage.entities.lock().await.push(EntityEntry {
+                tenant_id: ctx.tenant_id,
+                entity_id,
+                session_id: sid,
+                entity_name: (*name).to_string(),
+                entity_type: "concept".to_string(),
+                context_snippet: format!("shared consolidation context about {name}"),
+                confidence: 0.9,
+                created_at: touched,
+                ..Default::default()
+            });
+            storage.warmth_entries.lock().await.push(WarmthEntry {
+                tenant_id: ctx.tenant_id,
+                entity_id,
+                session_id: sid,
+                warmth: 1.0,
+                pagerank: 0.0,
+                reputation: 0.0,
+                last_accessed_at: touched,
+                access_count: 1,
+                decay_zone: DecayZone::Knowledge,
+                updated_at: touched,
+                decayed_at: None,
+            });
+        }
+        let other_session = uuid::Uuid::from_u128(0x5e55);
+        let (a, b) = (uuid::Uuid::from_u128(0xa0), uuid::Uuid::from_u128(0xb0));
+        storage.edges.lock().await.push(MockEdge {
+            source: a,
+            target: b,
+            edge_type: "CO_OCCURS".into(),
+            session_id: other_session,
+            entity_id: None,
+        });
+        storage.co_occurs.lock().await.push(MockCoOccurs {
+            tenant_id: ctx.tenant_id,
+            row: ferrosa_memory_core::graph::CoOccursEdgeRow {
+                src_id: a,
+                dst_id: b,
+                strength: 0.8,
+                last_reinforced: Some(base - chrono::Duration::days(2)),
+                last_decayed: None,
+            },
+        });
+    }
+
+    /// GAP-22 (Q-SYNC-07/08, MEM-18): a run that lost its lease is allowed to
+    /// finish, so two runs of one session can overlap. That is only sound if
+    /// they leave the state ONE run leaves. They did not: each run minted its
+    /// own fold (and its own `mentioned_in` edges), and each re-applied warmth
+    /// decay over the whole idle period and edge decay to every edge of the
+    /// tenant, so two runs decayed twice.
+    ///
+    /// Time is fixed. Each run used to read the wall clock itself, so the two
+    /// worlds decayed over idle periods a few milliseconds apart and the
+    /// fixed-point warmth differed whenever that straddled a rounding step
+    /// (367879 vs 367878 on CI, 2026-11-13). Decays compose, so overlapping
+    /// runs at `base` followed by a late run at `later` must equal one run at
+    /// `later`, exactly.
+    #[tokio::test]
+    async fn two_overlapping_runs_over_a_session_equal_one_run() {
+        use ferrosa_memory_core::storage::mock::MockStorage;
+
+        let ctx = TenantContext {
+            tenant_id: uuid::Uuid::from_u128(0x7e7a),
+            session_origin: "mem-18".into(),
+        };
+        let sid = uuid::Uuid::from_u128(0x5e5);
+        let cfg = ConsolidationConfig::default();
+        let base = chrono::DateTime::parse_from_rfc3339("2026-11-13T12:00:00Z")
+            .expect("fixed instant")
+            .with_timezone(&chrono::Utc);
+        let later = base + chrono::Duration::seconds(1);
+
+        let once = MockStorage::new();
+        seed_session_for_consolidation(&once, &ctx, sid, base).await;
+        consolidation_steps(&once, &ctx, sid, &cfg, later)
+            .await
+            .expect("one run");
+
+        let overlapping = MockStorage::new();
+        seed_session_for_consolidation(&overlapping, &ctx, sid, base).await;
+        let (first, second) = tokio::join!(
+            consolidation_steps(&overlapping, &ctx, sid, &cfg, base),
+            consolidation_steps(&overlapping, &ctx, sid, &cfg, base),
+        );
+        first.expect("first overlapping run");
+        second.expect("second overlapping run");
+        // And a third, after both: a holder that lost its lease mid-run can
+        // finish after the new holder has.
+        consolidation_steps(&overlapping, &ctx, sid, &cfg, later)
+            .await
+            .expect("late run");
+
+        let one_run = consolidated_state(&once).await;
+        assert_eq!(one_run.folds.len(), 1, "one run folds the session once");
+        assert!(
+            one_run.warmth.iter().all(|(_, w, _)| *w < 1_000_000),
+            "the seeded warmth must have decayed, or this test checks nothing: {:?}",
+            one_run.warmth
+        );
+        assert_eq!(consolidated_state(&overlapping).await, one_run);
+    }
+
+    /// DT-44: with no configured session and no agent session — the
+    /// installed service — every process start must land in the SAME
+    /// partition. It minted a random one, so an upgrade restart stranded
+    /// everything stored before it.
+    #[test]
+    fn an_unconfigured_server_keeps_its_session_across_restarts() {
+        let (first, source) = unconfigured_default_session_id(None, None, "");
+        let (second, _) = unconfigured_default_session_id(None, None, "");
+        assert_eq!(source, DefaultSessionSource::ServerOwned);
+        assert_eq!(
+            first, second,
+            "a restart must not change the server's session"
+        );
+        assert_eq!(
+            first,
+            ferrosa_memory_core::scope::server_owned_session_uuid("")
+        );
+        // Blank agent ids are "no agent", not an agent called "".
+        let (blank, source) = unconfigured_default_session_id(Some("  "), None, "");
+        assert_eq!((blank, source), (first, DefaultSessionSource::ServerOwned));
+    }
+
+    #[test]
+    fn an_agent_session_still_gets_its_own_partition() {
+        let (sid, source) =
+            unconfigured_default_session_id(Some("abc"), Some("claude"), "/work/repo");
+        assert_eq!(source, DefaultSessionSource::Agent);
+        assert_eq!(
+            sid,
+            uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_URL,
+                b"ferrosa-memory:agent-session:v1:claude:/work/repo:abc"
+            )
+        );
+        assert_ne!(
+            sid,
+            ferrosa_memory_core::scope::server_owned_session_uuid("/work/repo")
+        );
+    }
     use std::fs;
 
     fn cli_args(values: &[&str]) -> Vec<String> {
@@ -4134,9 +6406,9 @@ mod tests {
         }
     }
 
-    /// --debug and unknown arguments must still start the server.
+    /// Non-meta arguments fall through to the real parser, which validates them.
     #[test]
-    fn other_arguments_still_start_the_server() {
+    fn other_arguments_fall_through_to_the_parser() {
         assert!(cli_meta_output(cli_args(&[])).is_none());
         assert!(cli_meta_output(cli_args(&["--debug"])).is_none());
         assert!(cli_meta_output(cli_args(&["--config", "x.toml"])).is_none());
@@ -4280,6 +6552,39 @@ mod tests {
         assert!(!is_connection_error(&err));
     }
 
+    /// A fulltext query the guard skipped or stopped waiting on is a
+    /// degraded search leg, not a lost connection. If its message read as
+    /// connection loss, every skipped leg would tear down and rebuild a
+    /// healthy CQL session.
+    #[test]
+    fn fulltext_guard_errors_are_not_connection_errors() {
+        use ferrosa_memory_core::fulltext_guard::{
+            FulltextLeg, FulltextUnavailable, QUERY_DEADLINE,
+        };
+        for leg in [
+            FulltextLeg::EntityContent,
+            FulltextLeg::EntityName,
+            FulltextLeg::ContextBm25,
+            FulltextLeg::DocumentBm25,
+        ] {
+            for err in [
+                FulltextUnavailable::Skipped {
+                    leg,
+                    retry_in: std::time::Duration::from_secs(30),
+                },
+                FulltextUnavailable::NoAnswer {
+                    leg,
+                    after: QUERY_DEADLINE,
+                },
+            ] {
+                let wrapped =
+                    anyhow::anyhow!("entity name native FTS query failed for \"q\": {err}");
+                assert!(!is_connection_error(&err), "{err}");
+                assert!(!is_connection_error(&wrapped), "{wrapped}");
+            }
+        }
+    }
+
     #[test]
     fn is_connection_error_false_for_generic_error() {
         let err = anyhow::anyhow!("something went wrong");
@@ -4348,6 +6653,598 @@ enabled = false
         let _ = fs::remove_file(auth_path);
     }
 
+    // --- per-tenant consolidation workers (auth additions applied on SIGHUP) ---
+
+    /// Rewrite an auth file in the `[[principal]]` format the server reads, with
+    /// the sha256 of each password as the file stores it.
+    fn write_auth_file(path: &std::path::Path, principals: &[(&str, &str, uuid::Uuid)]) {
+        use sha2::{Digest, Sha256};
+        let mut body = String::new();
+        for (username, password, tenant_id) in principals {
+            let mut hasher = Sha256::new();
+            hasher.update(password.as_bytes());
+            body.push_str(&format!(
+                "[[principal]]\nusername = \"{username}\"\npassword_sha256 = \"{}\"\ntenant_id = \"{tenant_id}\"\n\n",
+                hex::encode(hasher.finalize())
+            ));
+        }
+        fs::write(path, body).unwrap();
+    }
+
+    fn test_tenant_workers() -> TenantWorkers {
+        let cfg = FerrosaCqlConfig {
+            tls_ca_path: None,
+            tls_skip_hostname_verify: false,
+            contact_points: vec!["localhost:19042".into()],
+            keyspace: "agent_memory".into(),
+            replication_factor: 1,
+            consistency: "ONE".into(),
+            username: "ferrosa_user".into(),
+            password: "ferrosa_user".into(),
+            admin_username: None,
+            admin_password: None,
+            auth_enabled: None,
+        };
+        TenantWorkers::new(
+            std::sync::Arc::new(dispatch::SessionState::default()),
+            std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None, None)),
+            ConsolidationConfig::default(),
+            std::sync::Arc::new(ferrosa_memory_core::metrics::MemoryMetrics::new().unwrap()),
+            std::sync::Arc::new(ConsolidationGraphGate {
+                client: None,
+                backoff: tokio::sync::Mutex::new(graph_outage_backoff::GraphOutageBackoff::new(
+                    Duration::from_secs(10),
+                    Duration::from_secs(300),
+                )),
+            }),
+        )
+    }
+
+    /// I3: onboarding a tenant must not need a restart. A reload of an auth file
+    /// that ADDS a principal applies the addition, the new principal authenticates,
+    /// and the tenant it names gets a consolidation worker — all while a server
+    /// that is already running keeps serving the tenants it had.
+    #[test]
+    fn a_reload_that_adds_a_tenant_starts_its_worker_without_a_restart() {
+        let serving = uuid::Uuid::new_v4();
+        let added = uuid::Uuid::new_v4();
+        let auth_path =
+            std::env::temp_dir().join(format!("ferrosa-auth-{}.toml", uuid::Uuid::new_v4()));
+        write_auth_file(&auth_path, &[("alice", "password_a", serving)]);
+
+        let validator = auth::FileAuthValidator::from_path(auth_path.to_str().unwrap()).unwrap();
+        let workers = test_tenant_workers();
+
+        // Boot: one worker per tenant the auth file carried.
+        let mut boot_spawned = Vec::new();
+        let boot_started = workers.start_with(&validator.tenants(), |t| boot_spawned.push(t));
+        assert_eq!(boot_started, vec![serving]);
+        assert_eq!(boot_spawned, vec![serving]);
+
+        // A new enterprise tenant is added to the file; the running server reloads.
+        write_auth_file(
+            &auth_path,
+            &[
+                ("alice", "password_a", serving),
+                ("bob", "password_b", added),
+            ],
+        );
+        let outcome = validator
+            .reload_preserving_tenants()
+            .expect("adding a tenant must be applied to a running server, not refused");
+        let mut reload_spawned = Vec::new();
+        let started = workers.start_with(&outcome.added_tenants, |t| reload_spawned.push(t));
+
+        assert_eq!(
+            started,
+            vec![added],
+            "the reload must start a worker for the tenant it added"
+        );
+        assert_eq!(reload_spawned, vec![added]);
+        assert!(
+            validator.tenants().contains(&added),
+            "the added tenant must be in the tenant list the server serves"
+        );
+        assert_eq!(
+            validator.validate("bob", "password_b"),
+            Some(added),
+            "the newly added principal must authenticate without a restart"
+        );
+        let _ = fs::remove_file(auth_path);
+    }
+
+    /// I4: a reload must leave a tenant that was ALREADY serving exactly one worker,
+    /// and its principal authenticating. A second poller for one tenant would
+    /// double-claim that tenant's consolidation work.
+    #[test]
+    fn a_reload_never_starts_a_second_worker_for_a_tenant_already_serving() {
+        let serving = uuid::Uuid::new_v4();
+        let added = uuid::Uuid::new_v4();
+        let auth_path =
+            std::env::temp_dir().join(format!("ferrosa-auth-{}.toml", uuid::Uuid::new_v4()));
+        write_auth_file(&auth_path, &[("alice", "password_a", serving)]);
+
+        let validator = auth::FileAuthValidator::from_path(auth_path.to_str().unwrap()).unwrap();
+        let workers = test_tenant_workers();
+        let mut boot_spawned = Vec::new();
+        let boot_started = workers.start_with(&validator.tenants(), |t| boot_spawned.push(t));
+        assert_eq!(boot_started, vec![serving]);
+
+        write_auth_file(
+            &auth_path,
+            &[
+                ("alice", "password_a", serving),
+                ("bob", "password_b", added),
+            ],
+        );
+        let outcome = validator.reload_preserving_tenants().unwrap();
+        let mut reload_spawned = Vec::new();
+        let started = workers.start_with(&outcome.added_tenants, |t| reload_spawned.push(t));
+
+        assert_eq!(started, vec![added]);
+        assert_eq!(boot_spawned, vec![serving]);
+        assert!(
+            !reload_spawned.contains(&serving),
+            "the tenant already serving must not be started a second time: {reload_spawned:?}"
+        );
+        assert!(
+            workers.claim(&[serving]).is_empty(),
+            "the worker record must still hold the serving tenant's single worker"
+        );
+        assert_eq!(
+            validator.validate("alice", "password_a"),
+            Some(serving),
+            "the pre-existing principal must keep authenticating"
+        );
+        let _ = fs::remove_file(auth_path);
+    }
+
+    /// I6: a reload that changes no tenant is idempotent — the same tenant set, the
+    /// credential change applied, and no additional workers.
+    #[test]
+    fn a_reload_with_an_unchanged_tenant_set_starts_nothing_new() {
+        let serving = uuid::Uuid::new_v4();
+        let auth_path =
+            std::env::temp_dir().join(format!("ferrosa-auth-{}.toml", uuid::Uuid::new_v4()));
+        write_auth_file(&auth_path, &[("alice", "password_a", serving)]);
+
+        let validator = auth::FileAuthValidator::from_path(auth_path.to_str().unwrap()).unwrap();
+        let workers = test_tenant_workers();
+        let before = validator.tenants();
+        let mut spawned = Vec::new();
+        workers.start_with(&before, |t| spawned.push(t));
+
+        // Same tenant, rotated credential: the tenant set is unchanged.
+        write_auth_file(&auth_path, &[("alice", "password_b", serving)]);
+        let outcome = validator.reload_preserving_tenants().unwrap();
+        assert!(
+            outcome.added_tenants.is_empty(),
+            "a credential rotation adds no tenant: {:?}",
+            outcome.added_tenants
+        );
+        let started = workers.start_with(&outcome.added_tenants, |t| spawned.push(t));
+
+        assert!(started.is_empty(), "nothing new may be started");
+        assert_eq!(validator.tenants(), before);
+        assert_eq!(spawned, vec![serving], "exactly the boot worker, no more");
+        assert_eq!(validator.validate("alice", "password_b"), Some(serving));
+        let _ = fs::remove_file(auth_path);
+    }
+
+    /// M1 (HA): two memory servers against one cluster. A tenant registered
+    /// through replica A — no auth-file edit, no SIGHUP — gets a consolidation
+    /// worker on replica B at B's next registry poll, and on A too; neither
+    /// starts a second worker for it on later polls. The workers on the two
+    /// replicas coordinate through the consolidation lease queue, so one per
+    /// replica is the intended steady state.
+    #[tokio::test]
+    async fn a_tenant_registered_on_replica_a_gets_a_worker_on_replica_b() {
+        use ferrosa_memory_core::storage::mock::MockStorage;
+        use ferrosa_memory_core::tenant_registry::{
+            RegistrySync, TenantKind, TenantRegistration, TenantStatus,
+        };
+
+        let cluster = MockStorage::new();
+        let auth_tenant = uuid::Uuid::new_v4();
+        let replica_a = test_tenant_workers();
+        let replica_b = test_tenant_workers();
+        let mut sync_a = RegistrySync::new();
+        let mut sync_b = RegistrySync::new();
+        let mut spawned_a = Vec::new();
+        let mut spawned_b = Vec::new();
+
+        // Both replicas boot with the same auth file and poll once.
+        start_registered_tenants(&mut sync_a, &cluster, &[auth_tenant], &replica_a, |t| {
+            spawned_a.push(t)
+        })
+        .await;
+        start_registered_tenants(&mut sync_b, &cluster, &[auth_tenant], &replica_b, |t| {
+            spawned_b.push(t)
+        })
+        .await;
+        assert_eq!(spawned_a, vec![auth_tenant]);
+        assert_eq!(spawned_b, vec![auth_tenant]);
+
+        // The gateway registers a new tenant through replica A.
+        let registered = uuid::Uuid::new_v4();
+        cluster
+            .tenant_registry_insert_if_absent(&TenantRegistration {
+                tenant_id: registered,
+                kind: TenantKind::Personal,
+                status: TenantStatus::Active,
+                registered_at: chrono::Utc::now(),
+                registered_by: "gateway:system:registrar".into(),
+            })
+            .await
+            .unwrap();
+
+        let started_b =
+            start_registered_tenants(&mut sync_b, &cluster, &[auth_tenant], &replica_b, |t| {
+                spawned_b.push(t)
+            })
+            .await;
+        assert_eq!(
+            started_b,
+            vec![registered],
+            "replica B must start the tenant registered on A at its next poll"
+        );
+        let started_a =
+            start_registered_tenants(&mut sync_a, &cluster, &[auth_tenant], &replica_a, |t| {
+                spawned_a.push(t)
+            })
+            .await;
+        assert_eq!(started_a, vec![registered]);
+
+        // Later polls start nothing new on either replica.
+        for _ in 0..3 {
+            assert!(
+                start_registered_tenants(&mut sync_a, &cluster, &[auth_tenant], &replica_a, |t| {
+                    spawned_a.push(t)
+                })
+                .await
+                .is_empty()
+            );
+            assert!(
+                start_registered_tenants(&mut sync_b, &cluster, &[auth_tenant], &replica_b, |t| {
+                    spawned_b.push(t)
+                })
+                .await
+                .is_empty()
+            );
+        }
+        assert_eq!(spawned_a, vec![auth_tenant, registered]);
+        assert_eq!(spawned_b, vec![auth_tenant, registered]);
+    }
+
+    /// A gateway auth file, and the key that signs for it.
+    fn gateway_auth_file() -> (std::path::PathBuf, ed25519_dalek::SigningKey) {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+        let public = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(signing.verifying_key().to_bytes())
+        };
+        let auth_path =
+            std::env::temp_dir().join(format!("ferrosa-auth-{}.toml", uuid::Uuid::new_v4()));
+        fs::write(
+            &auth_path,
+            format!(
+                "[[principal]]\nusername = \"gw\"\npassword_sha256 = \"{}\"\nkind = \"gateway\"\n\n\
+                 [gateway_assertion]\nissuer = \"gateway:e\"\naudience = \"memory:c\"\n\n\
+                 [[gateway_assertion.keys]]\nkid = \"k\"\npublic_key = \"{public}\"\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        (auth_path, signing)
+    }
+
+    fn config_with(section: &str) -> Config {
+        ferrosa_memory_core::config::parse_config(&format!(
+            "[ferrosa]\ncontact_points = [\"127.0.0.1:1\"]\n{section}"
+        ))
+        .unwrap()
+    }
+
+    /// t_aacb1ac7: a gateway principal cannot be served without the
+    /// grant-reader credentials, so the server refuses to START rather than
+    /// run a gateway path it can never authorize.
+    #[test]
+    fn a_gateway_principal_without_grant_reader_credentials_refuses_to_start() {
+        let (auth_path, _) = gateway_auth_file();
+        let validator =
+            Arc::new(auth::FileAuthValidator::from_path(auth_path.to_str().unwrap()).unwrap());
+        let error = gateway_auth_for(validator, &config_with(""))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[control_plane_grants]"), "{error}");
+
+        let unset = config_with(
+            "\n[control_plane_grants]\nusername = \"fmem_grants\"\npassword_env = \"FMEM_UNSET_GRANTS_PW\"\n",
+        );
+        let validator =
+            Arc::new(auth::FileAuthValidator::from_path(auth_path.to_str().unwrap()).unwrap());
+        let error = gateway_auth_for(validator, &unset).unwrap_err().to_string();
+        assert!(error.contains("FMEM_UNSET_GRANTS_PW"), "{error}");
+        let _ = fs::remove_file(auth_path);
+    }
+
+    /// Without a gateway principal no credentials are needed.
+    #[test]
+    fn a_server_without_a_gateway_principal_starts_without_grant_reader_credentials() {
+        let auth_path =
+            std::env::temp_dir().join(format!("ferrosa-auth-{}.toml", uuid::Uuid::new_v4()));
+        write_auth_file(&auth_path, &[("alice", "pa", uuid::Uuid::new_v4())]);
+        let validator =
+            Arc::new(auth::FileAuthValidator::from_path(auth_path.to_str().unwrap()).unwrap());
+        assert!(gateway_auth_for(validator, &config_with("")).is_ok());
+        let _ = fs::remove_file(auth_path);
+    }
+
+    /// With credentials the reader connects lazily, so an unreachable cluster
+    /// does not stop the server from starting; every gateway request is
+    /// refused (503) until it can be reached — closed, never open.
+    #[tokio::test]
+    async fn an_unreachable_control_plane_refuses_gateway_requests_rather_than_serving_them() {
+        let (auth_path, signing) = gateway_auth_file();
+        let validator =
+            Arc::new(auth::FileAuthValidator::from_path(auth_path.to_str().unwrap()).unwrap());
+        let gateway = gateway_auth_for(
+            validator,
+            &config_with(
+                "\n[control_plane_grants]\nusername = \"fmem_grants\"\npassword = \"x\"\n",
+            ),
+        )
+        .expect("credentials present: the server starts");
+
+        let storage = ferrosa_memory_core::storage::mock::MockStorage::new();
+        let tenant = uuid::Uuid::new_v4();
+        ferrosa_memory_core::tenant_registry::adopt_auth_file_tenants(
+            &storage,
+            &[tenant],
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let token = ferrosa_memory_core::gateway_assertion::sign_for_test(
+            &signing,
+            &serde_json::json!({"alg": "EdDSA", "typ": "fmem-assertion+jwt", "kid": "k"}),
+            &serde_json::json!({
+                "iss": "gateway:e", "aud": "memory:c", "iat": now, "exp": now + 60,
+                "jti": uuid::Uuid::new_v4().to_string(),
+                "sub": format!("account:{}", uuid::Uuid::new_v4()), "act": "user",
+                "read": [tenant.to_string()], "write": tenant.to_string()
+            }),
+        );
+        let error = gateway
+            .authorize(&storage, Some(&token), now)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "control_plane_grants_unavailable");
+        assert!(error.status.starts_with("503"));
+        let _ = fs::remove_file(auth_path);
+    }
+
+    /// M1: an archived registration gets no worker on any replica.
+    #[tokio::test]
+    async fn an_archived_tenant_gets_no_worker() {
+        use ferrosa_memory_core::storage::mock::MockStorage;
+        use ferrosa_memory_core::tenant_registry::{
+            RegistrySync, TenantKind, TenantRegistration, TenantStatus,
+        };
+
+        let cluster = MockStorage::new();
+        let archived = uuid::Uuid::new_v4();
+        cluster
+            .tenant_registry_insert_if_absent(&TenantRegistration {
+                tenant_id: archived,
+                kind: TenantKind::Group,
+                status: TenantStatus::Archived,
+                registered_at: chrono::Utc::now(),
+                registered_by: "gateway:system:registrar".into(),
+            })
+            .await
+            .unwrap();
+        let workers = test_tenant_workers();
+        let mut sync = RegistrySync::new();
+        let mut spawned = Vec::new();
+        let started =
+            start_registered_tenants(&mut sync, &cluster, &[], &workers, |t| spawned.push(t)).await;
+        assert!(started.is_empty(), "{started:?}");
+        assert!(spawned.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn active_tenant_worker_is_not_started_twice() {
+        let workers = test_tenant_workers();
+        let tenant = Uuid::new_v4();
+        let (release, hold) = tokio::sync::oneshot::channel::<()>();
+        let mut hold = Some(hold);
+        assert_eq!(
+            workers.start_with(&[tenant], |id| {
+                let hold = hold.take().unwrap();
+                workers.record_worker_handle(
+                    id,
+                    tokio::spawn(async move {
+                        let _ = hold.await;
+                    }),
+                );
+            }),
+            vec![tenant]
+        );
+        assert!(
+            workers
+                .start_with(&[tenant], |_| panic!("live worker duplicated"))
+                .is_empty()
+        );
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn exited_tenant_worker_can_be_reclaimed_after_actual_task_completion() {
+        let workers = test_tenant_workers();
+        let tenant = Uuid::new_v4();
+        let (finished, observed) = tokio::sync::oneshot::channel();
+        let mut finished = Some(finished);
+        assert_eq!(
+            workers.start_with(&[tenant], |id| {
+                let finished = finished.take().unwrap();
+                workers.record_worker_handle(
+                    id,
+                    tokio::spawn(async move {
+                        finished.send(()).unwrap();
+                    }),
+                );
+            }),
+            vec![tenant]
+        );
+        // On this explicitly single-thread runtime the task's poll returns
+        // Ready and completes before this receiver can be scheduled again.
+        observed.await.unwrap();
+        assert_eq!(
+            workers.start_with(&[tenant], |_| {}),
+            vec![tenant],
+            "a UUID cached as started is not proof its actual task is still running"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn registry_coverage_reports_partial_scan_and_batch_backlog() {
+        use ferrosa_memory_core::storage::mock::MockStorage;
+        use ferrosa_memory_core::tenant_registry::{RegistrySync, TenantRegistration};
+        let storage = MockStorage::new();
+        for n in 1..=10 {
+            storage
+                .tenant_registry_insert_if_absent(&TenantRegistration::adopted(
+                    Uuid::from_u128(n),
+                    chrono::Utc::now(),
+                ))
+                .await
+                .unwrap();
+        }
+        let mut workers = test_tenant_workers();
+        workers.policy = RegistryPolicy::parse(Some("7"), Some("2")).unwrap();
+        let initial = serde_json::to_value(workers.storage.readiness_report()).unwrap();
+        assert_eq!(
+            initial.get("tenant_registry"),
+            Some(&serde_json::Value::Null),
+            "coverage is explicitly unknown until an actual registry poll completes"
+        );
+        let mut sync = RegistrySync::with_page_size(7).unwrap();
+        let spawn =
+            |tenant| workers.record_worker_handle(tenant, tokio::spawn(std::future::pending()));
+        start_registered_tenants(&mut sync, &storage, &[], &workers, spawn).await;
+        let report = serde_json::to_value(workers.storage.readiness_report()).unwrap();
+        let coverage = &report["tenant_registry"];
+        assert_eq!(coverage["registry"]["scan_complete"], false);
+        assert_eq!(coverage["registry"]["observed_active_rows"], 7);
+        assert_eq!(coverage["workers"]["running_owned_tasks"], 2);
+        assert_eq!(coverage["workers"]["pending_eligible_in_poll"], 5);
+        start_registered_tenants(&mut sync, &storage, &[], &workers, spawn).await;
+        let report = serde_json::to_value(workers.storage.readiness_report()).unwrap();
+        let coverage = &report["tenant_registry"];
+        assert_eq!(coverage["registry"]["scan_complete"], true);
+        assert_eq!(coverage["registry"]["last_completed_active_rows"], 10);
+        assert_eq!(coverage["workers"]["running_owned_tasks"], 4);
+        assert_eq!(coverage["workers"]["pending_eligible_in_poll"], 1);
+        assert_eq!(coverage["workers"]["max_new_workers_per_poll"], 2);
+        // Live earlier workers cannot starve later registered tenants.
+        for _ in 0..12 {
+            start_registered_tenants(&mut sync, &storage, &[], &workers, spawn).await;
+        }
+        assert_eq!(workers.state.lock().unwrap().tasks.len(), 10);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bounded_worker_batches_eventually_cover_large_live_population() {
+        let workers = test_tenant_workers();
+        let tenants: Vec<_> = (1..=1100).map(Uuid::from_u128).collect();
+        let mut started = 0usize;
+        for _ in 0..40 {
+            started += workers
+                .start_with(&tenants, |tenant| {
+                    workers.record_worker_handle(tenant, tokio::spawn(std::future::pending()));
+                })
+                .len();
+        }
+        assert_eq!(
+            started, 1100,
+            "bounded starts must not impose population starvation"
+        );
+        assert_eq!(workers.state.lock().unwrap().tasks.len(), 1100);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn registry_policy_overrides_control_actual_worker_resources() {
+        let mut workers = test_tenant_workers();
+        workers.policy = RegistryPolicy::parse(Some("7"), Some("2")).unwrap();
+        let tenants: Vec<_> = (1..=10).map(Uuid::from_u128).collect();
+        let spawn =
+            |tenant| workers.record_worker_handle(tenant, tokio::spawn(std::future::pending()));
+        assert_eq!(workers.start_with(&tenants, spawn).len(), 2);
+        assert_eq!(workers.start_with(&tenants, spawn).len(), 2);
+        assert_eq!(workers.state.lock().unwrap().tasks.len(), 4);
+    }
+
+    #[test]
+    fn registry_policy_rejects_invalid_resource_bounds() {
+        assert!(RegistryPolicy::parse(Some("0"), None).is_err());
+        assert!(RegistryPolicy::parse(Some("1025"), None).is_err());
+        assert!(RegistryPolicy::parse(None, Some("0")).is_err());
+        assert!(RegistryPolicy::parse(None, Some("33")).is_err());
+        assert!(RegistryPolicy::parse(None, Some("1025")).is_err());
+        assert!(RegistryPolicy::parse(None, Some("not-a-number")).is_err());
+    }
+
+    #[tokio::test]
+    async fn registered_tenant_reconciliation_starts_bounded_batches_and_recovers_across_restart() {
+        use ferrosa_memory_core::storage::mock::MockStorage;
+        use ferrosa_memory_core::tenant_registry::{
+            RegistrySync, TenantKind, TenantRegistration, TenantStatus,
+        };
+        let storage = MockStorage::new();
+        let workers = test_tenant_workers();
+        let mut expected = std::collections::BTreeSet::new();
+        for n in 1..=97 {
+            let tenant_id = Uuid::from_u128(n);
+            expected.insert(tenant_id);
+            storage
+                .tenant_registry_insert_if_absent(&TenantRegistration {
+                    tenant_id,
+                    kind: TenantKind::Org,
+                    status: TenantStatus::Active,
+                    registered_at: chrono::Utc::now(),
+                    registered_by: "gateway:registrar".into(),
+                })
+                .await
+                .unwrap();
+        }
+        let mut sync = RegistrySync::new();
+        let first = start_registered_tenants(&mut sync, &storage, &[], &workers, |_| {}).await;
+        assert!(
+            first.len() <= 32,
+            "one reconciliation poll must bound new worker creation, got {}",
+            first.len()
+        );
+        let mut observed: std::collections::BTreeSet<_> = first.into_iter().collect();
+        // A coordinator restart repeats a page safely; already-started workers
+        // remain idempotent and later pages must still be reached.
+        let mut restarted = RegistrySync::new();
+        for _ in 0..5 {
+            let batch =
+                start_registered_tenants(&mut restarted, &storage, &[], &workers, |_| {}).await;
+            assert!(batch.len() <= 32);
+            observed.extend(batch);
+        }
+        assert_eq!(observed, expected);
+        assert_eq!(
+            storage.tenant_registry_list_calls.load(Ordering::SeqCst),
+            0,
+            "worker reconciliation must not materialize the complete registry before slicing it"
+        );
+    }
+
     #[tokio::test]
     async fn reconnecting_storage_reports_readiness() {
         let cfg = FerrosaCqlConfig {
@@ -4361,6 +7258,7 @@ enabled = false
             password: "ferrosa_user".into(),
             admin_username: None,
             admin_password: None,
+            auth_enabled: None,
         };
         let storage = ReconnectingStorage::disconnected(cfg, None, None);
         assert!(!storage.is_ready());
@@ -4368,6 +7266,105 @@ enabled = false
         assert!(
             !storage.is_ready(),
             "readiness still requires a connected CQL handle"
+        );
+    }
+
+    /// Publication synchronization only; live serving grants are covered by
+    /// control_plane_grants_live. No database or synthetic session is required.
+    #[tokio::test]
+    async fn delayed_old_probe_does_not_overwrite_new_generation_observation() {
+        use ferrosa_memory_core::readiness::{ProbeChecks, ProbeOutcome, ProbeStage};
+        let storage = Arc::new(ReconnectingStorage::disconnected(
+            ferrosa_memory_core::config::parse_config(
+                "[ferrosa]\ncontact_points = [\"127.0.0.1:1\"]\n",
+            )
+            .unwrap()
+            .ferrosa,
+            None,
+            None,
+        ));
+        let success = || ProbeOutcome {
+            stage: ProbeStage::Ready,
+            checks: ProbeChecks {
+                runtime_session: Some(true),
+                database_transport: Some(true),
+                metadata: Some(true),
+                application_read: Some(true),
+                registry_read: Some(true),
+            },
+            error: None,
+        };
+        let captured_generation = storage.current_generation();
+        let captured_sequence = storage.reserve_probe_sequence();
+        let (release, delayed) = tokio::sync::oneshot::channel();
+        let pending_storage = Arc::clone(&storage);
+        let old = success();
+        let pending = tokio::spawn(async move {
+            delayed.await.unwrap();
+            pending_storage
+                .publish_cql_probe(captured_generation, captured_sequence, old)
+                .await
+        });
+        // The same write lock used by set_connected serializes replacement
+        // against publication; the barrier places the old result afterwards.
+        {
+            let _guard = storage.inner.write().await;
+            let mut observation = storage.readiness_observation.lock().unwrap();
+            storage.generation.fetch_add(1, Ordering::Release);
+            storage.cql_probe_ready.store(false, Ordering::Release);
+            *observation = ReadinessObservation::default();
+        }
+        release.send(()).unwrap();
+        assert!(!pending.await.unwrap());
+        assert_eq!(storage.readiness_report().checks.registry_read, None);
+        assert!(!storage.cql_probe_ready.load(Ordering::Acquire));
+        let mut denied = success();
+        denied.stage = ProbeStage::RegistryRead;
+        denied.checks.registry_read = Some(false);
+        denied.error = Some(ferrosa_memory_core::readiness::ProbeError::Query(
+            scylla::transport::errors::QueryError::DbError(
+                scylla::transport::errors::DbError::Unauthorized,
+                "private server message must not reach HTTP".into(),
+            ),
+        ));
+        assert!(
+            !storage
+                .publish_cql_probe(
+                    storage.current_generation(),
+                    storage.reserve_probe_sequence(),
+                    denied
+                )
+                .await
+        );
+        assert_eq!(storage.readiness_report().checks.registry_read, Some(false));
+        let denied_report = storage.readiness_report();
+        assert_eq!(denied_report.failure_class, Some("permanent"));
+        assert!(denied_report.retry_after_ms.is_some());
+        assert!(
+            !serde_json::to_string(&denied_report)
+                .unwrap()
+                .contains("private server message")
+        );
+        assert!(!storage.cql_probe_ready.load(Ordering::Acquire));
+        assert!(
+            storage
+                .publish_cql_probe(
+                    storage.current_generation(),
+                    storage.reserve_probe_sequence(),
+                    success()
+                )
+                .await
+        );
+        assert!(storage.cql_probe_ready.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn reconnect_cycle_retries_unmet_migrations_after_session_publication() {
+        assert!(reconnect_cycle_complete(true, true));
+        assert!(!reconnect_cycle_complete(false, false));
+        assert!(
+            !reconnect_cycle_complete(true, false),
+            "published runtime session must not strand the failed migration gate"
         );
     }
 
@@ -4405,6 +7402,7 @@ enabled = false
             password: "ferrosa_user".into(),
             admin_username: None,
             admin_password: None,
+            auth_enabled: None,
         };
         let storage = std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None, None));
 
@@ -4441,6 +7439,7 @@ enabled = false
             password: "ferrosa_user".into(),
             admin_username: None,
             admin_password: None,
+            auth_enabled: None,
         };
         let storage = std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None, None));
 
@@ -4492,6 +7491,7 @@ enabled = false
             password: "ferrosa_user".into(),
             admin_username: None,
             admin_password: None,
+            auth_enabled: None,
         };
         let storage = ReconnectingStorage::disconnected(cfg, None, None);
 
@@ -4512,6 +7512,267 @@ enabled = false
             storage.migrations_complete(),
             "a completed migration run must be recorded"
         );
+    }
+
+    fn retry_test_storage() -> std::sync::Arc<ReconnectingStorage> {
+        let cfg = FerrosaCqlConfig {
+            tls_ca_path: None,
+            tls_skip_hostname_verify: false,
+            contact_points: vec!["localhost:19042".into()],
+            keyspace: "agent_memory".into(),
+            replication_factor: 1,
+            consistency: "ONE".into(),
+            username: "ferrosa_user".into(),
+            password: "ferrosa_user".into(),
+            admin_username: None,
+            admin_password: None,
+            auth_enabled: None,
+        };
+        std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None, None))
+    }
+
+    #[test]
+    fn runtime_migration_handoff_notifies_without_bypassing_guard_or_readiness() {
+        let storage = retry_test_storage();
+        let poll_notification = || {
+            let mut notification = std::pin::pin!(storage.migration_retry_signal.notified());
+            std::future::Future::poll(
+                notification.as_mut(),
+                &mut std::task::Context::from_waker(std::task::Waker::noop()),
+            )
+        };
+        assert!(!storage.hand_off_migration_retry(false));
+        assert_eq!(poll_notification(), std::task::Poll::Pending);
+
+        assert!(!reconnect_cycle_complete(
+            true,
+            storage.migrations_complete()
+        ));
+        // The worker completes after the watcher's first gate check. The
+        // observed runtime must still prevent reconnect, without another retry.
+        storage.set_migrations_complete(true);
+        assert!(storage.hand_off_migration_retry(true));
+        assert_eq!(poll_notification(), std::task::Poll::Pending);
+
+        storage.set_cql_probe_ready(true);
+        let held = storage.begin_migration_run().expect("one migration owner");
+        assert!(storage.hand_off_migration_retry(true));
+        assert_eq!(poll_notification(), std::task::Poll::Ready(()));
+        assert!(storage.begin_migration_run().is_none());
+        assert!(
+            storage
+                .readiness()
+                .unwrap_err()
+                .contains("schema migrations incomplete")
+        );
+        let report = storage.readiness_report();
+        assert!(!report.ready && !report.schema_migrations_complete);
+        assert!(report.schema_migrations_in_flight);
+        assert_eq!(
+            report.phase,
+            ferrosa_memory_core::readiness::ProbeStage::SchemaMigrations
+        );
+
+        drop(held);
+        assert!(storage.begin_migration_run().is_some());
+    }
+
+    fn no_backoff(_attempt: u32) -> Duration {
+        Duration::ZERO
+    }
+
+    /// t_0db508eb: on the 0.6.0 upgrade migration 75 failed once on "Data lane
+    /// timeout" while the cluster restarted. The runtime session still
+    /// connected, so no reconnect ever came, and only a reconnect re-ran
+    /// migrations: /healthz/ready answered 503 for hours over a daemon that
+    /// served every query. A failed run must be retried until one succeeds.
+    #[tokio::test]
+    async fn a_failed_migration_run_is_retried_until_one_succeeds() {
+        let storage = retry_test_storage();
+        storage.set_migrations_complete(false);
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+        let attempts = migrate_until_complete(
+            &storage,
+            || {
+                let runs = runs.clone();
+                async move {
+                    if runs.fetch_add(1, Ordering::SeqCst) + 1 >= 3 {
+                        Ok(())
+                    } else {
+                        Err("Data lane timeout".to_string())
+                    }
+                }
+            },
+            no_backoff,
+        )
+        .await;
+
+        assert!(
+            storage.migrations_complete(),
+            "the third run succeeded, so readiness must be able to report ready"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            3,
+            "two failures, then the success"
+        );
+        assert_eq!(attempts, 3);
+    }
+
+    /// The retry must never start a second run beside one already in flight:
+    /// that collision is what left migration 35 retrying forever.
+    #[tokio::test]
+    async fn the_retry_waits_out_a_run_already_in_flight() {
+        let storage = retry_test_storage();
+        storage.set_migrations_complete(false);
+        let held = storage.begin_migration_run().expect("first run admitted");
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+        let retry = {
+            let storage = storage.clone();
+            let runs = runs.clone();
+            tokio::spawn(async move {
+                migrate_until_complete(
+                    &storage,
+                    || {
+                        let runs = runs.clone();
+                        async move {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }
+                    },
+                    |_| Duration::from_millis(5),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "no run may start while another holds the guard"
+        );
+
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), retry)
+            .await
+            .expect("the retry must finish once the guard is free")
+            .expect("retry task");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(storage.migrations_complete());
+    }
+
+    /// The retry is only a fix if the daemon starts it and the watcher wakes it.
+    #[test]
+    fn a_failed_migration_run_wakes_the_spawned_retry_loop() {
+        let source = include_str!("main.rs");
+        assert!(
+            source.contains("migration_retry_loop(Arc::clone(&storage)),"),
+            "main must spawn the migration retry loop for the primary storage"
+        );
+        let watcher = &source[source
+            .find("async fn cql_reconnect_watcher")
+            .expect("reconnect watcher must exist")..];
+        let watcher = &watcher[..watcher
+            .find("\nasync fn ")
+            .expect("watcher is followed by another fn")];
+        assert!(
+            watcher.contains("storage.hand_off_migration_retry("),
+            "a failed run in the watcher must wake the retry loop"
+        );
+    }
+
+    /// A run that already succeeded is not repeated.
+    #[tokio::test]
+    async fn completed_migrations_are_not_rerun() {
+        let storage = retry_test_storage();
+        storage.set_migrations_complete(true);
+        let attempts =
+            migrate_until_complete(&storage, || async { panic!("must not run") }, no_backoff).await;
+        assert_eq!(attempts, 0);
+    }
+
+    /// t_8056ef46: /healthz/ready answered a bare "not ready" for hours after
+    /// the 0.6.0 upgrade, and the cause was only in the log. Each unmet
+    /// condition is named, the migration one with its last failure.
+    #[test]
+    fn not_ready_names_the_unmet_condition() {
+        let storage = retry_test_storage();
+        let reason = storage
+            .readiness()
+            .expect_err("a fresh storage is not ready");
+        assert!(reason.contains("CQL readiness probe"), "{reason}");
+
+        storage.set_cql_probe_ready(true);
+        let reason = storage.readiness().expect_err("no migration run yet");
+        assert!(
+            reason.contains("schema migrations incomplete")
+                && reason.contains("no run has finished"),
+            "{reason}"
+        );
+
+        storage.record_migration_outcome(Err(
+            "schema migration failed: migration 75 failed: Data lane timeout".into(),
+        ));
+        let reason = storage.readiness().expect_err("migrations failed");
+        assert!(
+            reason.contains("schema migrations incomplete")
+                && reason.contains("migration 75 failed: Data lane timeout"),
+            "{reason}"
+        );
+
+        storage.record_migration_outcome(Ok(()));
+        let reason = storage.readiness().expect_err("no session yet");
+        assert!(reason.contains("no CQL session"), "{reason}");
+        assert!(
+            !reason.contains("migration 75"),
+            "a recovered failure is not reported: {reason}"
+        );
+    }
+
+    /// The reason is one bounded line: the full error, with its statement
+    /// echo, belongs in the log, not in an unauthenticated response body.
+    #[test]
+    fn the_readiness_reason_is_one_bounded_line() {
+        let storage = retry_test_storage();
+        storage.set_cql_probe_ready(true);
+        let long = format!(
+            "first line {}\n--- statement ---\nCREATE TABLE t",
+            "x".repeat(2000)
+        );
+        storage.record_migration_outcome(Err(long));
+        let reason = storage.readiness().expect_err("migrations failed");
+        assert!(!reason.contains('\n'), "{reason}");
+        assert!(!reason.contains("CREATE TABLE"), "{reason}");
+        assert!(reason.len() <= 400, "{} bytes", reason.len());
+        assert!(reason.contains("first line"), "{reason}");
+    }
+
+    /// Readiness changes are logged on the edge, not on every probe tick.
+    #[test]
+    fn readiness_edges_are_logged_once_per_change() {
+        let mut last = None;
+        assert_eq!(
+            readiness_edge(&mut last, &Ok(())),
+            None,
+            "ready from the start is not an edge"
+        );
+        let down = Err("no CQL session".to_string());
+        assert_eq!(readiness_edge(&mut last, &down), Some(down.clone()));
+        assert_eq!(
+            readiness_edge(&mut last, &down),
+            None,
+            "same reason, no new line"
+        );
+        let other = Err("schema migrations incomplete".to_string());
+        assert_eq!(readiness_edge(&mut last, &other), Some(other.clone()));
+        assert_eq!(
+            readiness_edge(&mut last, &Ok(())),
+            Some(Ok(())),
+            "recovery is an edge"
+        );
+        assert_eq!(readiness_edge(&mut last, &Ok(())), None);
     }
 
     #[tokio::test]
@@ -4641,14 +7902,16 @@ enabled = false
         let trait_body = &trait_src[t_start..t_start + t_len];
 
         // Each method decl is `\n    fn NAME(` at 4-space indent (bodies are
-        // indented deeper, so this only matches top-level decls). A method is
-        // defaulted iff its signature ends with `+ Send {` rather than `+ Send;`
-        // — and that terminator is the first such token after the `fn`.
+        // indented deeper, so this only matches top-level decls). Normalize
+        // whitespace so a line break between `+ Send` and `{` is handled too.
+        // A method is defaulted iff its signature ends with `+ Send {` rather
+        // than `+ Send;` — and that terminator is the first such token.
         let mut missing = Vec::new();
         for chunk in trait_body.split("\n    fn ").skip(1) {
             let name = chunk[..chunk.find('(').expect("fn must have params")].trim();
-            let semi = chunk.find("+ Send;");
-            let brace = chunk.find("+ Send {");
+            let normalized = chunk.split_whitespace().collect::<Vec<_>>().join(" ");
+            let semi = normalized.find("+ Send;");
+            let brace = normalized.find("+ Send {");
             let defaulted = match (semi, brace) {
                 (Some(s), Some(b)) => b < s,
                 (None, Some(_)) => true,
@@ -4840,9 +8103,68 @@ enabled = false
             "main should spawn a bounded CQL readiness probe so /healthz/ready catches ANN cold-load stalls"
         );
         assert!(
-            main_source.contains("tokio::spawn(async move {\n        let embed_health"),
-            "embedding provider health checks should run in a background task"
+            health_check_is_spawned(main_source),
+            "the embedding health check is no longer inside the spawned task, so \
+             MCP initialize would wait on a backend before serving"
         );
+    }
+
+    /// Is the embedding health check inside a spawned task?
+    ///
+    /// The PROPERTY is that MCP initialize never waits on it. This used to be
+    /// pinned as the literal text `tokio::spawn(async move {\n        let
+    /// embed_health`, which pinned the FORMATTING: adding two `const`
+    /// declarations at the top of the same spawned block broke CI while the
+    /// property held exactly as before. A guard that fails for a blank line
+    /// teaches people to edit the guard.
+    ///
+    /// A predicate rather than an inline assert, so the two cases below can
+    /// prove it still catches the regression. Sabotaging the real file to check
+    /// that does not work: the edit stops it compiling, and a test that never
+    /// runs is not evidence of anything.
+    fn health_check_is_spawned(main_source: &str) -> bool {
+        const SPAWN_OPEN: &str = "tokio::spawn(async move {";
+        const HEALTH_CALL: &str = "embed_health.health_check()";
+        let Some(health_at) = main_source.find(HEALTH_CALL) else {
+            return false;
+        };
+        let Some(spawn_at) = main_source[..health_at].rfind(SPAWN_OPEN) else {
+            return false;
+        };
+        // Nothing may close that block in between. `});` at the outer indent is
+        // how this file ends a spawned task, so one appearing there means the
+        // health check escaped back into main.
+        !main_source[spawn_at + SPAWN_OPEN.len()..health_at].contains("\n    });")
+    }
+
+    #[test]
+    fn the_spawn_guard_accepts_a_check_inside_the_task() {
+        let source = "\
+    tokio::spawn(async move {
+        const ATTEMPTS: usize = 10;
+        let embed_health = EmbeddingClient::new(&cfg);
+        embed_health.health_check().await
+    });
+";
+        assert!(health_check_is_spawned(source));
+    }
+
+    #[test]
+    fn the_spawn_guard_rejects_a_check_that_escaped_into_main() {
+        // The regression: the task closes, and the health check runs inline.
+        let source = "\
+    tokio::spawn(async move {
+        tracing::debug!(\"unrelated\");
+    });
+    let embed_health = EmbeddingClient::new(&cfg);
+    embed_health.health_check().await;
+";
+        assert!(!health_check_is_spawned(source));
+    }
+
+    #[test]
+    fn the_spawn_guard_rejects_a_check_that_is_gone_entirely() {
+        assert!(!health_check_is_spawned("fn main() {}"));
     }
 
     #[test]

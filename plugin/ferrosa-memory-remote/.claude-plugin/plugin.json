@@ -1,0 +1,35 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "ferrosa-memory-remote",
+  "version": "0.59.2",
+  "displayName": "Ferrosa Memory (remote server)",
+  "description": "Ferrosa Memory on a server you reach over HTTP: the ferrosa-memory MCP server at your server_url, the turn-recording hooks pointed at the same server, and the memory skills. Install this or ferrosa-memory, not both.",
+  "author": {
+    "name": "Ferrosa",
+    "url": "https://www.ferrosa.ai"
+  },
+  "homepage": "https://www.ferrosa.ai",
+  "repository": "https://github.com/ferrosadb/ferrosa-memory",
+  "license": "Apache-2.0",
+  "keywords": ["memory", "mcp", "knowledge-graph", "ferrosa", "agent-memory", "remote"],
+  "userConfig": {
+    "server_url": {
+      "type": "string",
+      "title": "Memory server URL",
+      "description": "The memory server's MCP endpoint, such as https://memory.example.com/mcp or http://127.0.0.1:18765/mcp. The MCP server and the hooks both use it.",
+      "required": true
+    },
+    "authorization": {
+      "type": "string",
+      "title": "Authorization",
+      "description": "The whole Authorization header value the server expects, such as 'Basic dXNlcjpwYXNz' or 'Bearer <token>'. Stored in the system keychain.",
+      "required": true,
+      "sensitive": true
+    },
+    "tenant": {
+      "type": "string",
+      "title": "Tenant",
+      "description": "Optional. The memory tenant UUID the hooks register sessions under. The server derives the tenant from the credential when this is empty."
+    }
+  }
+}

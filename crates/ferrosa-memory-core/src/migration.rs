@@ -280,6 +280,91 @@ pub const MIGRATIONS: &[Migration] = &[
         description: "explicit tenant reviewers for artifact policy decisions",
         ddl: include_str!("../../../ddl/064_memory_artifact_reviewers.cql"),
     },
+    Migration {
+        version: 65,
+        description: "tenant-scoped exact-tag search projections",
+        ddl: include_str!("../../../ddl/065_search_tag_projections.cql"),
+    },
+    Migration {
+        version: 66,
+        description: "stream historical tags into search projections",
+        ddl: include_str!("../../../ddl/066_search_tag_backfill_marker.cql"),
+    },
+    Migration {
+        version: 67,
+        description: "account-scoped launch blueprints",
+        ddl: include_str!("../../../ddl/067_account_blueprints.cql"),
+    },
+    Migration {
+        version: 68,
+        description: "tag catalog for prefix discovery of tags",
+        ddl: include_str!("../../../ddl/068_tag_catalog.cql"),
+    },
+    Migration {
+        version: 69,
+        description: "immutable tenant-scoped JSON-LD application revisions and CAS head",
+        ddl: include_str!("../../../ddl/069_fai_application_revisions.cql"),
+    },
+    Migration {
+        version: 70,
+        description: "two-person approval: recorded reviewed version per approval (U45)",
+        ddl: include_str!("../../../ddl/070_two_person_approval.cql"),
+    },
+    Migration {
+        // 72, not 71: the tracked `compression_ratio` type-drift defect
+        // (agent_memory.trajectory_folds) already claims 71 for its own migration.
+        // Two migrations numbered 71 with different DDL produce divergent schemas
+        // across deployments, which is the failure the append-only rule exists to
+        // prevent.
+        version: 72,
+        description: "entity proposals extracted from content, awaiting a decision",
+        ddl: include_str!("../../../ddl/072_entity_proposals.cql"),
+    },
+    Migration {
+        version: 73,
+        description: "tenant registry: tenants exist by registration, every replica polls it",
+        ddl: include_str!("../../../ddl/073_tenant_registry.cql"),
+    },
+    Migration {
+        version: 74,
+        description: "audit_log actor columns: the user behind a gateway request",
+        ddl: include_str!("../../../ddl/074_audit_actor.cql"),
+    },
+    Migration {
+        version: 75,
+        description: "item locator: resolve an entity, chunk or segment by its id alone",
+        ddl: include_str!("../../../ddl/075_item_locator.cql"),
+    },
+    Migration {
+        version: 76,
+        description: "consolidation: write generations, a versioned lease, anchored warmth decay",
+        ddl: include_str!("../../../ddl/076_consolidation_lease.cql"),
+    },
+    Migration {
+        version: 77,
+        description: "learner pack apply store: staged packs and a CAS-advanced applied pointer",
+        ddl: include_str!("../../../ddl/077_learner_pack_store.cql"),
+    },
+    Migration {
+        version: 78,
+        description: "forget: the journal lease and the retract marks on edges and facts",
+        ddl: include_str!("../../../ddl/078_forget_lease_and_retract_marks.cql"),
+    },
+    Migration {
+        version: 79,
+        description: "co-occurrence decay: persist the last applied decay anchor",
+        ddl: include_str!("../../../ddl/079_co_occurs_decay.cql"),
+    },
+    Migration {
+        version: 80,
+        description: "knowledge review index: claims by priority, then newest, then id",
+        ddl: include_str!("../../../ddl/080_knowledge_review_index.cql"),
+    },
+    Migration {
+        version: 81,
+        description: "knowledge GitHub disagreement: a merged or closed PR against a decided claim",
+        ddl: include_str!("../../../ddl/081_knowledge_github_disagreement.cql"),
+    },
 ];
 
 /// `ddl/011_warmth_field.cql` — the `entity_warmth` table + session index.
@@ -305,6 +390,97 @@ fn is_idempotent_already_exists(msg: &str) -> bool {
     m.contains("already exists")
         || m.contains("conflicts with an existing column")
         || m.contains("duplicate column")
+}
+
+/// Replace the value of every `PASSWORD = '...'` (or `$$...$$`) in `text`
+/// with `<redacted>`.
+///
+/// A failed DDL statement is echoed into its error, and the error reaches the
+/// daemon log and `/healthz/ready` (t_a93137d5). Case-insensitive, any spacing
+/// around `=`, `''` escapes honoured; an unterminated string is redacted to
+/// the end, because the rest of it is the secret.
+pub fn redact_cql_secrets(text: &str) -> String {
+    const KEYWORD: &str = "PASSWORD";
+    let upper = text.to_ascii_uppercase();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut search = 0;
+    while let Some(found) = upper[search..].find(KEYWORD) {
+        let after_keyword = search + found + KEYWORD.len();
+        search = after_keyword;
+        let Some(value) = password_value_span(text, after_keyword) else {
+            continue;
+        };
+        out.push_str(&text[copied..value.open_end]);
+        out.push_str("<redacted>");
+        out.push_str(value.delimiter);
+        copied = value.close_end;
+        search = value.close_end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Where a password literal starts and ends, found after the keyword.
+struct PasswordValueSpan {
+    /// Byte index just past the opening delimiter.
+    open_end: usize,
+    /// Byte index just past the closing delimiter, or `text.len()`.
+    close_end: usize,
+    delimiter: &'static str,
+}
+
+fn password_value_span(text: &str, after_keyword: usize) -> Option<PasswordValueSpan> {
+    let rest = &text[after_keyword..];
+    let eq = rest.len() - rest.trim_start().len();
+    let rest_eq = rest[eq..].strip_prefix('=')?;
+    let value_start = after_keyword + eq + 1 + (rest_eq.len() - rest_eq.trim_start().len());
+    let value = &text[value_start..];
+    let delimiter = if value.starts_with("$$") {
+        "$$"
+    } else if value.starts_with('\'') {
+        "'"
+    } else {
+        return None;
+    };
+    let open_end = value_start + delimiter.len();
+    let close_end = closing_delimiter_end(text, open_end, delimiter).unwrap_or(text.len());
+    Some(PasswordValueSpan {
+        open_end,
+        close_end,
+        delimiter,
+    })
+}
+
+/// End of the delimiter closing a string opened just before `from`. A doubled
+/// `''` inside a single-quoted string is an escaped quote, not the end.
+fn closing_delimiter_end(text: &str, from: usize, delimiter: &str) -> Option<usize> {
+    if delimiter == "$$" {
+        return text[from..].find("$$").map(|at| from + at + 2);
+    }
+    let bytes = text.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The error for a failed DDL statement, with the statement echoed for
+/// diagnosis and every password literal redacted from both halves (the
+/// driver's error can quote the statement too). The only place this module
+/// echoes a statement; a test holds it to that.
+fn statement_failure(context: &str, error: &str, stmt: &str) -> String {
+    redact_cql_secrets(&format!(
+        "{context} failed: {error}\n--- statement ---\n{stmt}"
+    ))
 }
 
 /// Pre-versioning DDLs. Applied in order when `run_migrations` detects a
@@ -495,25 +671,134 @@ fn destructive_head(stmt: &str) -> Option<DestructiveStmt> {
 /// give `ferrosa_user` SELECT on everything in `agent_memory` and
 /// MODIFY only on application-owned tables.
 ///
-/// Applied by `apply_bootstrap` ONLY when `FERROSA_AUTH_ENABLED=true`.
-/// When auth is disabled, `system_auth` keyspace doesn't contain the
-/// role tables and the DDL would fail — the guard prevents that
-/// failure for operators who haven't flipped auth on yet.
+/// Applied by the migration runner ONLY when the auth bootstrap is requested
+/// (see [`auth_bootstrap_requested`]). When auth is disabled there is no
+/// `system_auth` role set to seed and the DDL would fail — the guard prevents
+/// that failure for operators who have not flipped auth on yet.
 ///
 /// See specs/decisions/design-cql-role-auth-rollout.md Sprint B.
 pub const ROLES_DDL: &str = include_str!("../../../ddl/100_roles.cql");
 
-/// Returns true if the migration runner should apply `ROLES_DDL`.
+/// Keyspace-scope grants for the configured RUNTIME role.
 ///
-/// Gated on `FERROSA_AUTH_ENABLED=true` so a cluster with auth disabled
-/// never tries to create roles against a non-existent `system_auth`
-/// keyspace. Matches the shape of `ferrosa_storage::StorageEngineConfig`'s
-/// `auth_enabled` plumbing — a single env var flips both sides.
-pub fn should_apply_roles_ddl() -> bool {
+/// `{keyspace}` / `{role}` are substituted by [`runtime_grant_statements`].
+/// Kept as a file so the statement text is reviewable; see its header for why
+/// the grants are keyspace-scoped rather than one per table.
+// .cql.tmpl, not .cql: the `migrate` binary applies every ddl/*.cql verbatim,
+// so a template there is executed raw and fails on `{keyspace}` with
+// "expected identifier, got LBrace". This file is only ever read through
+// `runtime_grant_statements`, which substitutes and strips `USE`.
+const RUNTIME_GRANT_TEMPLATE: &str =
+    include_str!("../../../ddl/102_runtime_keyspace_grants.cql.tmpl");
+
+/// What the loaded config declared about CQL role auth.
+///
+/// `run_migrations` takes only a session and a keyspace, so the config's
+/// `[ferrosa] auth_enabled` has to reach this module through process state —
+/// set once at startup by [`set_auth_bootstrap_enabled`]. `OnceLock` rather
+/// than a mutable global so a second writer cannot flip it mid-run: the value
+/// is decided once per process, before any migration touches the schema.
+static AUTH_BOOTSTRAP_CONFIG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Parse the historical `FERROSA_AUTH_ENABLED` spelling. Absent/blank/any
+/// other value means "not requested".
+fn auth_env_requested(raw: Option<&str>) -> bool {
     matches!(
-        std::env::var("FERROSA_AUTH_ENABLED").ok().as_deref(),
-        Some("true" | "1" | "on" | "yes")
+        raw.map(str::trim),
+        Some(v) if v.eq_ignore_ascii_case("true")
+            || v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("yes")
     )
+}
+
+/// Decide whether the auth bootstrap path runs. Pure, so every precedence
+/// rule below is testable without touching the process environment.
+///
+/// Precedence:
+/// 1. Explicit `[ferrosa] auth_enabled = false` → never. A config that says
+///    "this cluster has no auth" must not be overridden by an inherited
+///    `FERROSA_AUTH_ENABLED` in some parent process.
+/// 2. Explicit `[ferrosa] auth_enabled = true` → always.
+/// 3. `FERROSA_AUTH_ENABLED=1/true/on/yes` → yes (what the installer and the
+///    docker examples set).
+/// 4. An admin credential pair is configured → yes. The pair is only useful
+///    against an auth-enabled cluster, and before this existed the only
+///    signal an operator could give was that pair.
+pub fn resolve_auth_bootstrap(
+    explicit: Option<bool>,
+    env: Option<&str>,
+    admin_configured: bool,
+) -> bool {
+    match explicit {
+        Some(false) => false,
+        Some(true) => true,
+        None => auth_env_requested(env) || admin_configured,
+    }
+}
+
+/// Record the loaded config's auth declaration for this process.
+///
+/// Called once, from startup, before the first migration run. Later calls are
+/// ignored (`OnceLock`), so a reconnect cannot change the answer.
+pub fn set_auth_bootstrap_enabled(enabled: bool) {
+    let _ = AUTH_BOOTSTRAP_CONFIG.set(enabled);
+}
+
+/// The runtime role the serving session authenticates as, recorded from
+/// config once per process. Defaults to [`RUNTIME_ROLE`] so a caller that never
+/// sets it (tests, the `migrate` binary) behaves exactly as before.
+static RUNTIME_ROLE_CONFIG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Record `config.ferrosa.username` for the grant path. First call wins.
+pub fn set_runtime_role(role: &str) {
+    let _ = RUNTIME_ROLE_CONFIG.set(role.to_string());
+}
+
+/// The runtime role grants are applied to.
+pub fn configured_runtime_role() -> &'static str {
+    RUNTIME_ROLE_CONFIG
+        .get()
+        .map(String::as_str)
+        .unwrap_or(RUNTIME_ROLE)
+}
+
+/// Returns true if the migration runner should apply the role/grant DDL.
+///
+/// Config (via [`set_auth_bootstrap_enabled`]) decides first, then the
+/// `FERROSA_AUTH_ENABLED` env var, then the presence of an admin credential
+/// pair. A cluster with auth disabled therefore never tries to create roles
+/// against a non-existent `system_auth` keyspace: with no config flag and no
+/// env var the historical behaviour is preserved exactly.
+pub fn auth_bootstrap_requested() -> bool {
+    let env = std::env::var("FERROSA_AUTH_ENABLED").ok();
+    match AUTH_BOOTSTRAP_CONFIG.get() {
+        Some(explicit) => resolve_auth_bootstrap(Some(*explicit), env.as_deref(), false),
+        None => resolve_auth_bootstrap(None, env.as_deref(), false),
+    }
+}
+
+/// Historical name, kept because operators and tests read it. Same answer as
+/// [`auth_bootstrap_requested`].
+pub fn should_apply_roles_ddl() -> bool {
+    auth_bootstrap_requested()
+}
+
+/// The exact statements that give `role` what the serving path needs on
+/// `keyspace`, after `{keyspace}`/`{role}` substitution.
+///
+/// Pure and deterministic: the same inputs always produce the same list, in
+/// the same order, with no `CREATE TABLE`. Re-applying it is an idempotent
+/// no-op at the server (Ferrosa merges grant sets), which is what makes a
+/// restart safe — and what makes "no duplicate DDL on the second start"
+/// checkable without a live node.
+pub fn runtime_grant_statements(keyspace: &str, role: &str) -> Vec<String> {
+    let substituted = RUNTIME_GRANT_TEMPLATE
+        .replace("{keyspace}", keyspace)
+        .replace("{role}", role);
+    // `split_cql` strips the `--` commentary and drops `USE` directives, which
+    // is exactly what must not reach a server as a statement.
+    split_cql(&substituted)
 }
 
 /// Error type for migration failures. Every variant carries enough context
@@ -887,7 +1172,12 @@ pub async fn run_migrations(session: &CqlSession, keyspace: &str) -> Result<usiz
                 }
             }
         }
-        // Allow schema to settle across nodes before recording version.
+        // Kept, once per migration rather than per statement: a statement that
+        // hit the "already exists" path above returned an error, not
+        // SCHEMA_CHANGE, so the driver's automatic wait never ran for it. The
+        // postcondition check below reads system_schema and must see the
+        // schema another node may have created. With the driver checking
+        // before it sleeps this costs one round trip when nodes agree.
         if let Err(e) = session.await_schema_agreement().await {
             return Err(MigrationError::Statement {
                 version: m.version,
@@ -896,7 +1186,9 @@ pub async fn run_migrations(session: &CqlSession, keyspace: &str) -> Result<usiz
                 source: e.into(),
             });
         }
-        let satisfied = migration_postcondition_satisfied(session, keyspace, m)
+        // WORKAROUND t_7512889f / t_6600d155, removal t_d5659f65: when the
+        // block is deleted this goes back to `migration_postcondition_satisfied`.
+        let satisfied = postcondition_satisfied_after_index_repair(session, keyspace, m)
             .await
             .map_err(|source| MigrationError::Statement {
                 version: m.version,
@@ -1056,17 +1348,20 @@ async fn apply_bootstrap_files(
                     );
                 } else {
                     anyhow::bail!(
-                        "bootstrap DDL[{file_idx}] statement {i} failed: {e}\n--- statement ---\n{prepared}"
+                        "{}",
+                        statement_failure(
+                            &format!("bootstrap DDL[{file_idx}] statement {i}"),
+                            &e.to_string(),
+                            &prepared,
+                        )
                     );
                 }
             }
-            // Wait for schema agreement so subsequent statements don't race
-            // against a not-yet-visible table on other nodes.
-            if let Err(e) = session.await_schema_agreement().await {
-                anyhow::bail!(
-                    "bootstrap DDL[{file_idx}] statement {i}: schema agreement timeout: {e}"
-                );
-            }
+            // No explicit agreement wait here: the driver already waits after
+            // every statement that returns SCHEMA_CHANGE (automatic waiting is
+            // on for every session that runs migrations), and an agreement
+            // timeout fails `query_unpaged` above. A second wait per statement
+            // doubled the cost of every DDL (t_6fd6a7d7).
         }
     }
 
@@ -1173,40 +1468,90 @@ async fn apply_idempotent_ddl(
     Ok(())
 }
 
-/// Apply the role-auth seed + grants (`ROLES_DDL`) idempotently.
+/// Apply the role-auth seed + keyspace grants idempotently, as the ADMIN role.
 ///
-/// Run on EVERY startup (not just greenfield) so a cluster that was rebuilt
-/// or restored with an existing keyspace — where the greenfield bootstrap is
+/// Run on EVERY startup (not just greenfield) so a cluster that was rebuilt or
+/// restored with an existing keyspace — where the greenfield bootstrap is
 /// skipped — still converges to the correct grants. `CREATE ROLE IF NOT
-/// EXISTS` and `GRANT` are idempotent, so re-running is a cheap no-op when
-/// already applied, and it is how newly-added table grants (e.g. the forget
-/// feature's `retraction` / `forget_journal`) reach an already-migrated
-/// cluster. Must run under a superuser session (migrations connect as
-/// `ferrosa_admin`). Gated on `FERROSA_AUTH_ENABLED`; only call AFTER all
-/// table migrations so every granted table exists.
+/// EXISTS` and `GRANT` are idempotent at the server (Ferrosa merges grant
+/// sets), so re-running is a cheap no-op when already applied, and it is how
+/// newly-added grants reach an already-migrated cluster.
+///
+/// Must run under a session that holds AUTHORIZE — i.e. the admin session.
+/// Only call AFTER all table migrations: a `GRANT … ON <table>` against a table
+/// that does not exist yet is an error, not a no-op. The keyspace-scope grants
+/// in [`runtime_grant_statements`] additionally cover every table a later
+/// migration creates, which is the failure this used to have: the keyspace was
+/// created after the node seeded its own grants, so the runtime role held none
+/// on it.
+///
+/// `runtime_role` is `config.ferrosa.username` — not the hardcoded
+/// [`RUNTIME_ROLE`] — because that is the identity the serving session
+/// actually authenticates as. It reaches this module the same way the auth
+/// declaration does: recorded once from config by [`set_runtime_role`].
 async fn apply_roles_grants(session: &CqlSession, keyspace: &str) -> anyhow::Result<()> {
-    if !should_apply_roles_ddl() {
+    if !auth_bootstrap_requested() {
         return Ok(());
     }
+    let runtime_role = configured_runtime_role();
+
+    // 1. Canonical role seed + the historical per-table grants for
+    //    `ferrosa_user`. Kept verbatim: the per-table list is a reviewed,
+    //    least-privilege statement of intent, and `ddl/100_roles.cql` is the
+    //    single place it is written down.
     let rewritten = qualify_ddl(ROLES_DDL, keyspace);
-    let stmts = split_cql(&rewritten);
-    for (i, stmt) in stmts.iter().enumerate() {
+    let seed_stmts = split_cql(&rewritten);
+    for (i, stmt) in seed_stmts.iter().enumerate() {
         #[allow(deprecated)]
         if let Err(e) = session.query_unpaged(stmt.as_str(), ()).await {
-            anyhow::bail!("roles DDL statement {i} failed: {e}\n--- statement ---\n{stmt}");
+            let message = format!("{e}");
+            // `CREATE ROLE IF NOT EXISTS` is not idempotent on this engine: it
+            // answers `role already exists` (measured against a real
+            // auth-enabled node, which seeds its roles at the first auth-on
+            // start). The GRANTs are what must apply; a role that is already
+            // there is the expected state, and re-setting its password would
+            // rotate a credential the node and the installer's secret file both
+            // believe they own.
+            if is_idempotent_already_exists(&message) {
+                tracing::debug!(
+                    error = %redact_cql_secrets(&message),
+                    "roles DDL no-op (already applied), continuing"
+                );
+                continue;
+            }
+            anyhow::bail!(
+                "{}",
+                statement_failure(&format!("roles DDL statement {i}"), &message, stmt)
+            );
         }
     }
+
+    // 2. Keyspace-scope grants for the role this process actually serves as.
+    //    Deterministic and idempotent: same statements every startup.
+    let grant_stmts = runtime_grant_statements(keyspace, runtime_role);
+    if grant_stmts.is_empty() {
+        anyhow::bail!(
+            "auth bootstrap is enabled but produced no grant statements for `{runtime_role}` on \
+             `{keyspace}`; refusing to serve an unprivileged runtime role"
+        );
+    }
+    for stmt in &grant_stmts {
+        #[allow(deprecated)]
+        if let Err(e) = session.query_unpaged(stmt.as_str(), ()).await {
+            anyhow::bail!(
+                "{}",
+                statement_failure("runtime grant", &e.to_string(), stmt)
+            );
+        }
+    }
+
     tracing::info!(
         keyspace,
-        statements = stmts.len(),
-        "applied role-auth seed + grants"
+        runtime_role,
+        seed_statements = seed_stmts.len(),
+        grant_statements = grant_stmts.len(),
+        "applied role-auth seed + runtime grants"
     );
-    // Applying GRANT statements that return OK is not proof the runtime role
-    // actually holds the permissions: Ferrosa does not persist role grants
-    // across a cluster restart, and a swallowed write later would silently
-    // drop data while `ingest` reports success. Verify against the live
-    // `system_auth.role_permissions` and fail loud if anything is missing.
-    verify_runtime_grants(session, keyspace).await?;
     Ok(())
 }
 
@@ -1307,77 +1652,248 @@ fn grant_satisfied(
     false
 }
 
-/// Read the runtime role's currently-effective permissions from Ferrosa's
-/// `system_auth.role_permissions` virtual table, as `resource -> {perm}`.
-async fn fetch_runtime_role_permissions(
-    session: &CqlSession,
-    role: &str,
-) -> anyhow::Result<std::collections::HashMap<String, std::collections::HashSet<String>>> {
-    use anyhow::Context as _;
-    #[allow(deprecated)]
-    let result = session
-        .query_unpaged(
-            "SELECT role, resource, permissions FROM system_auth.role_permissions",
-            (),
-        )
-        .await
-        .context("querying system_auth.role_permissions for grant verification")?;
-    let mut map: std::collections::HashMap<String, std::collections::HashSet<String>> =
-        std::collections::HashMap::new();
-    #[allow(deprecated)]
-    let rows = result
-        .rows_typed::<(String, String, Vec<String>)>()
-        .context("decoding system_auth.role_permissions rows")?;
-    for row in rows {
-        let (role_name, resource, perms) =
-            row.context("decoding a system_auth.role_permissions row")?;
-        if role_name != role {
-            continue;
-        }
-        map.entry(resource)
-            .or_default()
-            .extend(perms.into_iter().map(|p| p.to_uppercase()));
-    }
-    Ok(map)
+/// What one `SELECT … LIMIT 1` against a required table told us.
+///
+/// The three outcomes are deliberately distinct. "Absent" is a schema problem
+/// (the migration that creates the table did not run, or the keyspace is the
+/// wrong one); "refused" is a grant problem (the table is there and the role
+/// may not read it). Collapsing them into one "not ready" is what made this
+/// take a live node and a manual `system_auth` diff to diagnose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableAccess {
+    /// The runtime role read the table.
+    Readable,
+    /// The table is not in the schema this node can see.
+    Absent,
+    /// The table exists; the runtime role is denied `privilege` on it.
+    Refused { privilege: String },
+    /// Anything else — a real failure that is neither of the above.
+    Unknown(String),
 }
 
-/// Verify the runtime role actually holds every grant the serving write path
-/// depends on, and FAIL LOUD if any is missing — the guard against silent
-/// data loss where a permission-denied write is swallowed and `ingest`
-/// reports false success. No-op when auth is disabled.
-async fn verify_runtime_grants(session: &CqlSession, keyspace: &str) -> anyhow::Result<()> {
-    if !should_apply_roles_ddl() {
-        return Ok(());
+/// Classify a failed `SELECT … LIMIT 1` as absent vs refused vs unknown.
+///
+/// Pure, and driven by the strings Ferrosa and its driver actually emit — the
+/// measured forms are
+/// `unauthorized: ferrosa_user lacks SELECT on agent_memory.consolidation_requests`
+/// and `table not found: agent_memory.foo` — not by an internal enum, because
+/// the error crosses the wire as text.
+pub fn classify_table_access_error(error: &str) -> TableAccess {
+    let lower = error.to_ascii_lowercase();
+
+    // Refusal first: a denied SELECT never mentions whether the table exists,
+    // and "permission denied" outranks a coincidental "not found" elsewhere in
+    // the message.
+    if lower.contains("permission denied")
+        || lower.contains("unauthorized")
+        || lower.contains("lacks ")
+    {
+        return TableAccess::Refused {
+            privilege: privilege_from_error(&lower).unwrap_or_else(|| "SELECT".to_string()),
+        };
     }
-    let required = required_runtime_grants(&qualify_ddl(ROLES_DDL, keyspace));
-    if required.is_empty() {
-        anyhow::bail!(
-            "grant verification: ROLES_DDL produced no GRANTs to `{RUNTIME_ROLE}`; \
-             refusing to serve rather than run with an unguarded write path"
-        );
+
+    if lower.contains("table not found")
+        || lower.contains("does not exist")
+        || lower.contains("unconfigured table")
+        || lower.contains("undefined table")
+        || lower.contains(PREPARE_RESOLVED_NOTHING)
+    {
+        return TableAccess::Absent;
     }
-    let granted = fetch_runtime_role_permissions(session, RUNTIME_ROLE).await?;
-    let missing = missing_runtime_grants(&required, &granted);
-    if !missing.is_empty() {
-        let list = missing
-            .iter()
-            .map(|g| format!("{} on {}", g.permission, g.resource))
-            .collect::<Vec<_>>()
-            .join(", ");
-        anyhow::bail!(
-            "FATAL: runtime role `{RUNTIME_ROLE}` is missing required grant(s): {list}. \
-             Writes to these resources fail with Unauthorized, so ingest would report \
-             success while data silently disappears. Ferrosa does not persist role grants \
-             across a cluster restart and the startup re-apply did not take effect — \
-             refusing to serve. Re-apply ddl/100_roles.cql against the cluster."
-        );
+
+    TableAccess::Unknown(error.trim().to_string())
+}
+
+/// Pull the permission name out of `… lacks SELECT on table ks.t` /
+/// `… lacks SELECT on ks.t`, upper-cased. `None` when the message does not name
+/// one.
+fn privilege_from_error(lower: &str) -> Option<String> {
+    let rest = lower.split("lacks ").nth(1)?;
+    let mut tokens = rest.split_whitespace();
+    let first = tokens.next()?;
+    let privilege = first.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    if privilege.is_empty() {
+        return None;
     }
-    tracing::info!(
-        role = RUNTIME_ROLE,
-        grants = required.len(),
-        "verified runtime role holds all required grants"
-    );
-    Ok(())
+    Some(privilege.to_uppercase())
+}
+
+/// Every table this build's schema creates, deduped and sorted.
+///
+/// Derived from the immutable DDL (bootstrap files + the migration registry),
+/// so it needs no live cluster and cannot drift from what `run_migrations`
+/// actually creates. `tasks` and other externally-provisioned tables are
+/// deliberately absent: this build does not own them.
+pub fn required_runtime_tables() -> Vec<String> {
+    let mut tables: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for ddl in BOOTSTRAP_DDLS
+        .iter()
+        .copied()
+        .chain(std::iter::once(ENTITY_WARMTH_DDL))
+    {
+        tables.extend(created_table_names(ddl));
+    }
+    for migration in MIGRATIONS {
+        tables.extend(created_table_names(migration.ddl));
+    }
+    tables.into_iter().collect()
+}
+
+/// One table the runtime role was refused on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRefusal {
+    pub table: String,
+    pub privilege: String,
+    pub detail: String,
+}
+
+/// The outcome of proving the runtime role can read every required table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrantVerification {
+    /// Role the probes authenticated as.
+    pub role: String,
+    /// Tables the role read successfully.
+    pub readable: Vec<String>,
+    /// Tables that are not in the schema.
+    pub absent: Vec<String>,
+    /// Tables the role is denied on, with the missing privilege.
+    pub refused: Vec<TableRefusal>,
+    /// Probes that failed for some other reason.
+    pub unknown: Vec<(String, String)>,
+}
+
+impl GrantVerification {
+    /// Total tables probed.
+    pub fn checked(&self) -> usize {
+        self.readable.len() + self.absent.len() + self.refused.len() + self.unknown.len()
+    }
+
+    /// `true` only when every probe read its table.
+    pub fn is_ok(&self) -> bool {
+        !self.readable.is_empty()
+            && self.absent.is_empty()
+            && self.refused.is_empty()
+            && self.unknown.is_empty()
+    }
+
+    /// An operator-facing message naming the table and the missing privilege,
+    /// or `None` when the role can serve.
+    ///
+    /// Refused and absent are reported separately and in that order: a refused
+    /// table is a grant that did not land, an absent table is a schema that did
+    /// not finish, and the remedy is different for each.
+    pub fn failure_message(&self) -> Option<String> {
+        if self.is_ok() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if !self.refused.is_empty() {
+            let list = self
+                .refused
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{} on table {}, denied with `{}`",
+                        r.privilege, r.table, r.detail
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            parts.push(format!(
+                "REFUSED — the runtime role `{}` cannot read {} table(s) that exist: {list}. \
+                 The grant did not land. Re-run startup (it applies CREATE/ALTER/SELECT/MODIFY \
+                 on KEYSPACE to `{}`) or apply ddl/102_runtime_keyspace_grants.cql.tmpl as an admin.",
+                self.role,
+                self.refused.len(),
+                self.role
+            ));
+        }
+        if !self.absent.is_empty() {
+            parts.push(format!(
+                "ABSENT — {} required table(s) are not in the schema at all: {}. No grant can \
+                 fix this; the migration that creates them did not run. Check the migration log \
+                 for a bootstrap that was cut short.",
+                self.absent.len(),
+                self.absent.join(", ")
+            ));
+        }
+        if !self.unknown.is_empty() {
+            let list = self
+                .unknown
+                .iter()
+                .map(|(t, e)| format!("{t}: {e}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            parts.push(format!(
+                "UNREADABLE for another reason: {list}. This is neither a grant nor a missing \
+                 table; read the error before changing permissions."
+            ));
+        }
+        if self.readable.is_empty() && parts.is_empty() {
+            parts.push(format!(
+                "no required table was probed for `{}`; the probe set is empty, so nothing about \
+                 this role's privileges is proven",
+                self.role
+            ));
+        }
+        Some(parts.join(" | "))
+    }
+}
+
+/// Prove the runtime role's privileges by actually using them.
+///
+/// A `GRANT` that returns OK is not proof: Ferrosa's grant table is read at
+/// check time, and the failure this replaces (schema applied correctly, runtime
+/// role denied) looked identical to a healthy startup in the DDL log. So every
+/// required table gets a real `SELECT … LIMIT 1` **on a session that
+/// authenticated as the runtime role**, and the outcome is classified per
+/// table.
+///
+/// Never returns `Err`: a non-permission failure is recorded as `Unknown` so the
+/// caller reports *what* failed instead of retrying a connection loop.
+pub async fn verify_runtime_grants(runtime: &CqlSession, keyspace: &str) -> GrantVerification {
+    let role = configured_runtime_role().to_string();
+    let mut report = GrantVerification {
+        role: role.clone(),
+        ..Default::default()
+    };
+    for table in required_runtime_tables() {
+        let stmt = format!("SELECT * FROM {keyspace}.{table} LIMIT 1");
+        #[allow(deprecated)]
+        let result = runtime.query_unpaged(stmt.as_str(), ()).await;
+        match result {
+            Ok(_) => report.readable.push(table),
+            Err(e) => match classify_table_access_error(&e.to_string()) {
+                TableAccess::Readable => report.readable.push(table),
+                TableAccess::Absent => report.absent.push(table),
+                TableAccess::Refused { privilege } => report.refused.push(TableRefusal {
+                    table,
+                    privilege,
+                    detail: e.to_string(),
+                }),
+                TableAccess::Unknown(detail) => report.unknown.push((table, detail)),
+            },
+        }
+    }
+    report
+}
+
+/// Verify the serving role end-to-end: open a session with the RUNTIME
+/// credentials from config, then probe every required table with it.
+///
+/// This is the only grant check on the serving path, and it deliberately opens
+/// its own session from `config.username`/`config.password` — never
+/// `admin_username`. If admin credentials were reused here, a passing check
+/// would say nothing about the identity the daemon actually serves as.
+///
+/// `Ok(GrantVerification)` even when the role is refused: the caller decides
+/// how loud to be. Use [`GrantVerification::failure_message`] for the text.
+pub async fn prove_serving_role(
+    config: &crate::config::FerrosaCqlConfig,
+) -> anyhow::Result<GrantVerification> {
+    let session = crate::cql_storage::connect_serving_session(config).await?;
+    Ok(verify_runtime_grants(&session, &config.keyspace).await)
 }
 
 /// A destructive (data-deleting) statement detected in a migration.
@@ -2268,6 +2784,171 @@ async fn migration_postcondition_satisfied(
     Ok(true)
 }
 
+// ---------------------------------------------------------------------------
+// WORKAROUND t_7512889f / t_6600d155 — DELETE THIS BLOCK when Ferrosa ships
+// the index-registration fix (planned for 0.5.14; removal task t_d5659f65),
+// together with its one call site in `run_migrations` and the
+// `phantom_index_repair_*` unit tests.
+//
+// This repo's CLAUDE.md forbids workarounds for Ferrosa bugs. Ben approved
+// this one as an explicit exception for this bug only, expiring with 0.5.14.
+//
+// Ferrosa can answer `CREATE INDEX IF NOT EXISTS` with OK while the index is
+// absent from `system_schema.indexes` (seen after a node restart interrupted
+// migration 34, and after DROP/recreate of a keyspace). The postcondition then
+// fails forever, grants never run, and the daemon exits FATAL. DROP INDEX IF
+// EXISTS + a plain CREATE INDEX registers it (proven live on 0.5.13).
+//
+// Scope, deliberately narrow: only indexes, only ones a migration's own DDL
+// creates, only ones not registered, one attempt per migration per run, and a
+// WARN per index. A table or column that is missing still fails as before.
+// ---------------------------------------------------------------------------
+
+/// One phantom index and the two statements that re-register it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PhantomIndexRepair {
+    table: String,
+    name: String,
+    drop_stmt: String,
+    create_stmt: String,
+}
+
+/// Plan a repair for every `CREATE INDEX` in `ddl` whose `(table, index)` is
+/// not in `registered`. Pure, so the "never touch a registered index" rule is
+/// unit-testable without a cluster.
+fn phantom_index_repairs(
+    ddl: &str,
+    keyspace: &str,
+    registered: &std::collections::HashSet<(String, String)>,
+) -> anyhow::Result<Vec<PhantomIndexRepair>> {
+    let mut repairs = Vec::new();
+    for stmt in split_cql(&qualify_ddl(ddl, keyspace)) {
+        let Some(rest) = strip_prefix_ignore_case(&stmt, "CREATE INDEX") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let rest = strip_prefix_ignore_case(rest, "IF NOT EXISTS").unwrap_or(rest);
+        let parsed = ddl_postconditions(&stmt)?;
+        let [DdlPostcondition::Index { table, name }] = parsed.as_slice() else {
+            anyhow::bail!("CREATE INDEX did not parse to exactly one index: {stmt}");
+        };
+        if registered.contains(&(table.clone(), name.clone())) {
+            continue;
+        }
+        let body = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+        repairs.push(PhantomIndexRepair {
+            table: table.clone(),
+            name: name.clone(),
+            drop_stmt: format!("DROP INDEX IF EXISTS {keyspace}.{name}"),
+            create_stmt: format!("CREATE INDEX {body}"),
+        });
+    }
+    Ok(repairs)
+}
+
+/// Every `(table, index)` registered in `system_schema.indexes` for
+/// `keyspace`, lowercased. A row that does not decode is an error: treating it
+/// as absent would make the repair drop a live index.
+async fn registered_indexes(
+    session: &CqlSession,
+    keyspace: &str,
+) -> anyhow::Result<std::collections::HashSet<(String, String)>> {
+    #[allow(deprecated)]
+    let result = session
+        .query_unpaged(
+            "SELECT keyspace_name, table_name, index_name FROM system_schema.indexes",
+            (),
+        )
+        .await?;
+    let col_map = build_col_map(result.col_specs());
+    let mut registered = std::collections::HashSet::new();
+    for row in result.rows_or_empty() {
+        let ks = cql_get::<String>(&row, &col_map, "keyspace_name")?;
+        if !ks.eq_ignore_ascii_case(keyspace) {
+            continue;
+        }
+        let table = cql_get::<String>(&row, &col_map, "table_name")?;
+        let index = cql_get::<String>(&row, &col_map, "index_name")?;
+        registered.insert((table.to_ascii_lowercase(), index.to_ascii_lowercase()));
+    }
+    Ok(registered)
+}
+
+/// The runner's postcondition check with the phantom-index repair folded in.
+///
+/// Checks once. On failure, re-issues DROP INDEX IF EXISTS + plain CREATE for
+/// each of `m`'s indexes that `lookup_registered` does not report, then checks
+/// exactly once more; the postcondition stays the only judge of success. With
+/// nothing to repair the first verdict stands. The CQL work is passed in as
+/// closures so this decision is unit-testable without a cluster.
+async fn postcondition_with_phantom_index_repair<C, CF, L, LF, E, EF>(
+    m: &Migration,
+    keyspace: &str,
+    mut check: C,
+    lookup_registered: L,
+    mut exec: E,
+) -> anyhow::Result<bool>
+where
+    C: FnMut() -> CF,
+    CF: std::future::Future<Output = anyhow::Result<bool>>,
+    L: FnOnce() -> LF,
+    LF: std::future::Future<Output = anyhow::Result<std::collections::HashSet<(String, String)>>>,
+    E: FnMut(String) -> EF,
+    EF: std::future::Future<Output = anyhow::Result<()>>,
+{
+    if check().await? {
+        return Ok(true);
+    }
+    let registered = lookup_registered().await?;
+    let repairs = phantom_index_repairs(m.ddl, keyspace, &registered)?;
+    if repairs.is_empty() {
+        return Ok(false);
+    }
+    for repair in &repairs {
+        tracing::warn!(
+            version = m.version,
+            index = %repair.name,
+            table = %repair.table,
+            task = "t_7512889f",
+            "CREATE INDEX IF NOT EXISTS returned OK but the index is not in \
+             system_schema.indexes (Ferrosa bug); re-registering it with DROP INDEX \
+             IF EXISTS + CREATE INDEX"
+        );
+        for stmt in [&repair.drop_stmt, &repair.create_stmt] {
+            exec(stmt.clone()).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "re-registering phantom index {} for migration {} failed on `{stmt}`: {e}",
+                    repair.name,
+                    m.version
+                )
+            })?;
+        }
+    }
+    check().await
+}
+
+/// [`postcondition_with_phantom_index_repair`] wired to a live session.
+async fn postcondition_satisfied_after_index_repair(
+    session: &CqlSession,
+    keyspace: &str,
+    m: &Migration,
+) -> anyhow::Result<bool> {
+    postcondition_with_phantom_index_repair(
+        m,
+        keyspace,
+        || migration_postcondition_satisfied(session, keyspace, m),
+        || registered_indexes(session, keyspace),
+        |stmt: String| async move {
+            #[allow(deprecated)]
+            session.query_unpaged(stmt.as_str(), ()).await?;
+            Ok(())
+        },
+    )
+    .await
+}
+
+// --------------------------- end WORKAROUND t_7512889f ----------------------
+
 pub async fn ensure_schema_version_table(
     session: &CqlSession,
     keyspace: &str,
@@ -2434,6 +3115,24 @@ const PREPARE_RESOLVED_NOTHING: &str = "resolved only 0";
 /// Returns `None` for anything that is not a resolved-nothing PREPARE, so
 /// genuinely transient failures keep their own message.
 pub fn diagnose_cql_connect_failure(error: &str) -> Option<String> {
+    // A runtime role that is denied on a table fails at PREPARE, before any
+    // query. Left alone, that is retried forever as if the cluster were
+    // warming up, which is how an auth-enabled install sat at 503. Name the
+    // privilege and the table instead.
+    if let TableAccess::Refused { privilege } = classify_table_access_error(error) {
+        let table = missing_table_from_prepare_error(error)
+            .map(|t| format!("table '{t}'"))
+            .unwrap_or_else(|| "a table on the serving path".to_string());
+        return Some(format!(
+            "the runtime role is REFUSED on {table}: the cluster returned `{}` while preparing \
+             a serving statement. Missing privilege: {privilege}. This is a grant, not a timeout \
+             and not replication lag — retrying will never fix it. The keyspace's tables are \
+             granted CREATE/ALTER/SELECT/MODIFY on KEYSPACE to the serving role at startup; if \
+             that role is not `ferrosa_user`, check `[ferrosa] username` against the grants an \
+             admin actually applied (ddl/102_runtime_keyspace_grants.cql.tmpl).",
+            error.trim()
+        ));
+    }
     if !error.contains(PREPARE_RESOLVED_NOTHING) {
         return None;
     }
@@ -2541,6 +3240,186 @@ mod tests {
                 .to_string()
                 .contains("unsupported migration DDL statement")
         );
+    }
+
+    // --- WORKAROUND t_7512889f / t_6600d155: phantom index re-registration ---
+
+    fn registered(pairs: &[(&str, &str)]) -> HashSet<(String, String)> {
+        pairs
+            .iter()
+            .map(|(table, name)| (table.to_string(), name.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn phantom_index_repair_reissues_create_without_if_not_exists() {
+        let ddl = "CREATE TABLE IF NOT EXISTS foo (id uuid PRIMARY KEY, a text, b text);\n\
+            CREATE INDEX IF NOT EXISTS foo_a_idx ON foo (a);\n\
+            create index if not exists foo_b_idx ON foo (b);";
+        let repairs =
+            phantom_index_repairs(ddl, "ks_x", &registered(&[("foo", "foo_a_idx")])).unwrap();
+        assert_eq!(
+            repairs,
+            vec![PhantomIndexRepair {
+                table: "foo".into(),
+                name: "foo_b_idx".into(),
+                drop_stmt: "DROP INDEX IF EXISTS ks_x.foo_b_idx".into(),
+                create_stmt: "CREATE INDEX foo_b_idx ON ks_x.foo (b)".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn phantom_index_repair_never_touches_a_registered_index() {
+        let ddl = "CREATE INDEX IF NOT EXISTS foo_a_idx ON foo (a);\n\
+            CREATE INDEX foo_b_idx ON foo (b);";
+        let all = registered(&[("foo", "foo_a_idx"), ("foo", "foo_b_idx")]);
+        assert!(phantom_index_repairs(ddl, "ks_x", &all).unwrap().is_empty());
+    }
+
+    #[test]
+    fn phantom_index_repair_ignores_tables_and_columns() {
+        // Only indexes are repaired; a missing table or column keeps failing
+        // the postcondition exactly as before the workaround.
+        let ddl = "CREATE TABLE IF NOT EXISTS foo (id uuid PRIMARY KEY);\n\
+            ALTER TABLE foo ADD summary text;";
+        assert!(
+            phantom_index_repairs(ddl, "ks_x", &HashSet::new())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The field witness (0.5.12 → 0.5.13 VM): migration 34 was interrupted
+    /// after `idx_entity_type` registered; the other two came back phantom.
+    #[test]
+    fn phantom_index_repair_targets_the_migration_34_field_witness() {
+        let m34 = MIGRATIONS
+            .iter()
+            .find(|m| m.version == 34)
+            .expect("migration 34 is registered");
+        let repairs = phantom_index_repairs(
+            m34.ddl,
+            "agent_memory",
+            &registered(&[("entity_store", "idx_entity_type")]),
+        )
+        .unwrap();
+        let names: Vec<&str> = repairs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["idx_entity_state", "idx_typed_edges_edge_type"]);
+        for repair in &repairs {
+            assert!(
+                !repair
+                    .create_stmt
+                    .to_ascii_uppercase()
+                    .contains("IF NOT EXISTS"),
+                "the re-issued CREATE must not be short-circuited: {}",
+                repair.create_stmt
+            );
+            assert!(
+                repair.create_stmt.contains(" ON agent_memory."),
+                "the re-issued CREATE must target the configured keyspace: {}",
+                repair.create_stmt
+            );
+        }
+    }
+
+    /// Drives the runner's repair seam with fakes: `checks` are the successive
+    /// postcondition answers, `registered` is what system_schema.indexes
+    /// reports. Returns the runner's verdict, the statements it executed, and
+    /// how many times it checked the postcondition.
+    async fn drive_repair_seam(
+        version: u32,
+        checks: &[bool],
+        registered_pairs: &[(&str, &str)],
+    ) -> (anyhow::Result<bool>, Vec<String>, usize) {
+        let m = MIGRATIONS
+            .iter()
+            .find(|m| m.version == version)
+            .expect("migration is registered");
+        let answers = std::cell::RefCell::new(checks.to_vec());
+        let calls = std::cell::Cell::new(0usize);
+        let executed = std::cell::RefCell::new(Vec::new());
+        let set = registered(registered_pairs);
+        let verdict = postcondition_with_phantom_index_repair(
+            m,
+            "agent_memory",
+            || {
+                calls.set(calls.get() + 1);
+                let next = answers.borrow_mut().remove(0);
+                async move { Ok(next) }
+            },
+            || {
+                let set = set.clone();
+                async move { Ok(set) }
+            },
+            |stmt: String| {
+                executed.borrow_mut().push(stmt);
+                async { Ok(()) }
+            },
+        )
+        .await;
+        (verdict, executed.into_inner(), calls.get())
+    }
+
+    /// The field witness: CREATE INDEX IF NOT EXISTS returned OK for all three
+    /// migration-34 indexes, only idx_entity_type registered, and the
+    /// postcondition failed. The runner must re-issue DROP + plain CREATE for
+    /// exactly the two phantoms, then re-check and pass.
+    #[tokio::test]
+    async fn phantom_index_repair_seam_reissues_only_the_missing_indexes_then_rechecks() {
+        let (verdict, executed, checks) =
+            drive_repair_seam(34, &[false, true], &[("entity_store", "idx_entity_type")]).await;
+        assert!(verdict.unwrap(), "re-check after repair must pass");
+        assert_eq!(checks, 2, "exactly one re-check");
+        assert_eq!(
+            executed,
+            vec![
+                "DROP INDEX IF EXISTS agent_memory.idx_entity_state".to_string(),
+                "CREATE INDEX idx_entity_state ON agent_memory.entity_store (state)".to_string(),
+                "DROP INDEX IF EXISTS agent_memory.idx_typed_edges_edge_type".to_string(),
+                "CREATE INDEX idx_typed_edges_edge_type ON agent_memory.typed_edges (edge_type)"
+                    .to_string(),
+            ]
+        );
+    }
+
+    /// The repair is one attempt: if the re-check still fails, the verdict is
+    /// false and the runner fails loudly as before — no second repair round.
+    #[tokio::test]
+    async fn phantom_index_repair_seam_still_fails_when_the_recheck_fails() {
+        let (verdict, executed, checks) = drive_repair_seam(34, &[false, false], &[]).await;
+        assert!(!verdict.unwrap(), "a failed re-check must stay a failure");
+        assert_eq!(checks, 2, "one re-check, never a loop");
+        assert_eq!(
+            executed.len(),
+            6,
+            "one DROP + CREATE per missing index, once"
+        );
+    }
+
+    /// A satisfied postcondition never touches the schema.
+    #[tokio::test]
+    async fn phantom_index_repair_seam_is_inert_when_the_postcondition_holds() {
+        let (verdict, executed, checks) = drive_repair_seam(34, &[true], &[]).await;
+        assert!(verdict.unwrap());
+        assert_eq!(checks, 1);
+        assert!(executed.is_empty());
+    }
+
+    /// Missing tables or columns are not this workaround's business: with every
+    /// index registered there is nothing to repair, no re-check, and the
+    /// failure stands.
+    #[tokio::test]
+    async fn phantom_index_repair_seam_leaves_a_non_index_failure_alone() {
+        let all = [
+            ("entity_store", "idx_entity_type"),
+            ("entity_store", "idx_entity_state"),
+            ("typed_edges", "idx_typed_edges_edge_type"),
+        ];
+        let (verdict, executed, checks) = drive_repair_seam(34, &[false], &all).await;
+        assert!(!verdict.unwrap());
+        assert_eq!(checks, 1);
+        assert!(executed.is_empty(), "registered indexes must be left alone");
     }
 
     #[test]
@@ -3056,6 +3935,56 @@ mod tests {
     /// grants must be present in ROLES_DDL or writes fail under auth once the
     /// roles step runs. Guards against adding a write-path table without its
     /// grant.
+    /// Migration 73 (enterprise memory tenants, M1) creates the tenant registry
+    /// and its adoption marker, additively, and the runtime role can write both:
+    /// adoption and registration run on the serving path as ferrosa_user.
+    #[test]
+    fn migration_73_creates_the_tenant_registry_additively_and_it_is_writable() {
+        let m73 = MIGRATIONS
+            .iter()
+            .find(|m| m.version == 73)
+            .expect("migration 73 must register the tenant registry");
+        let mut created = created_table_names(m73.ddl);
+        created.sort();
+        assert_eq!(created, vec!["tenant_registry", "tenant_registry_adoption"]);
+        assert!(
+            destructive_statements(m73.ddl).is_empty(),
+            "the registry migration must be additive: {}",
+            m73.ddl
+        );
+        for table in ["tenant_registry", "tenant_registry_adoption"] {
+            assert!(
+                ROLES_DDL.contains(&format!("GRANT MODIFY ON agent_memory.{table} ")),
+                "ROLES_DDL must GRANT MODIFY on {table} to ferrosa_user"
+            );
+        }
+    }
+
+    /// Migration 74 only ADDS the actor columns the gateway audit insert writes.
+    #[test]
+    fn migration_74_adds_exactly_the_columns_the_actor_audit_writes() {
+        let m74 = MIGRATIONS
+            .iter()
+            .find(|m| m.version == 74)
+            .expect("migration 74 must add the audit actor columns");
+        assert!(destructive_statements(m74.ddl).is_empty(), "{}", m74.ddl);
+        let insert = crate::cql_storage::audit_put_with_actor_query("agent_memory");
+        for column in [
+            "actor_sub",
+            "actor_device",
+            "actor_act",
+            "assertion_jti",
+            "assertion_iss",
+        ] {
+            assert!(
+                m74.ddl
+                    .contains(&format!("ALTER TABLE agent_memory.audit_log ADD {column} ")),
+                "migration 74 must add {column}"
+            );
+            assert!(insert.contains(column), "the insert must write {column}");
+        }
+    }
+
     #[test]
     fn roles_ddl_grants_forget_and_confidence_tables() {
         for table in ["retraction", "forget_journal", "confidence_scores"] {
@@ -3106,6 +4035,71 @@ mod tests {
                  an external tenant has no system_auth access. Leaked: {stmt}"
             );
         }
+    }
+
+    /// t_a93137d5: the roles DDL is in a public repo, so a password it sets is
+    /// a published credential. Ferrosa's own bootstrap creates the roles and
+    /// owns their passwords; this file only grants. The message names the
+    /// statement's index, never its text, so a failure cannot print the literal.
+    #[test]
+    fn roles_ddl_sets_no_password() {
+        for (i, stmt) in split_cql(ROLES_DDL).iter().enumerate() {
+            assert!(
+                !stmt.to_ascii_uppercase().contains("PASSWORD"),
+                "ddl/100_roles.cql statement {i} sets a PASSWORD; the roles are \
+                 Ferrosa's bootstrap's to create"
+            );
+        }
+    }
+
+    /// t_a93137d5: a failed statement is echoed into the error, and the error
+    /// reaches the daemon log. Any `PASSWORD = '...'` in it is redacted.
+    #[test]
+    fn a_failed_statement_echo_contains_no_password_literal() {
+        let literal = "test-only-literal-0d1e";
+        let stmt =
+            format!("CREATE ROLE IF NOT EXISTS r WITH PASSWORD = '{literal}' AND LOGIN = true");
+        let err = format!("Data lane timeout while running {stmt}");
+        let message = statement_failure("roles DDL statement 0", &err, &stmt);
+        assert!(
+            !message.contains(literal),
+            "the password literal reached the failure text"
+        );
+        assert!(message.contains("PASSWORD = '<redacted>'"), "{message}");
+        assert!(message.contains("Data lane timeout"), "{message}");
+        assert!(message.contains("AND LOGIN = true"), "{message}");
+    }
+
+    #[test]
+    fn password_redaction_covers_case_spacing_escapes_and_unterminated_strings() {
+        let cases = [
+            ("password='a''b' AND x", "password='<redacted>' AND x"),
+            (
+                "WITH PASSWORD   =   'p' ;",
+                "WITH PASSWORD   =   '<redacted>' ;",
+            ),
+            ("Password = $$p$$ AND y", "Password = $$<redacted>$$ AND y"),
+            ("PASSWORD = 'cut off", "PASSWORD = '<redacted>'"),
+            ("HASHED PASSWORD = 'h'", "HASHED PASSWORD = '<redacted>'"),
+            ("no secret here", "no secret here"),
+            ("PASSWORD is required", "PASSWORD is required"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(redact_cql_secrets(input), want, "input: {input}");
+        }
+    }
+
+    /// Every statement echo in this module goes through `statement_failure`,
+    /// so none can skip the redaction.
+    #[test]
+    fn every_statement_echo_goes_through_the_redacting_helper() {
+        let source = include_str!("migration.rs");
+        let marker = concat!("--- ", "statement ---");
+        assert_eq!(
+            source.matches(marker).count(),
+            1,
+            "a `{marker}` echo outside statement_failure bypasses password redaction"
+        );
     }
 
     /// P0-11/W-04: no GRANT statement in the runtime DDL stream when
@@ -3328,6 +4322,297 @@ mod tests {
             !result,
             "should_apply_roles_ddl must be false in test environment; \
              is FERROSA_AUTH_ENABLED set in CI? If so, that's a misconfiguration."
+        );
+    }
+
+    // ── Auth-on bootstrap ────────────────────────────────────────────────
+    //
+    // The four invariants this feature is accepted or rejected on, each with a
+    // test that fails if the property is broken. (a) and (c) live in
+    // `cql_storage` because they are about which credentials a connection
+    // uses; (b) and (d) are here.
+
+    /// (c) A deployment that has not asked for auth must not bootstrap auth.
+    #[test]
+    fn auth_bootstrap_off_by_default_and_off_when_config_says_off() {
+        assert!(!resolve_auth_bootstrap(None, None, false));
+        assert!(
+            !resolve_auth_bootstrap(Some(false), Some("true"), true),
+            "an explicit `auth_enabled = false` must win over both the env var and a \
+             configured admin pair — a config that says this cluster has no roles is not \
+             overridden by an inherited FERROSA_AUTH_ENABLED"
+        );
+        for disabled in ["0", "false", "no", "off", ""] {
+            assert!(!resolve_auth_bootstrap(None, Some(disabled), false));
+        }
+    }
+
+    /// The three ways to ask for the auth bootstrap, and their precedence.
+    #[test]
+    fn auth_bootstrap_enables_from_config_or_env_or_admin_credentials() {
+        assert!(resolve_auth_bootstrap(Some(true), None, false));
+        for on in ["1", "true", "TRUE", "on", "yes"] {
+            assert!(
+                resolve_auth_bootstrap(None, Some(on), false),
+                "FERROSA_AUTH_ENABLED={on} must enable the auth bootstrap"
+            );
+        }
+        assert!(
+            resolve_auth_bootstrap(None, None, true),
+            "an admin credential pair is only useful on an auth-enabled cluster, so it \
+             implies the auth bootstrap"
+        );
+    }
+
+    /// (b) Restart safety: the grant plan is a fixed function of (keyspace, role).
+    ///
+    /// Two starts produce the same statements in the same order, and every
+    /// statement is a `GRANT` — nothing is created, so nothing can be created
+    /// twice. Ferrosa merges grant sets, so re-applying the identical list is a
+    /// no-op rather than a duplicate row or a conflicting permission.
+    #[test]
+    fn runtime_grants_are_identical_on_every_startup() {
+        let first = runtime_grant_statements("agent_memory", "ferrosa_user");
+        let second = runtime_grant_statements("agent_memory", "ferrosa_user");
+        assert_eq!(first, second, "the grant plan must be deterministic");
+        assert_eq!(
+            first.len(),
+            4,
+            "expected exactly CREATE/ALTER/SELECT/MODIFY, got {first:?}"
+        );
+        for stmt in &first {
+            let upper = stmt.to_uppercase();
+            assert!(
+                upper.starts_with("GRANT "),
+                "the plan must contain only grants, found: {stmt}"
+            );
+            for forbidden in ["CREATE TABLE", "ALTER TABLE", "DROP ", "TRUNCATE"] {
+                assert!(
+                    !upper.contains(forbidden),
+                    "the plan must not contain DDL (`{forbidden}`): {stmt}"
+                );
+            }
+        }
+    }
+
+    /// Every operation the task lists must be covered, and covered at the scope
+    /// Ferrosa actually checks it at.
+    ///
+    /// Ferrosa has no INSERT/UPDATE/DELETE permission — all three check
+    /// `MODIFY` — and it checks CREATE TABLE against `CREATE` on the KEYSPACE,
+    /// not on a table. So "CREATE/ALTER/SELECT/INSERT/UPDATE/DELETE on all
+    /// tables" is exactly CREATE + ALTER + SELECT + MODIFY at keyspace scope.
+    #[test]
+    fn runtime_grants_cover_every_operation_at_the_scope_ferrosa_checks() {
+        let plan = runtime_grant_statements("agent_memory", "svc_user");
+        let joined = plan.join("\n").to_uppercase();
+        for permission in ["CREATE", "ALTER", "SELECT", "MODIFY"] {
+            assert!(
+                joined.contains(&format!(
+                    "GRANT {permission} ON KEYSPACE AGENT_MEMORY TO SVC_USER"
+                )),
+                "the serving role needs {permission} on the keyspace; plan was {plan:?}"
+            );
+        }
+        assert!(
+            !joined.contains("INSERT")
+                && !joined.contains("UPDATE")
+                && !joined.contains(" DELETE "),
+            "Ferrosa rejects INSERT/UPDATE/DELETE as permission names (MODIFY covers them); \
+             emitting one would abort the bootstrap: {plan:?}"
+        );
+        assert!(
+            !joined.contains("{") && !joined.contains("USE "),
+            "substitution and the USE directive must both be resolved: {plan:?}"
+        );
+    }
+
+    /// The table set is derived from the DDL, so a newly-added table cannot be
+    /// silently unverifiable — and the table whose missing grant was measured on
+    /// a real node is in it.
+    #[test]
+    fn required_tables_come_from_the_ddl_and_include_the_measured_failure() {
+        let tables = required_runtime_tables();
+        assert!(
+            tables.len() > 40,
+            "expected the whole schema, got {} tables",
+            tables.len()
+        );
+        for must in [
+            "consolidation_requests",
+            "consolidation_runs",
+            "entity_store",
+            "memo_cache",
+            "session_tasks_by_id",
+            "item_locator",
+        ] {
+            assert!(
+                tables.iter().any(|t| t == must),
+                "`{must}` must be verified; it is created by a migration and read on the \
+                 serving path"
+            );
+        }
+        // Externally provisioned (`tasks` is the forge board). Verifying it would
+        // report a healthy deployment as broken.
+        assert!(!tables.iter().any(|t| t == "tasks"));
+        let mut sorted = tables.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(tables, sorted, "the set must be deduped and sorted");
+    }
+
+    /// (d) A refusal must name the privilege and the table, and must not be
+    /// mistaken for a timeout or for replication lag.
+    #[test]
+    fn a_refused_runtime_role_names_the_table_and_the_privilege() {
+        // Measured on a real auth-enabled node, verbatim.
+        let measured = "unauthorized: ferrosa_user lacks SELECT on \
+                        agent_memory.consolidation_requests";
+        assert_eq!(
+            classify_table_access_error(measured),
+            TableAccess::Refused {
+                privilege: "SELECT".to_string()
+            }
+        );
+
+        let report = GrantVerification {
+            role: "ferrosa_user".to_string(),
+            readable: vec!["entity_store".to_string()],
+            refused: vec![TableRefusal {
+                table: "consolidation_requests".to_string(),
+                privilege: "SELECT".to_string(),
+                detail: measured.to_string(),
+            }],
+            ..Default::default()
+        };
+        let message = report
+            .failure_message()
+            .expect("a refusal must produce a message");
+        assert!(message.contains("SELECT"), "{message}");
+        assert!(message.contains("consolidation_requests"), "{message}");
+        assert!(message.contains("ferrosa_user"), "{message}");
+        assert!(
+            message.contains("REFUSED"),
+            "the refusal must be labelled, not blended into a generic failure: {message}"
+        );
+        for misleading in [
+            "timeout",
+            "timed out",
+            "replication lag",
+            "not ready",
+            "warming",
+        ] {
+            assert!(
+                !message.to_lowercase().contains(misleading),
+                "a denied grant is none of `{misleading}`, and saying so is what stops the \
+                 next operator waiting for it: {message}"
+            );
+        }
+    }
+
+    /// Absent and refused are different problems with different remedies, and the
+    /// report keeps them apart.
+    #[test]
+    fn absent_and_refused_are_reported_separately() {
+        assert_eq!(
+            classify_table_access_error("table not found: agent_memory.entity_store"),
+            TableAccess::Absent
+        );
+        assert_eq!(
+            classify_table_access_error(
+                "PREPARE failed: SELECT * FROM agent_memory.entity_store resolved only 0 columns"
+            ),
+            TableAccess::Absent
+        );
+
+        let report = GrantVerification {
+            role: "ferrosa_user".to_string(),
+            readable: vec!["memo_cache".to_string()],
+            absent: vec!["entity_store".to_string()],
+            refused: vec![TableRefusal {
+                table: "consolidation_requests".to_string(),
+                privilege: "MODIFY".to_string(),
+                detail: "permission denied: ferrosa_user lacks MODIFY on table \
+                         agent_memory.consolidation_requests"
+                    .to_string(),
+            }],
+            ..Default::default()
+        };
+        let message = report
+            .failure_message()
+            .expect("a failure must produce a message");
+        let refused_at = message.find("REFUSED").expect("refused section");
+        let absent_at = message.find("ABSENT").expect("absent section");
+        assert!(
+            refused_at < absent_at,
+            "refused is reported first: {message}"
+        );
+        assert!(
+            message.contains("No grant can fix this"),
+            "an absent table must not be presented as a grant problem: {message}"
+        );
+        assert!(!report.is_ok());
+        assert_eq!(report.checked(), 3);
+    }
+
+    /// A refusal outranks a coincidental "not found" elsewhere in the same
+    /// message: misreading a denial as a missing table sends the operator to
+    /// restore a backup instead of applying a grant.
+    #[test]
+    fn a_refusal_is_not_reclassified_as_an_absent_table() {
+        let both = "unauthorized: ferrosa_user lacks SELECT on agent_memory.item_locator \
+                    (table not found in the replica's schema snapshot)";
+        assert!(matches!(
+            classify_table_access_error(both),
+            TableAccess::Refused { .. }
+        ));
+    }
+
+    /// A healthy role produces no message at all.
+    #[test]
+    fn a_readable_schema_reports_success_quietly() {
+        let report = GrantVerification {
+            role: "ferrosa_user".to_string(),
+            readable: vec!["entity_store".to_string(), "memo_cache".to_string()],
+            ..Default::default()
+        };
+        assert!(report.is_ok());
+        assert_eq!(report.failure_message(), None);
+        assert_eq!(report.checked(), 2);
+
+        // An empty probe set proves nothing, and must not be read as success.
+        let empty = GrantVerification {
+            role: "ferrosa_user".to_string(),
+            ..Default::default()
+        };
+        assert!(!empty.is_ok());
+        assert!(
+            empty.failure_message().unwrap().contains("nothing")
+                || empty
+                    .failure_message()
+                    .unwrap()
+                    .contains("no required table"),
+            "an empty probe set must say it proved nothing"
+        );
+    }
+
+    /// (d), at the connection layer: the failure an auth-enabled install
+    /// actually hit surfaces as a PREPARE error, and it must be diagnosed as a
+    /// grant rather than left in the retry loop as "warming up".
+    #[test]
+    fn a_prepare_refusal_is_diagnosed_as_a_missing_grant() {
+        let error = "PREPARE failed for 'INSERT INTO agent_memory.consolidation_requests': \
+                     unauthorized: ferrosa_user lacks MODIFY on agent_memory.consolidation_requests";
+        let diagnosis = diagnose_cql_connect_failure(error).expect("a refusal must be diagnosed");
+        assert!(diagnosis.contains("MODIFY"), "{diagnosis}");
+        assert!(diagnosis.contains("REFUSED"), "{diagnosis}");
+        assert!(
+            diagnosis.contains("consolidation_requests"),
+            "the diagnosis must name the object it is about: {diagnosis}"
+        );
+        assert!(
+            diagnosis.contains("not a timeout"),
+            "it must rule out the explanation that costs hours: {diagnosis}"
         );
     }
 }

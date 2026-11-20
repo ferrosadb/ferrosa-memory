@@ -1,23 +1,16 @@
--- Seed roles for the ferrosa-memory cluster. Applied after system
--- keyspaces exist. Idempotent via IF NOT EXISTS.
+-- Grants for the ferrosa-memory runtime role. Applied after every table
+-- migration, as the admin session, on every start (idempotent).
 --
--- The two base roles are also seeded in-process by ferrosa's
--- startup bootstrap (see ferrosa-schema::auth::bootstrap), so on
--- a fresh cluster this file's CREATE ROLE statements are no-ops.
--- The file is retained for operators who rebuild from cold DDL
--- and for the grant statements below (which the in-process
--- bootstrap intentionally does NOT perform — application topology
--- drives grants, not the server binary).
+-- This file creates NO roles and sets NO passwords. `ferrosa_admin` and
+-- `ferrosa_user` are created by ferrosa's own startup bootstrap
+-- (ferrosa-schema::auth::bootstrap), which owns their credentials: random in
+-- production, an explicit FERROSA_SEED_ADMIN_PASSWORD when given. A password
+-- here would be published with this repository, and a failed statement used
+-- to echo it into the daemon log (t_a93137d5). If the roles are missing, the
+-- GRANTs below fail loudly, which is the right outcome: memory must not
+-- create a superuser with a known password.
 --
 -- See specs/decisions/design-cql-role-auth-rollout.md Sprint B.
-
-USE system_auth;
-
-CREATE ROLE IF NOT EXISTS ferrosa_admin
-  WITH PASSWORD = 'ferrosa_admin' AND LOGIN = true AND SUPERUSER = true;
-
-CREATE ROLE IF NOT EXISTS ferrosa_user
-  WITH PASSWORD = 'ferrosa_user' AND LOGIN = true;
 
 -- Application grants — ferrosa_user can read everything in agent_memory
 -- but write only to application-owned tables. The graph-owned tables
@@ -32,6 +25,10 @@ GRANT SELECT ON KEYSPACE agent_memory TO ferrosa_user;
 
 -- Application-owned tables (writable by ferrosa_user)
 GRANT MODIFY ON agent_memory.entity_store      TO ferrosa_user;
+GRANT MODIFY ON agent_memory.entity_by_tag     TO ferrosa_user;
+GRANT MODIFY ON agent_memory.artifact_by_tag   TO ferrosa_user;
+GRANT MODIFY ON agent_memory.tag_catalog       TO ferrosa_user;
+GRANT MODIFY ON agent_memory.search_tag_backfill_status TO ferrosa_user;
 GRANT MODIFY ON agent_memory.tool_usage_log    TO ferrosa_user;
 GRANT MODIFY ON agent_memory.temporal_events   TO ferrosa_user;
 GRANT MODIFY ON agent_memory.feedback_outcomes TO ferrosa_user;
@@ -135,34 +132,73 @@ GRANT MODIFY ON agent_memory.tier_root_alias TO ferrosa_user;
 GRANT MODIFY ON agent_memory.tier_root_rule  TO ferrosa_user;
 GRANT MODIFY ON agent_memory.tier_promotion  TO ferrosa_user;
 
--- Knowledge items (migration 055+): the knowledge tier's own store and its
--- state/expiry/version views. Every one is written on the serving path by
--- ingest and the promotion pipeline.
+-- Tier source projection (migration 055): ingest writes the by-root projection
+-- alongside entity_source, so it needs the grant entity_source already has.
+GRANT MODIFY ON agent_memory.entity_source_by_root TO ferrosa_user;
+
+-- Knowledge items (migration 056): the item, its version history and the two
+-- lookup projections are all written on the serving path when knowledge is
+-- captured, revised or expired.
 GRANT MODIFY ON agent_memory.knowledge_item      TO ferrosa_user;
 GRANT MODIFY ON agent_memory.knowledge_version   TO ferrosa_user;
 GRANT MODIFY ON agent_memory.knowledge_by_state  TO ferrosa_user;
 GRANT MODIFY ON agent_memory.knowledge_by_expiry TO ferrosa_user;
+-- Migration 80: every propose and decide moves the item's review row.
+GRANT MODIFY ON agent_memory.knowledge_by_review TO ferrosa_user;
+GRANT MODIFY ON agent_memory.knowledge_review_backfill_status TO ferrosa_user;
+-- Migration 81: the GitHub watcher records a disagreement with a decision.
+GRANT MODIFY ON agent_memory.knowledge_github_disagreement TO ferrosa_user;
 
--- Entity source by root: the reverse index over entity_source, written in the
--- same ingest transaction. entity_source was granted for migration 054 and
--- this view was missed.
-GRANT MODIFY ON agent_memory.entity_source_by_root TO ferrosa_user;
+-- Note-share trust (migrations 057, 060): entitlements are granted and revoked
+-- by the runtime, each read bumps a counter, and every decision is audited.
+GRANT MODIFY ON agent_memory.note_share_entitlements  TO ferrosa_user;
+GRANT MODIFY ON agent_memory.note_share_read_counters TO ferrosa_user;
+GRANT MODIFY ON agent_memory.note_share_audit         TO ferrosa_user;
 
--- Artifact upload: blobs, their state view, links, tags and approvals are all
--- written on the serving path when an artifact is uploaded or reviewed.
--- artifact_reviewer is deliberately absent -- it is read-only at runtime
--- (a single SELECT in artifact_view.rs) and is listed in the test's
--- NO_RUNTIME_WRITE instead.
+-- Memory artifacts (migrations 061-064): content-addressed blobs, review and
+-- approval records, links and tags, all written by the artifact view on the
+-- serving path.
 GRANT MODIFY ON agent_memory.artifact_blob     TO ferrosa_user;
 GRANT MODIFY ON agent_memory.artifact_by_state TO ferrosa_user;
 GRANT MODIFY ON agent_memory.artifact_link     TO ferrosa_user;
 GRANT MODIFY ON agent_memory.artifact_tag      TO ferrosa_user;
+GRANT MODIFY ON agent_memory.artifact_reviewer TO ferrosa_user;
 GRANT MODIFY ON agent_memory.artifact_approval TO ferrosa_user;
 
--- Note sharing: entitlements are written when a share is granted or revoked,
--- the audit row on every access, and the read counter is UPDATEd per read.
-GRANT MODIFY ON agent_memory.note_share_entitlements  TO ferrosa_user;
-GRANT MODIFY ON agent_memory.note_share_audit         TO ferrosa_user;
-GRANT MODIFY ON agent_memory.note_share_read_counters TO ferrosa_user;
+-- Account-scoped launch blueprints (migration 067): the listener answers
+-- blueprint_put on the serving path, so the runtime role must be able to
+-- write the row. Without this an auth-enabled deployment fails on the first
+-- blueprint the operator saves rather than at migration time.
+GRANT MODIFY ON agent_memory.account_blueprints TO ferrosa_user;
+
+-- FAI application revisions (migration 069): CqlStorage writes the revision,
+-- the head pointer and the tenant catalog on the serving path, so the runtime
+-- role must be able to write all three. Without these an auth-enabled
+-- deployment fails on the first application revision it persists.
+GRANT MODIFY ON agent_memory.entity_proposals               TO ferrosa_user;
+GRANT MODIFY ON agent_memory.application_revision_by_id    TO ferrosa_user;
+GRANT MODIFY ON agent_memory.application_revision_head     TO ferrosa_user;
+GRANT MODIFY ON agent_memory.application_catalog_by_tenant TO ferrosa_user;
+
+-- Tenant registry (migration 073): every replica adopts its auth-file tenants
+-- into the registry at startup, and the gateway registers new tenants through
+-- POST /admin/tenants, both as the runtime role. Without these grants adoption
+-- fails on an auth-enabled deployment and no registered tenant gets a worker.
+GRANT MODIFY ON agent_memory.tenant_registry          TO ferrosa_user;
+GRANT MODIFY ON agent_memory.tenant_registry_adoption TO ferrosa_user;
+
+-- Item locator (migration 075): every entity, chunk and segment insert on the
+-- serving path writes its locator row, and the startup backfill records its
+-- progress. Without these grants every ingest fails with Unauthorized.
+GRANT MODIFY ON agent_memory.item_locator                 TO ferrosa_user;
+GRANT MODIFY ON agent_memory.item_locator_backfill_status TO ferrosa_user;
+
+-- Learner pack store (migration 077): p2p-receive stages a received pack,
+-- flips the applied pointer with an LWT and removes dead staging, all as the
+-- runtime role. Without these grants every received pack fails with
+-- Unauthorized on an auth-enabled deployment.
+GRANT MODIFY ON agent_memory.learner_pack_applied     TO ferrosa_user;
+GRANT MODIFY ON agent_memory.learner_pack_stage       TO ferrosa_user;
+GRANT MODIFY ON agent_memory.learner_pack_stage_chunk TO ferrosa_user;
 
 -- graph-owned tables: NOT GRANTED to ferrosa_user on purpose.

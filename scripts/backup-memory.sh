@@ -20,6 +20,7 @@ set -euo pipefail
 # nothing before the pre-flight check.
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKUP_ROOT="${FMEM_BACKUP_DIR:-$HOME/data/ferrosa-memory/backups}"
 CQL_HOST="${FMEM_CQL_HOST:-localhost}"
 # Default to the non-interactive nodes first. MCP/forge clients normally use
@@ -268,9 +269,12 @@ def load_baseline():
         try:
             with open(path) as f:
                 m = json.load(f)
-        except Exception:
+        except (OSError, ValueError) as e:
+            print(f'  baseline candidate {name} skipped: manifest unreadable ({e})', file=sys.stderr)
             continue
-        if m.get('degraded'):
+        # Same rule as backup_manifest_status.py: only an explicit
+        # \"degraded\": false is a good backup (t_35925d6d).
+        if m.get('degraded') is not False:
             continue
         return name, m
     return None, None
@@ -599,29 +603,25 @@ for dir in 2*; do
     fi
 done
 
-# Partition into good and degraded. A degraded run must NOT count toward the
-# good-backup quota — otherwise a week of silently-shrunken dumps evicts the
-# last complete one, which is the failure this guard exists to prevent.
-is_degraded() {
-    python3 -c "
-import json,sys
-try:
-    with open(sys.argv[1]) as f:
-        sys.exit(0 if json.load(f).get('degraded') else 1)
-except Exception:
-    sys.exit(1)
-" "$1/_manifest.json"
-}
-
+# Partition into good, degraded and unverified. A degraded run must NOT count
+# toward the good-backup quota — otherwise a week of silently-shrunken dumps
+# evicts the last complete one, which is the failure this guard exists to
+# prevent. Unverified (a manifest with no boolean `degraded` flag: the 2026-08
+# dumps predate it) used to read as good, so the log said "10 good" while the
+# status file said "last clean backup: never" (t_35925d6d). They are kept, not
+# pruned: no current run writes one, so the set cannot grow.
 GOOD_LIST=""
 DEGRADED_LIST=""
+UNVERIFIED_LIST=""
 for dir in $(ls -1d 2*/ 2>/dev/null | sed 's|/$||'); do
     [ -f "$dir/_manifest.json" ] || continue
-    if is_degraded "$dir"; then
-        DEGRADED_LIST="$DEGRADED_LIST$dir"$'\n'
-    else
-        GOOD_LIST="$GOOD_LIST$dir"$'\n'
-    fi
+    case "$(python3 -I "$SCRIPT_DIR/backup_manifest_status.py" "$dir")" in
+        good)       GOOD_LIST="$GOOD_LIST$dir"$'\n' ;;
+        degraded)   DEGRADED_LIST="$DEGRADED_LIST$dir"$'\n' ;;
+        unverified) UNVERIFIED_LIST="$UNVERIFIED_LIST$dir"$'\n' ;;
+        *) echo "  $dir: backup_manifest_status.py gave no verdict; treating as unverified" >&2
+           UNVERIFIED_LIST="$UNVERIFIED_LIST$dir"$'\n' ;;
+    esac
 done
 
 prune_to() {  # prune_to <newline-list> <keep> <label>
@@ -641,7 +641,11 @@ prune_to "$DEGRADED_LIST" "$MAX_DEGRADED" "degraded"
 
 GOOD_COUNT=$(printf '%s' "$GOOD_LIST" | grep -c . || true)
 DEGRADED_COUNT=$(printf '%s' "$DEGRADED_LIST" | grep -c . || true)
-echo "$(date): retention — ${GOOD_COUNT:-0} good, ${DEGRADED_COUNT:-0} degraded (keep $MAX_BACKUPS/$MAX_DEGRADED)"
+UNVERIFIED_COUNT=$(printf '%s' "$UNVERIFIED_LIST" | grep -c . || true)
+echo "$(date): retention — ${GOOD_COUNT:-0} good, ${DEGRADED_COUNT:-0} degraded, ${UNVERIFIED_COUNT:-0} unverified (keep $MAX_BACKUPS/$MAX_DEGRADED/all)"
+if [ "${GOOD_COUNT:-0}" -eq 0 ]; then
+    echo "$(date): NO clean backup is retained in $BACKUP_ROOT" >&2
+fi
 
 # --- Health marker ----------------------------------------------------------
 # Every run from 2026-08-05 to 2026-08-24 failed (entity_warmth in all 13) and

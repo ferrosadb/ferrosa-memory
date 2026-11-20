@@ -29,10 +29,6 @@
           ],
           "type": "string"
         },
-        "session_id": {
-          "description": "Caller session UUID retained as ingest provenance. It does not move an existing entity or override its type-defined storage scope.",
-          "type": "string"
-        },
         "source_fold_id": {
           "description": "Optional: UUID of the fold (conversation thread) that produced this content. Omit or pass null if not in a fold context. DO NOT pass a file path — this field expects a fold UUID from start_fold, or null.",
           "format": "uuid",

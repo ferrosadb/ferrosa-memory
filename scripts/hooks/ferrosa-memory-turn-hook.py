@@ -494,6 +494,241 @@ def stable_turn_id(payload: dict[str, Any], harness: str, prompt: str, response:
     return digest[:32]
 
 
+# ── capture announcement ─────────────────────────────────────────────────────
+# What this turn is about to write to memory is announced BEFORE it is written,
+# and the operator can stop it. Two rules are load-bearing:
+#
+#   * capture requires a notice. The ingest path refuses to write unless the
+#     announce step delivered one for this exact turn, so nothing is ever
+#     captured that the operator was not told about.
+#   * a hook failure never blocks the session. Announcing is best effort: every
+#     failing path says why on stderr and exits 0.
+#
+# The installed wrapper runs the announce step immediately before the ingest
+# step with the same payload, and both derive the turn key from that payload,
+# so the notice is about the turn that is written -- not about another one.
+
+NOTICE_DIRNAME = "capture-announce"
+NO_CAPTURE_FILENAME = "NO_CAPTURE"
+NOTICE_TTL_SECONDS = 3600
+CAPTURE_OFF_VALUES = frozenset({"off", "0", "false", "no", "disabled"})
+
+
+def hook_dir(args: argparse.Namespace) -> Path:
+    """Where the installed hooks keep their state.
+
+    ``install-agent-hooks.py`` writes FERROSA_MEMORY_HOOK_DIR into the hook env:
+    the directory holding the wrappers, that env file, the stop switch and the
+    capture notices. ``--hook-dir`` overrides it, which is what tests use.
+    """
+    override = getattr(args, "hook_dir", None)
+    if override:
+        return Path(str(override)).expanduser()
+    from_env = os.environ.get("FERROSA_MEMORY_HOOK_DIR")
+    if from_env:
+        return Path(from_env).expanduser()
+    return Path.home() / ".config" / "ferrosa-memory" / "hooks"
+
+
+def stop_switch_path(args: argparse.Namespace) -> Path:
+    """The file whose presence stops every future capture for this install."""
+    return hook_dir(args) / NO_CAPTURE_FILENAME
+
+
+def capture_disabled(args: argparse.Namespace) -> str | None:
+    """Why capture is off, or ``None`` when it is on.
+
+    Either switch stops it: ``FERROSA_MEMORY_CAPTURE=off`` in the hook env, or
+    the NO_CAPTURE file beside the wrappers. Both are named in the notice, so
+    the operator never has to look anything up.
+    """
+    value = (os.environ.get("FERROSA_MEMORY_CAPTURE") or "").strip().lower()
+    if value in CAPTURE_OFF_VALUES:
+        return f"FERROSA_MEMORY_CAPTURE={value}"
+    switch = stop_switch_path(args)
+    if switch.exists():
+        return f"{switch} exists"
+    return None
+
+
+def turn_material(payload: dict[str, Any]) -> tuple[str, str, list[dict[str, str]]]:
+    """Exactly the material ``ingest_turn`` writes, extracted once.
+
+    The announce step and the ingest step both call this on the same payload.
+    That is what makes the notice a statement about the turn that IS written
+    rather than about a turn that was, and it keeps one definition of what a
+    turn contains instead of two that drift.
+    """
+    prompt = extract_prompt(payload)
+    response = extract_response(payload)
+    artifacts = extract_tool_artifacts(payload)
+    if not prompt and not response:
+        prompt, response, transcript_artifacts = transcript_tail(payload)
+        artifacts.extend(transcript_artifacts)
+    return prompt, response, artifacts
+
+
+def _size(chars: int) -> str:
+    if chars >= 1024:
+        return f"{chars / 1024:.1f} kB"
+    return f"{chars} B"
+
+
+def describe_material(prompt: str, response: str, artifacts: list[dict[str, str]]) -> str:
+    parts = []
+    if prompt:
+        parts.append(f"the prompt ({_size(len(prompt))})")
+    if response:
+        parts.append(f"the reply ({_size(len(response))})")
+    if artifacts:
+        parts.append(f"{len(artifacts)} tool artifact(s)")
+    return ", ".join(parts) or "nothing"
+
+
+def notice_path(args: argparse.Namespace, key: str) -> Path:
+    return hook_dir(args) / NOTICE_DIRNAME / f"{key}.json"
+
+
+def prune_notices(args: argparse.Namespace) -> None:
+    """Drop notices whose capture never arrived.
+
+    A notice is consumed by the capture it announced. Anything past the TTL is
+    a turn that never ended -- a killed harness, a crash -- and keeping it would
+    let a later turn be captured on a stale announcement.
+    """
+    directory = hook_dir(args) / NOTICE_DIRNAME
+    if not directory.is_dir():
+        return
+    cutoff = time.time() - NOTICE_TTL_SECONDS
+    for stale in directory.glob("*.json"):
+        try:
+            if stale.stat().st_mtime < cutoff:
+                stale.unlink()
+        except OSError:
+            continue
+
+
+def announce_turn(payload: dict[str, Any], args: argparse.Namespace) -> str | None:
+    """Say what this turn will write, and leave the notice the ingest requires.
+
+    Returns the turn key it announced. ``None`` means no capture was authorised
+    -- nothing to capture, or ``--preview`` asked to see the material without
+    writing anything at all.
+    """
+    prompt, response, artifacts = turn_material(payload)
+    if not prompt and not response:
+        return None
+    key = stable_turn_id(payload, args.harness, prompt, response)
+
+    disabled = capture_disabled(args)
+    if disabled and not getattr(args, "preview", False):
+        # Announcing a capture that the switch will refuse is a notice that
+        # lies. Say what is true instead, and authorise nothing.
+        eprint(
+            f"memory capture is off ({disabled}); nothing will be written for this turn. "
+            "Remove the switch to resume."
+        )
+        return None
+
+    if getattr(args, "preview", False):
+        preview = "\n\n".join(
+            part
+            for part in (
+                f"User: {prompt}" if prompt else "",
+                f"Assistant: {response}" if response else "",
+            )
+            if part
+        )
+        eprint(f"preview of turn {key}: {describe_material(prompt, response, artifacts)}")
+        eprint(preview[:2000])
+        eprint("preview only: nothing was written and nothing is authorised.")
+        return None
+
+    directory = hook_dir(args) / NOTICE_DIRNAME
+    directory.mkdir(parents=True, exist_ok=True)
+    prune_notices(args)
+    notice = {
+        "announced_at_ms": int(time.time() * 1000),
+        "harness": args.harness,
+        "event": payload.get("hook_event_name") or args.event,
+        "session_id": payload.get("session_id") or "",
+        "cwd": cwd_from_payload(payload),
+        "prompt_chars": len(prompt),
+        "response_chars": len(response),
+        "artifacts": len(artifacts),
+    }
+    target = notice_path(args, key)
+    staged = target.with_suffix(".tmp")
+    staged.write_text(json.dumps(notice, indent=2) + "\n")
+    staged.replace(target)
+    eprint(f"about to capture this turn to memory: {describe_material(prompt, response, artifacts)}, turn {key}.")
+    eprint(
+        f"stop it: touch {stop_switch_path(args)}  "
+        "(or set FERROSA_MEMORY_CAPTURE=off in the hook env); without this notice the turn is not captured at all."
+    )
+    return key
+
+
+def notice_pending(args: argparse.Namespace, key: str) -> bool:
+    return notice_path(args, key).is_file()
+
+
+def consume_notice(args: argparse.Namespace, key: str) -> None:
+    """A notice authorises one write, once."""
+    try:
+        notice_path(args, key).unlink()
+    except OSError:
+        pass
+
+
+def capture_gate(args: argparse.Namespace, payload: dict[str, Any]) -> tuple[bool, str]:
+    """Whether this turn may be written to memory, and why not when it may not.
+
+    The only way through: something to capture, capture not stopped, and a
+    delivered notice for this exact turn. A hook never captures anything the
+    operator was not told about, so a missing notice is a refusal and not a
+    silent capture.
+    """
+    prompt, response, _artifacts = turn_material(payload)
+    if not prompt and not response:
+        return False, "nothing to capture"
+    disabled = capture_disabled(args)
+    if disabled:
+        return False, f"capture is off ({disabled}); nothing was written. Remove the switch to resume."
+    key = stable_turn_id(payload, args.harness, prompt, response)
+    if not notice_pending(args, key):
+        return False, (
+            "no announcement was delivered for this turn, so nothing was written. "
+            "The installed wrapper runs the announce step first; a hook run by hand "
+            "must run --mode announce before --mode ingest-turn."
+        )
+    consume_notice(args, key)
+    return True, key
+
+
+def note_imminent_capture(args: argparse.Namespace, payload: dict[str, Any]) -> None:
+    """The heads-up the operator gets while the turn is still running.
+
+    Without it the only notice would arrive as the turn ends, and the stop
+    switch would be unreachable in time. Never blocks a session, never raises.
+    """
+    if not getattr(args, "notice", True):
+        return
+    try:
+        disabled = capture_disabled(args)
+        if disabled:
+            eprint(f"memory capture is off ({disabled}); nothing from this turn will be written.")
+            return
+        prompt, _response, _artifacts = turn_material(payload)
+        so_far = f" (the prompt is {_size(len(prompt))} so far)" if prompt else ""
+        eprint(
+            f"this turn will be captured to memory when it ends{so_far}; "
+            f"stop it with: touch {stop_switch_path(args)} (or FERROSA_MEMORY_CAPTURE=off)."
+        )
+    except Exception as exc:  # a notice must never be what breaks a session
+        eprint(f"could not report the capture notice: {exc}")
+
+
 def content_blocks(result: Any) -> list[str]:
     blocks = []
     if isinstance(result, dict):
@@ -864,12 +1099,7 @@ def recall_context(client: McpClient, payload: dict[str, Any], args: argparse.Na
 
 
 def ingest_turn(client: McpClient, payload: dict[str, Any], args: argparse.Namespace) -> None:
-    prompt = extract_prompt(payload)
-    response = extract_response(payload)
-    artifacts = extract_tool_artifacts(payload)
-    if not prompt and not response:
-        prompt, response, transcript_artifacts = transcript_tail(payload)
-        artifacts.extend(transcript_artifacts)
+    prompt, response, artifacts = turn_material(payload)
     if not prompt and not response:
         return
     cwd = cwd_from_payload(payload)
@@ -1070,13 +1300,38 @@ def emit_session_start(session_id: str, output_format: str) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["session-start", "recall", "ingest-turn"], default="recall")
+    parser.add_argument(
+        "--mode",
+        choices=["session-start", "recall", "ingest-turn", "announce"],
+        default="recall",
+        help="'announce' says what the turn will write and leaves the notice that lets "
+        "'ingest-turn' write it; run it immediately before every ingest.",
+    )
     parser.add_argument(
         "--harness",
         choices=["codex", "claude", "hermes", "pi", "generic"],
         default="generic",
     )
     parser.add_argument("--event", default="")
+    parser.add_argument(
+        "--hook-dir",
+        default=None,
+        help="Directory holding the installed wrappers, the hook env and the capture stop "
+        "switch (default: $FERROSA_MEMORY_HOOK_DIR, else ~/.config/ferrosa-memory/hooks).",
+    )
+    parser.add_argument(
+        "--preview",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="With --mode announce: print what this turn would write and write nothing, "
+        "not even a notice -- so a preview can never authorise a capture.",
+    )
+    parser.add_argument(
+        "--notice",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("FERROSA_MEMORY_NOTICE", True),
+        help="Print the pre-turn capture heads-up in recall mode.",
+    )
     parser.add_argument("--format", choices=["plain", "codex-json", "hermes-json"], default="plain")
     parser.add_argument("--mcp-url", default=os.environ.get("FERROSA_MEMORY_MCP_URL", DEFAULT_URL))
     parser.add_argument("--timeout", type=float, default=float(os.environ.get("FERROSA_MEMORY_HOOK_TIMEOUT", "8")))
@@ -1122,6 +1377,24 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     payload = read_payload()
+    if args.mode == "announce":
+        # Best effort by construction: failing to announce must never stop the
+        # session, and must never be mistaken for authorising a capture.
+        try:
+            announce_turn(payload, args)
+        except Exception as exc:  # a hook never blocks the session
+            eprint(f"announce failed: {exc}")
+        return 0
+    if args.mode == "recall":
+        note_imminent_capture(args, payload)
+    if args.mode == "ingest-turn":
+        # Gated before the server is touched: the gate is about consent, not
+        # about reachability.
+        allowed, why = capture_gate(args, payload)
+        if not allowed:
+            if why != "nothing to capture":
+                eprint(why)
+            return 0
     try:
         client = McpClient(args.mcp_url, args.timeout)
         client.initialize()

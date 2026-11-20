@@ -62,6 +62,16 @@ password = "ferrosa_admin"
 admin_username = "ferrosa_admin"
 admin_password = "ferrosa_admin"
 
+# Enterprise only. REQUIRED when the auth file has a kind = "gateway" principal
+# (the server refuses to start without it). Every gateway request is re-checked
+# against the control plane's tenant grant rows (memory-tenant-grants/v1) by a
+# separate session, on the same cluster as [ferrosa], logged in as this user.
+# The login must hold ONLY the memory_grant_reader role (ferrosa-dbaas
+# migrations 44 and 45). Give exactly one of password / password_env.
+# [control_plane_grants]
+# username = "fmem_grant_reader"
+# password_env = "FMEM_CONTROL_PLANE_GRANTS_PASSWORD"
+
 [memory]
 # default_ttl_days = 7
 # fold_ttl_days = 30
@@ -70,6 +80,11 @@ admin_password = "ferrosa_admin"
 # confidence_gate = 0.7
 # max_memo_results = 50
 
+# Optional immutable ontology content. When set, the server validates
+# manifest.json, every resource digest, and every Datalog rule before startup.
+[ontology]
+# package_dir = "/usr/share/ferrosa/ontology/ferrosa.first-run"
+
 [retrieval]
 # Default ranked results returned by retrieval tools when k/limit is omitted.
 # Keep live agent defaults compact to control context size. Use the eval profile
@@ -77,6 +92,11 @@ admin_password = "ferrosa_admin"
 default_limit = 10
 
 [search]
+# Reserved skills in default search; relevance is a bounded heuristic, not probability.
+# Only skills strictly above the threshold appear. Zero skill_limit disables reservation.
+skill_min_relevance = 0.6
+skill_limit = 1
+# Change live and persist: fmem tune set skill_min_relevance=60% skill_limit=2
 # Rerank tunables — see SearchConfig in config.rs for details.
 # rerank_min_candidates = 2
 # rerank_max_candidates = 50

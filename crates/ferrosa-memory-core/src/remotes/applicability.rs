@@ -318,6 +318,122 @@ fn sorted(values: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A frame with nothing decided. Every test starts here and sets only the
+    /// dimension it is about, so a failure names one thing.
+    fn unknown_frame() -> ApplicabilityFrame {
+        ApplicabilityFrame {
+            namespaces: Vec::new(),
+            host_os: None,
+            container_runtime: None,
+            hardware: Vec::new(),
+            required_tags: Vec::new(),
+            excluded_tags: Vec::new(),
+            confidence: 0.0,
+        }
+    }
+
+    /// The comparison this module exists to get right.
+    ///
+    /// Remote memory that requires a tag the local scope EXCLUDES does not
+    /// apply here, and saying otherwise activates wrong-environment memory —
+    /// which the module header names as the failure to avoid. Disjoint, and
+    /// reviewed.
+    #[test]
+    fn required_tags_that_the_other_side_excludes_are_disjoint() {
+        let mut remote = unknown_frame();
+        remote.required_tags = vec!["gpu".into()];
+        let mut current = unknown_frame();
+        current.excluded_tags = vec!["gpu".into()];
+
+        let out = compare_applicability(&remote, &current);
+        assert_eq!(out.kind, ApplicabilityMatch::Disjoint);
+        assert!(out.requires_review);
+        assert!(
+            out.reasons.iter().any(|r| r.contains("required_tags")),
+            "the reason must name the dimension: {:?}",
+            out.reasons
+        );
+    }
+
+    /// The same conflict from the other direction. Written separately because
+    /// the code has two branches and a symmetric-looking function can easily
+    /// check only one of them.
+    #[test]
+    fn the_exclusion_conflict_is_symmetric() {
+        let mut remote = unknown_frame();
+        remote.excluded_tags = vec!["arm64".into()];
+        let mut current = unknown_frame();
+        current.required_tags = vec!["arm64".into()];
+
+        let out = compare_applicability(&remote, &current);
+        assert_eq!(out.kind, ApplicabilityMatch::Disjoint);
+        assert!(out.requires_review);
+    }
+
+    /// Same OS, different container runtime.
+    ///
+    /// Not disjoint — the memory may well be relevant — but not safely
+    /// automatic either: a podman answer applied on a docker host is the
+    /// failure mode that made runtime a dimension in the first place.
+    #[test]
+    fn one_os_with_two_runtimes_is_conflict_prone_not_exact() {
+        let mut remote = unknown_frame();
+        remote.host_os = Some("linux".into());
+        remote.container_runtime = Some("podman".into());
+        let mut current = unknown_frame();
+        current.host_os = Some("linux".into());
+        current.container_runtime = Some("docker".into());
+
+        let out = compare_applicability(&remote, &current);
+        assert_eq!(out.kind, ApplicabilityMatch::ConflictProne);
+        assert!(out.requires_review);
+        assert!(
+            out.reasons.iter().any(|r| r.contains("container runtime")),
+            "{:?}",
+            out.reasons
+        );
+    }
+
+    /// Everything known agrees. The only outcome that does NOT require review,
+    /// which is why it is worth pinning: widening it silently would let
+    /// partial matches through unreviewed.
+    #[test]
+    fn frames_that_agree_on_every_known_dimension_are_exact() {
+        let mut remote = unknown_frame();
+        remote.host_os = Some("macos".into());
+        remote.container_runtime = Some("docker".into());
+        remote.required_tags = vec!["ci".into(), "arm64".into()];
+        let mut current = unknown_frame();
+        current.host_os = Some("macos".into());
+        current.container_runtime = Some("docker".into());
+        // Deliberately the other order: agreement is about the SET, and a
+        // comparison that depended on order would be wrong in a way nobody
+        // would notice until two machines listed their tags differently.
+        current.required_tags = vec!["arm64".into(), "ci".into()];
+
+        let out = compare_applicability(&remote, &current);
+        assert_eq!(out.kind, ApplicabilityMatch::Exact);
+        assert!(
+            !out.requires_review,
+            "an exact match must not demand review"
+        );
+    }
+
+    /// Some agreement, not total. Must still be reviewed — this is the case
+    /// that would quietly become Exact if the equality above were loosened.
+    #[test]
+    fn partial_agreement_is_partial_and_still_reviewed() {
+        let mut remote = unknown_frame();
+        remote.host_os = Some("linux".into());
+        remote.required_tags = vec!["gpu".into()];
+        let mut current = unknown_frame();
+        current.host_os = Some("linux".into());
+
+        let out = compare_applicability(&remote, &current);
+        assert_eq!(out.kind, ApplicabilityMatch::Partial);
+        assert!(out.requires_review);
+    }
     use super::*;
 
     fn frame(

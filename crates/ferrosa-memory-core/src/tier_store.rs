@@ -1889,7 +1889,9 @@ mod tests {
             .iter()
             .map(|rule| crate::datalog::parse_rule(rule).expect("registry rule must parse"))
             .collect();
-        crate::datalog::evaluate(&rules, &loaded.facts, 64, 10_000).0
+        crate::datalog::evaluate(&rules, &loaded.facts, 64, 10_000)
+            .expect("the tier program stratifies")
+            .0
     }
 
     #[tokio::test]

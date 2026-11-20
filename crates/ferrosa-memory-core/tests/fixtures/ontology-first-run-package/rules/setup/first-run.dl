@@ -1,0 +1,1 @@
+first_run(Component, "ready") :- component(Component), configured(Component, "true"), health(Component, "healthy").

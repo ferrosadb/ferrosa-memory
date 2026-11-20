@@ -229,9 +229,17 @@ impl HealthMonitor {
             embedding,
             reranker,
         };
-        if let Ok(mut guard) = self.snapshot.lock() {
-            *guard = next;
-        }
+        // A poisoned lock means a reader panicked while holding it. The snapshot
+        // is replaced whole here, so nothing half-written survives: recover the
+        // guard and say so, rather than silently freezing the last snapshot.
+        let mut guard = self.snapshot.lock().unwrap_or_else(|poisoned| {
+            tracing::error!(
+                "debug_stop: health snapshot lock was poisoned by a panicked holder; \
+                 recovering and overwriting it with a fresh probe"
+            );
+            poisoned.into_inner()
+        });
+        *guard = next;
     }
 
     /// Probe forever at `interval`; spawn on the runtime at startup.
@@ -398,16 +406,54 @@ mod tests {
         assert_eq!(endpoint_authority("http://example.com"), None);
     }
 
+    /// A panicked reader poisons the lock. The next probe must still publish,
+    /// not leave the last snapshot frozen in place.
     #[tokio::test]
-    #[ignore = "requires the live 3-node dev cluster on 19042-19044"]
-    async fn monitor_probes_live_cluster_reachability() {
+    async fn probe_publishes_through_a_poisoned_lock() {
+        let snapshot = Arc::new(Mutex::new(snap(3, 3)));
+        let poisoner = Arc::clone(&snapshot);
+        let joined = std::thread::spawn(move || {
+            let _guard = poisoner.lock().expect("lock before poisoning");
+            panic!("deliberate panic while holding the snapshot lock");
+        })
+        .join();
+        assert!(joined.is_err(), "the poisoning thread must have panicked");
+        assert!(snapshot.is_poisoned(), "precondition: the lock is poisoned");
+
+        let monitor = HealthMonitor::new(Vec::new(), None, None, Arc::clone(&snapshot));
+        monitor.probe_once().await;
+        let s = snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(s.db_nodes_total, 0, "the probe overwrote the old snapshot");
+        assert_eq!(s.db_nodes_up, 0);
+    }
+
+    /// Bind a loopback listener and return it with its `host:port`.
+    async fn local_listener() -> (tokio::net::TcpListener, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 127.0.0.1:0 for a stand-in DB node");
+        let addr = listener.local_addr().expect("listener address").to_string();
+        (listener, addr)
+    }
+
+    /// The monitor probes real sockets: two listening stand-in nodes read as
+    /// up, a node whose listener was closed reads as down, and an unbound
+    /// provider port reads as Down. Nothing here is faked; the sockets are
+    /// local, so the test needs no cluster.
+    #[tokio::test]
+    async fn monitor_probes_real_socket_reachability() {
+        let (_node_a, addr_a) = local_listener().await;
+        let (_node_b, addr_b) = local_listener().await;
+        let (node_c, addr_c) = local_listener().await;
+        // Closing the third listener frees its port, so it refuses connections.
+        drop(node_c);
+
         let snapshot = Arc::new(Mutex::new(HealthSnapshot::default()));
         let monitor = HealthMonitor::new(
-            vec![
-                "127.0.0.1:19042".to_string(),
-                "127.0.0.1:19043".to_string(),
-                "127.0.0.1:19044".to_string(),
-            ],
+            vec![addr_a, addr_b, addr_c],
             // a port that nothing listens on → must read as Down (honest, not faked)
             Some("127.0.0.1:1".to_string()),
             None,
@@ -416,7 +462,10 @@ mod tests {
         monitor.probe_once().await;
         let s = snapshot.lock().unwrap().clone();
         assert_eq!(s.db_nodes_total, 3);
-        assert_eq!(s.db_nodes_up, 3, "all 3 dev nodes should be reachable");
+        assert_eq!(
+            s.db_nodes_up, 2,
+            "the two listening nodes are up, the closed one is not"
+        );
         assert!(s.quorum());
         assert_eq!(
             s.embedding,

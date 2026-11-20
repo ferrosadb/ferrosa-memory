@@ -126,6 +126,37 @@ Ferrosa behavior locally. If a public Ferrosa interface cannot express a needed
 operation, the fix belongs in Ferrosa's public graph/query surface rather than in
 a private backing-table workaround.
 
+## Search review and tuning
+
+Use `fmem search "rust" --review` to inspect and rate results. At the review
+prompt, `+ 1` marks result 1 useful, `- 2` marks result 2 irrelevant, and `0 3`
+marks result 3 neutral. `show 1` displays the full result. `apply` saves the
+ratings and reruns the search; `rerun` discards pending ratings and searches
+again. `q` or end of input exits without saving pending ratings. Feedback names
+the search's query ID, so another attached agent's search cannot redirect it.
+
+Search settings live on the MCP server and apply to every attached agent:
+
+```sh
+fmem tune show
+fmem tune set skill_min_relevance=60% skill_limit=2
+fmem tune set fusion.document_bm25_weight=4
+```
+
+Changes take effect immediately and are persisted to the server's existing
+configuration file. A server without a writable config path refuses a persistent
+edit. Inside review, use `tune skill_limit=2` or another `NAME=VALUE` setting to
+save and rerun. Set a fusion weight to `null` to restore its profile default.
+
+Default searches reserve one skill whose relevance is strictly above 60%, with
+its description included. Both values are tunable; `skill_limit=0` disables the
+reservation. Relevance is a bounded heuristic, not a calibrated probability:
+an explicit whole-name match scores 100%, while other matches use the existing
+skill signals capped at 100%. Skill reservation respects result limits, category
+filters, and session-only scope. Explicit retrieval-leg/profile selections stay
+isolated for comparison. Per-search `--skill-limit` and
+`--skill-min-relevance 75%` overrides leave server defaults unchanged.
+
 ## Tools
 
 The current snapshot contains 95 MCP tool definitions. The default
@@ -152,7 +183,7 @@ stale cursor returns current version plus safe restart arguments. See the
 | Skills | `ingest_skill`, `invoke_skill`, `verify_skill`, `retrieve_skills_for_context` | Skill lifecycle: ingest, invoke, verify, retrieve |
 | Intentions | `set_intention`, `check_intentions`, `complete_intention`, `list_intentions`, `snooze_intention` | Prospective memory — deferred actions triggered by topic, file pattern, duration, or context |
 | Batch ops | `batch_update_entities`, `batch_delete_entities`, `delete_session` | Bulk entity updates, deletions, and scoped cleanup |
-| Knowledge plane | `run_consolidation`, `enrich_entities`, `importance_score`, `predict_needed`, `spread_activation`, `find_duplicates`, `recursive_explore`, `query_derived`, `list_derived_cache` | Consolidation, scoring, associative recall, recursive search, and derived-fact access |
+| Knowledge plane | `run_consolidation`, `enrich_entities`, `importance_score`, `predict_needed`, `spread_activation`, `find_duplicates`, `recursive_explore`, `query_derived`, `evaluate`, `list_derived_cache` | Consolidation, scoring, associative recall, recursive search, derived-fact access, and read-only evaluation of caller-supplied Datalog rules |
 | Governance | `manage_rules`, `manage_claims`, `manage_approvals`, `manage_aliases`, `explain_derived`, `get_effective_rule_set`, `promote_predicate`, `promote_memory`, `demote_memory` | Rule governance, claims, approvals, explanations, and memory promotion |
 | Maintenance | `get_stats`, `migration_status`, `record_outcome`, `ensure_parent_tag` | Health stats, schema status, strategy feedback, and tag hierarchy |
 | Management | `describe` | Read-only, management-safe self-description (contract `ferrosa-memory.system.describe.v1`): identity, runtime/store health, redacted config, live ferrosa cluster info, summary statistics, schema drift, capabilities, and management actions |
@@ -208,12 +239,17 @@ with recall held at **1.00**.
 
 The [`skills/`](skills/) directory ships portable agent **skills** (slash-command
 playbooks) that the installer copies into your agent skill directory
-(`~/.claude/skills/` by default; `--no-skills` to opt out):
+(`~/.claude/skills/` by default; `--no-skills` to opt out). A same-named entry that is a
+symlink is warned about and skipped — pass `--replace-symlinked-skills` to replace it
+with the released snapshot instead:
 
 - `/memory-session-start` — restore context (`check_intentions` + `hybrid_search`) at session start
 - `/set-foresight` — declare a time-bounded fact
 - `/consolidate-wrapup` — force a consolidation pass at the end of a session
-- `/defer`, `/whats-next`, `/roadmap` — capture and surface follow-up work (needs the [`forge`](https://github.com/ferrosadb/forge) companion task board)
+- `/defer`, `/whats-next`, `/roadmap`, `/forge` — capture, surface and work follow-up items on the [`forge`](https://github.com/ferrosadb/forge) companion task board
+
+Every hook that writes to memory announces what it is about to write, before it writes
+it, and stops if you say so; see [`docs/agent-hooks.md`](docs/agent-hooks.md).
 
 See [`skills/README.md`](skills/README.md).
 
@@ -285,9 +321,29 @@ Probe semantics differ on purpose:
 
 - `GET /healthz/live` reports process liveness only
 - `GET /health` is an alias of `/healthz/live`
-- `GET /healthz/ready` reports whether the Ferrosa-facing data-plane clients are currently ready for MCP traffic. Under the role-aware boundary, that means auth + app-table CQL + enabled public query endpoints are healthy. It must not require graph-table `MODIFY` to report ready.
+- `GET /healthz/ready` returns HTTP 200 only after schema setup and the current serving session's transport, metadata, application point read, and tenant-registry point read succeed. HTTP 503 includes a sanitized JSON report with the connection generation, current phase and elapsed time, observed checks (unobserved checks are `null`), failure class, and the next scheduled retry when known. It does not require graph-table `MODIFY`; this CQL readiness report does not attest individual query endpoints or tenant-worker coverage. The library's existing `serve_http` API retains its boolean callback and text responses; `serve_http_with_readiness_report` opts into structured reports.
+- The structured report's `tenant_registry` observation is `null` until the first registry poll completes. It separately reports registration writes, adoption-marker writes, registry reads, traversal progress, the last successful read/full traversal, actual owned live worker tasks, and eligible tenants still pending in the current poll. A completed traversal does not imply complete worker coverage; unvisited pages remain uncounted, and disabled consolidation leaves pending worker coverage unknown. These observations do not change the database readiness boolean.
+- Registry discovery reads at most 32 rows and starts at most 32 new workers per poll by default. `FERROSA_REGISTRY_PAGE_SIZE` and `FERROSA_REGISTRY_MAX_NEW_WORKERS` configure those batch sizes (1–1024 rows and 1–32 new workers, respectively). There is no worker-population cap: existing tenant lease/backoff loops remain live while later registrations are discovered. Batch limits are policy defaults, not measured capacity or performance claims.
+
+Identity and counters (unauthenticated, like `/health`):
+
+- `GET /version` returns `{"version": "<workspace semver>", "git_sha": "<sha>"}`
+  from build-time values. `git_sha` comes from `FERROSA_BUILD_SHA` (or git at
+  build time) and is `null` when the build could not learn it, never a guess.
+- `GET /metrics` is the Prometheus scrape. It always carries
+  `ferrosa_memory_build_info{version,git_sha} 1`; every other series is a
+  labelled vector that appears once a tool call first records into it:
+  `ferrosa_memory_entity_upserts_total{tenant_id,result}` (result `new`,
+  `matched`, `updated`, `superseded`),
+  `ferrosa_memory_retrieval_latency_ms{strategy}` (strategy is the retrieval
+  tool: `hybrid_search`, `retrieve_entities`, `search_context_segments`,
+  `retrieve_fold_context`, `retrieve_skills_for_context`),
+  `ferrosa_memory_memo_hits_total` / `ferrosa_memory_memo_misses_total`
+  `{model_version,tenant_id}`, `ferrosa_memory_consolidation_runs_total{tenant_id,status}`,
+  and `ferrosa_memory_search_step_latency_ms{step}`.
 
 ```sh
+curl -sk https://127.0.0.1:8765/version
 curl -sk https://127.0.0.1:8765/health
 curl -sk https://127.0.0.1:8765/healthz/live
 curl -sk https://127.0.0.1:8765/healthz/ready
@@ -483,8 +539,10 @@ Shared HTTP mode requires:
 crates/
   ferrosa-memory-core/   Shared library, storage abstractions, tool handlers, HTTP/workbench
   ferrosa-memory-mcp/    MCP server binary
+  fmem-cli/              The `fmem` command-line client
+  ferrosa-memory-p2p/    Peer-to-peer memory sharing: packs, pack crypto, peer sessions
+  ferrosa-peer-path/     WebRTC data-channel transport and its packet budget
   ferrosa-memory-batch/  Nightly routing guideline job
-  ferrosa-memory-sync/   Cross-device sync binary
   ferrosa-memory-eval/   Evaluation runner and scenarios
 ddl/                     CQL schema definitions
 specs/                   Architecture, DSM, threat model, FMEA, project plan
@@ -502,6 +560,8 @@ The design addresses threats identified by MCPShield, MemoryGraft, and the LLM A
 - **Memory poisoning defense** — confidence gating, retrieval anomaly detection (>3σ), append-only audit log
 - **Injection prevention** — all CQL/Cypher queries use parameterized prepared statements
 - **Privacy** — raw trajectories compressed and archived to Glacier within 30 days; cascade delete per session
+- **Human-only approval** — rules and claims authorize only through a person approving from a controller device; agent tool calls and self-approval are refused
+- **Optional two-person rule** — with `enhanced_security_mode` on (`[security] enhanced_security_mode = true` in the config, or `FERROSA_MEMORY_ENHANCED_SECURITY_MODE=1`/`true` in the environment; the env var wins), a rule or claim authorizes only after approvals by two different controller devices of the same artifact kind, reference, and reviewed version, each with a required review note. The mode is read once at startup and logged with its source; changing it requires a restart, and disabling it does not cancel approvals recorded while it was on. The same device approving twice is refused with `duplicate_device_approval`, and artifacts waiting for their second approval stay unauthorized — fail closed.
 
 See [`specs/threat-model.md`](specs/threat-model.md) for the full STRIDE analysis.
 
@@ -525,7 +585,7 @@ Full citations in [`product/spec.md`](product/spec.md).
 # Format, lint, test
 cargo fmt
 cargo clippy --workspace -- -D warnings
-cargo test --workspace
+cargo nextest run --workspace --all-features   # default profile; see CONTRIBUTING.md
 
 # Coverage
 cargo llvm-cov --workspace

@@ -343,15 +343,58 @@ pub async fn smart_ingest(
             best_match.entity_id,
         )
         .await?;
-        // Create supersession edge
-        let _ = crate::graph_write::create_supersedes_edge(
+        // Two writes, because they answer two different questions, and the
+        // temporal chain cannot stand in for the edge.
+        //
+        // The edge links NEW to OLD — two different entities. A temporal fact
+        // chain is per entity, so `write_temporal_fact` on the new id has no
+        // prior fact to supersede and emits no edge at all. Dropping the edge
+        // in favour of the fact empties `supersedes` outright; a test asserting
+        // both is what caught that.
+        //
+        // Neither result is discarded. `delete_typed_edges_referencing_entity`
+        // has ALREADY run by this point, so a silent failure here leaves the
+        // old entity's edges deleted with nothing recording where they went —
+        // strictly worse than refusing the supersession.
+        if let Err(e) = crate::graph_write::create_supersedes_edge(
             storage,
             ctx,
             new_id,
             best_match.entity_id,
             new_id,
         )
-        .await;
+        .await
+        {
+            tracing::error!(
+                new_id = %new_id, old_id = %best_match.entity_id, removed_edges,
+                error = %e,
+                "smart_ingest: SUPERSEDED but the SUPERSEDES edge failed to write; \
+                 the old entity's edges are already gone and nothing links them"
+            );
+            return Err(e);
+        }
+
+        // And the fact: what this entity now says, and from when. This is the
+        // half that was never written — `temporal_events` held zero rows on a
+        // tenant with 103,664 entities, so the graph could say one entity
+        // replaced another but never what changed.
+        if let Err(e) = crate::temporal::write_temporal_fact(
+            storage,
+            ctx,
+            new_id,
+            content,
+            storage_session,
+            1.0,
+        )
+        .await
+        {
+            tracing::error!(
+                new_id = %new_id, old_id = %best_match.entity_id, error = %e,
+                "smart_ingest: SUPERSEDED and edged, but the temporal fact failed \
+                 to write; the supersession has no recorded content"
+            );
+            return Err(e);
+        }
         tracing::info!(
             new_id = %new_id,
             old_id = %best_match.entity_id,
@@ -1271,6 +1314,94 @@ mod tests {
                 .iter()
                 .any(|edge| edge.src_id == unrelated_src_id && edge.dst_id == unrelated_dst_id),
             "supersede cleanup should preserve unrelated typed_edges"
+        );
+    }
+
+    /// A supersession must be recorded as a temporal fact, not only as an edge.
+    ///
+    /// `temporal_events` and `supersedes` both held ZERO rows on the live
+    /// cluster after 103,664 entities were ingested. The supersede branch here
+    /// writes a SUPERSEDES edge directly and never records the fact, so the
+    /// temporal chain — what this entity used to say, and when that stopped
+    /// being true — is never written for the one event that is unambiguously a
+    /// change of truth.
+    ///
+    /// `temporal::write_temporal_fact` already does both halves: it invalidates
+    /// the prior fact, sets `supersedes_id`, and creates the SUPERSEDES edge.
+    /// Calling it here is what makes a supersession visible to a reader asking
+    /// "what did this used to be?".
+    #[tokio::test]
+    async fn superseding_an_entity_records_a_temporal_fact() {
+        use crate::storage::Storage;
+        use crate::storage::mock::MockStorage;
+        use crate::types::EntityEntry;
+
+        let store = MockStorage::new();
+        let ctx = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "test".into(),
+        };
+        let session_id = Uuid::new_v4();
+        let storage_session = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
+        let old_entity_id = Uuid::new_v4();
+
+        store
+            .entity_put(
+                &ctx,
+                &EntityEntry {
+                    tenant_id: ctx.tenant_id,
+                    entity_id: old_entity_id,
+                    session_id: storage_session,
+                    entity_name: "Old Topic".into(),
+                    entity_type: "concept".into(),
+                    context_snippet: "alpha beta gamma".into(),
+                    created_at: chrono::Utc::now(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let result = smart_ingest(
+            &store,
+            &ctx,
+            session_id,
+            "alpha beta delta",
+            "concept",
+            Some(&[0.1, 0.2]),
+            None,
+            &IngestConfig::default(),
+            Some("New Topic"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, IngestDecision::Superseded { .. }),
+            "fixture must reach the supersede branch, or this proves nothing: {result:?}"
+        );
+
+        let events = store.temporal_events.lock().await.clone();
+        assert!(
+            !events.is_empty(),
+            "superseding an entity must record a temporal fact; temporal_events is empty"
+        );
+        assert!(
+            events.iter().any(|e| e.entity_id == old_entity_id
+                || matches!(&result, IngestDecision::Superseded { new_entity_id, .. }
+                            if e.entity_id == *new_entity_id)),
+            "the fact must be recorded against the entity that changed: {events:?}"
+        );
+
+        // The point of the exercise: `supersedes` must actually fill. The
+        // temporal fact alone is not enough — a fact chain is per entity, and
+        // the supersession that matters here spans TWO entities, the new one
+        // replacing the old.
+        let edges = store.edges.lock().await.clone();
+        assert!(
+            edges.iter().any(|e| e.edge_type == "SUPERSEDES"),
+            "a supersession must leave a SUPERSEDES edge linking new to old; \
+             edges were {edges:?}"
         );
     }
 

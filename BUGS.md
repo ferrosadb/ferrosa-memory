@@ -6,7 +6,8 @@ Bugs are filed against whichever component owns the fix.
 Reproduction tests for ferrosa-protocol issues: `crates/ferrosa-memory-core/tests/ferrosa_bugs.rs`
 
 ```sh
-cargo test -p ferrosa-memory-core --test ferrosa_bugs -- --ignored --nocapture
+export $(scripts/start-test-cluster.sh --env)
+cargo nextest run --profile needs_cluster -p ferrosa-memory-core --test ferrosa_bugs
 ```
 
 ---
@@ -187,7 +188,7 @@ longer required for correctness. The older status notes below are superseded.
 when a normal scan of the same table returns the inserted row.
 
 **Reproduce:** Run
-`cargo test -p ferrosa-memory-core --test ferrosa_bugs open_fulltext_index_returns_inserted_rows -- --ignored --nocapture`
+`cargo nextest run --profile needs_cluster -p ferrosa-memory-core --test ferrosa_bugs open_fulltext_index_returns_inserted_rows`
 against a live Ferrosa cluster. On June 15, 2026, this failed against the local
 cluster on port `19042`: the probe row was visible via a normal scan but
 `fts_match` returned `0` rows.
@@ -257,10 +258,10 @@ compaction and limiting storage management.
 
 | # | Issue | PR |
 |---|-------|----|
-| `create_edge` MERGE omitted `tenant_id`/`session_id` from relationship key — edges silently dropped or unretrievable | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) |
-| `hybrid_search` did not cross session boundary — entities stored under nil-session UUID were invisible to live sessions | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) |
-| No `list_entities` tool for structured equality filtering (status, entity_type, assignee, properties) | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) |
-| First-use setup: circular bootstrap — MCP PREPARE statements issued before keyspace migrations run, causing infinite reconnect loop | [#28](https://github.com/ferrosadb/ferrosa-memory/pull/28) |
+| `create_edge` MERGE omitted `tenant_id`/`session_id` from relationship key — edges silently dropped or unretrievable | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) <!-- memory-public-ok: historical PR, exists only on the old public repo --> |
+| `hybrid_search` did not cross session boundary — entities stored under nil-session UUID were invisible to live sessions | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) <!-- memory-public-ok: historical PR, exists only on the old public repo --> |
+| No `list_entities` tool for structured equality filtering (status, entity_type, assignee, properties) | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) <!-- memory-public-ok: historical PR, exists only on the old public repo --> |
+| First-use setup: circular bootstrap — MCP PREPARE statements issued before keyspace migrations run, causing infinite reconnect loop | [#28](https://github.com/ferrosadb/ferrosa-memory/pull/28) <!-- memory-public-ok: historical PR, exists only on the old public repo --> |
 
 ## Fixed in 0.11.0 (ferrosa-memory-mcp)
 

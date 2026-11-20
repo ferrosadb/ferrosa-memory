@@ -1,0 +1,136 @@
+#!/bin/sh
+# ferrosa-memory-mcp-launch — the plugin's MCP server entry (stdio).
+#
+# Resolves ferrosa-memory-mcp (libexec/resolve.sh), checks the config it will
+# run with, waits a bounded time for the Ferrosa node it names, then execs the
+# server with that config. Any failure exits non-zero with one plain reason on
+# stderr, which the harness shows as a failed MCP server. It never waits
+# unbounded, and never writes to stdout, which is the protocol channel.
+#
+# Config, first set wins:
+#   FERROSA_MEMORY_PLUGIN_CONFIG   the plugin's `config_file` option
+#   FERROSA_MEMORY_CONFIG          the server's own override
+#   $FERROSA_HOME/config/ferrosa-memory-stdio.toml   (FERROSA_HOME default ~/.ferrosa)
+#
+# Refused configs:
+#   - a [server] transport other than "stdio": the server would not speak on stdin
+#   - no [server] tenant_id: the server invents a random tenant on each launch,
+#     so every session would start in an empty memory
+#   - a tenant_id differing from the plugin's `tenant` option, when that is set
+#
+# Readiness: the first [ferrosa] contact point must accept a TCP connection
+# within FERROSA_MEMORY_READY_TIMEOUT seconds (default 15). The probe needs
+# `nc`; without it the launch is refused unless FERROSA_MEMORY_SKIP_READY_PROBE=1,
+# which is logged on every launch.
+#
+# Remote-upstream (mux) mode: when the plugin's `upstream_remote` option names a
+# remote registered with `fmem remote add` (FERROSA_MEMORY_PLUGIN_UPSTREAM), the
+# server still runs here over stdio, but its mux sends memory calls to that
+# remote and serves brokered local providers (the listener's tools) beside them.
+# Then, instead of the readiness probe:
+#   - `fmem remote credential <remote> --check-upstream` must pass: registered,
+#     the registry default, and a 0600 credential file this user owns;
+#   - the config must say [consolidation] enabled = false: consolidation runs
+#     where the memory is, not here against a node that is not;
+#   - FERROSA_MEMORY_HARNESS_ID is set (default: FERROSA_MEMORY_AGENT, else
+#     claude-code), which is what turns the mux on.
+# The config's tenant_id is still required by the server, but it does not choose
+# the remote's tenant: the remote's credential does.
+set -eu
+
+PLUGIN_ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+. "$PLUGIN_ROOT/libexec/plugin.sh"
+
+fail() {
+  plugin_say "$*"
+  exit 1
+}
+
+# ── the binary ──────────────────────────────────────────────────────────────
+resolve_bin ferrosa-memory-mcp || fail "$RESOLVE_ERROR"
+server=$RESOLVED
+plugin_say "ferrosa-memory-mcp is $server (from $RESOLVED_FROM)"
+
+# ── the config ──────────────────────────────────────────────────────────────
+config=
+if plugin_usable "${FERROSA_MEMORY_PLUGIN_CONFIG:-}"; then
+  config=$FERROSA_MEMORY_PLUGIN_CONFIG
+  config_from="the config_file option"
+elif plugin_usable "${FERROSA_MEMORY_CONFIG:-}"; then
+  config=$FERROSA_MEMORY_CONFIG
+  config_from="FERROSA_MEMORY_CONFIG"
+else
+  config="${FERROSA_HOME:-$HOME/.ferrosa}/config/ferrosa-memory-stdio.toml"
+  config_from="the default location"
+fi
+[ -f "$config" ] || fail "no memory config at $config ($config_from). Run /ferrosa-memory:setup, or set the plugin's config_file option to a ferrosa-memory TOML whose [server] transport is \"stdio\"."
+[ -r "$config" ] || fail "the memory config $config is not readable by $(id -un)."
+
+# The value of `key = ...` inside [table] of a TOML file, quotes stripped. Only
+# the simple one-line form the shipped configs use; anything else reads as unset
+# and is refused below rather than guessed at.
+toml_value() {
+  awk -v table="$2" -v key="$3" '
+    /^[[:space:]]*\[/ { inside = ($0 ~ "^[[:space:]]*\\[" table "\\][[:space:]]*(#.*)?$"); next }
+    inside && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+      sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*#.*$/, ""); print; exit
+    }' "$1"
+}
+unquote() { printf '%s' "$1" | sed -e 's/^"//' -e 's/"$//'; }
+
+transport=$(unquote "$(toml_value "$config" server transport)")
+[ "$transport" = stdio ] || fail "$config sets [server] transport = \"${transport:-<unset>}\"; this entry speaks MCP over stdio, so it must be \"stdio\". Point config_file at a stdio config."
+
+tenant=$(unquote "$(toml_value "$config" server tenant_id)")
+case "$tenant" in
+  ????????-????-????-????-????????????) ;;
+  *) fail "$config has no [server] tenant_id UUID (found \"${tenant:-<unset>}\"). Without one the server invents a new tenant on every launch, so this session would start in an empty memory." ;;
+esac
+if plugin_usable "${FERROSA_MEMORY_PLUGIN_TENANT:-}" && [ "$FERROSA_MEMORY_PLUGIN_TENANT" != "$tenant" ]; then
+  fail "the plugin's tenant option is $FERROSA_MEMORY_PLUGIN_TENANT but $config serves tenant $tenant. Fix one of them; nothing was started."
+fi
+
+# ── remote upstream (mux mode) ──────────────────────────────────────────────
+if plugin_usable "${FERROSA_MEMORY_PLUGIN_UPSTREAM:-}"; then
+  upstream=$FERROSA_MEMORY_PLUGIN_UPSTREAM
+  resolve_bin fmem || fail "remote-upstream mode needs fmem to check $upstream: $RESOLVE_ERROR"
+  fmem=$RESOLVED
+  # stdout of the check goes to stderr: stdout is the MCP channel.
+  if ! ready=$("$fmem" remote credential "$upstream" --check-upstream </dev/null 2>&1); then
+    fail "remote upstream $upstream is not ready: $ready"
+  fi
+  plugin_say "remote upstream: $ready"
+  consolidation=$(toml_value "$config" consolidation enabled)
+  [ "$consolidation" = false ] || fail "$config does not set [consolidation] enabled = false (found \"${consolidation:-<unset>}\"). With a remote upstream the memory lives on the remote, so a local consolidation worker would only run against a node that is not there."
+  FERROSA_MEMORY_HARNESS_ID=${FERROSA_MEMORY_HARNESS_ID:-${FERROSA_MEMORY_AGENT:-claude-code}}
+  export FERROSA_MEMORY_HARNESS_ID
+  plugin_say "mux on for harness $FERROSA_MEMORY_HARNESS_ID; no local-node readiness probe; tenant_id $tenant in $config does not choose the remote's tenant"
+  exec "$server" --config "$config"
+fi
+
+# ── readiness ───────────────────────────────────────────────────────────────
+contact=$(toml_value "$config" ferrosa contact_points | sed -e 's/^\[[[:space:]]*//' -e 's/[],].*$//' -e 's/^"//' -e 's/"$//')
+host=${contact%:*}
+port=${contact##*:}
+case "$port" in '' | *[!0-9]*) fail "$config has no usable [ferrosa] contact_points entry (found \"${contact:-<unset>}\"); expected [\"host:port\", ...]." ;; esac
+
+if [ "${FERROSA_MEMORY_SKIP_READY_PROBE:-}" = 1 ]; then
+  plugin_say "FERROSA_MEMORY_SKIP_READY_PROBE=1: not checking $host:$port before starting"
+elif ! command -v nc >/dev/null 2>&1; then
+  fail "cannot check that Ferrosa is up at $host:$port: nc is not installed. Install netcat, or set FERROSA_MEMORY_SKIP_READY_PROBE=1 to start without the check."
+else
+  timeout_s=${FERROSA_MEMORY_READY_TIMEOUT:-15}
+  case "$timeout_s" in '' | *[!0-9]*) fail "FERROSA_MEMORY_READY_TIMEOUT must be whole seconds, got \"$timeout_s\"." ;; esac
+  waited=0
+  until nc -z -w 1 "$host" "$port" </dev/null >/dev/null 2>&1; do
+    if [ "$waited" -ge "$timeout_s" ]; then
+      fail "Ferrosa is not accepting connections at $host:$port (from $config) after ${timeout_s}s. Start the node (or run /ferrosa-memory:setup) and reconnect the MCP server."
+    fi
+    [ "$waited" -eq 0 ] && plugin_say "waiting up to ${timeout_s}s for Ferrosa at $host:$port"
+    sleep 1
+    waited=$((waited + 1))
+  done
+fi
+
+plugin_say "serving tenant $tenant from $config"
+exec "$server" --config "$config"

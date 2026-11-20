@@ -3,11 +3,7 @@
     "name": "consolidate",
     "description": "Dream consolidation — discovers hidden connections between memories. Groups entities by shared context, creates CO_OCCURS graph edges, identifies clusters.\n\nCALL WHEN:\n- At the end of a productive work session\n- When the user says 'wrap up' or 'that's it for now'\n- When you want to force background consolidation for the current session\n\nSmart ingest automatically queues consolidation after enough new entities; you do not need to count memories manually.\nCost: request path only queues work; the background worker does the consolidation.",
     "inputSchema": {
-      "properties": {
-        "session_id": {
-          "type": "string"
-        }
-      },
+      "properties": {},
       "required": [],
       "type": "object"
     },

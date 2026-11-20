@@ -57,6 +57,21 @@ pub enum McpClientError {
     /// HTTP transport error.
     #[error("http error: {0}")]
     Http(String),
+
+    /// The server answered with neither a `result` nor an `error` member.
+    #[error("malformed JSON-RPC response (neither result nor error): {0}")]
+    MalformedResponse(String),
+}
+
+/// The `result` member of a JSON-RPC success response.
+///
+/// A response carrying neither `result` nor `error` is malformed and is
+/// reported as such, never read as a successful `null` result.
+fn json_rpc_result(response: &Value) -> Result<Value, McpClientError> {
+    response
+        .get("result")
+        .cloned()
+        .ok_or_else(|| McpClientError::MalformedResponse(response.to_string()))
 }
 
 /// Result of a successful tool call, including latency metadata.
@@ -363,7 +378,7 @@ impl HttpMcpClient {
             });
         }
 
-        let result = response.get("result").cloned().unwrap_or(Value::Null);
+        let result = json_rpc_result(&response)?;
 
         Ok(ToolCallResult {
             response: result,
@@ -426,8 +441,19 @@ impl McpClient {
     /// `binary_path` is the path to the `ferrosa-memory-mcp` executable.
     /// The server inherits the current process environment (including
     /// `FERROSA_CQL_SEEDS`).
+    ///
+    /// This is the eval path, which targets the local test cluster: it passes
+    /// `--allow-default-config` so the server may use its built-in default when
+    /// no configuration is found. That default is opt-in (a missing config is
+    /// otherwise a startup error), so the eval says so instead of depending on
+    /// a silent fallback. A configuration that IS found still wins.
     pub async fn spawn(binary_path: &str) -> Result<Self, McpClientError> {
-        Self::spawn_with_env(binary_path, std::iter::empty::<(&str, &str)>()).await
+        Self::spawn_command(
+            binary_path,
+            &["--allow-default-config"],
+            std::iter::empty::<(&str, &str)>(),
+        )
+        .await
     }
 
     /// Spawn the MCP server binary with additional environment variables.
@@ -440,8 +466,23 @@ impl McpClient {
         K: AsRef<std::ffi::OsStr>,
         V: AsRef<std::ffi::OsStr>,
     {
+        Self::spawn_command(binary_path, &[], envs).await
+    }
+
+    /// Start the server with these arguments and environment variables.
+    async fn spawn_command<I, K, V>(
+        binary_path: &str,
+        args: &[&str],
+        envs: I,
+    ) -> Result<Self, McpClientError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<std::ffi::OsStr>,
+        V: AsRef<std::ffi::OsStr>,
+    {
         let mut command = Command::new(binary_path);
         command
+            .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit());
@@ -609,7 +650,7 @@ impl McpClient {
             });
         }
 
-        let result = response.get("result").cloned().unwrap_or(Value::Null);
+        let result = json_rpc_result(&response)?;
 
         Ok(ToolCallResult {
             response: result,
@@ -841,6 +882,19 @@ for line in sys.stdin:
         assert_eq!(result.request_id, 1);
 
         client.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn both_replica_readiness_probe_waits_for_each_client() {
+        let mut replica_a = spawn_echo_server().await;
+        let mut replica_b = spawn_echo_server().await;
+
+        wait_for_both_replicas_cql_ready(&mut replica_a, &mut replica_b)
+            .await
+            .unwrap();
+
+        replica_a.shutdown().await.unwrap();
+        replica_b.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1237,6 +1291,18 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn a_response_without_result_or_error_is_malformed_not_null() {
+        let error = json_rpc_result(&serde_json::json!({"jsonrpc": "2.0", "id": 4}))
+            .expect_err("no result member must not read as success");
+        assert!(matches!(error, McpClientError::MalformedResponse(_)));
+        assert!(error.to_string().contains("\"id\":4"), "{error}");
+
+        let explicit_null = json_rpc_result(&serde_json::json!({"id": 5, "result": null}))
+            .expect("an explicit null result is a result");
+        assert!(explicit_null.is_null());
+    }
+
+    #[test]
     fn http_client_error_variant_displays() {
         let err = McpClientError::Http("connection refused".to_string());
         assert!(err.to_string().contains("http error"));
@@ -1264,35 +1330,6 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    #[ignore = "requires an HTTP-bound MCP server; set FERROSA_MCP_HTTP_URL=http://host:port to opt in"]
-    async fn http_client_live_initialize_and_get_stats() {
-        // Skip cleanly when the harness URL isn't set. The default workspace
-        // --ignored sweep (local + CI) doesn't spin up an HTTP-bound MCP
-        // server — only contributors testing that surface specifically do.
-        let Ok(url) = std::env::var("FERROSA_MCP_HTTP_URL") else {
-            eprintln!(
-                "skip: FERROSA_MCP_HTTP_URL unset — set to an HTTP-bound MCP \
-                 server URL (e.g. http://localhost:8080) to exercise the \
-                 HttpMcpClient initialize/get_stats round-trip"
-            );
-            return;
-        };
-        let mut client = HttpMcpClient::new(&url);
-
-        let init = client.initialize().await.expect("initialize failed");
-        assert!(init.response["serverInfo"]["name"].is_string());
-        assert!(init.latency > Duration::ZERO);
-        assert_eq!(init.request_id, 1);
-
-        let stats = client
-            .call_tool("get_stats", serde_json::json!({}))
-            .await
-            .expect("get_stats failed");
-        assert!(stats.latency > Duration::ZERO);
-        assert_eq!(stats.request_id, 2);
-    }
-
-    #[tokio::test]
     async fn spawn_nonexistent_binary_returns_error() {
         let result = McpClient::spawn("/nonexistent/binary/path").await;
         match result {
@@ -1302,428 +1339,131 @@ for line in sys.stdin:
         }
     }
 
-    // -------------------------------------------------------------------
-    // Integration tests (require live ferrosa cluster + built binary)
-    // -------------------------------------------------------------------
-
-    #[tokio::test]
-    #[ignore]
-    #[serial(mcp_live)]
-    async fn live_initialize_and_get_stats() {
-        // Build path: target/debug/ferrosa-memory-mcp
-        let binary = find_mcp_binary();
-        let config = live_mcp_test_config();
-
-        let mut client = spawn_live_mcp(&binary, &config)
-            .await
-            .expect("failed to spawn MCP server");
-
-        // AC2: initialize returns server info
-        let init = client.initialize().await.expect("initialize failed");
-        assert_eq!(
-            init.response["serverInfo"]["name"], "ferrosa-memory-mcp",
-            "server name mismatch"
-        );
-        assert!(
-            init.response["capabilities"]["tools"].is_object(),
-            "missing tools capability"
-        );
-        assert!(
-            init.response["protocolVersion"].is_string(),
-            "missing protocolVersion"
-        );
-        assert!(init.latency > Duration::ZERO, "latency should be tracked");
-
-        // Send initialized notification
-        client
-            .send_initialized_notification()
-            .await
-            .expect("initialized notification failed");
-
-        // AC3: call get_stats tool
-        let stats = client
-            .call_tool("get_stats", serde_json::json!({}))
-            .await
-            .expect("get_stats call failed");
-
-        // Verify response structure — get_stats returns content array
-        let content = stats.response["content"]
-            .as_array()
-            .expect("expected content array");
-        assert!(!content.is_empty(), "content should not be empty");
-        assert_eq!(content[0]["type"], "text", "expected text content type");
-
-        // The text field should contain valid JSON with stats
-        let text = content[0]["text"].as_str().expect("text should be string");
-        let stats_json: Value =
-            serde_json::from_str(text).expect("stats text should be valid JSON");
-        assert!(stats_json.is_object(), "stats should be a JSON object");
-
-        // AC4: latency is tracked
-        assert!(stats.latency > Duration::ZERO, "latency should be tracked");
-
-        // AC6: binary path recorded
-        assert_eq!(client.binary_path(), binary);
-
-        client.shutdown().await.expect("shutdown failed");
-    }
-
-    #[tokio::test]
-    #[ignore]
-    #[serial(mcp_live)]
-    async fn live_tools_list_contains_expected_tools() {
-        let binary = find_mcp_binary();
-        let config = live_mcp_test_config();
-
-        let mut client = spawn_live_mcp(&binary, &config)
-            .await
-            .expect("failed to spawn MCP server");
-
-        client.initialize().await.expect("initialize failed");
-        client.send_initialized_notification().await.unwrap();
-
-        let result = client.list_tools().await.expect("tools/list failed");
-        let tools = result.response["tools"]
-            .as_array()
-            .expect("expected tools array");
-
-        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-
-        for expected in ["all_tools", "stats", "search", "ingest", "feedback"] {
-            assert!(
-                names.contains(&expected),
-                "tools should include {expected}; advertised tools: {names:?}"
-            );
-        }
-
-        for hidden_by_default in ["get_stats", "hybrid_search", "smart_ingest"] {
-            assert!(
-                !names.contains(&hidden_by_default),
-                "verbose tier-2 tool {hidden_by_default} should not be advertised by default; \
-                 advertised tools: {names:?}"
-            );
-        }
-
-        client.shutdown().await.expect("shutdown failed");
-    }
-
-    #[tokio::test]
-    #[ignore]
-    #[serial(mcp_live)]
-    async fn live_server_crash_detection() {
-        let binary = find_mcp_binary();
-        let config = live_mcp_test_config();
-
-        let mut client = spawn_live_mcp(&binary, &config)
-            .await
-            .expect("failed to spawn MCP server");
-
-        // Initialize normally
-        client.initialize().await.expect("initialize failed");
-
-        // Kill the child process to simulate crash
-        client.kill().await.expect("kill failed");
-
-        // Give it a moment to die
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // AC5: next call should return structured error, not panic
-        let err = client
-            .call_tool("get_stats", serde_json::json!({}))
-            .await
-            .unwrap_err();
-
-        match err {
-            McpClientError::ServerCrashed { .. } => {} // expected
-            McpClientError::PipeClosed => {}           // also acceptable
-            McpClientError::Io(_) => {}                // broken pipe is acceptable too
-            other => panic!("expected crash-related error, got: {other}"),
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires live ferrosa test cluster; run via make test-live"]
-    #[serial(mcp_live)]
-    async fn live_multi_replica_consolidation_takeover_after_holder_kill() {
-        use ferrosa_memory_core::config::FerrosaCqlConfig;
-        use ferrosa_memory_core::cql_storage::CqlStorage;
-        use ferrosa_memory_core::storage::Storage;
-        use ferrosa_memory_core::types::TenantContext;
-        use uuid::Uuid;
-
-        let (Ok(cql_host), Ok(cql_port)) = (
-            std::env::var("FERROSA_TEST_CQL_HOST"),
-            std::env::var("FERROSA_TEST_CQL_PORT"),
-        ) else {
-            eprintln!(
-                "skip: FERROSA_TEST_CQL_HOST/FERROSA_TEST_CQL_PORT unset — run via make test-live"
-            );
-            return;
-        };
-
-        let binary = find_mcp_binary();
-        let config = live_mcp_consolidation_test_config(&cql_host, &cql_port);
-        let tenant_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let session_id = Uuid::new_v4();
-        let ctx = TenantContext {
-            tenant_id,
-            session_origin: "mcp-live-multi-replica-consolidation-test".to_string(),
-        };
-
-        // Spawn both replicas first. Their startup runs schema migrations, which
-        // creates the coordination tables in the test keyspace before the test
-        // opens its direct CQL storage connection below.
-        let mut replica_a = spawn_live_mcp(&binary, &config)
-            .await
-            .expect("failed to spawn MCP replica A");
-        let mut replica_b = spawn_live_mcp(&binary, &config)
-            .await
-            .expect("failed to spawn MCP replica B");
-        let replica_a_pid = replica_a.process_id().expect("replica A pid available");
-        let replica_b_pid = replica_b.process_id().expect("replica B pid available");
-
-        replica_a.initialize().await.expect("initialize replica A");
-        replica_a
-            .send_initialized_notification()
-            .await
-            .expect("initialized notification replica A");
-        replica_b.initialize().await.expect("initialize replica B");
-        replica_b
-            .send_initialized_notification()
-            .await
-            .expect("initialized notification replica B");
-
-        // Wait for a replica to finish CQL connection setup by retrying the
-        // actual write tool. `get_stats` succeeds before CQL is ready, so we use
-        // `smart_ingest` (which requires CQL) as the readiness probe.
-        let ingest_args = serde_json::json!({
-            "session_id": session_id.to_string(),
-            "content": "multi-replica consolidation test payload",
-            "entity_type": "concept",
-            "entity_name": "multi-replica consolidation takeover test"
-        });
-        wait_for_smart_ingest_ok(
-            &mut replica_a,
-            "smart_ingest",
-            &ingest_args,
-            Duration::from_secs(15),
+    /// Writes an executable that records the arguments it was started with.
+    fn args_recording_binary() -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        // A counter, not the clock: two tests starting in the same clock tick
+        // would share a directory and overwrite each other's record.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mcp-spawn-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let script = dir.join("fake-mcp.sh");
+        let record = dir.join("args.txt");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n[ \"${1:-}\" = --ferrosa-test-warm-up ] && exit 0\nrecord=\"$(dirname \"$0\")/args.txt\"\ntmp=\"$record.tmp\"\nprintf '%s\\n' \"$@\" > \"$tmp\"\nmv \"$tmp\" \"$record\"\n",
         )
-        .await
-        .expect("replica A CQL readiness via smart_ingest");
-
-        // Issue a second write so the consolidation request stays fresh after the
-        // readiness probe. Reuse replica A for deterministic initial ownership.
-        replica_a
-            .call_tool("smart_ingest", ingest_args.clone())
-            .await
-            .expect("second smart_ingest call should succeed");
-
-        let storage_config = FerrosaCqlConfig {
-            tls_ca_path: None,
-            tls_skip_hostname_verify: false,
-            contact_points: vec![format!("{cql_host}:{cql_port}")],
-            keyspace: "agent_memory_test".to_string(),
-            replication_factor: 1,
-            consistency: "LOCAL_QUORUM".to_string(),
-            username: "cassandra".to_string(),
-            password: "cassandra".to_string(),
-            admin_username: None,
-            admin_password: None,
-        };
-        let storage = CqlStorage::connect(&storage_config)
-            .await
-            .expect("connect direct CQL storage");
-
-        let first_owner =
-            wait_for_leased_owner(&storage, &ctx, session_id, Duration::from_secs(10))
-                .await
-                .expect("request should become leased");
-        let latest_run = storage
-            .consolidation_run_get_latest(&ctx, session_id)
-            .await
-            .expect("read latest consolidation run");
-        if let Some(run) = latest_run {
-            assert_eq!(
-                run.lease_owner.as_deref(),
-                Some(first_owner.as_str()),
-                "latest running consolidation run should match request lease owner"
-            );
-        }
-
-        let holder_pid = lease_owner_pid(&first_owner).expect("lease owner should include pid");
-        let survivor_pid = if holder_pid == replica_a_pid {
-            replica_a.kill().await.expect("kill replica A holder");
-            replica_b_pid
-        } else if holder_pid == replica_b_pid {
-            replica_b.kill().await.expect("kill replica B holder");
-            replica_a_pid
-        } else {
-            panic!(
-                "lease owner pid {holder_pid} did not match replica pids A={replica_a_pid} B={replica_b_pid}; owner={first_owner}"
-            );
-        };
-
-        let takeover_owner = wait_for_changed_leased_owner(
-            &storage,
-            &ctx,
-            session_id,
-            &first_owner,
-            // The lease expires after three seconds, but the surviving worker
-            // can be between polling ticks while the killed replica's CQL
-            // connection is being observed. Leave a full polling/claim window
-            // after expiry so this test checks takeover rather than runner
-            // scheduling jitter.
-            Duration::from_secs(15),
-        )
-        .await
-        .expect("surviving replica should take over expired consolidation lease");
-        assert_eq!(
-            lease_owner_pid(&takeover_owner),
-            Some(survivor_pid),
-            "new lease_owner should belong to surviving replica"
-        );
-
-        if replica_a.process_id() == Some(survivor_pid) {
-            let _ = replica_a.kill().await;
-        }
-        if replica_b.process_id() == Some(survivor_pid) {
-            let _ = replica_b.kill().await;
-        }
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        warm_up(&script);
+        (script, record)
     }
 
-    async fn spawn_live_mcp(
-        binary: &str,
-        config: &tempfile::NamedTempFile,
-    ) -> Result<McpClient, McpClientError> {
-        let config_path = config.path().to_string_lossy().to_string();
-        McpClient::spawn_with_env(binary, [("FERROSA_MEMORY_CONFIG", config_path.as_str())]).await
-    }
-
-    fn live_mcp_test_config() -> tempfile::NamedTempFile {
-        use std::io::Write as _;
-
-        let mut file = tempfile::NamedTempFile::new().expect("create live MCP test config");
-        write!(
-            file,
-            r#"
-[server]
-transport = "stdio"
-tenant_id = "00000000-0000-0000-0000-000000000001"
-
-[ferrosa]
-contact_points = ["127.0.0.1:19542"]
-keyspace = "agent_memory_test"
-username = "cassandra"
-password = "cassandra"
-
-[viz]
-enabled = false
-
-[embeddings]
-provider = "synthetic"
-ollama_base_url = ""
-model = "synthetic-ci"
-dimensions = 768
-"#
-        )
-        .expect("write live MCP test config");
-        file.flush().expect("flush live MCP test config");
-        file
-    }
-
-    fn live_mcp_consolidation_test_config(host: &str, port: &str) -> tempfile::NamedTempFile {
-        use std::io::Write as _;
-
-        let mut file =
-            tempfile::NamedTempFile::new().expect("create live MCP consolidation config");
-        write!(
-            file,
-            r#"
-[server]
-transport = "stdio"
-tenant_id = "00000000-0000-0000-0000-000000000001"
-
-[ferrosa]
-contact_points = ["{host}:{port}"]
-keyspace = "agent_memory_test"
-username = "cassandra"
-password = "cassandra"
-
-[viz]
-enabled = false
-
-[embeddings]
-provider = "synthetic"
-ollama_base_url = ""
-model = "synthetic-ci"
-dimensions = 768
-
-[consolidation]
-enabled = true
-poll_seconds = 1
-lease_seconds = 3
-min_interval_seconds = 0
-stale_edge_max_days = 0
-edge_decay_factor = 1.0
-"#
-        )
-        .expect("write live MCP consolidation config");
-        file.flush().expect("flush live MCP consolidation config");
-        file
-    }
-
-    async fn wait_for_leased_owner<S: ferrosa_memory_core::storage::Storage>(
-        storage: &S,
-        ctx: &ferrosa_memory_core::types::TenantContext,
-        session_id: uuid::Uuid,
-        timeout: Duration,
-    ) -> Option<String> {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            let request = storage
-                .consolidation_request_get(ctx, session_id)
-                .await
-                .expect("read consolidation request");
-            if let Some(request) = request
-                && request.state == ferrosa_memory_core::types::ConsolidationRequestState::Leased
-                && let Some(owner) = request.lease_owner
+    /// Run a fresh script once, untimed, before a test times it.
+    ///
+    /// macOS assesses an executable the first time anything execs it, one file
+    /// at a time for the whole machine: 0.1 s for one fresh script on a quiet
+    /// machine, 6-12 s with 48 other processes making fresh executables (a
+    /// machine full of cargo builds), milliseconds once assessed. Without this,
+    /// [`recorded_args`]'s 10 s bound timed that queue, and the spawn tests
+    /// failed under load with "never recorded its arguments" (t_64751f4f). The
+    /// warm-up argument exits before the script records anything. ETXTBSY is
+    /// retried here as [`spawn_args_recording_binary`] retries it.
+    fn warm_up(script: &std::path::Path) {
+        for _ in 0..50 {
+            match std::process::Command::new(script)
+                .arg("--ferrosa-test-warm-up")
+                .status()
             {
-                return Some(owner);
+                Ok(status) => {
+                    assert!(
+                        status.success(),
+                        "warming up {script:?} exited with {status}"
+                    );
+                    return;
+                }
+                Err(error) if error.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("warm up {script:?}: {error}"),
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        None
+        panic!("fresh fake MCP binary remained busy after 50 retries: {script:?}");
     }
 
-    async fn wait_for_changed_leased_owner<S: ferrosa_memory_core::storage::Storage>(
-        storage: &S,
-        ctx: &ferrosa_memory_core::types::TenantContext,
-        session_id: uuid::Uuid,
-        old_owner: &str,
-        timeout: Duration,
-    ) -> Option<String> {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            let request = storage
-                .consolidation_request_get(ctx, session_id)
+    /// Linux can briefly report ETXTBSY when a freshly created executable is
+    /// launched on the shared coverage runner. Retry only that transient error.
+    async fn spawn_args_recording_binary(script: &std::path::Path, with_env: bool) -> McpClient {
+        for _ in 0..50 {
+            let result = if with_env {
+                McpClient::spawn_with_env(
+                    script.to_str().expect("utf-8 path"),
+                    [("FERROSA_MEMORY_CONFIG", "/etc/ferrosa/test.toml")],
+                )
                 .await
-                .expect("read consolidation request");
-            if let Some(request) = request
-                && request.state == ferrosa_memory_core::types::ConsolidationRequestState::Leased
-                && let Some(owner) = request.lease_owner
-                && owner != old_owner
-            {
-                return Some(owner);
+            } else {
+                McpClient::spawn(script.to_str().expect("utf-8 path")).await
+            };
+
+            match result {
+                Ok(client) => return client,
+                Err(McpClientError::Io(error)) if error.raw_os_error() == Some(26) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("spawn fake MCP binary: {error}"),
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        None
+        panic!("fresh fake MCP binary remained busy after 50 retries: {script:?}");
     }
 
-    fn lease_owner_pid(owner: &str) -> Option<u32> {
-        owner.rsplit_once('@')?.1.parse().ok()
+    /// Waits (bounded) for the fake binary to have written its arguments.
+    async fn recorded_args(record: &std::path::Path) -> String {
+        // The coverage job starts the workspace's unit tests concurrently on a
+        // shared runner. Give this trivial child process enough scheduling
+        // headroom without allowing a hung helper to stall the suite forever.
+        for _ in 0..500 {
+            if let Ok(text) = std::fs::read_to_string(record) {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the fake binary never recorded its arguments at {record:?}");
     }
 
+    /// The eval runs against the local TEST cluster, which is the server's
+    /// default. The server made that default opt-in (a missing config is a
+    /// startup error), so this client says so explicitly instead of relying on
+    /// a fallback that no longer exists. A real config, when one is found,
+    /// still wins: the flag only permits the default when nothing was found.
+    #[tokio::test]
+    async fn spawn_opts_in_to_the_default_test_cluster_explicitly() {
+        let (script, record) = args_recording_binary();
+        let _client = spawn_args_recording_binary(&script, false).await;
+        let args = recorded_args(&record).await;
+        assert!(
+            args.lines().any(|line| line == "--allow-default-config"),
+            "arguments were: {args:?}"
+        );
+    }
+
+    /// A caller that supplies its own environment supplies its own config, so
+    /// nothing opts in to the default on its behalf.
+    #[tokio::test]
+    async fn spawn_with_env_never_opts_in_to_the_default() {
+        let (script, record) = args_recording_binary();
+        let _client = spawn_args_recording_binary(&script, true).await;
+        // The script records an empty file when started with no arguments.
+        let args = recorded_args(&record).await;
+        assert!(
+            !args.contains("--allow-default-config"),
+            "arguments were: {args:?}"
+        );
+    }
+
+    /// Bounded retry of a CQL-backed tool until it succeeds; the last error is
+    /// returned once `timeout` passes.
     async fn wait_for_smart_ingest_ok(
         client: &mut McpClient,
         tool: &str,
@@ -1744,25 +1484,795 @@ edge_decay_factor = 1.0
         }
     }
 
-    /// Find the MCP server binary, building it if necessary.
-    fn find_mcp_binary() -> String {
-        // Check common locations
-        let workspace_root = env!("CARGO_MANIFEST_DIR")
-            .strip_suffix("/crates/ferrosa-memory-eval")
-            .unwrap_or(env!("CARGO_MANIFEST_DIR"));
+    async fn wait_for_both_replicas_cql_ready(
+        replica_a: &mut McpClient,
+        replica_b: &mut McpClient,
+    ) -> Result<(), McpClientError> {
+        let readiness_args = serde_json::json!({
+            "session_id": uuid::Uuid::new_v4().to_string(),
+            "content": "replica CQL readiness probe",
+            "entity_type": "concept",
+            "entity_name": "replica CQL readiness probe"
+        });
+        wait_for_smart_ingest_ok(
+            replica_a,
+            "smart_ingest",
+            &readiness_args,
+            Duration::from_secs(15),
+        )
+        .await?;
+        wait_for_smart_ingest_ok(
+            replica_b,
+            "smart_ingest",
+            &readiness_args,
+            Duration::from_secs(15),
+        )
+        .await
+    }
 
-        let debug_path = format!("{workspace_root}/target/debug/ferrosa-memory-mcp");
-        let release_path = format!("{workspace_root}/target/release/ferrosa-memory-mcp");
+    // -------------------------------------------------------------------
+    // Integration tests (require live ferrosa cluster + built binary)
+    // -------------------------------------------------------------------
 
-        if std::path::Path::new(&debug_path).exists() {
-            debug_path
-        } else if std::path::Path::new(&release_path).exists() {
-            release_path
-        } else {
-            panic!(
-                "ferrosa-memory-mcp binary not found. Build it first with: \
-                 cargo build -p ferrosa-memory-mcp"
+    /// Tests that need the isolated test cluster and a built
+    /// `ferrosa-memory-mcp`. The nextest `needs_cluster` profile selects them;
+    /// the default profile excludes them. A missing cluster or binary FAILS,
+    /// naming the variable, rather than passing with nothing exercised.
+    mod needs_cluster {
+        use super::*;
+        use crate::mcp_client::live_test_support::{find_mcp_binary, live_mcp_test_config};
+        use ferrosa_memory_core::test_cluster::TestClusterConfig;
+
+        /// The HTTP transport end to end: a real `ferrosa-memory-mcp` started in
+        /// HTTP mode on a loopback port, authenticated with HTTP Basic, answering
+        /// `initialize` and `get_stats` through [`HttpMcpClient`].
+        #[tokio::test]
+        #[serial(mcp_live)]
+        async fn http_client_live_initialize_and_get_stats() {
+            let cluster = TestClusterConfig::from_env_or_panic();
+            let binary = find_mcp_binary();
+            let server = HttpMcpServer::start(&binary, &cluster).await;
+
+            let mut client = HttpMcpClient::new(&server.url)
+                .with_basic_auth(HTTP_TEST_USERNAME, HTTP_TEST_PASSWORD);
+            let init = client.initialize().await.expect("initialize failed");
+            assert_eq!(
+                init.response["serverInfo"]["name"], "ferrosa-memory-mcp",
+                "server name mismatch: {}",
+                init.response
+            );
+            assert!(init.latency > Duration::ZERO);
+            assert_eq!(init.request_id, 1);
+
+            let stats = client
+                .call_tool("get_stats", serde_json::json!({}))
+                .await
+                .expect("get_stats failed");
+            let text = stats.response["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| {
+                    panic!("get_stats returned no text content: {}", stats.response)
+                });
+            let stats_json: Value =
+                serde_json::from_str(text).expect("get_stats text should be valid JSON");
+            assert!(stats_json.is_object(), "stats should be a JSON object");
+            assert!(stats.latency > Duration::ZERO);
+            assert_eq!(stats.request_id, 2);
+
+            // Negative control: the same request with the wrong password is
+            // refused, so the success above was the credentials, not an open door.
+            let mut intruder = HttpMcpClient::new(&server.url)
+                .with_basic_auth(HTTP_TEST_USERNAME, "not-the-password");
+            match intruder.initialize().await {
+                Err(McpClientError::Http(message)) => assert!(
+                    message.contains("401"),
+                    "a wrong password must be a 401, got: {message}"
+                ),
+                other => panic!("a wrong password must be refused, got: {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        #[serial(mcp_live)]
+        async fn live_initialize_and_get_stats() {
+            // Build path: target/debug/ferrosa-memory-mcp
+            let binary = find_mcp_binary();
+            let config = live_mcp_test_config();
+
+            let mut client = spawn_live_mcp(&binary, &config)
+                .await
+                .expect("failed to spawn MCP server");
+
+            // AC2: initialize returns server info
+            let init = client.initialize().await.expect("initialize failed");
+            assert_eq!(
+                init.response["serverInfo"]["name"], "ferrosa-memory-mcp",
+                "server name mismatch"
+            );
+            assert!(
+                init.response["capabilities"]["tools"].is_object(),
+                "missing tools capability"
+            );
+            assert!(
+                init.response["protocolVersion"].is_string(),
+                "missing protocolVersion"
+            );
+            assert!(init.latency > Duration::ZERO, "latency should be tracked");
+
+            // Send initialized notification
+            client
+                .send_initialized_notification()
+                .await
+                .expect("initialized notification failed");
+
+            // AC3: call get_stats tool
+            let stats = client
+                .call_tool("get_stats", serde_json::json!({}))
+                .await
+                .expect("get_stats call failed");
+
+            // Verify response structure — get_stats returns content array
+            let content = stats.response["content"]
+                .as_array()
+                .expect("expected content array");
+            assert!(!content.is_empty(), "content should not be empty");
+            assert_eq!(content[0]["type"], "text", "expected text content type");
+
+            // The text field should contain valid JSON with stats
+            let text = content[0]["text"].as_str().expect("text should be string");
+            let stats_json: Value =
+                serde_json::from_str(text).expect("stats text should be valid JSON");
+            assert!(stats_json.is_object(), "stats should be a JSON object");
+
+            // AC4: latency is tracked
+            assert!(stats.latency > Duration::ZERO, "latency should be tracked");
+
+            // AC6: binary path recorded
+            assert_eq!(client.binary_path(), binary);
+
+            client.shutdown().await.expect("shutdown failed");
+        }
+
+        #[tokio::test]
+        #[serial(mcp_live)]
+        async fn live_tools_list_contains_expected_tools() {
+            let binary = find_mcp_binary();
+            let config = live_mcp_test_config();
+
+            let mut client = spawn_live_mcp(&binary, &config)
+                .await
+                .expect("failed to spawn MCP server");
+
+            client.initialize().await.expect("initialize failed");
+            client.send_initialized_notification().await.unwrap();
+
+            let result = client.list_tools().await.expect("tools/list failed");
+            let tools = result.response["tools"]
+                .as_array()
+                .expect("expected tools array");
+
+            let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+
+            for expected in ["all_tools", "stats", "search", "ingest", "feedback"] {
+                assert!(
+                    names.contains(&expected),
+                    "tools should include {expected}; advertised tools: {names:?}"
+                );
+            }
+
+            for hidden_by_default in ["get_stats", "hybrid_search", "smart_ingest"] {
+                assert!(
+                    !names.contains(&hidden_by_default),
+                    "verbose tier-2 tool {hidden_by_default} should not be advertised by default; \
+                 advertised tools: {names:?}"
+                );
+            }
+
+            client.shutdown().await.expect("shutdown failed");
+        }
+
+        #[tokio::test]
+        #[serial(mcp_live)]
+        async fn live_server_crash_detection() {
+            let binary = find_mcp_binary();
+            let config = live_mcp_test_config();
+
+            let mut client = spawn_live_mcp(&binary, &config)
+                .await
+                .expect("failed to spawn MCP server");
+
+            // Initialize normally
+            client.initialize().await.expect("initialize failed");
+
+            // Kill the child process to simulate crash
+            client.kill().await.expect("kill failed");
+
+            // Give it a moment to die
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // AC5: next call should return structured error, not panic
+            let err = client
+                .call_tool("get_stats", serde_json::json!({}))
+                .await
+                .unwrap_err();
+
+            match err {
+                McpClientError::ServerCrashed { .. } => {} // expected
+                McpClientError::PipeClosed => {}           // also acceptable
+                McpClientError::Io(_) => {}                // broken pipe is acceptable too
+                other => panic!("expected crash-related error, got: {other}"),
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        #[serial(mcp_live)]
+        async fn live_multi_replica_consolidation_takeover_after_holder_kill() {
+            use ferrosa_memory_core::config::FerrosaCqlConfig;
+            use ferrosa_memory_core::cql_storage::CqlStorage;
+            use ferrosa_memory_core::storage::Storage;
+            use ferrosa_memory_core::types::TenantContext;
+            use uuid::Uuid;
+
+            let cluster = TestClusterConfig::from_env_or_panic();
+            let binary = find_mcp_binary();
+            let config = live_mcp_consolidation_test_config(&cluster);
+            let tenant_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+            let session_id = Uuid::new_v4();
+            let ctx = TenantContext {
+                tenant_id,
+                session_origin: "mcp-live-multi-replica-consolidation-test".to_string(),
+            };
+
+            // Spawn both replicas first. Their startup runs schema migrations, which
+            // creates the coordination tables in the test keyspace before the test
+            // opens its direct CQL storage connection below.
+            let mut replica_a = spawn_live_mcp(&binary, &config)
+                .await
+                .expect("failed to spawn MCP replica A");
+            let mut replica_b = spawn_live_mcp(&binary, &config)
+                .await
+                .expect("failed to spawn MCP replica B");
+            let replica_a_pid = replica_a.process_id().expect("replica A pid available");
+            let replica_b_pid = replica_b.process_id().expect("replica B pid available");
+
+            replica_a.initialize().await.expect("initialize replica A");
+            replica_a
+                .send_initialized_notification()
+                .await
+                .expect("initialized notification replica A");
+            replica_b.initialize().await.expect("initialize replica B");
+            replica_b
+                .send_initialized_notification()
+                .await
+                .expect("initialized notification replica B");
+
+            // Wait for BOTH replicas to finish CQL connection setup by retrying the
+            // actual write tool. `get_stats` succeeds before CQL is ready, so we use
+            // `smart_ingest` (which requires CQL) as the readiness probe. The
+            // takeover assertion is invalid if the survivor is still reconnecting
+            // when the holder is killed: it cannot claim an expired lease until its
+            // own storage is usable. Use a throwaway session so readiness writes do
+            // not create or refresh the lease request under test.
+            let ingest_args = serde_json::json!({
+                "session_id": session_id.to_string(),
+                "content": "multi-replica consolidation test payload",
+                "entity_type": "concept",
+                "entity_name": "multi-replica consolidation takeover test"
+            });
+            wait_for_both_replicas_cql_ready(&mut replica_a, &mut replica_b)
+                .await
+                .expect("both replicas CQL readiness via smart_ingest");
+
+            // Issue a second write so the consolidation request stays fresh after the
+            // readiness probe. Reuse replica A for deterministic initial ownership.
+            replica_a
+                .call_tool("smart_ingest", ingest_args.clone())
+                .await
+                .expect("second smart_ingest call should succeed");
+
+            let storage_config = FerrosaCqlConfig {
+                tls_ca_path: None,
+                tls_skip_hostname_verify: false,
+                contact_points: vec![cluster.contact_point()],
+                keyspace: cluster.keyspace.clone(),
+                replication_factor: 1,
+                consistency: "LOCAL_QUORUM".to_string(),
+                username: "cassandra".to_string(),
+                password: "cassandra".to_string(),
+                admin_username: None,
+                admin_password: None,
+                auth_enabled: None,
+            };
+            let storage = CqlStorage::connect(&storage_config)
+                .await
+                .expect("connect direct CQL storage");
+
+            // Seed the scenario deterministically: a replica held the lease and its
+            // lease has ALREADY expired.
+            //
+            // Killing a live holder cannot be timed reliably. The run takes ~100ms
+            // and releases the lease on completion, so by the time a kill lands there
+            // is frequently no lease held at all and the expiry path is never
+            // exercised at all — measured on the CI box: every claim observed
+            // `expired=false`, and the request already read `completed` before the
+            // kill. A test that only passes when it wins that race is not testing the
+            // takeover; it is testing its own timing.
+            //
+            // Seeding the expired lease puts the takeover itself under test, and that
+            // is the path production depends on: a replica dies holding a lease and
+            // another replica has to reclaim it.
+            let dead_session = Uuid::new_v4();
+            let dead_owner = format!("dead-holder@{replica_a_pid}");
+            storage
+                .consolidation_request_upsert(&ctx, dead_session)
+                .await
+                .expect("seed: create the request for the dead holder's session");
+            let leased = storage
+                .consolidation_request_claim(
+                    &ctx,
+                    dead_session,
+                    &dead_owner,
+                    chrono::Utc::now() - chrono::Duration::seconds(60),
+                )
+                .await
+                .expect("seed: lease the request as the dead holder");
+            assert!(leased, "seed: the dead holder must hold the lease");
+            let seeded = storage
+                .consolidation_request_get(&ctx, dead_session)
+                .await
+                .expect("read the seeded request")
+                .expect("the seeded request must exist");
+            assert_eq!(
+                seeded.state,
+                ferrosa_memory_core::types::ConsolidationRequestState::Leased,
+                "seed: the request must be leased before the takeover"
+            );
+            assert_eq!(
+                seeded.attempt_count, 1,
+                "seed: the dead holder's claim is the first attempt"
+            );
+
+            // The holder is genuinely gone: its replica is killed for real, so the
+            // survivor is reclaiming on behalf of an owner that no longer exists.
+            replica_a.kill().await.expect("kill the lease holder");
+
+            // The survivor must reclaim the expired lease — a new run, under a
+            // different owner, for the same session. Durable evidence, read from the
+            // run audit, so it cannot be missed by sampling.
+            let takeover_owner = wait_for_takeover_run_owner(
+                &storage,
+                &ctx,
+                dead_session,
+                &dead_owner,
+                Duration::from_secs(20),
+            )
+            .await
+            .expect("a live replica must take over a dead holder's expired lease");
+            assert_eq!(
+                lease_owner_pid(&takeover_owner),
+                Some(replica_b_pid),
+                "the takeover must be performed by the surviving replica"
+            );
+
+            // The reclaim is a real compare-and-set, not a log line: the claim that
+            // won it bumped the attempt count.
+            let after = storage
+                .consolidation_request_get(&ctx, dead_session)
+                .await
+                .expect("read the request after takeover")
+                .expect("the request must still exist");
+            assert!(
+                after.attempt_count >= 2,
+                "the takeover claim must bump the attempt count, got {}",
+                after.attempt_count
+            );
+
+            // Teardown is best-effort: the child is also killed on drop. A failure
+            // is reported, not swallowed.
+            if let Err(error) = replica_b.kill().await {
+                eprintln!("teardown: killing replica B (pid {replica_b_pid}) failed: {error}");
+            }
+        }
+
+        /// A session's first write must leave a request the worker can actually claim.
+        ///
+        /// This is the property the multi-replica takeover test depends on, isolated
+        /// so the dependency is explicit rather than implied by a worker's timing.
+        /// It caught a real ordering defect: running the terminal-reopen `UPDATE …
+        /// IF state IN (…)` BEFORE the `INSERT … IF NOT EXISTS` left a row marker on
+        /// a session that had no row yet, and the insert that followed was then
+        /// refused. No row was ever created, so `claim` found nothing and the
+        /// request could never become leased — a session that could never
+        /// consolidate at all. `MockStorage` cannot see this: an in-memory map has
+        /// no row markers, so only a real engine can pin the ordering.
+        #[tokio::test(flavor = "multi_thread")]
+        #[serial(mcp_live)]
+        async fn live_upsert_leaves_a_claimable_request_for_a_session_with_no_row() {
+            use ferrosa_memory_core::config::FerrosaCqlConfig;
+            use ferrosa_memory_core::cql_storage::CqlStorage;
+            use ferrosa_memory_core::storage::Storage;
+            use ferrosa_memory_core::types::{ConsolidationRequestState, TenantContext};
+            use uuid::Uuid;
+
+            let cluster = TestClusterConfig::from_env_or_panic();
+            let config = FerrosaCqlConfig {
+                tls_ca_path: None,
+                tls_skip_hostname_verify: false,
+                contact_points: vec![cluster.contact_point()],
+                keyspace: cluster.keyspace.clone(),
+                replication_factor: 1,
+                consistency: "LOCAL_QUORUM".to_string(),
+                username: "cassandra".to_string(),
+                password: "cassandra".to_string(),
+                admin_username: None,
+                admin_password: None,
+                auth_enabled: None,
+            };
+            let storage = CqlStorage::connect(&config)
+                .await
+                .expect("connect direct CQL storage");
+            let ctx = TenantContext {
+                tenant_id: Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
+                session_origin: "mcp-live-upsert-absent-row-test".to_string(),
+            };
+            let session_id = Uuid::new_v4();
+
+            // Given a session that has no request row yet.
+            assert!(
+                storage
+                    .consolidation_request_get(&ctx, session_id)
+                    .await
+                    .expect("read absent request")
+                    .is_none(),
+                "a fresh session must start with no consolidation request"
+            );
+
+            // When the session's first content is written.
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .expect("upsert on an absent row");
+
+            // Then a row exists — the failure mode was no row at all.
+            let request = storage
+                .consolidation_request_get(&ctx, session_id)
+                .await
+                .expect("read request after upsert")
+                .expect("the upsert must leave a row behind, even when none existed before");
+            assert_eq!(
+                request.state,
+                ConsolidationRequestState::Pending,
+                "the created request must be pending"
+            );
+
+            // And it is claimable, which is the property the worker depends on.
+            let claimed = storage
+                .consolidation_request_claim(
+                    &ctx,
+                    session_id,
+                    "upsert-absent-row-test@1",
+                    chrono::Utc::now() + chrono::Duration::seconds(30),
+                )
+                .await
+                .expect("claim the created request");
+            assert!(
+                claimed,
+                "the request the upsert created must be claimable, not a phantom row"
             );
         }
+
+        async fn spawn_live_mcp(
+            binary: &str,
+            config: &tempfile::NamedTempFile,
+        ) -> Result<McpClient, McpClientError> {
+            let config_path = config.path().to_string_lossy().to_string();
+            McpClient::spawn_with_env(binary, [("FERROSA_MEMORY_CONFIG", config_path.as_str())])
+                .await
+        }
+
+        fn live_mcp_consolidation_test_config(
+            cluster: &TestClusterConfig,
+        ) -> tempfile::NamedTempFile {
+            use std::io::Write as _;
+
+            let contact_point = cluster.contact_point();
+            let keyspace = &cluster.keyspace;
+
+            // Consolidation pauses while the graph health probe fails, so a replica
+            // pointed at the default graph URL (not the test cluster's) never claims
+            // work and the takeover cannot happen. Required, not defaulted: a guess
+            // here turns into a 20s timeout that names the wrong cause.
+            let graph_url = std::env::var("FERROSA_TEST_GRAPH_URL")
+                .expect("FERROSA_TEST_GRAPH_URL must name the test cluster's graph HTTP endpoint");
+            let mut file =
+                tempfile::NamedTempFile::new().expect("create live MCP consolidation config");
+            write!(
+                file,
+                r#"
+[server]
+transport = "stdio"
+tenant_id = "00000000-0000-0000-0000-000000000001"
+
+[ferrosa]
+contact_points = ["{contact_point}"]
+keyspace = "{keyspace}"
+username = "cassandra"
+password = "cassandra"
+
+[graph]
+http_url = "{graph_url}"
+username = "ferrosa_admin"
+password = "ferrosa_admin"
+
+[viz]
+enabled = false
+
+[embeddings]
+provider = "synthetic"
+ollama_base_url = ""
+model = "synthetic-ci"
+dimensions = 768
+
+[consolidation]
+enabled = true
+poll_seconds = 1
+lease_seconds = 3
+min_interval_seconds = 0
+stale_edge_max_days = 0
+edge_decay_factor = 1.0
+"#
+            )
+            .expect("write live MCP consolidation config");
+            file.flush().expect("flush live MCP consolidation config");
+            file
+        }
+
+        fn lease_owner_pid(owner: &str) -> Option<u32> {
+            owner.rsplit_once('@')?.1.parse().ok()
+        }
+
+        /// Wait for a consolidation run to be taken over by an owner other than the
+        /// one that died.
+        ///
+        /// Reads the run audit rather than the request row. A takeover only leaves
+        /// the request in `leased` for as long as the run takes — tens of
+        /// milliseconds in this test — so polling for a `leased` row with a changed
+        /// owner is a race against the survivor completing its work, and loses on a
+        /// cluster that is behaving perfectly. The run audit row is written under
+        /// the new lease and remains, so this observes the takeover however quick it
+        /// is.
+        async fn wait_for_takeover_run_owner<S: ferrosa_memory_core::storage::Storage>(
+            storage: &S,
+            ctx: &ferrosa_memory_core::types::TenantContext,
+            session_id: uuid::Uuid,
+            dead_owner: &str,
+            timeout: Duration,
+        ) -> Option<String> {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                let run = storage
+                    .consolidation_run_get_latest(ctx, session_id)
+                    .await
+                    .expect("read latest consolidation run");
+                if let Some(run) = run
+                    && let Some(owner) = run.lease_owner
+                    && owner != dead_owner
+                {
+                    return Some(owner);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            None
+        }
+
+        const HTTP_TEST_USERNAME: &str = "eval-http-live";
+        // A throwaway login for a server this test starts and kills; it
+        // guards nothing outside the test.
+        const HTTP_TEST_PASSWORD: &str = "eval-http-live-password";
+        const HTTP_TEST_TENANT: &str = "00000000-0000-0000-0000-000000000001";
+
+        /// A `ferrosa-memory-mcp` serving HTTP on a loopback port, killed on drop.
+        struct HttpMcpServer {
+            url: String,
+            _child: tokio::process::Child,
+            _dir: tempfile::TempDir,
+        }
+
+        impl HttpMcpServer {
+            /// Start the server against the test cluster and wait until it
+            /// answers an authenticated `initialize`.
+            async fn start(binary: &str, cluster: &TestClusterConfig) -> Self {
+                use std::os::unix::fs::PermissionsExt;
+
+                let dir = tempfile::tempdir().expect("create HTTP server temp dir");
+                let auth_path = dir.path().join("auth.toml");
+                let password_sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                    HTTP_TEST_PASSWORD.as_bytes(),
+                ));
+                std::fs::write(
+                    &auth_path,
+                    format!(
+                        "[[principal]]\nusername = \"{HTTP_TEST_USERNAME}\"\n\
+                     password_sha256 = \"{password_sha256}\"\n\
+                     tenant_id = \"{HTTP_TEST_TENANT}\"\n"
+                    ),
+                )
+                .expect("write HTTP auth file");
+                std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600))
+                    .expect("chmod HTTP auth file");
+
+                let port = free_loopback_port();
+                let config_path = dir.path().join("config.toml");
+                std::fs::write(
+                    &config_path,
+                    format!(
+                        r#"
+[server]
+transport = "http"
+bind_addr = "127.0.0.1"
+http_port = {port}
+require_tls = false
+auth_file = "{auth}"
+
+[ferrosa]
+contact_points = ["{contact_point}"]
+keyspace = "{keyspace}"
+username = "cassandra"
+password = "cassandra"
+
+[viz]
+enabled = false
+
+[embeddings]
+provider = "synthetic"
+ollama_base_url = ""
+model = "synthetic-ci"
+dimensions = 768
+"#,
+                        auth = auth_path.display(),
+                        contact_point = cluster.contact_point(),
+                        keyspace = cluster.keyspace,
+                    ),
+                )
+                .expect("write HTTP server config");
+
+                let log_path = dir.path().join("server.log");
+                let log = std::fs::File::create(&log_path).expect("create HTTP server log");
+                let child = tokio::process::Command::new(binary)
+                    .env("FERROSA_MEMORY_CONFIG", &config_path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(log.try_clone().expect("clone HTTP server log handle"))
+                    .stderr(log)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap_or_else(|error| panic!("start {binary} in HTTP mode: {error}"));
+                let mut server = Self {
+                    url: format!("http://127.0.0.1:{port}/mcp"),
+                    _child: child,
+                    _dir: dir,
+                };
+                server.wait_until_serving(&log_path).await;
+                server
+            }
+
+            /// Bounded wait for the first authenticated `initialize` to succeed.
+            /// A server that exits, or never answers, fails with its own log.
+            async fn wait_until_serving(&mut self, log_path: &std::path::Path) {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut last_error = String::from("no attempt made");
+                while Instant::now() < deadline {
+                    if let Some(status) = self._child.try_wait().expect("poll HTTP server") {
+                        panic!(
+                            "ferrosa-memory-mcp exited ({status}) before serving HTTP; log:\n{}",
+                            read_log(log_path)
+                        );
+                    }
+                    let mut probe = HttpMcpClient::new(&self.url)
+                        .with_basic_auth(HTTP_TEST_USERNAME, HTTP_TEST_PASSWORD);
+                    match probe.initialize().await {
+                        Ok(_) => return,
+                        Err(error) => last_error = error.to_string(),
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                panic!(
+                    "ferrosa-memory-mcp did not serve {} within 60s (last error: {last_error}); \
+                 log:\n{}",
+                    self.url,
+                    read_log(log_path)
+                );
+            }
+        }
+
+        fn free_loopback_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .expect("reserve a loopback port for the HTTP server")
+                .port()
+        }
+
+        fn read_log(path: &std::path::Path) -> String {
+            std::fs::read_to_string(path)
+                .unwrap_or_else(|error| format!("<could not read {}: {error}>", path.display()))
+        }
+    }
+}
+
+/// Shared by the `needs_cluster` tests here and in `runner.rs`: where the
+/// built server is, and a stdio config pointed at the isolated test cluster.
+#[cfg(test)]
+pub(crate) mod live_test_support {
+    use ferrosa_memory_core::test_cluster::TestClusterConfig;
+
+    /// The `ferrosa-memory-mcp` binary the live tests start.
+    ///
+    /// `FERROSA_MEMORY_MCP_BIN` names it explicitly and must exist when set.
+    /// Otherwise it is looked for in the workspace's `target/debug` then
+    /// `target/release` (honouring `CARGO_TARGET_DIR`). Nothing is built here:
+    /// a missing binary fails, naming the variable and the build command.
+    pub(crate) fn find_mcp_binary() -> String {
+        if let Ok(explicit) = std::env::var("FERROSA_MEMORY_MCP_BIN") {
+            assert!(
+                std::path::Path::new(&explicit).is_file(),
+                "FERROSA_MEMORY_MCP_BIN={explicit:?} does not name a file"
+            );
+            return explicit;
+        }
+        let workspace_root = env!("CARGO_MANIFEST_DIR")
+            .strip_suffix("/crates/ferrosa-memory-eval")
+            .expect("ferrosa-memory-eval lives at <workspace>/crates/ferrosa-memory-eval");
+        let target_dir = std::env::var("CARGO_TARGET_DIR")
+            .unwrap_or_else(|_| format!("{workspace_root}/target"));
+        let candidates = [
+            format!("{target_dir}/debug/ferrosa-memory-mcp"),
+            format!("{target_dir}/release/ferrosa-memory-mcp"),
+        ];
+        candidates
+            .iter()
+            .find(|path| std::path::Path::new(path).is_file())
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "ferrosa-memory-mcp binary not found at {candidates:?}. Build it first \
+                     with `cargo build -p ferrosa-memory-mcp`, or set FERROSA_MEMORY_MCP_BIN"
+                )
+            })
+    }
+
+    /// A stdio server config pointed at the test cluster named by
+    /// `FERROSA_TEST_*`, with synthetic embeddings and viz off.
+    pub(crate) fn live_mcp_test_config() -> tempfile::NamedTempFile {
+        use std::io::Write as _;
+
+        let cluster = TestClusterConfig::from_env_or_panic();
+        let contact_point = cluster.contact_point();
+        let keyspace = &cluster.keyspace;
+        let mut file = tempfile::NamedTempFile::new().expect("create live MCP test config");
+        write!(
+            file,
+            r#"
+[server]
+transport = "stdio"
+tenant_id = "00000000-0000-0000-0000-000000000001"
+
+[ferrosa]
+contact_points = ["{contact_point}"]
+keyspace = "{keyspace}"
+username = "cassandra"
+password = "cassandra"
+
+[viz]
+enabled = false
+
+[embeddings]
+provider = "synthetic"
+ollama_base_url = ""
+model = "synthetic-ci"
+dimensions = 768
+"#
+        )
+        .expect("write live MCP test config");
+        file.flush().expect("flush live MCP test config");
+        file
     }
 }

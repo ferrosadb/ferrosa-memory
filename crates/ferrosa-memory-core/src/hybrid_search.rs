@@ -39,6 +39,30 @@ pub struct SearchResult {
     pub hint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expanded_context: Vec<ExpandedChunkContext>,
+    /// The id `get` takes for this result, when it is not `id`. Set for board
+    /// tasks: `id` is a one-way hash of the board id, used only for fusion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_id: Option<String>,
+}
+
+/// A board task hit as a fused search result at `rank` within its leg.
+fn task_result(hit: crate::task_board_search::TaskBoardHit, rank: usize) -> SearchResult {
+    SearchResult {
+        id: crate::task_board_search::result_id(&hit.task_id),
+        source: "task_board".to_owned(),
+        memory_kind: classify_memory_kind("task", "task_board", None).to_owned(),
+        content: crate::task_board_search::result_content(&hit),
+        // Positional decay, like every other leg: RRF reads the position, and
+        // the leg already ordered by folded-term coverage.
+        score: 1.0 - (rank as f64 * 0.05).min(0.5),
+        result_type: "task".to_owned(),
+        document_id: None,
+        prev_chunk_id: None,
+        next_chunk_id: None,
+        hint: None,
+        expanded_context: Vec::new(),
+        fetch_id: Some(hit.task_id),
+    }
 }
 
 pub fn classify_memory_kind(
@@ -48,6 +72,7 @@ pub fn classify_memory_kind(
 ) -> &'static str {
     match result_type {
         "context_segment" | "fold" => "episodic",
+        "task" => "procedural",
         "entity" => match entity_type.unwrap_or_default() {
             "procedure" | "policy_preference" | "decision" | "pattern" | "skill" => "procedural",
             "conversation" | "message" | "turn" => "episodic",
@@ -65,6 +90,49 @@ pub struct CandidateSourceStats {
     pub candidates: usize,
     pub unique_candidates: usize,
     pub weight: f64,
+    /// Wall-clock time the leg that produced this source spent, summed over
+    /// every session partition it read. A leg read for several partitions
+    /// appears once per partition here, each entry carrying the same total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Wall-clock time each step of one search spent, keyed by step name.
+///
+/// A step that runs once per session partition accumulates. Every step that
+/// ran is present, including a leg that answered with nothing, which is
+/// exactly the leg `sources` cannot show. Measured with the tokio clock so a
+/// paused-clock test sees simulated delays.
+#[derive(Debug, Clone, Default)]
+pub struct LegTimings {
+    totals: std::collections::BTreeMap<&'static str, std::time::Duration>,
+}
+
+impl LegTimings {
+    /// Add `elapsed` to `leg`'s total.
+    pub fn add(&mut self, leg: &'static str, elapsed: std::time::Duration) {
+        *self.totals.entry(leg).or_default() += elapsed;
+    }
+
+    /// Run `step` and charge its wall-clock time to `leg`.
+    pub async fn time<T>(
+        &mut self,
+        leg: &'static str,
+        step: impl std::future::Future<Output = T>,
+    ) -> T {
+        let started = tokio::time::Instant::now();
+        let out = step.await;
+        self.add(leg, started.elapsed());
+        out
+    }
+
+    /// The breakdown in whole milliseconds.
+    pub fn to_ms(&self) -> std::collections::BTreeMap<String, u64> {
+        self.totals
+            .iter()
+            .map(|(leg, elapsed)| ((*leg).to_owned(), elapsed.as_millis() as u64))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +142,26 @@ pub struct SearchDiagnostics {
     pub total_candidates: usize,
     pub unique_candidates: usize,
     pub sources: Vec<CandidateSourceStats>,
+    /// How many retrieval round trips this search issued: one per (session
+    /// partition x enabled leg). The legs run sequentially today, so this is a
+    /// direct multiplier on latency and explains a slow search far better than
+    /// any single leg's timing — `scope=both` with the default profile is 27.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retrieval_fanout: usize,
+    /// Actionable, non-fatal conditions encountered while assembling results.
+    /// These are part of the response so a degraded result cannot look like a
+    /// healthy miss to a client.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Wall-clock milliseconds per search step ([`LegTimings`]): every leg
+    /// that ran, plus `datalog_frontier`, `workspace`, the bounded fallback
+    /// scan, `fusion` and `retrieval_trace`.
+    #[serde(default)]
+    pub timings_ms: std::collections::BTreeMap<String, u64>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,13 +223,33 @@ pub struct FusionConfig {
     /// Workspace affinity signal weight. Boosts entities learned in or near
     /// the caller's working directory without filtering out global knowledge.
     pub workspace_weight: f64,
+    /// Weight for the board-task leg.
+    ///
+    /// Deliberately outside the fusion profiles' tuning surface: the board is a
+    /// separate tenant-scoped store, not part of the entity/document corpus the
+    /// profiles (and `zero_all`) shape, so a profile choice cannot silently
+    /// disable it. Set it to 0.0 explicitly to search the corpus alone.
+    ///
+    /// `#[serde(default)]` keeps every config already on disk deserializing.
+    #[serde(default = "default_task_board_weight")]
+    pub task_board_weight: f64,
 }
+
+/// Default board-task leg weight: above the entity channels, because a board
+/// row is a statement somebody made about the same work the query is about.
+fn default_task_board_weight() -> f64 {
+    2.0
+}
+
+/// Entity content-body lexical weight, shared by the default and every lexical
+/// profile so they cannot drift apart.
+const CONTENT_FTS_WEIGHT: f64 = 1.5;
 
 impl Default for FusionConfig {
     fn default() -> Self {
         Self {
             phonetic_weight: 1.0,
-            entity_content_fts_weight: 1.5,
+            entity_content_fts_weight: CONTENT_FTS_WEIGHT,
             scene_weight: 1.8,
             profile_weight: 1.0,
             foresight_weight: 1.6,
@@ -157,6 +265,7 @@ impl Default for FusionConfig {
             pagerank_weight: 1.0,
             reputation_weight: 0.5,
             workspace_weight: 2.0,
+            task_board_weight: default_task_board_weight(),
         }
     }
 }
@@ -174,8 +283,16 @@ impl FusionConfig {
         let mut config = Self::default();
         match name {
             "default" | "all" => Some(config),
+            // Every profile with a lexical leg also searches entity CONTENT.
+            // `zero_all` clears entity_content_fts_weight, and until this was
+            // restored per profile no profile the auto-selector could choose
+            // searched the text `ingest` stores -- only its name (phonetic).
+            // `every_auto_selectable_profile_searches_entity_content` in
+            // dispatch.rs holds that line. `semantic-only` stays vector-only
+            // by definition.
             "auto" => {
                 config.zero_all();
+                config.entity_content_fts_weight = CONTENT_FTS_WEIGHT;
                 config.context_bm25_weight = 1.5;
                 config.document_bm25_weight = 2.5;
                 config.phonetic_weight = 1.0;
@@ -187,6 +304,7 @@ impl FusionConfig {
             }
             "bm25-only" => {
                 config.zero_all();
+                config.entity_content_fts_weight = CONTENT_FTS_WEIGHT;
                 config.context_bm25_weight = 1.5;
                 config.document_bm25_weight = 2.5;
                 Some(config)
@@ -205,6 +323,7 @@ impl FusionConfig {
             // not the document corpus.
             "session-semantic" => {
                 config.zero_all();
+                config.entity_content_fts_weight = CONTENT_FTS_WEIGHT;
                 config.context_bm25_weight = 2.0;
                 config.context_ann_weight = 1.5;
                 config.phonetic_weight = 1.0;
@@ -219,6 +338,7 @@ impl FusionConfig {
             // context so a referenced concept's entity can still surface.
             "corpus-reference" => {
                 config.zero_all();
+                config.entity_content_fts_weight = 1.0;
                 config.document_bm25_weight = 3.0;
                 config.document_ann_weight = 2.0;
                 config.context_bm25_weight = 1.0;
@@ -229,6 +349,7 @@ impl FusionConfig {
             }
             "bm25-semantic" => {
                 config.zero_all();
+                config.entity_content_fts_weight = CONTENT_FTS_WEIGHT;
                 config.context_bm25_weight = 1.5;
                 config.document_bm25_weight = 2.5;
                 config.ann_weight = 1.0;
@@ -239,6 +360,7 @@ impl FusionConfig {
             }
             "bm25-semantic-workspace" => {
                 config.zero_all();
+                config.entity_content_fts_weight = CONTENT_FTS_WEIGHT;
                 config.context_bm25_weight = 1.5;
                 config.document_bm25_weight = 2.5;
                 config.ann_weight = 1.0;
@@ -251,6 +373,7 @@ impl FusionConfig {
             }
             "bm25-semantic-phonetic" => {
                 config.zero_all();
+                config.entity_content_fts_weight = CONTENT_FTS_WEIGHT;
                 config.context_bm25_weight = 1.5;
                 config.document_bm25_weight = 2.5;
                 config.ann_weight = 1.0;
@@ -264,6 +387,7 @@ impl FusionConfig {
             }
             "bm25-semantic-phonetic-workspace" => {
                 config.zero_all();
+                config.entity_content_fts_weight = CONTENT_FTS_WEIGHT;
                 config.context_bm25_weight = 1.5;
                 config.document_bm25_weight = 2.5;
                 config.ann_weight = 1.0;
@@ -304,6 +428,10 @@ impl FusionConfig {
         match key {
             "phonetic" | "entity_phonetic" | "phonetic_weight" => {
                 self.phonetic_weight = weight;
+                true
+            }
+            "entity_content_fts" | "content_fts" | "entity_content_fts_weight" => {
+                self.entity_content_fts_weight = weight;
                 true
             }
             "ann" | "entity_ann" | "ann_weight" => {
@@ -354,6 +482,10 @@ impl FusionConfig {
                 self.workspace_weight = weight;
                 true
             }
+            "task_board" | "board" | "task_board_weight" => {
+                self.task_board_weight = weight;
+                true
+            }
             _ => false,
         }
     }
@@ -373,17 +505,17 @@ fn rrf_merge(lists: Vec<Vec<SearchResult>>, k: f64, weights: &[f64]) -> Vec<Sear
     assert!(k >= 0.0, "RRF k parameter must be non-negative");
 
     let mut scores: HashMap<Uuid, (f64, SearchResult)> = HashMap::new();
-    for (list_idx, list) in lists.iter().enumerate() {
+    for (list_idx, list) in lists.into_iter().enumerate() {
         let weight = weights.get(list_idx).copied().unwrap_or(1.0);
         if weight <= 0.0 {
             continue;
         }
-        for (rank, item) in list.iter().enumerate() {
+        for (rank, item) in list.into_iter().enumerate() {
             let rrf_score = weight / (k + rank as f64 + 1.0);
             scores
                 .entry(item.id)
                 .and_modify(|(s, _)| *s += rrf_score)
-                .or_insert((rrf_score, item.clone()));
+                .or_insert((rrf_score, item));
         }
     }
     let mut merged: Vec<SearchResult> = scores
@@ -435,36 +567,55 @@ fn bibliographic_query(query_terms: &HashSet<String>) -> bool {
     })
 }
 
-fn document_representative_better(candidate: &SearchResult, incumbent: &SearchResult) -> bool {
-    let candidate_metadata = metadata_stub(&candidate.content);
-    let incumbent_metadata = metadata_stub(&incumbent.content);
-    if candidate_metadata != incumbent_metadata {
-        return !candidate_metadata;
-    }
-    candidate.score > incumbent.score
+fn collapse_duplicate_document_chunks(results: Vec<SearchResult>) -> Vec<SearchResult> {
+    dedup_source_spans(results)
 }
 
-fn collapse_duplicate_document_chunks(results: Vec<SearchResult>) -> Vec<SearchResult> {
-    let mut document_slots: HashMap<Uuid, usize> = HashMap::new();
-    let mut collapsed = Vec::with_capacity(results.len());
-    for result in results {
+/// Collapse an entity's full-content projection into its context-fetchable chunk.
+/// Runtime projections use the parent entity UUID as `document_id`; exact-UUID
+/// fusion has already made entity IDs unique. Full content must also match:
+/// partial chunks do not supersede their entity, and distinct chunk UUIDs remain
+/// distinct spans even when their text is identical. No storage lookup is needed.
+pub(crate) fn dedup_source_spans(results: Vec<SearchResult>) -> Vec<SearchResult> {
+    let entity_slots: HashMap<Uuid, usize> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, result)| result.result_type == "entity")
+        .map(|(slot, result)| (result.id, slot))
+        .collect();
+    let mut dropped = vec![false; results.len()];
+    let mut scores = vec![None; results.len()];
+    for (slot, result) in results.iter().enumerate() {
         if result.result_type == "document_chunk"
             && let Some(document_id) = result.document_id
+            && let Some(&entity_slot) = entity_slots.get(&document_id)
+            && result.content == results[entity_slot].content
         {
-            if let Some(slot) = document_slots.get(&document_id).copied() {
-                if document_representative_better(&result, &collapsed[slot]) {
-                    collapsed[slot] = result;
-                }
-                continue;
-            }
-            document_slots.insert(document_id, collapsed.len());
+            dropped[entity_slot] = true;
+            scores[slot] = Some(result.score.max(results[entity_slot].score));
         }
-        collapsed.push(result);
     }
+
+    // Decisions borrow the original text above; survivors retain every owned
+    // payload allocation. Only the score changes, without a representation bonus.
+    let mut collapsed: Vec<_> = results
+        .into_iter()
+        .enumerate()
+        .filter_map(|(slot, mut result)| {
+            if dropped[slot] {
+                return None;
+            }
+            if let Some(score) = scores[slot] {
+                result.score = score;
+            }
+            Some(result)
+        })
+        .collect();
     collapsed.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.id.cmp(&b.id))
     });
     collapsed
 }
@@ -513,6 +664,31 @@ pub struct SearchFilter {
     pub datalog_frontier_max_hops: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datalog_frontier_min_confidence: Option<f64>,
+    /// Partitions read as part of the caller's own session: the ones earlier
+    /// server processes stranded, adopted by the server-owned session
+    /// ([`crate::legacy_sessions`]). Set by the server, never by a client, and
+    /// ignored for `GlobalOnly`.
+    #[serde(skip)]
+    pub adopted_sessions: Vec<Uuid>,
+}
+
+/// The partitions a search reads: [`sessions_to_query`] plus any adopted
+/// partitions when the scope includes the caller's session.
+pub(crate) fn sessions_for_filter(
+    caller_session: Uuid,
+    tenant_id: Uuid,
+    filter: Option<&SearchFilter>,
+) -> Vec<Uuid> {
+    let scope = filter.map(|f| f.scope).unwrap_or_default();
+    let mut sessions = sessions_to_query(caller_session, tenant_id, scope);
+    if scope != SearchScope::GlobalOnly
+        && let Some(filter) = filter
+    {
+        sessions.extend(filter.adopted_sessions.iter().copied());
+        sessions.sort_unstable();
+        sessions.dedup();
+    }
+    sessions
 }
 
 fn source_limit(limit: usize, filter: Option<&SearchFilter>) -> usize {
@@ -548,6 +724,8 @@ fn candidate_source_stats(
             candidates: list.len(),
             unique_candidates,
             weight: weights.get(idx).copied().unwrap_or(1.0),
+            // Filled in by the caller from its leg timings.
+            duration_ms: None,
         });
     }
     SearchDiagnostics {
@@ -556,6 +734,10 @@ fn candidate_source_stats(
         total_candidates,
         unique_candidates: all_unique.len(),
         sources,
+        // Filled in by the caller, which knows the sessions and weights.
+        retrieval_fanout: 0,
+        notes: Vec::new(),
+        timings_ms: std::collections::BTreeMap::new(),
     }
 }
 
@@ -619,8 +801,16 @@ fn relevance_terms(text: &str) -> HashSet<String> {
         .collect()
 }
 
+/// Sources whose candidates matched the query TEXT (as opposed to a vector or
+/// a graph signal). The entity content legs are lexical: they match terms in
+/// the stored body. Without them here a content hit earned no lexical bonus
+/// and could not corroborate or veto ANN-only candidates.
 fn source_is_lexical(source: &str) -> bool {
-    source.contains("bm25") || source.contains("phonetic")
+    source.contains("bm25")
+        || source.contains("phonetic")
+        || source == "entity_content_fts"
+        || source == "entity_store_fallback"
+        || source == "task_board"
 }
 
 /// Fraction of query tokens that appear in a scene summary (case-insensitive).
@@ -1066,6 +1256,7 @@ async fn datalog_frontier_candidates<S: Storage + ?Sized>(
                     entity.context_snippet.clone()
                 };
                 let candidate = SearchResult {
+                    fetch_id: None,
                     id: entity.entity_id,
                     source: format!("datalog_frontier:{}", edge.edge_type),
                     memory_kind: classify_memory_kind(
@@ -1199,6 +1390,51 @@ fn workspace_feedback_adjustment(query_cwd: &str, properties: &serde_json::Value
     total.clamp(-1.0, 1.0)
 }
 
+/// Most rows the bounded lexical fallback reads from one session.
+///
+/// The scan only runs when indexed recall failed, and exists so stored text
+/// stays reachable, not to replace the index. Past this the scan stops and
+/// says so rather than reading a large tenant-global session in full.
+pub const FALLBACK_SCAN_MAX_ROWS: usize = 20_000;
+
+/// Wall-clock allowance for the bounded lexical fallback across every
+/// session of one search.
+///
+/// Measured 2026-09-15: a full scan of the nil and tenant-global sessions on
+/// the installed service took 2.26 s, reading every column including
+/// embeddings. The recall hook allows 8 s; with fulltext skipped, the rest of
+/// a degraded search measured 0.9 s. 1.5 s keeps a degraded search near 2.4 s
+/// and the search that discovers the failure (plus one 3 s fulltext deadline)
+/// near 5.4 s.
+pub const FALLBACK_SCAN_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Keep a leg's answer, or record why it had none.
+///
+/// Search degrades rather than aborts when one leg fails, but the failure is
+/// carried to `retrieval_notes` instead of being mistaken for "no match".
+fn leg_answer<T>(
+    failures: &mut std::collections::BTreeMap<&'static str, String>,
+    leg: &'static str,
+    result: anyhow::Result<T>,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(e) => {
+            record_leg_failure(failures, leg, &e);
+            None
+        }
+    }
+}
+
+fn record_leg_failure(
+    failures: &mut std::collections::BTreeMap<&'static str, String>,
+    leg: &'static str,
+    error: &anyhow::Error,
+) {
+    tracing::debug!(leg, error = %format!("{error:#}"), "hybrid_search leg failed");
+    failures.entry(leg).or_insert_with(|| format!("{error:#}"));
+}
+
 /// Resolve the list of session partitions to query given the caller's session
 /// and the filter scope.
 pub(crate) fn sessions_to_query(
@@ -1275,17 +1511,32 @@ pub async fn hybrid_search_with_diagnostics(
     anyhow::ensure!(!query.is_empty(), "query must not be empty");
     anyhow::ensure!(limit > 0 && limit <= 50, "limit must be between 1 and 50");
 
-    let scope = filter.map(|f| f.scope).unwrap_or_default();
-    let sessions = sessions_to_query(session_id, ctx.tenant_id, scope);
+    let sessions = sessions_for_filter(session_id, ctx.tenant_id, filter);
     let source_limit = source_limit(limit, filter);
 
     let mut lists: Vec<Vec<SearchResult>> = Vec::new();
     let mut weights: Vec<f64> = Vec::new();
+    let mut content_index_failed = false;
+    // First failure per leg, across sessions, for retrieval_notes. A leg that
+    // errored contributes nothing; it must not look like a leg that matched
+    // nothing.
+    let mut leg_failures: std::collections::BTreeMap<&'static str, String> =
+        std::collections::BTreeMap::new();
+    let mut timings = LegTimings::default();
 
     for &sid in &sessions {
         // Strategy 1: Phonetic entity search (ranked by match quality)
         if source_enabled(config.phonetic_weight)
-            && let Ok(entities) = storage.entity_find_phonetic(ctx, sid, query).await
+            && let Some(entities) = leg_answer(
+                &mut leg_failures,
+                "entity_phonetic",
+                timings
+                    .time(
+                        "entity_phonetic",
+                        storage.entity_find_phonetic(ctx, sid, query),
+                    )
+                    .await,
+            )
             && !entities.is_empty()
         {
             lists.push(
@@ -1294,6 +1545,7 @@ pub async fn hybrid_search_with_diagnostics(
                     .take(source_limit)
                     .enumerate()
                     .map(|(i, e)| SearchResult {
+                        fetch_id: None,
                         id: e.entity_id,
                         source: "entity_phonetic".into(),
                         memory_kind: classify_memory_kind(
@@ -1325,18 +1577,42 @@ pub async fn hybrid_search_with_diagnostics(
         // entity even with no ANN — the gap that entity_text_scan_bounded only
         // patched as a labeled last-resort scan. Needs idx_entity_context_snippet_fts
         // (ddl/043); no-op against clusters/older schema where the index is absent.
-        if source_enabled(config.entity_content_fts_weight)
-            && let Ok(entities) = storage
-                .entity_find_content_fts(ctx, sid, query, source_limit)
+        //
+        // A FAILED content query is not "no match": it means stored text is
+        // unreachable through the index, so it arms the bounded scan below
+        // even when other legs found candidates. The backend reports the
+        // failure's edges in its own log; the response carries a note.
+        let content_fts = if source_enabled(config.entity_content_fts_weight) {
+            match timings
+                .time(
+                    "entity_content_fts",
+                    storage.entity_find_content_fts(ctx, sid, query, source_limit),
+                )
                 .await
-            && !entities.is_empty()
-        {
+            {
+                Ok(entities) => entities,
+                Err(e) => {
+                    tracing::debug!(error = %e, session_id = %sid, "entity content FTS failed; bounded scan will stand in");
+                    record_leg_failure(&mut leg_failures, "entity_content_fts", &e);
+                    content_index_failed = true;
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if !content_fts.is_empty() {
+            let entities = content_fts;
             lists.push(
                 entities
                     .into_iter()
+                    // Defense in depth: verify the native partition metadata
+                    // before these rows consume the leg's rank budget.
+                    .filter(|e| e.tenant_id == ctx.tenant_id && e.session_id == sid)
                     .take(source_limit)
                     .enumerate()
                     .map(|(i, e)| SearchResult {
+                        fetch_id: None,
                         id: e.entity_id,
                         source: "entity_content_fts".into(),
                         memory_kind: classify_memory_kind(
@@ -1371,7 +1647,13 @@ pub async fn hybrid_search_with_diagnostics(
         // differs from the query still surfaces. `hint` carries member_ids so a
         // caller can expand a scene; a no-op until the session is consolidated.
         if source_enabled(config.scene_weight)
-            && let Ok(scenes) = storage.scene_list_session(ctx, sid).await
+            && let Some(scenes) = leg_answer(
+                &mut leg_failures,
+                "scene",
+                timings
+                    .time("scene", storage.scene_list_session(ctx, sid))
+                    .await,
+            )
             && !scenes.is_empty()
         {
             let q_tokens = crate::storage::lexical_query_tokens(query);
@@ -1405,6 +1687,7 @@ pub async fn hybrid_search_with_diagnostics(
                             .take(source_limit)
                             .enumerate()
                             .map(|(i, (sc, s))| SearchResult {
+                                fetch_id: None,
                                 id: s.scene_id,
                                 source: "scene".into(),
                                 memory_kind: "semantic".into(),
@@ -1441,8 +1724,16 @@ pub async fn hybrid_search_with_diagnostics(
                             if !seen.insert(*mid) {
                                 continue;
                             }
-                            if let Ok(Some(e)) = storage.entity_get_by_id(ctx, sid, *mid).await {
+                            let member = leg_answer(
+                                &mut leg_failures,
+                                "scene_member",
+                                timings
+                                    .time("scene_member", storage.entity_get_by_id(ctx, sid, *mid))
+                                    .await,
+                            );
+                            if let Some(Some(e)) = member {
                                 members.push(SearchResult {
+                                    fetch_id: None,
                                     id: e.entity_id,
                                     source: "scene_member".into(),
                                     memory_kind: "semantic".into(),
@@ -1475,13 +1766,16 @@ pub async fn hybrid_search_with_diagnostics(
         // as always-on context so the agent has the session's frame regardless
         // of the specific query. No-op until a profile has been consolidated.
         if source_enabled(config.profile_weight)
-            && let Ok(Some(profile)) = storage.profile_get(ctx, sid).await
+            && let Some(Some(profile)) = leg_answer(
+                &mut leg_failures,
+                "profile",
+                timings.time("profile", storage.profile_get(ctx, sid)).await,
+            )
             && !profile.summary.trim().is_empty()
         {
             lists.push(vec![SearchResult {
-                id: uuid::Uuid::from_u128(
-                    sid.as_u128() ^ 0x9201_9201_9201_9201_9201_9201_9201_9201,
-                ),
+                fetch_id: None,
+                id: crate::item_locator::profile_item_id(sid),
                 source: "profile".into(),
                 memory_kind: "semantic".into(),
                 content: profile.summary.clone(),
@@ -1504,7 +1798,13 @@ pub async fn hybrid_search_with_diagnostics(
         // expired facts and not-yet-active plans never pollute context. Valid
         // facts are then scored lexically against the query.
         if source_enabled(config.foresight_weight)
-            && let Ok(facts) = storage.foresight_list_session(ctx, sid).await
+            && let Some(facts) = leg_answer(
+                &mut leg_failures,
+                "foresight",
+                timings
+                    .time("foresight", storage.foresight_list_session(ctx, sid))
+                    .await,
+            )
             && !facts.is_empty()
         {
             let now = chrono::Utc::now();
@@ -1525,6 +1825,7 @@ pub async fn hybrid_search_with_diagnostics(
                         .take(source_limit)
                         .enumerate()
                         .map(|(i, (sc, f))| SearchResult {
+                            fetch_id: None,
                             id: f.fact_id,
                             source: "foresight".into(),
                             memory_kind: "semantic".into(),
@@ -1548,13 +1849,23 @@ pub async fn hybrid_search_with_diagnostics(
         // Strategy 2: ANN entity search
         if source_enabled(config.ann_weight)
             && let Some(emb) = embedding
-            && let Ok(entities) = storage.entity_search_ann(ctx, sid, emb, source_limit).await
+            && let Some(entities) = leg_answer(
+                &mut leg_failures,
+                "entity_ann",
+                timings
+                    .time(
+                        "entity_ann",
+                        storage.entity_search_ann(ctx, sid, emb, source_limit),
+                    )
+                    .await,
+            )
             && !entities.is_empty()
         {
             lists.push(
                 entities
                     .into_iter()
                     .map(|e| SearchResult {
+                        fetch_id: None,
                         id: e.entity_id,
                         source: "entity_ann".into(),
                         memory_kind: classify_memory_kind(
@@ -1580,15 +1891,23 @@ pub async fn hybrid_search_with_diagnostics(
         // Strategy 3: ANN fold search
         if source_enabled(config.fold_weight)
             && let Some(emb) = embedding
-            && let Ok(folds) = storage
-                .fold_search(ctx, sid, emb, source_limit, false)
-                .await
+            && let Some(folds) = leg_answer(
+                &mut leg_failures,
+                "fold_ann",
+                timings
+                    .time(
+                        "fold_ann",
+                        storage.fold_search(ctx, sid, emb, source_limit, false),
+                    )
+                    .await,
+            )
             && !folds.is_empty()
         {
             lists.push(
                 folds
                     .into_iter()
                     .map(|f| SearchResult {
+                        fetch_id: None,
                         id: f.fold_id,
                         source: "fold_ann".into(),
                         memory_kind: classify_memory_kind("fold", "fold_ann", None).into(),
@@ -1608,9 +1927,16 @@ pub async fn hybrid_search_with_diagnostics(
 
         // Strategy 4: raw context lexical/BM25 search over semantic segments.
         if source_enabled(config.context_bm25_weight)
-            && let Ok(segments) = storage
-                .context_segment_search_bm25(ctx, sid, query, source_limit)
-                .await
+            && let Some(segments) = leg_answer(
+                &mut leg_failures,
+                "context_bm25",
+                timings
+                    .time(
+                        "context_bm25",
+                        storage.context_segment_search_bm25(ctx, sid, query, source_limit),
+                    )
+                    .await,
+            )
             && !segments.is_empty()
         {
             lists.push(
@@ -1621,6 +1947,7 @@ pub async fn hybrid_search_with_diagnostics(
                     })
                     .enumerate()
                     .map(|(i, segment)| SearchResult {
+                        fetch_id: None,
                         id: segment.segment_id,
                         source: "context_bm25".into(),
                         memory_kind: classify_memory_kind("context_segment", "context_bm25", None).into(),
@@ -1641,9 +1968,16 @@ pub async fn hybrid_search_with_diagnostics(
         // Strategy 5: raw context ANN search over semantic segment embeddings.
         if source_enabled(config.context_ann_weight)
             && let Some(emb) = embedding
-            && let Ok(segments) = storage
-                .context_segment_search_ann(ctx, sid, emb, source_limit)
-                .await
+            && let Some(segments) = leg_answer(
+                &mut leg_failures,
+                "context_ann",
+                timings
+                    .time(
+                        "context_ann",
+                        storage.context_segment_search_ann(ctx, sid, emb, source_limit),
+                    )
+                    .await,
+            )
             && !segments.is_empty()
         {
             lists.push(
@@ -1653,6 +1987,7 @@ pub async fn hybrid_search_with_diagnostics(
                         context_segment_allowed_for_workspace(session_id, sid, filter, segment)
                     })
                     .map(|segment| SearchResult {
+                        fetch_id: None,
                         id: segment.segment_id,
                         source: "context_ann".into(),
                         memory_kind: classify_memory_kind("context_segment", "context_ann", None).into(),
@@ -1672,9 +2007,16 @@ pub async fn hybrid_search_with_diagnostics(
 
         // Strategy 6: document lexical/BM25 search over semantic chunks.
         if source_enabled(config.document_bm25_weight)
-            && let Ok(chunks) = storage
-                .document_chunk_search_bm25(ctx, sid, query, source_limit)
-                .await
+            && let Some(chunks) = leg_answer(
+                &mut leg_failures,
+                "document_bm25",
+                timings
+                    .time(
+                        "document_bm25",
+                        storage.document_chunk_search_bm25(ctx, sid, query, source_limit),
+                    )
+                    .await,
+            )
             && !chunks.is_empty()
         {
             lists.push(
@@ -1682,6 +2024,7 @@ pub async fn hybrid_search_with_diagnostics(
                     .into_iter()
                     .enumerate()
                     .map(|(i, chunk)| SearchResult {
+                        fetch_id: None,
                         id: chunk.chunk_id,
                         source: "document_bm25".into(),
                         memory_kind: classify_memory_kind("document_chunk", "document_bm25", None).into(),
@@ -1702,9 +2045,16 @@ pub async fn hybrid_search_with_diagnostics(
         // Strategy 7: document phonetic term search. This helps doc IDs,
         // titles, and spelling variants contribute candidates before RRF.
         if source_enabled(config.document_phonetic_weight)
-            && let Ok(chunks) = storage
-                .document_chunk_search_phonetic(ctx, sid, query, source_limit)
-                .await
+            && let Some(chunks) = leg_answer(
+                &mut leg_failures,
+                "document_phonetic",
+                timings
+                    .time(
+                        "document_phonetic",
+                        storage.document_chunk_search_phonetic(ctx, sid, query, source_limit),
+                    )
+                    .await,
+            )
             && !chunks.is_empty()
         {
             lists.push(
@@ -1712,6 +2062,7 @@ pub async fn hybrid_search_with_diagnostics(
                     .into_iter()
                     .enumerate()
                     .map(|(i, chunk)| SearchResult {
+                        fetch_id: None,
                         id: chunk.chunk_id,
                         source: "document_phonetic".into(),
                         memory_kind: classify_memory_kind("document_chunk", "document_phonetic", None)
@@ -1733,15 +2084,23 @@ pub async fn hybrid_search_with_diagnostics(
         // Strategy 8: document ANN search over chunk embeddings.
         if source_enabled(config.document_ann_weight)
             && let Some(emb) = embedding
-            && let Ok(chunks) = storage
-                .document_chunk_search_ann(ctx, sid, emb, source_limit)
-                .await
+            && let Some(chunks) = leg_answer(
+                &mut leg_failures,
+                "document_ann",
+                timings
+                    .time(
+                        "document_ann",
+                        storage.document_chunk_search_ann(ctx, sid, emb, source_limit),
+                    )
+                    .await,
+            )
             && !chunks.is_empty()
         {
             lists.push(
                 chunks
                     .into_iter()
                     .map(|chunk| SearchResult {
+                        fetch_id: None,
                         id: chunk.chunk_id,
                         source: "document_ann".into(),
                         memory_kind: classify_memory_kind("document_chunk", "document_ann", None).into(),
@@ -1770,15 +2129,19 @@ pub async fn hybrid_search_with_diagnostics(
             .filter(|candidate| seen_seed.insert(candidate.id))
             .cloned()
             .collect::<Vec<_>>();
-        let (frontier, signals) = datalog_frontier_candidates(
-            storage,
-            ctx,
-            &sessions,
-            &seed_candidates,
-            source_limit,
-            filter,
-        )
-        .await?;
+        let (frontier, signals) = timings
+            .time(
+                "datalog_frontier",
+                datalog_frontier_candidates(
+                    storage,
+                    ctx,
+                    &sessions,
+                    &seed_candidates,
+                    source_limit,
+                    filter,
+                ),
+            )
+            .await?;
         if !frontier.is_empty() {
             lists.push(frontier);
             weights.push(config.datalog_frontier_weight);
@@ -1795,6 +2158,7 @@ pub async fn hybrid_search_with_diagnostics(
             .flatten()
             .filter_map(|r: &SearchResult| {
                 warmth.get(&r.id).map(|score| SearchResult {
+                    fetch_id: None,
                     id: r.id,
                     source: "warmth".to_string(),
                     memory_kind: r.memory_kind.clone(),
@@ -1828,6 +2192,7 @@ pub async fn hybrid_search_with_diagnostics(
             .flatten()
             .filter_map(|r| {
                 pagerank.get(&r.id).map(|score| SearchResult {
+                    fetch_id: None,
                     id: r.id,
                     source: "pagerank".to_string(),
                     memory_kind: r.memory_kind.clone(),
@@ -1863,6 +2228,7 @@ pub async fn hybrid_search_with_diagnostics(
             .flatten()
             .filter_map(|r| {
                 reputation.get(&r.id).map(|score| SearchResult {
+                    fetch_id: None,
                     id: r.id,
                     source: "reputation".to_string(),
                     memory_kind: r.memory_kind.clone(),
@@ -1901,7 +2267,17 @@ pub async fn hybrid_search_with_diagnostics(
                 continue;
             }
             for sid in &sessions {
-                if let Ok(Some(entity)) = storage.entity_get_by_id(ctx, *sid, candidate.id).await {
+                let found = leg_answer(
+                    &mut leg_failures,
+                    "workspace",
+                    timings
+                        .time(
+                            "workspace",
+                            storage.entity_get_by_id(ctx, *sid, candidate.id),
+                        )
+                        .await,
+                );
+                if let Some(Some(entity)) = found {
                     let score = workspace_candidate_paths(&entity.properties)
                         .into_iter()
                         .filter_map(|path| workspace_affinity_score(workspace_cwd, path))
@@ -1910,6 +2286,7 @@ pub async fn hybrid_search_with_diagnostics(
                         });
                     if let Some(score) = score {
                         workspace_ranked.push(SearchResult {
+                            fetch_id: None,
                             id: candidate.id,
                             source: "workspace".to_string(),
                             memory_kind: candidate.memory_kind.clone(),
@@ -1938,64 +2315,164 @@ pub async fn hybrid_search_with_diagnostics(
         }
     }
 
-    // Zero-candidate fallback. On a fresh install without embeddings, ANN is
-    // skipped and an entity is lexically findable only by its NAME (its content
-    // body is not fts-indexed), so a content-body query against a plain-ingested
-    // entity returns nothing even though find/list can see it. When EVERY
-    // strategy came back empty in the caller's own session, do a bounded,
-    // labeled scan of the same entity_store that find/list read, so search
-    // isn't silently empty. Do not run this for cross-session/global recall:
-    // on a mature memory store the fallback would become a broad scan over
-    // tens of thousands of global entities, making normal no-result searches
-    // look like timeouts.
-    if scope == SearchScope::SessionOnly && lists.iter().all(|l| l.is_empty()) {
-        const FALLBACK_CAP: usize = 25;
-        let mut fallback: Vec<SearchResult> = Vec::new();
-        for &sid in &sessions {
-            let remaining = FALLBACK_CAP - fallback.len();
-            if remaining == 0 {
-                break;
+    // A small local memory database needs a read-your-writes path when the
+    // native content index is absent or still rebuilding. This is intentionally
+    // last-resort: indexed legs always win, and the storage seam caps returned
+    // candidates so a missing index cannot turn into a result dump.
+    //
+    // It runs when either
+    //  - the content index FAILED: other legs (ANN always returns neighbours)
+    //    may have candidates, but none of them can stand in for the stored
+    //    text, so this is the only way to reach it; or
+    //  - no leg produced a single candidate. Checked per item, not per list:
+    //    the pagerank/reputation/warmth legs append a list even when there
+    //    was nothing to re-rank, and `lists.is_empty()` treated that empty
+    //    list as a hit and skipped the scan.
+    let no_candidates = lists.iter().all(Vec::is_empty);
+    let mut fallback_used = false;
+    let mut scan_notes: Vec<String> = Vec::new();
+    if (content_index_failed || no_candidates) && source_enabled(config.entity_content_fts_weight) {
+        let mut fallback = Vec::new();
+        let budget = crate::storage::TextScanBudget {
+            max_rows: FALLBACK_SCAN_MAX_ROWS,
+            // One deadline for the whole search, not per session.
+            deadline: tokio::time::Instant::now() + FALLBACK_SCAN_DEADLINE,
+        };
+        for sid in &sessions {
+            let scan = timings
+                .time(
+                    "entity_store_fallback",
+                    storage.entity_text_scan_bounded(ctx, *sid, query, source_limit, budget),
+                )
+                .await?;
+            if let Some(stop) = scan.stopped {
+                let limit = match stop {
+                    crate::storage::TextScanStop::RowBudget => {
+                        format!("{FALLBACK_SCAN_MAX_ROWS}-row budget")
+                    }
+                    crate::storage::TextScanStop::Deadline => {
+                        format!("{} ms deadline", FALLBACK_SCAN_DEADLINE.as_millis())
+                    }
+                };
+                scan_notes.push(format!(
+                    "The bounded lexical scan stopped at its {limit} after reading {} rows of \
+                     session {sid}; stored text past that point was not searched.",
+                    scan.rows_scanned
+                ));
             }
-            if let Ok(entities) = storage
-                .entity_text_scan_bounded(ctx, sid, query, remaining)
-                .await
-            {
-                for (i, e) in entities.into_iter().enumerate() {
-                    fallback.push(SearchResult {
-                        id: e.entity_id,
-                        source: "entity_store_fallback".into(),
-                        memory_kind: classify_memory_kind(
-                            "entity",
-                            "entity_store_fallback",
-                            Some(&e.entity_type),
-                        )
-                        .into(),
-                        content: if e.context_snippet.trim().is_empty() {
-                            e.entity_name.clone()
-                        } else {
-                            e.context_snippet.clone()
-                        },
-                        score: 1.0 - (i as f64 * 0.1),
-                        result_type: "entity".into(),
-                        document_id: None,
-                        prev_chunk_id: None,
-                        next_chunk_id: None,
-                        hint: None,
-                        expanded_context: Vec::new(),
-                    });
+            fallback.extend(scan.hits.into_iter().map(|entity| {
+                SearchResult {
+                    fetch_id: None,
+                    id: entity.entity_id,
+                    source: "entity_store_fallback".to_owned(),
+                    memory_kind: classify_memory_kind(
+                        "entity",
+                        "entity_store_fallback",
+                        Some(&entity.entity_type),
+                    )
+                    .into(),
+                    content: if entity.context_snippet.trim().is_empty() {
+                        entity.entity_name
+                    } else {
+                        entity.context_snippet
+                    },
+                    score: 1.0,
+                    result_type: "entity".to_owned(),
+                    document_id: None,
+                    prev_chunk_id: None,
+                    next_chunk_id: None,
+                    hint: Some(
+                        "indexed recall unavailable; returned from bounded lexical fallback"
+                            .to_owned(),
+                    ),
+                    expanded_context: Vec::new(),
                 }
-            }
+            }));
         }
         if !fallback.is_empty() {
+            fallback_used = true;
             lists.push(fallback);
-            // Low weight: any genuine candidate from a real source always
-            // outranks the last-resort fallback when retrieval recovers.
-            weights.push(0.5);
+            weights.push(config.entity_content_fts_weight);
+        }
+    }
+
+    // Strategy: the board. One tenant-scoped partition, issued ONCE per search
+    // rather than once per session partition: a task is not session-scoped, so
+    // running it inside the session loop would enter the same row several times
+    // and let RRF reward it for being duplicated. It is absent from
+    // `search_fanout::LEGS` for the same reason — that table counts
+    // session x leg work, and this leg has no session dimension.
+    //
+    // There is no vector or FTS leg to pair it with: `agent_memory.tasks` is
+    // forge-owned, has no embedding column, and carries no index on title,
+    // body or created_by. The leg is lexical and full-partition; the fused
+    // reranker above it is what makes it "hybrid" rather than a separate
+    // ranking of its own.
+    if source_enabled(config.task_board_weight) {
+        match timings
+            .time(
+                "task_board",
+                storage.search_task_board(ctx, query, source_limit),
+            )
+            .await
+        {
+            Ok(hits) if !hits.is_empty() => {
+                lists.push(
+                    hits.into_iter()
+                        .enumerate()
+                        .map(|(rank, hit)| task_result(hit, rank))
+                        .collect(),
+                );
+                weights.push(config.task_board_weight);
+            }
+            Ok(_) => {}
+            Err(error) => record_leg_failure(&mut leg_failures, "task_board", &error),
         }
     }
 
     let (lists, weights) = prune_disabled_source_lists(lists, weights);
-    let diagnostics = candidate_source_stats(&lists, &weights, limit, source_limit);
+    let mut diagnostics = candidate_source_stats(&lists, &weights, limit, source_limit);
+    // What this search actually issued: one round trip per (session x enabled
+    // leg). The legs run sequentially, so this is a direct multiplier on
+    // latency — reporting it turns "search is slow" into a number a caller can
+    // act on, and narrowing `scope` or the fusion profile is the lever.
+    diagnostics.retrieval_fanout =
+        crate::search_fanout::fanout_width(&crate::search_fanout::plan_legs(
+            &sessions,
+            &crate::search_fanout::LegWeights {
+                phonetic: config.phonetic_weight,
+                entity_content_fts: config.entity_content_fts_weight,
+                ann: config.ann_weight,
+                fold: config.fold_weight,
+                context_bm25: config.context_bm25_weight,
+                context_ann: config.context_ann_weight,
+                document_bm25: config.document_bm25_weight,
+                document_phonetic: config.document_phonetic_weight,
+                document_ann: config.document_ann_weight,
+            },
+            embedding.is_some(),
+        ));
+    for (leg, cause) in &leg_failures {
+        diagnostics.notes.push(format!(
+            "Search leg {leg} failed and contributed nothing to these results: {cause}"
+        ));
+    }
+    if content_index_failed {
+        diagnostics.notes.push(
+            "The native content index did not answer; stored text was searched with a bounded lexical scan of the session instead.".to_owned(),
+        );
+    }
+    diagnostics.notes.extend(scan_notes);
+    if fallback_used && no_candidates {
+        diagnostics.notes.push(
+            "Native content indexes were unavailable; results came from a bounded lexical scan. Install the embedding server and rebuild embeddings for full indexed recall.".to_owned(),
+        );
+    } else if diagnostics.sources.is_empty() {
+        diagnostics.notes.push(
+            "No indexed candidates were available. Install the embedding server and rebuild embeddings, then retry search.".to_owned(),
+        );
+    }
+    let fusion_started = tokio::time::Instant::now();
     let evidence = collect_candidate_evidence(query, &lists);
     let mut merged = apply_authority_adjustments(
         apply_derived_importance_adjustments(
@@ -2005,20 +2482,40 @@ pub async fn hybrid_search_with_diagnostics(
         pagerank_scores,
         reputation_scores,
     );
+    timings.add("fusion", fusion_started.elapsed());
     if let Some(workspace_cwd) = filter.and_then(|f| f.workspace_cwd.as_deref())
         && !workspace_cwd.trim().is_empty()
     {
+        let mut feedback_failure: Option<String> = None;
         for result in &mut merged {
             if result.result_type != "entity" {
                 continue;
             }
             for sid in &sessions {
-                if let Ok(Some(entity)) = storage.entity_get_by_id(ctx, *sid, result.id).await {
-                    result.score +=
-                        workspace_feedback_adjustment(workspace_cwd, &entity.properties) * 0.02;
-                    break;
+                match timings
+                    .time(
+                        "workspace_feedback",
+                        storage.entity_get_by_id(ctx, *sid, result.id),
+                    )
+                    .await
+                {
+                    Ok(Some(entity)) => {
+                        result.score +=
+                            workspace_feedback_adjustment(workspace_cwd, &entity.properties) * 0.02;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::debug!(error = %format!("{e:#}"), "workspace feedback lookup failed");
+                        feedback_failure.get_or_insert_with(|| format!("{e:#}"));
+                    }
                 }
             }
+        }
+        if let Some(cause) = feedback_failure {
+            diagnostics.notes.push(format!(
+                "Workspace feedback could not be read for every candidate, so some were ranked without it: {cause}"
+            ));
         }
         merged.sort_by(|a, b| {
             b.score
@@ -2026,6 +2523,7 @@ pub async fn hybrid_search_with_diagnostics(
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
     }
+    let fusion_started = tokio::time::Instant::now();
     let results: Vec<SearchResult> = filter_relevant_results(
         collapse_duplicate_document_chunks(merged),
         filter.and_then(|f| f.min_score),
@@ -2034,6 +2532,7 @@ pub async fn hybrid_search_with_diagnostics(
     .into_iter()
     .take(limit)
     .collect();
+    timings.add("fusion", fusion_started.elapsed());
 
     // Best-effort retrieval trace for offline learning (tune fusion weights,
     // detect regressions). Never gates the search: trace_put warns on a
@@ -2054,8 +2553,16 @@ pub async fn hybrid_search_with_diagnostics(
         result_ids: results.iter().map(|r| r.id).collect(),
         created_at: chrono::Utc::now(),
     };
-    if let Err(e) = storage.trace_put(ctx, &trace).await {
+    if let Err(e) = timings
+        .time("retrieval_trace", storage.trace_put(ctx, &trace))
+        .await
+    {
         tracing::warn!(error = %e, "failed to persist retrieval trace");
+    }
+
+    diagnostics.timings_ms = timings.to_ms();
+    for source in &mut diagnostics.sources {
+        source.duration_ms = diagnostics.timings_ms.get(&source.source).copied();
     }
 
     Ok(SearchOutput {
@@ -2067,6 +2574,30 @@ pub async fn hybrid_search_with_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A task's `id` is a hash used for fusion; `get` cannot reverse it, so the
+    /// result must carry the board id for `fmem get` to print.
+    #[test]
+    fn a_task_hit_carries_its_board_id_for_get() {
+        let result = task_result(
+            crate::task_board_search::TaskBoardHit {
+                task_id: "t_0a79e97d".into(),
+                title: "materialize Datalog-derived edges".into(),
+                snippet: String::new(),
+                status: "triage".into(),
+                created_by: "agent".into(),
+                assignee: String::new(),
+                priority: 70,
+                updated_at: 0,
+                score: 1.0,
+            },
+            0,
+        );
+        assert_eq!(result.fetch_id.as_deref(), Some("t_0a79e97d"));
+        assert_eq!(result.id, crate::task_board_search::result_id("t_0a79e97d"));
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["fetch_id"], "t_0a79e97d");
+    }
 
     #[test]
     fn scene_match_score_ranks_by_query_token_overlap() {
@@ -2083,8 +2614,127 @@ mod tests {
         assert_eq!(scene_match_score(&[], "anything"), 0.0);
     }
 
+    mod source_dedup_protocol {
+        use super::*;
+
+        // Test list: matching full-content entity/chunk in both score orders;
+        // singleton payloads; identical text across parents; distinct and repeated spans.
+        fn chunk(id: u128, parent: u128, text: &str, score: f64) -> SearchResult {
+            let mut hit = make_result(Uuid::from_u128(id), "document_bm25", score);
+            hit.result_type = "document_chunk".into();
+            hit.document_id = Some(Uuid::from_u128(parent));
+            hit.content = text.into();
+            hit.prev_chunk_id = Some(Uuid::from_u128(901));
+            hit.next_chunk_id = Some(Uuid::from_u128(902));
+            hit.hint = Some("fetch neighboring chunks".into());
+            hit
+        }
+
+        fn buffers(hit: &SearchResult) -> (usize, usize, usize) {
+            (
+                hit.content.as_ptr() as usize,
+                hit.source.as_ptr() as usize,
+                hit.hint.as_ref().unwrap().as_ptr() as usize,
+            )
+        }
+
+        fn matching_pair(entity_first: bool) {
+            let mut entity = make_result(Uuid::from_u128(100), "entity_content_fts", 0.8);
+            entity.content = "complete source text".into();
+            let mut span = chunk(101, 100, &entity.content, 0.8);
+            let inputs = if entity_first {
+                entity.score = 0.9;
+                vec![entity, span.clone()]
+            } else {
+                span.score = 0.9;
+                vec![span.clone(), entity]
+            };
+            // Capture the actual moved chunk, not the fixture clone's buffers.
+            let input_span = inputs.iter().find(|hit| hit.id == span.id).unwrap();
+            let original_buffers = buffers(input_span);
+            let mut expected = serde_json::to_value(input_span).unwrap();
+            expected["score"] = serde_json::json!(0.9);
+            let hits = collapse_duplicate_document_chunks(inputs);
+            assert_eq!(hits.len(), 1, "one source must consume one hit slot");
+            assert_eq!(
+                serde_json::to_value(&hits[0]).unwrap(),
+                expected,
+                "keep the context-fetchable chunk ID, parent, neighbors and max score"
+            );
+            assert_eq!(buffers(&hits[0]), original_buffers);
+        }
+
+        #[test]
+        fn entity_first_keeps_chunk_with_max_score() {
+            matching_pair(true);
+        }
+
+        #[test]
+        fn chunk_first_keeps_chunk_with_max_score() {
+            matching_pair(false);
+        }
+
+        #[test]
+        fn entity_only_and_chunk_only_preserve_payloads_and_buffers() {
+            let mut entity = make_result(Uuid::from_u128(100), "entity_content_fts", 0.9);
+            entity.hint = Some("fetch entity".into());
+            for hit in [entity, chunk(101, 100, "complete source text", 0.8)] {
+                let expected = serde_json::to_value(&hit).unwrap();
+                let original_buffers = buffers(&hit);
+                let hits = collapse_duplicate_document_chunks(vec![hit]);
+                assert_eq!(hits.len(), 1);
+                assert_eq!(serde_json::to_value(&hits[0]).unwrap(), expected);
+                assert_eq!(buffers(&hits[0]), original_buffers);
+            }
+        }
+
+        #[test]
+        fn identical_text_from_different_parents_stays_distinct() {
+            let mut entity = make_result(Uuid::from_u128(100), "entity_content_fts", 0.9);
+            entity.content = "same text".into();
+            let inputs = vec![
+                entity,
+                chunk(201, 200, "same text", 0.8),
+                chunk(301, 300, "same text", 0.7),
+            ];
+            let expected = serde_json::to_value(&inputs).unwrap();
+            let hits = collapse_duplicate_document_chunks(inputs);
+            assert_eq!(serde_json::to_value(hits).unwrap(), expected);
+        }
+
+        fn distinct_spans(second_text: &str) {
+            let mut entity = make_result(Uuid::from_u128(100), "entity_content_fts", 0.9);
+            entity.content = format!("first span\n{second_text}");
+            let inputs = vec![
+                entity,
+                chunk(101, 100, "first span", 0.8),
+                chunk(102, 100, second_text, 0.7),
+            ];
+            let expected = serde_json::to_value(&inputs).unwrap();
+            let original_buffers: Vec<_> = inputs[1..].iter().map(buffers).collect();
+            let hits = collapse_duplicate_document_chunks(inputs);
+            assert_eq!(hits.len(), 3, "a parent ID is not a chunk span identity");
+            assert_eq!(serde_json::to_value(&hits).unwrap(), expected);
+            assert_eq!(
+                hits[1..].iter().map(buffers).collect::<Vec<_>>(),
+                original_buffers
+            );
+        }
+
+        #[test]
+        fn two_distinct_spans_of_long_document_survive() {
+            distinct_spans("second span");
+        }
+
+        #[test]
+        fn repeated_text_at_distinct_chunk_uuids_survives() {
+            distinct_spans("first span");
+        }
+    }
+
     fn make_result(id: Uuid, source: &str, score: f64) -> SearchResult {
         SearchResult {
+            fetch_id: None,
             id,
             source: source.into(),
             memory_kind: classify_memory_kind("entity", source, None).into(),
@@ -2500,7 +3150,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_document_collapse_prefers_content_chunk_over_metadata_stub() {
+    fn duplicate_document_collapse_preserves_distinct_metadata_and_content_chunks() {
         let document_id = Uuid::new_v4();
         let metadata_id = Uuid::new_v4();
         let content_id = Uuid::new_v4();
@@ -2513,10 +3163,13 @@ mod tests {
         content.document_id = Some(document_id);
         content.content = "actual implementation detail for candidate cleanup".into();
 
+        let expected = serde_json::to_value(vec![&metadata, &content]).unwrap();
         let collapsed = collapse_duplicate_document_chunks(vec![metadata, content]);
 
-        assert_eq!(collapsed.len(), 1);
-        assert_eq!(collapsed[0].id, content_id);
+        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed[0].id, metadata_id);
+        assert_eq!(collapsed[1].id, content_id);
+        assert_eq!(serde_json::to_value(collapsed).unwrap(), expected);
     }
 
     #[test]
@@ -2751,6 +3404,97 @@ mod tests {
     }
 
     #[test]
+    fn rrf_merge_reuses_owned_payload_allocations() {
+        fn payload(id: Uuid, label: &str) -> SearchResult {
+            SearchResult {
+                id,
+                source: format!("source-{label}"),
+                memory_kind: format!("kind-{label}"),
+                content: format!("content-{label}"),
+                score: 999.0,
+                result_type: format!("type-{label}"),
+                document_id: Some(Uuid::from_u128(10)),
+                prev_chunk_id: Some(Uuid::from_u128(11)),
+                next_chunk_id: Some(Uuid::from_u128(12)),
+                hint: Some(format!("hint-{label}")),
+                fetch_id: Some(format!("fetch-{label}")),
+                expanded_context: vec![ExpandedChunkContext {
+                    chunk_id: Uuid::from_u128(13),
+                    document_id: Uuid::from_u128(10),
+                    ordinal: 3,
+                    position: format!("position-{label}"),
+                    distance: 2,
+                    token_count: 7,
+                    section_path: format!("section-{label}"),
+                    content: format!("context-{label}"),
+                }],
+            }
+        }
+
+        fn buffer_identities(result: &SearchResult) -> Vec<(&'static str, usize)> {
+            let context = &result.expanded_context[0];
+            vec![
+                ("source", result.source.as_ptr() as usize),
+                ("memory_kind", result.memory_kind.as_ptr() as usize),
+                ("content", result.content.as_ptr() as usize),
+                ("result_type", result.result_type.as_ptr() as usize),
+                ("hint", result.hint.as_ref().unwrap().as_ptr() as usize),
+                (
+                    "fetch_id",
+                    result.fetch_id.as_ref().unwrap().as_ptr() as usize,
+                ),
+                (
+                    "expanded_context",
+                    result.expanded_context.as_ptr() as usize,
+                ),
+                ("context.position", context.position.as_ptr() as usize),
+                (
+                    "context.section_path",
+                    context.section_path.as_ptr() as usize,
+                ),
+                ("context.content", context.content.as_ptr() as usize),
+            ]
+        }
+
+        let shared_id = Uuid::from_u128(1);
+        let unique_id = Uuid::from_u128(2);
+        let representative = payload(shared_id, "first-enabled");
+        // All captured buffers are nonempty. Capture before moving the input;
+        // the baseline clones while these original allocations are still live.
+        let original_buffers = buffer_identities(&representative);
+        let mut expected_payload = serde_json::to_value(&representative).unwrap();
+
+        let merged = rrf_merge(
+            vec![
+                vec![payload(shared_id, "disabled-zero")],
+                vec![payload(shared_id, "disabled-negative")],
+                vec![
+                    payload(unique_id, "unique"),
+                    representative,
+                    payload(shared_id, "later-in-list"),
+                ],
+                vec![payload(shared_id, "later-list-default-weight")],
+            ],
+            60.0,
+            &[0.0, -1.0, 2.0],
+        );
+
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, shared_id);
+        assert_eq!(merged[1].id, unique_id);
+        let expected_shared_score = 2.0 / 62.0 + 2.0 / 63.0 + 1.0 / 61.0;
+        assert!((merged[0].score - expected_shared_score).abs() < 1e-10);
+        assert!((merged[1].score - 2.0 / 61.0).abs() < 1e-10);
+        expected_payload["score"] = serde_json::json!(expected_shared_score);
+        assert_eq!(serde_json::to_value(&merged[0]).unwrap(), expected_payload);
+        assert_eq!(
+            buffer_identities(&merged[0]),
+            original_buffers,
+            "rrf_merge must retain the first enabled representative's owned buffers"
+        );
+    }
+
+    #[test]
     fn rrf_merge_empty_lists() {
         let result = rrf_merge(vec![], 60.0, &[]);
         assert!(result.is_empty());
@@ -2776,7 +3520,7 @@ mod tests {
     }
 
     #[test]
-    fn collapse_duplicate_document_chunks_keeps_best_chunk_per_document() {
+    fn collapse_duplicate_document_chunks_keeps_distinct_uuids_even_with_repeated_text() {
         let doc_a = Uuid::new_v4();
         let doc_b = Uuid::new_v4();
         let mut first_a = make_result(Uuid::new_v4(), "document_bm25", 0.9);
@@ -2789,12 +3533,17 @@ mod tests {
         first_b.result_type = "document_chunk".into();
         first_b.document_id = Some(doc_b);
 
+        assert_eq!(first_a.content, second_a.content);
+        let expected = serde_json::to_value(vec![&first_a, &second_a, &first_b]).unwrap();
+        let second_a_id = second_a.id;
         let collapsed =
             collapse_duplicate_document_chunks(vec![first_a.clone(), second_a, first_b.clone()]);
 
-        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed.len(), 3);
         assert_eq!(collapsed[0].id, first_a.id);
-        assert_eq!(collapsed[1].id, first_b.id);
+        assert_eq!(collapsed[1].id, second_a_id);
+        assert_eq!(collapsed[2].id, first_b.id);
+        assert_eq!(serde_json::to_value(collapsed).unwrap(), expected);
     }
 
     #[test]
@@ -3112,15 +3861,11 @@ mod tests {
         }
     }
 
-    /// Fresh-install regression (t_8b9583b7): a plain-ingested entity (no
-    /// embedding) is visible to find/list but its CONTENT body is not lexically
-    /// indexed — only its name is. A content-body query whose terms don't appear
-    /// in the name would return zero candidates. The bounded entity_store
-    /// fallback must surface it (labeled `entity_store_fallback`), while a query
-    /// with no token overlap must still return nothing (fallback stays bounded
-    /// by relevance, not a blind dump).
+    /// Search falls back to a bounded session scan when indexed legs are empty.
+    /// This is the read-your-writes path for the small local memory database;
+    /// it must remain capped and must never become a tenant-wide dump.
     #[tokio::test]
-    async fn hybrid_search_falls_back_to_entity_store_when_all_sources_empty() {
+    async fn hybrid_search_falls_back_to_bounded_content_scan_when_indexes_are_empty() {
         use crate::storage::mock::MockStorage;
         use crate::types::{EntityEntry, MemoryState, TenantContext};
 
@@ -3157,9 +3902,9 @@ mod tests {
 
         let config = FusionConfig::default();
 
-        // Content-body query (no name overlap, no embedding) must still find it
-        // via the fallback.
-        let results = hybrid_search(
+        // Content-body query (no name overlap, no embedding) must still recall
+        // the entity while the native content index is unavailable.
+        let output = hybrid_search_with_diagnostics(
             &storage,
             &ctx,
             sid,
@@ -3174,18 +3919,26 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            results.iter().any(|r| r.id == id),
-            "fresh-install content query must surface the entity via fallback, got {} results",
-            results.len()
+        assert_eq!(
+            output.results.len(),
+            1,
+            "bounded fallback should recall body text"
+        );
+        assert_eq!(output.results[0].id, id);
+        assert_eq!(output.results[0].source, "entity_store_fallback");
+        assert_eq!(
+            output.diagnostics.sources[0].source,
+            "entity_store_fallback"
         );
         assert!(
-            results.iter().any(|r| r.source == "entity_store_fallback"),
-            "the recovered candidate must be labeled entity_store_fallback for auditability"
+            output
+                .diagnostics
+                .notes
+                .iter()
+                .any(|note| note.contains("rebuild embeddings"))
         );
 
-        // Negative control: a query with no token overlap returns nothing —
-        // the fallback is bounded by relevance, not a blind dump of the store.
+        // Negative control remains empty as well.
         let none = hybrid_search(
             &storage,
             &ctx,
@@ -3206,6 +3959,178 @@ mod tests {
             "irrelevant query must not trigger a blind fallback dump, got {} results",
             none.len()
         );
+    }
+
+    fn content_probe_entity(
+        ctx: &crate::types::TenantContext,
+        sid: Uuid,
+    ) -> crate::types::EntityEntry {
+        crate::types::EntityEntry {
+            tenant_id: ctx.tenant_id,
+            entity_id: Uuid::new_v4(),
+            session_id: sid,
+            entity_name: "QA probe".into(),
+            entity_type: "fact".into(),
+            context_snippet: "zebracorn quartz lattice".into(),
+            confidence: 1.0,
+            state: crate::types::MemoryState::Active,
+            created_at: chrono::Utc::now(),
+            ..Default::default()
+        }
+    }
+
+    fn content_sources(output: &SearchOutput) -> Vec<String> {
+        output
+            .diagnostics
+            .sources
+            .iter()
+            .map(|s| s.source.clone())
+            .filter(|s| s == "entity_content_fts" || s == "entity_store_fallback")
+            .collect()
+    }
+
+    /// With embeddings working, ANN always returns nearest neighbours, so the
+    /// candidate lists are never empty. The fallback ran only when they were,
+    /// so a failed content index left stored text unreachable exactly when
+    /// the install was otherwise healthy.
+    #[tokio::test]
+    async fn auto_profile_reaches_content_when_the_content_index_fails_despite_ann_hits() {
+        use crate::storage::mock::MockStorage;
+        use crate::types::TenantContext;
+
+        let storage = MockStorage::new();
+        let ctx = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "test".into(),
+        };
+        let sid = Uuid::new_v4();
+        let probe = content_probe_entity(&ctx, sid);
+        storage.entity_put(&ctx, &probe).await.unwrap();
+        *storage.force_content_fts_error.lock().await =
+            Some("fts_match: no index on context_snippet".into());
+
+        let output = hybrid_search_with_diagnostics(
+            &storage,
+            &ctx,
+            sid,
+            "quartz lattice",
+            Some(&[0.1, 0.2, 0.3]),
+            10,
+            None,
+            None,
+            None,
+            &FusionConfig::profile("auto").unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            output
+                .diagnostics
+                .sources
+                .iter()
+                .any(|s| s.source == "entity_ann"),
+            "precondition: ANN produced candidates: {:?}",
+            output.diagnostics.sources
+        );
+        assert_eq!(
+            content_sources(&output),
+            vec!["entity_store_fallback".to_string()],
+            "a failed content index must hand over to the bounded scan"
+        );
+        assert!(output.results.iter().any(|r| r.id == probe.entity_id));
+    }
+
+    /// When the content index works, auto uses it directly.
+    #[tokio::test]
+    async fn auto_profile_uses_the_content_index_when_it_answers() {
+        use crate::storage::mock::MockStorage;
+        use crate::types::TenantContext;
+
+        let storage = MockStorage::new();
+        storage
+            .content_fts_indexed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let ctx = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "test".into(),
+        };
+        let sid = Uuid::new_v4();
+        let probe = content_probe_entity(&ctx, sid);
+        storage.entity_put(&ctx, &probe).await.unwrap();
+
+        let output = hybrid_search_with_diagnostics(
+            &storage,
+            &ctx,
+            sid,
+            "quartz lattice",
+            None,
+            10,
+            None,
+            None,
+            None,
+            &FusionConfig::profile("auto").unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            content_sources(&output),
+            vec!["entity_content_fts".to_string()]
+        );
+        assert_eq!(output.results[0].id, probe.entity_id);
+        assert_eq!(output.results[0].source, "entity_content_fts");
+    }
+
+    /// Derived signals (pagerank, reputation, warmth) re-rank candidates other
+    /// legs found; they are not candidates. Their lists were appended even
+    /// when empty, which made `lists.is_empty()` false and skipped the
+    /// fallback although nothing had matched.
+    #[tokio::test]
+    async fn empty_derived_signal_lists_do_not_suppress_the_fallback() {
+        use crate::storage::mock::MockStorage;
+        use crate::types::TenantContext;
+
+        let storage = MockStorage::new();
+        let ctx = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "test".into(),
+        };
+        let sid = Uuid::new_v4();
+        let probe = content_probe_entity(&ctx, sid);
+        storage.entity_put(&ctx, &probe).await.unwrap();
+        let authority = HashMap::from([(Uuid::new_v4(), 0.9)]);
+
+        let output = hybrid_search_with_diagnostics(
+            &storage,
+            &ctx,
+            sid,
+            "quartz lattice",
+            None,
+            10,
+            Some(&authority),
+            Some(&authority),
+            Some(&authority),
+            &FusionConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            content_sources(&output),
+            vec!["entity_store_fallback".to_string()]
+        );
+        assert!(output.results.iter().any(|r| r.id == probe.entity_id));
+    }
+
+    #[test]
+    fn content_legs_count_as_lexical_evidence() {
+        assert!(source_is_lexical("entity_content_fts"));
+        assert!(source_is_lexical("entity_store_fallback"));
+        assert!(!source_is_lexical("entity_ann"));
     }
 
     #[tokio::test]
@@ -3263,16 +4188,13 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(
-            results
-                .iter()
-                .all(|result| result.source != "entity_store_fallback"),
-            "cross-session/global recall must not trigger entity_store_fallback scans"
+        assert_eq!(
+            results.len(),
+            1,
+            "global scope should search each bounded session"
         );
-        assert!(
-            !results.iter().any(|result| result.id == global_id),
-            "global entity should not be surfaced through the scan fallback"
-        );
+        assert_eq!(results[0].id, global_id);
+        assert_eq!(results[0].source, "entity_store_fallback");
     }
 
     #[tokio::test]
@@ -3734,6 +4656,91 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, relevant_id);
         assert!(results[0].score >= 0.062);
+    }
+
+    /// A 21 s search on a live install named no leg: the response listed only
+    /// legs that FAILED, and a slow leg that answered (or answered with
+    /// nothing) left no trace. Every leg that ran must report its time, and a
+    /// delay in one leg must be attributed to that leg and no other.
+    #[tokio::test(start_paused = true)]
+    async fn every_leg_reports_its_time_and_a_slow_leg_is_attributed_to_itself() {
+        use crate::storage::mock::MockStorage;
+        use crate::types::TenantContext;
+
+        let storage = MockStorage::new();
+        let ctx = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "test".into(),
+        };
+        let session = Uuid::new_v4();
+        storage
+            .entity_put(
+                &ctx,
+                &crate::types::EntityEntry {
+                    tenant_id: ctx.tenant_id,
+                    entity_id: Uuid::new_v4(),
+                    session_id: session,
+                    entity_name: "Lanternwick".into(),
+                    entity_type: "fact".into(),
+                    context_snippet: "Lanternwick keeps ledgers in brass drawers".into(),
+                    confidence: 1.0,
+                    state: crate::types::MemoryState::Active,
+                    created_at: chrono::Utc::now(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let slow = std::time::Duration::from_millis(2_500);
+        storage
+            .leg_delay
+            .lock()
+            .unwrap()
+            .insert("document_ann", slow);
+
+        let output = hybrid_search_with_diagnostics(
+            &storage,
+            &ctx,
+            session,
+            "brass drawers",
+            Some(&[0.1, 0.2, 0.3, 0.4]),
+            5,
+            None,
+            None,
+            None,
+            &FusionConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let timings = &output.diagnostics.timings_ms;
+
+        // The slow leg answered with nothing, so it has no `sources` entry;
+        // the timing map is the only place it can show up.
+        assert!(
+            timings.get("document_ann").copied().unwrap_or(0) >= slow.as_millis() as u64,
+            "the delay must be attributed to document_ann: {timings:?}"
+        );
+        for leg in ["entity_ann", "context_ann", "entity_phonetic", "fusion"] {
+            let ms = timings
+                .get(leg)
+                .copied()
+                .unwrap_or_else(|| panic!("{leg} ran and must report its time: {timings:?}"));
+            assert!(
+                ms < slow.as_millis() as u64,
+                "{leg} must not absorb document_ann's delay: {timings:?}"
+            );
+        }
+        let entity_ann = output
+            .diagnostics
+            .sources
+            .iter()
+            .find(|source| source.source == "entity_ann")
+            .expect("entity_ann found the entity");
+        assert!(
+            entity_ann.duration_ms.is_some(),
+            "a source carries its leg's duration: {entity_ann:?}"
+        );
     }
 
     #[tokio::test]

@@ -1,11 +1,14 @@
 [workspace]
-members = ["crates/ferrosa-control-vocabulary", "crates/fmem-cli", "crates/ferrosa-memory-core", "crates/ferrosa-memory-mcp", "crates/ferrosa-memory-batch", "crates/ferrosa-memory-sync", "crates/ferrosa-memory-eval"]
+members = ["crates/ferrosa-peer-path", "crates/ferrosa-memory-broker", "crates/ferrosa-memory-core", "crates/ferrosa-memory-p2p", "crates/fmem-cli", "crates/ferrosa-memory-mcp", "crates/ferrosa-memory-batch", "crates/ferrosa-memory-eval"]
 resolver = "2"
 
 [workspace.package]
-version = "0.29.2"
+version = "0.59.2"
 edition = "2024"
 license = "Apache-2.0"
+# Nothing here goes to crates.io. Saying so lets a downstream cargo-deny with
+# `allow-wildcard-paths` (ferrosa-streamer) accept these crates' path deps.
+publish = false
 
 [workspace.dependencies]
 # Async runtime
@@ -17,7 +20,7 @@ serde_json = "1"
 toml = "1"
 
 # HTTP client (embedding endpoint)
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 
 # Logging
 tracing = "0.1"
@@ -34,9 +37,15 @@ tracing-appender = "0.2"
 # Metrics
 prometheus = "0.14"
 
+# Lock-free shared state (read-mostly maps swapped whole)
+arc-swap = "1"
+
 # Hashing
 sha1 = "0.11"
 sha2 = "0.11"
+# HMAC over the workspace `sha2` (both on digest 0.11). The 0.12 `hmac` in the
+# lockfile comes from `hkdf` on the separate digest 0.10 stack below.
+hmac = "0.13"
 
 # Remote-memory signing (Ed25519 envelopes for teaching packets)
 ed25519-dalek = { version = "3", features = ["rand_core"] }
@@ -61,19 +70,29 @@ rand = "0.8"
 # MaaS P2P WebRTC transport (ferrosa-memory-sync, behind the `webrtc-transport`
 # feature so non-P2P builds don't pull the ICE/DTLS/SCTP/SRTP tree). Provides
 # the concrete RTCDataChannel that backs peer_transport::DataChannel (MAAS-T-25b).
-# Held at 0.17 deliberately. 0.20 restructured the crate into a thin async
-# layer over a Sans-I/O `rtc` core: webrtc::api, webrtc::interceptor and
-# webrtc::ice_transport are gone, APIBuilder became PeerConnectionBuilder, and
-# every on_*() callback became a PeerConnectionEventHandler method. That is a
-# port of the P2P event model, not an upgrade. See .github/dependabot.yml.
-webrtc = "0.17"
+# Named only by `ferrosa_peer_path::{stack, settings}` (data channels, public)
+# and `ferrosa_control_vocabulary::media` (video, private); no other production
+# code in the workspace imports it, so a library upgrade is a change to those
+# three files.
+#
+# `rtc` is the sans-io core under webrtc 0.21, named directly only for what
+# webrtc does not re-export (the mDNS mode, the media sample and track types).
+# Both are caret requirements, not exact pins: webrtc itself depends on
+# `rtc ^0.21.1`, and two caret requirements inside one minor always unify to a
+# single `rtc` in the graph, so there is never a second core. The minor is the
+# boundary on purpose -- 0.x minors break API -- and nightly catches drift
+# within it.
+webrtc = { version = "0.21", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
+rtc = { version = "0.21", default-features = false }
+# webrtc 0.21's event handler and data channel are async-trait traits.
+async-trait = "0.1"
 bytes = "1"
 # digest 0.11 changed finalize() output to hybrid_array::Array, which doesn't
 # implement LowerHex — encode digests via hex::encode instead of "{:x}".
 hex = "0.4"
 
 # UUIDs
-uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
+uuid = { version = "1", features = ["v1", "v4", "v5", "v7", "serde"] }
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }
@@ -83,7 +102,7 @@ thiserror = "2"
 anyhow = "1"
 
 # Config
-dirs = "6"
+dirs = "7"
 
 # CQL driver (Ferrosa/Cassandra) — canonical ScyllaDB Rust driver (p1-22).
 # Replaces an earlier cdrs-tokio fork on the feature/vector-type branch.
@@ -99,7 +118,6 @@ openssl = { version = "0.10", features = ["vendored"] }
 
 # TLS
 tokio-rustls = "0.26"
-rustls-pemfile = "2"
 
 # WebSocket (viz dashboard)
 tokio-tungstenite = "0.30"
@@ -119,7 +137,50 @@ tempfile = "3"
 # from Cassandra-compatible servers (ferrosa) with
 # "Support for custom types is not yet implemented".
 # Upstream PR: https://github.com/scylladb/scylla-rust-driver/pull/1624
+# Also carries ferrosadb/scylla-rust-driver#5: await_schema_agreement checks
+# before it sleeps, so a DDL on a node that already agrees no longer costs a
+# 200 ms interval (first-start migration 85 s -> see migration_drift t10b).
 [patch.crates-io]
-scylla = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "1b146bf1" }
-scylla-cql = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "1b146bf1" }
-scylla-macros = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "1b146bf1" }
+# The ferrosadb/webrtc fork is gone. It carried three 0.17 fixes, and the 0.21
+# registry release has an equivalent of each, each asserted by a test here
+# rather than assumed:
+#
+# ferrosadb/webrtc#4, dtls on elliptic-curve 0.14 so crypto-bigint is 0.7, not
+# the 0.5 that branches on secret values (RUSTSEC-2026-0387): 0.21's DTLS is
+# already on the current RustCrypto line; `cargo deny check` is the assertion.
+#
+# ferrosadb/webrtc#3, `set_sctp_mtu`: 0.21 has `SettingEngineBuilder::with_sctp_mtu`
+# with the same packet math. 0.21 raises a low value with a warning instead of
+# refusing it, so the fork's 508-byte floor is enforced in `path::settings`.
+# The budget reaching the wire is `control_frame_path_mtu`.
+#
+# ferrosadb/webrtc#2, the per-packet log flood on teardown: 0.21's SCTP is
+# sans-io and has no send loop of its own to keep running against a closed conn.
+#
+# ferrosadb/webrtc#1, a closed ICE agent keeping one UDP socket per candidate
+# (243 of 256 descriptors in ten hours, then empty answers): 0.21's driver owns
+# the sockets and `close()` stops it. `closing_releases_every_socket` in
+# `path::stack` counts them through a recording runtime.
+#
+# The fork is back for 0.21.1, for two connect-latency fixes upstream has not
+# released (t_5baa8881, t_eae67d95):
+#
+# - the driver flushes writes that events and reads produce before it sleeps,
+#   and drains the core before the TURN relayer. Without it each handshake
+#   step (DTLS start, SCTP INIT, DCEP open) waited for an unrelated timer.
+# - a DTLS client sends its ClientHello when the pair is selected, not on the
+#   next timeout. The listener answers, so it is the DTLS client: this is its
+#   side of the handshake.
+#
+# Both crates come from ONE git source, the webrtc fork whose `rtc` submodule
+# is ferrosadb/rtc. Patching `rtc` from ferrosadb/rtc directly would give the
+# graph two `rtc` packages, since webrtc's path dependency resolves inside its
+# own checkout. Pinned by rev. Branches: ferrosadb/webrtc
+# fix/ice-stale-transaction (ferrosadb/webrtc#5), ferrosadb/rtc
+# fix/ice-nominate-on-success (ferrosadb/rtc#1).
+# ferrosa-mobile pins the same rev.
+webrtc = { git = "https://github.com/ferrosadb/webrtc", rev = "1b54ef4b01bbf0ef0d88de90b2ca9fe07275b283" }
+rtc = { git = "https://github.com/ferrosadb/webrtc", rev = "1b54ef4b01bbf0ef0d88de90b2ca9fe07275b283" }
+scylla = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "7f610215" }
+scylla-cql = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "7f610215" }
+scylla-macros = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "7f610215" }

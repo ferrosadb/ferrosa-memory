@@ -11,8 +11,8 @@
 #   export $(scripts/start-test-cluster.sh --env)  # print env vars to stdout
 #
 # After cluster is healthy, apply DDLs and export env for live tests:
-#   FERROSA_TEST_CQL_PORT=19542 FERROSA_TEST_GRAPH_URL=http://localhost:17974 \
-#     cargo test --features live-cql
+#   export $(scripts/start-test-cluster.sh --env)
+#   cargo nextest run --workspace --all-features --profile needs_cluster
 
 set -euo pipefail
 

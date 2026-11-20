@@ -30,9 +30,6 @@
             "type": "string"
           },
           "type": "array"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [],

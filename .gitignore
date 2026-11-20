@@ -30,3 +30,11 @@ coverage/
 # Local worktrees and scratch state (never part of a release)
 .wt-*/
 specs/.grill-state
+
+# Runtime state written by the memory MCP server into the checkout it is run
+# from. sessions.json and the artifact-upload markers are per-machine state,
+# not source; the rotated logs are output. Committing any of them makes a
+# working tree dirty on every run and invites a stale copy being pushed.
+.ferrosa/
+logs/*.log
+logs/*.log.*

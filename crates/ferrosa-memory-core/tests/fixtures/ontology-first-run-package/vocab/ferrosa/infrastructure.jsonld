@@ -1,0 +1,175 @@
+{
+  "@context": {
+    "dcterms": "http://purl.org/dc/terms/",
+    "skos": "http://www.w3.org/2004/02/skos/core#",
+    "prov": "http://www.w3.org/ns/prov#",
+    "odrl": "http://www.w3.org/ns/odrl/2/",
+    "org": "http://www.w3.org/ns/org#",
+    "time": "http://www.w3.org/2006/time#",
+    "schema": "https://schema.org/",
+    "fai": "https://ferrosa.ai/ontology/",
+    "subclassOf": {
+      "@id": "https://ferrosa.ai/ontology/is-a-subclass-of"
+    }
+  },
+  "@id": "fai:profile/infrastructure-placement",
+  "@type": "fai:OntologyProfile",
+  "label": "Infrastructure and placement",
+  "terms": [
+    {
+      "@id": "fai:Machine",
+      "@type": "fai:Class",
+      "label": "Machine",
+      "definition": "A host the coordinator can place work on. Its runtime rungs differ in what they isolate, not in how much they promise."
+    },
+    {
+      "@id": "fai:Placement",
+      "@type": "fai:Class",
+      "label": "Placement",
+      "definition": "Where a workload is asked to run: a machine, and the rung on it. A placement is a request until something is running."
+    },
+    {
+      "@id": "fai:Instance",
+      "@type": "fai:Class",
+      "label": "Instance",
+      "definition": "One running copy of a workload on a machine. Distinct from the image or the harness it came from, and distinct from the placement that asked for it."
+    },
+    {
+      "@id": "fai:Runtime",
+      "@type": "fai:Class",
+      "label": "Runtime",
+      "definition": "How a workload is isolated where it runs. The rungs are not interchangeable: each decides start cost, lifetime, and what an operator is looking at."
+    },
+    {
+      "@id": "fai:HostProcess",
+      "@type": "fai:Class",
+      "label": "Host process",
+      "definition": "A process on the coordinator's host. Shares the host's filesystem and network; isolation is by convention only, and it reports its capabilities as unenforced.",
+      "subclassOf": "fai:Runtime"
+    },
+    {
+      "@id": "fai:Container",
+      "@type": "fai:Class",
+      "label": "Container",
+      "definition": "An OCI container. Its own filesystem and namespaces, but the host's kernel, so it reports unenforced exactly as a host process does — a namespace is real, but one kernel bug away from being none.",
+      "subclassOf": "fai:Runtime"
+    },
+    {
+      "@id": "fai:TmuxSession",
+      "@type": "fai:Class",
+      "label": "Persistent terminal session",
+      "definition": "A terminal session on the host kept by a multiplexer. Less isolation than a container, not more; what it buys is persistence, because the work survives the connection that started it.",
+      "subclassOf": "fai:Runtime"
+    },
+    {
+      "@id": "fai:MicroVm",
+      "@type": "fai:Class",
+      "label": "MicroVM",
+      "definition": "A microVM guest with its own kernel. One of the two rungs that owns a kernel, which is what makes a boundary claim defensible.",
+      "subclassOf": "fai:Runtime"
+    },
+    {
+      "@id": "fai:HostVm",
+      "@type": "fai:Class",
+      "label": "Host VM",
+      "definition": "A virtual machine managed by the host's own virtualization, with its own kernel.",
+      "subclassOf": "fai:Runtime"
+    },
+    {
+      "@id": "fai:Image",
+      "@type": "fai:Class",
+      "label": "Image",
+      "definition": "The filesystem a container or a guest starts from. Verified before boot, which is a separate state from booted and from serving."
+    },
+    {
+      "@id": "fai:Harness",
+      "@type": "fai:Class",
+      "label": "Harness",
+      "definition": "An agent definition: the instructions and tools a runtime runs. Creating one defines an agent; it does not run it."
+    },
+    {
+      "@id": "fai:Repo",
+      "@type": "fai:Class",
+      "label": "Repository",
+      "definition": "A source repository a workload clones. Reaching it is not the same as being able to push to it."
+    },
+    {
+      "@id": "fai:Inference",
+      "@type": "fai:Class",
+      "label": "Inference",
+      "definition": "A model endpoint a workload calls, and the provider serving it. On-device, a machine on the network, or a hosted provider."
+    },
+    {
+      "@id": "fai:MemoryServer",
+      "@type": "fai:Class",
+      "label": "Memory server",
+      "definition": "A memory endpoint a workload can read and write, reached over peer control rather than over the public internet."
+    },
+    {
+      "@id": "fai:Peer",
+      "@type": "fai:Class",
+      "label": "Peer",
+      "definition": "Another machine this one may be wired to directly. Enrollment and reachability are separate facts from authorization."
+    },
+    {
+      "@id": "fai:Blueprint",
+      "@type": "fai:Class",
+      "label": "Blueprint",
+      "definition": "A saved, reusable arrangement of placements, harnesses and their wiring. Saving one is not enabling it, and neither is running it."
+    },
+    {
+      "@id": "fai:runsOn",
+      "@type": "fai:Relation",
+      "label": "Runs on",
+      "definition": "Relates a workload to the machine it is placed on."
+    },
+    {
+      "@id": "fai:atRuntime",
+      "@type": "fai:Relation",
+      "label": "At runtime",
+      "definition": "Relates a placement to the rung it asks for."
+    },
+    {
+      "@id": "fai:fromImage",
+      "@type": "fai:Relation",
+      "label": "From image",
+      "definition": "Relates an instance to the image it was started from."
+    },
+    {
+      "@id": "fai:definesHarness",
+      "@type": "fai:Relation",
+      "label": "Defines harness",
+      "definition": "Relates a blueprint to the agent definition it installs."
+    },
+    {
+      "@id": "fai:clonesRepo",
+      "@type": "fai:Relation",
+      "label": "Clones repository",
+      "definition": "Relates a harness or instance to a repository it checks out."
+    },
+    {
+      "@id": "fai:callsInference",
+      "@type": "fai:Relation",
+      "label": "Calls inference",
+      "definition": "Relates a harness to the model endpoint it calls."
+    },
+    {
+      "@id": "fai:usesMemory",
+      "@type": "fai:Relation",
+      "label": "Uses memory",
+      "definition": "Relates a harness or instance to the memory server it reads and writes."
+    },
+    {
+      "@id": "fai:peersWith",
+      "@type": "fai:Relation",
+      "label": "Peers with",
+      "definition": "Relates two machines that speak directly to each other."
+    },
+    {
+      "@id": "fai:requires",
+      "@type": "fai:Relation",
+      "label": "Requires",
+      "definition": "Relates a blueprint to something that must exist before it can be placed."
+    }
+  ]
+}

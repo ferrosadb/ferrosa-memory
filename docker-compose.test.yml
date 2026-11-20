@@ -4,7 +4,8 @@
 #
 # Usage:
 #   scripts/start-test-cluster.sh
-#   FERROSA_TEST_CQL_PORT=19542 cargo test --features live-cql
+#   export $(scripts/start-test-cluster.sh --env)
+#   cargo nextest run --workspace --all-features --profile needs_cluster
 #   scripts/stop-test-cluster.sh
 #
 # Ports (dev + 500):
@@ -20,33 +21,47 @@
 services:
   # --- S3-compatible object storage for tests ---
 
+  # RustFS, not MinIO. quay.io/minio/minio and minio/mc stopped serving
+  # anonymous pulls on 2026-09-24 ("unauthorized"), after Docker Hub's copies
+  # had already gone the same way on 2026-09-11 -- so every run of the cluster
+  # job went red at the pre-pull. RustFS is what the main CI cluster already
+  # uses. The service keeps its name, port and credentials so the nodes and
+  # the tests (FERROSA_TEST_S3_ENDPOINT=127.0.0.1:19500) are unchanged.
   minio-test:
-    image: minio/minio:latest
+    image: downloads.ferrosa.ai/rustfs@sha256:58c589bedfab28d001fc6176735872ac84323dddc6c5313cc95260600ed1ae8d
     container_name: ferrosa-memory-minio-test
     ports:
       - "19500:9000"
-      - "19501:9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin  # pragma: allowlist secret
+      RUSTFS_VOLUMES: /data/rustfs0
+      RUSTFS_ADDRESS: "0.0.0.0:9000"
+      RUSTFS_ACCESS_KEY: minioadmin
+      RUSTFS_SECRET_KEY: minioadmin  # pragma: allowlist secret
     volumes:
-      - ~/data/ferrosa-memory-test/minio:/data
-    command: server /data --console-address ":9001"
+      # A new directory: RustFS must not be pointed at MinIO's on-disk layout.
+      - ~/data/ferrosa-memory-test/rustfs:/data
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/health"]
       interval: 5s
       timeout: 5s
       retries: 10
       start_period: 10s
 
+  # The AWS CLI from ECR Public (no Docker Hub pull limit) instead of mc.
+  # create-bucket fails on an existing bucket, so a head-bucket success is
+  # accepted as "already there"; anything else fails the init loudly.
   minio-test-init:
-    image: minio/mc
+    image: downloads.ferrosa.ai/aws-cli@sha256:e38214027df83cb6631adcf980a092a98d1d29788789bff2a0f424e87e3da8ed
     depends_on:
       minio-test:
         condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin  # pragma: allowlist secret
+      AWS_DEFAULT_REGION: us-east-1
     entrypoint: >
-      sh -c "mc alias set local http://minio-test:9000 minioadmin minioadmin &&
-             mc mb local/ferrosa-memory-test --ignore-existing &&
+      sh -c "aws --endpoint-url http://minio-test:9000 s3api create-bucket --bucket ferrosa-memory-test ||
+             aws --endpoint-url http://minio-test:9000 s3api head-bucket --bucket ferrosa-memory-test &&
              echo 'test bucket created'"
     restart: "no"
 
