@@ -462,7 +462,15 @@ jobs:
               delay=$((delay * 2))
             done
           }
-          for img in rustfs/rustfs:latest minio/minio:latest minio/mc:latest; do
+          # Not Docker Hub or quay.io: MinIO's images there stopped serving
+          # anonymous pulls ("pull access denied for minio/minio", 2026-09-11 on
+          # Docker Hub, 2026-09-24 on quay.io), and a retry loop cannot outlast
+          # a permission change. RustFS serves both clusters' S3 and buckets are
+          # created with the AWS CLI. Both images are mirrored, signed and served
+          # from downloads.ferrosa.ai, pinned by digest (index:
+          # https://downloads.ferrosa.ai/images/services/index.json). To move
+          # one, change every reference here and in docker-compose.test.yml.
+          for img in "downloads.ferrosa.ai/rustfs@sha256:58c589bedfab28d001fc6176735872ac84323dddc6c5313cc95260600ed1ae8d" "downloads.ferrosa.ai/aws-cli@sha256:e38214027df83cb6631adcf980a092a98d1d29788789bff2a0f424e87e3da8ed"; do
             retry docker pull "$img"
           done
       - name: Bring up 3-node cluster on ports 19042-19044
@@ -472,7 +480,7 @@ jobs:
           cat > /tmp/docker-compose.memory-ci.yml <<'CEOF'
           services:
             rustfs:
-              image: rustfs/rustfs:latest
+              image: downloads.ferrosa.ai/rustfs@sha256:58c589bedfab28d001fc6176735872ac84323dddc6c5313cc95260600ed1ae8d
               environment:
                 RUSTFS_VOLUMES: /data/rustfs0
                 RUSTFS_ADDRESS: "0.0.0.0:9000"
@@ -485,13 +493,17 @@ jobs:
                 retries: 10
                 start_period: 10s
             rustfs-init:
-              image: minio/mc
+              image: downloads.ferrosa.ai/aws-cli@sha256:e38214027df83cb6631adcf980a092a98d1d29788789bff2a0f424e87e3da8ed
               depends_on:
                 rustfs:
                   condition: service_healthy
+              environment:
+                AWS_ACCESS_KEY_ID: ferrosa-ci-access  # pragma: allowlist secret
+                AWS_SECRET_ACCESS_KEY: ferrosa-ci-secret-key  # pragma: allowlist secret
+                AWS_DEFAULT_REGION: us-east-1
               entrypoint: >
-                sh -c "mc alias set local http://rustfs:9000 ferrosa-ci-access ferrosa-ci-secret-key &&
-                       mc mb local/ferrosa-test --ignore-existing &&
+                sh -c "aws --endpoint-url http://rustfs:9000 s3api create-bucket --bucket ferrosa-test ||
+                       aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket ferrosa-test &&
                        echo 'bucket ferrosa-test ready'"
               restart: "no"
             node1:
@@ -754,10 +766,10 @@ jobs:
           # The compose file references `image: ferrosa-memory-node`, which the
           # "Provision ferrosa node image" step already tagged from the prebuilt
           # GHCR image. No rebuild needed here.
-          # Compose uses ~/data/ferrosa-memory-test/{minio,node1,..}
+          # Compose uses ~/data/ferrosa-memory-test/{rustfs,node1,..}
           # — make sure the dirs exist on the runner.
           mkdir -p \
-            ~/data/ferrosa-memory-test/minio \
+            ~/data/ferrosa-memory-test/rustfs \
             ~/data/ferrosa-memory-test/node1 \
             ~/data/ferrosa-memory-test/node2 \
             ~/data/ferrosa-memory-test/node3
