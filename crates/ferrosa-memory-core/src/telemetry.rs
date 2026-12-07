@@ -219,15 +219,7 @@ pub fn init(service: &str, plan: &TelemetryPlan, default_filter: &str) -> Teleme
                 // anchored pattern score zero on a file full of errors.
                 .with_ansi(false)
         }))
-        .with(sentry_guard.as_ref().map(|_| {
-            sentry_tracing::layer().event_filter(|meta| match *meta.level() {
-                tracing::Level::ERROR => sentry_tracing::EventFilter::Event,
-                // Warnings become breadcrumbs, not events: they are context for
-                // the error that follows, and as events they would bury it.
-                tracing::Level::WARN => sentry_tracing::EventFilter::Breadcrumb,
-                _ => sentry_tracing::EventFilter::Ignore,
-            })
-        }))
+        .with(sentry_guard.as_ref().map(|_| sentry_layers()))
         .init();
 
     // Said out loud so nobody has to guess whether reporting is on. A side
@@ -251,9 +243,64 @@ pub fn init(service: &str, plan: &TelemetryPlan, default_filter: &str) -> Teleme
     }
 }
 
+/// The Sentry side of the subscriber: errors become events, warnings become
+/// breadcrumbs, and everything else is ignored.
+///
+/// Warnings are breadcrumbs, not events: they are context for the error that
+/// follows, and as events they would bury it. Spans at INFO and above are
+/// captured, as the legacy combined `sentry_tracing::layer()` did by default
+/// (it is deprecated from sentry-tracing 0.49.6). The breadcrumb layer sits
+/// before the error layer so an error carries the warnings that led to it.
+///
+/// A `Vec` rather than `Layer::and_then`: chaining these per-layer-filtered
+/// layers with `and_then` dropped the WARN breadcrumb, which the test below
+/// caught; a `Vec` is tracing-subscriber's supported way to compose them.
+fn sentry_layers<S>() -> Vec<Box<dyn tracing_subscriber::Layer<S> + Send + Sync>>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::filter::{LevelFilter, filter_fn};
+
+    vec![
+        sentry_tracing::SpanLayer::new()
+            .with_filter(LevelFilter::INFO)
+            .boxed(),
+        sentry_tracing::BreadcrumbLayer::new()
+            .with_filter(filter_fn(|meta| *meta.level() == tracing::Level::WARN))
+            .boxed(),
+        sentry_tracing::ErrorLayer::new()
+            .with_filter(LevelFilter::ERROR)
+            .boxed(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Errors reach Sentry as events, warnings only as breadcrumbs on them,
+    /// and nothing quieter at all.
+    #[test]
+    fn errors_are_events_and_warnings_are_breadcrumbs() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let subscriber = tracing_subscriber::registry().with(sentry_layers());
+        let events = sentry::test::with_captured_events(|| {
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::info!("routine");
+                tracing::warn!("context");
+                tracing::error!("failure");
+            })
+        });
+        assert_eq!(events.len(), 1, "only the error is an event: {events:#?}");
+        let crumbs = &events[0].breadcrumbs.values;
+        assert_eq!(
+            crumbs.len(),
+            1,
+            "only the warning is a breadcrumb: {crumbs:#?}"
+        );
+        assert_eq!(crumbs[0].message.as_deref(), Some("context"));
+    }
 
     /// The identifier a report is traced back to.
     #[test]
