@@ -8,7 +8,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use ferrosa_memory_core::control_store::{
     CommandInsert, ControlCommand, ControlCommandState, ControlCommandUpdate, ControlEvent,
     ControlEventDraft, ControlStore, MAX_CONTROL_REPLAY_EVENTS,
@@ -1668,7 +1667,7 @@ where
             .filter(|value| !value.is_empty() && value.len() <= MAX_CODEX_INSTRUCTION_BYTES)
             .ok_or_else(|| ControlSessionError::Protocol("invalid agent instruction".to_owned()))?
             .to_owned();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let command = ControlCommand {
             command_id,
             command_type: command_type.to_owned(),
@@ -1720,7 +1719,7 @@ where
                     state: ControlCommandState::Running,
                     result: None,
                     result_cursor: None,
-                    updated_at: Utc::now(),
+                    updated_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -1810,7 +1809,7 @@ where
 
         // Idempotent by command id, like every other command. A controller that
         // retried an append after a lost answer must not append twice.
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let command = ControlCommand {
             command_id,
             command_type: command_type.to_owned(),
@@ -1843,7 +1842,7 @@ where
                     state: ControlCommandState::Running,
                     result: None,
                     result_cursor: None,
-                    updated_at: Utc::now(),
+                    updated_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -2045,7 +2044,7 @@ async fn persist_terminal_command<S: ControlStore>(
                 state,
                 result: Some(payload),
                 result_cursor: Some(cursor),
-                updated_at: Utc::now(),
+                updated_at: jiff::Timestamp::now(),
             },
         )
         .await
@@ -2104,7 +2103,7 @@ async fn append_control_event<S: ControlStore>(
                 command_id: Some(command_id),
                 kind: kind.to_owned(),
                 payload,
-                created_at: Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         )
         .await
@@ -2197,11 +2196,11 @@ mod tests {
         );
     }
 
-    use chrono::Utc;
     use ferrosa_memory_core::control_store::{
         ControlCommandState, ControlEventDraft, ControlStore, InMemoryControlStore,
     };
     use ferrosa_memory_core::remote_identity::{InstanceId, InstanceSigningIdentity};
+    use jiff::Timestamp;
     use uuid::Uuid;
 
     use super::*;
@@ -2255,7 +2254,7 @@ mod tests {
                         payload: serde_json::json!({
                             "text": "x".repeat(MAX_AGENT_RESULT_TEXT_BYTES),
                         }),
-                        created_at: Utc::now(),
+                        created_at: Timestamp::now(),
                     },
                 )
                 .await
@@ -2455,7 +2454,7 @@ mod tests {
                         command_id: None,
                         kind: "heartbeat".to_owned(),
                         payload: serde_json::json!({}),
-                        created_at: Utc::now(),
+                        created_at: Timestamp::now(),
                     },
                 )
                 .await

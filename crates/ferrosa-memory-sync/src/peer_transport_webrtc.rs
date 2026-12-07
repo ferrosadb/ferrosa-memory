@@ -377,11 +377,11 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    use chrono::Utc;
     use ferrosa_memory_core::remote_identity::{
         InstanceId, InstanceSigningIdentity, PublicKeyFingerprint,
     };
     use ferrosa_memory_core::types::{EntityEntry, MemoryState};
+    use jiff::Timestamp;
     use uuid::Uuid;
 
     use crate::learner_ingest::StagedPack;
@@ -410,7 +410,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: MemoryState::Active,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             ..Default::default()
         }
     }
@@ -452,7 +452,7 @@ mod tests {
     /// Build + seal a real pack and return (PackRef, ikm bytes, attestation).
     fn sealed_pack() -> (PackRef, Vec<u8>, ChannelAttestation) {
         let env = envelope();
-        let created = Utc::now();
+        let created = Timestamp::now();
         let params = PackBuildParams {
             pack_id: id(1000),
             pack_version: 3,
@@ -462,7 +462,7 @@ mod tests {
             embedding_dim: 4,
             summary_first: false,
             created_at: created,
-            ttl_expires_at: Some(created + chrono::Duration::hours(1)),
+            ttl_expires_at: Some(created + jiff::SignedDuration::from_hours(1)),
             provenance: env.clone(),
         };
         let selection = TeacherSelection {

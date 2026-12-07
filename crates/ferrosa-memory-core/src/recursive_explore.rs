@@ -370,7 +370,7 @@ mod tests {
                     entity_embedding: None,
                     confidence: 0.9,
                     state: MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )

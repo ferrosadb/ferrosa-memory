@@ -18,11 +18,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use ferrosa_memory_core::remote_identity::{
     InstanceId, InstanceSigningIdentity, PublicKeyFingerprint,
 };
 use ferrosa_memory_core::types::{EntityEntry, MemoryState};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use ferrosa_memory_sync::learner_ingest::{ChannelAttestation, PackApplyStore, StagedPack};
@@ -61,7 +61,7 @@ fn entity(entity_id: Uuid) -> EntityEntry {
         entity_embedding: None,
         confidence: 0.9,
         state: MemoryState::Active,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         ..Default::default()
     }
 }
@@ -96,7 +96,7 @@ fn sealed_pack() -> (PackRef, Vec<u8>, ChannelAttestation) {
         request_id: None,
         source_namespace: "ns".into(),
     };
-    let created = Utc::now();
+    let created = Timestamp::now();
     let params = PackBuildParams {
         pack_id: id(1000),
         pack_version: 5,
@@ -106,7 +106,7 @@ fn sealed_pack() -> (PackRef, Vec<u8>, ChannelAttestation) {
         embedding_dim: 4,
         summary_first: false,
         created_at: created,
-        ttl_expires_at: Some(created + chrono::Duration::hours(1)),
+        ttl_expires_at: Some(created + jiff::SignedDuration::from_hours(1)),
         provenance: env.clone(),
     };
     let selection = TeacherSelection {

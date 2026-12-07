@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -82,7 +82,7 @@ pub struct GraphSnapshot {
     pub entity_count: usize,
     pub edge_count: usize,
     pub derived_fact_count: usize,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 impl GraphSnapshot {
@@ -92,7 +92,7 @@ impl GraphSnapshot {
             entity_count: 0,
             edge_count: 0,
             derived_fact_count: 0,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         }
     }
 
@@ -116,7 +116,7 @@ impl GraphSnapshot {
                 .get("derived_fact_count")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         }
     }
 
@@ -801,7 +801,7 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanupLedger {
     pub run_id: String,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub sessions: Vec<String>,
 }
 
@@ -816,7 +816,7 @@ impl CleanupLedger {
     pub fn new() -> Self {
         Self {
             run_id: Uuid::new_v4().to_string(),
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             sessions: Vec::new(),
         }
     }
@@ -849,8 +849,8 @@ impl CleanupLedger {
 
     /// Check if this ledger is stale (started_at > 1 hour ago).
     pub fn is_stale(&self) -> bool {
-        let age = Utc::now() - self.started_at;
-        age.num_seconds() > 3600
+        let age = Timestamp::now().duration_since(self.started_at);
+        age.as_secs() > 3600
     }
 
     /// Delete the ledger file from disk.
@@ -3148,7 +3148,7 @@ evidence_ids = ["doc:fix"]
     fn cleanup_ledger_is_stale_when_old() {
         let mut ledger = CleanupLedger::new();
         // Simulate a ledger from 2 hours ago
-        ledger.started_at = Utc::now() - chrono::Duration::hours(2);
+        ledger.started_at = Timestamp::now() - jiff::SignedDuration::from_hours(2);
         assert!(ledger.is_stale());
     }
 
@@ -3194,7 +3194,7 @@ evidence_ids = ["doc:fix"]
 
         // Create a stale ledger (>1hr old)
         let mut ledger = CleanupLedger::new();
-        ledger.started_at = Utc::now() - chrono::Duration::hours(2);
+        ledger.started_at = Timestamp::now() - jiff::SignedDuration::from_hours(2);
         let s1 = Uuid::new_v4();
         let s2 = Uuid::new_v4();
         ledger.add_session(&s1);

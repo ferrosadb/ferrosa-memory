@@ -3318,8 +3318,10 @@ impl SessionExtension for ShellExtension {
                     .get("expires_at")
                     .and_then(serde_json::Value::as_str)
                     .and_then(|value| value.parse().ok())
-                    .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::days(7));
-                if expires_at <= chrono::Utc::now() {
+                    .unwrap_or_else(|| {
+                        jiff::Timestamp::now() + jiff::SignedDuration::from_hours(7 * 24)
+                    });
+                if expires_at <= jiff::Timestamp::now() {
                     return Err("note share expiration must be in the future".to_owned());
                 }
                 let content = body
@@ -3502,7 +3504,7 @@ impl SessionExtension for ShellExtension {
                         &entitlement,
                         &self.owner_identity.public_identity(),
                         recipient,
-                        chrono::Utc::now(),
+                        jiff::Timestamp::now(),
                     )
                     .map_err(|error| error.to_string())?;
                 let payload = match content {
@@ -3520,7 +3522,7 @@ impl SessionExtension for ShellExtension {
                 ferrosa_memory_core::note_share::global_ledger()
                     .lock()
                     .map_err(|_| "note share ledger unavailable".to_owned())?
-                    .complete_read(share_id, attempt, chrono::Utc::now())
+                    .complete_read(share_id, attempt, jiff::Timestamp::now())
                     .map_err(|error| error.to_string())?;
                 session
                     .send(&envelope(serde_json::json!({
@@ -4660,7 +4662,7 @@ mod output_framing_tests {
                     "type": kind,
                     "share_id": uuid::Uuid::now_v7(),
                     "note_id": uuid::Uuid::now_v7(),
-                    "expires_at": chrono::Utc::now(),
+                    "expires_at": jiff::Timestamp::now(),
                 }),
                 "shell_note_share_content" => serde_json::json!({
                     "type": kind,
@@ -4705,7 +4707,7 @@ mod output_framing_tests {
                     "state": "proposed",
                     "priority": 100,
                     "repo": "/Users/bkearns/src/ferrosa-suite/ferrosa-memory",
-                    "expires": chrono::Utc::now(),
+                    "expires": jiff::Timestamp::now(),
                     "agent": "ferrosa-suite claude",
                 })
             })
@@ -4880,7 +4882,7 @@ mod output_framing_tests {
                     "state": "proposed",
                     "priority": 100,
                     "repo": "/Users/bkearns/src/ferrosa-suite/ferrosa-memory",
-                    "expires": chrono::Utc::now(),
+                    "expires": jiff::Timestamp::now(),
                     "agent": "ferrosa-suite claude",
                 })
             })

@@ -338,9 +338,12 @@ async fn run_decay_and_forget(config: &ferrosa_memory_core::config::Config) -> a
     // elapsed. Runs on this job's cadence and only after a successful CQL
     // connect above, so it is gated on being connected. Fail-soft inside the
     // sweep (per-record), but a systemic failure (nothing purged) propagates.
-    let purged =
-        ferrosa_memory_core::forget::purge_expired_retractions(&storage, &ctx, chrono::Utc::now())
-            .await?;
+    let purged = ferrosa_memory_core::forget::purge_expired_retractions(
+        &storage,
+        &ctx,
+        jiff::Timestamp::now(),
+    )
+    .await?;
     tracing::info!(purged, "expired retractions purged");
 
     // Replay any forget operations left in_progress by a crash mid-forget so
@@ -349,7 +352,7 @@ async fn run_decay_and_forget(config: &ferrosa_memory_core::config::Config) -> a
         &storage,
         &ctx,
         config.forget.retract_purge_days,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await?;
     tracing::info!(recovered, "unfinished forgets recovered");
@@ -520,7 +523,7 @@ async fn backfill_rich_entities(
                 match result {
                     Ok(embedding) => {
                         if !dry_run {
-                            let now = chrono::Utc::now();
+                            let now = jiff::Timestamp::now();
                             if let Err(e) = storage
                                 .entity_update_embedding(
                                     &ctx,
@@ -699,7 +702,7 @@ async fn backfill_rich_entities(
         {
             working.description = Some(desc);
             working.context_snippet = orig;
-            working.updated_at = Some(chrono::Utc::now());
+            working.updated_at = Some(jiff::Timestamp::now());
             changed = true;
             p1_migrated += 1;
         }
@@ -712,7 +715,7 @@ async fn backfill_rich_entities(
             match embed_client.embed(desc).await {
                 Ok(v) => {
                     working.description_embedding = Some(v);
-                    working.updated_at = Some(chrono::Utc::now());
+                    working.updated_at = Some(jiff::Timestamp::now());
                     changed = true;
                     p2_embedded += 1;
                 }

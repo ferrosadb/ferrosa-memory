@@ -88,7 +88,7 @@ async fn g3_backfill_migrates_enriched_prefix_and_populates_description_embeddin
         entity_embedding: None,
         confidence: 1.0,
         state: MemoryState::Active,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         ..Default::default()
     };
     storage
@@ -142,7 +142,7 @@ async fn g3_backfill_migrates_enriched_prefix_and_populates_description_embeddin
             };
             working.description = Some(desc);
             working.context_snippet = orig;
-            working.updated_at = Some(chrono::Utc::now());
+            working.updated_at = Some(jiff::Timestamp::now());
             p1_migrated += 1;
 
             // Phase 2: generate description_embedding if provider is up.
@@ -284,7 +284,7 @@ async fn g4_typed_edge_round_trip_still_works_against_new_keyspace_qualification
         dst_id,
         weight: 0.8,
         metadata: Some("g4-regression".into()),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     graph
         .put_typed_edge(
@@ -353,7 +353,7 @@ async fn g4_entity_list_all_reads_across_sessions() {
             entity_embedding: None,
             confidence: 1.0,
             state: MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         storage.entity_put(&ctx, &entry).await.expect("put");

@@ -14,6 +14,7 @@ use scylla::{LegacySession, SessionBuilder};
 use uuid::Uuid;
 
 use ferrosa_memory_core::artifact::{ArtifactState, activation_allowed};
+use ferrosa_memory_core::cql_storage::cql_ts_value;
 
 #[derive(Clone)]
 pub struct StoredArtifact {
@@ -110,11 +111,11 @@ impl ArtifactView {
     }
 
     pub async fn persist_pending(&self, artifact: &StoredArtifact) -> Result<()> {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let blob_result = self.session.query_unpaged(
             "INSERT INTO agent_memory.artifact_blob (checksum, size_bytes, media_type, storage_locator, created_at, content) VALUES (?, ?, ?, ?, ?, ?) IF NOT EXISTS",
             (artifact.checksum.clone(), artifact.bytes.len() as i64, artifact.media_type.clone(),
-             format!("cql:artifact_blob:{}", artifact.checksum), now, artifact.bytes.clone()),
+             format!("cql:artifact_blob:{}", artifact.checksum), cql_ts_value(now), artifact.bytes.clone()),
         ).await.context("writing content-addressed artifact blob")?;
         if lwt_applied(blob_result)?.unwrap_or(true) {
             // The first writer owns the immutable bytes. A retry or a second
@@ -144,11 +145,11 @@ impl ArtifactView {
         }
         self.session.query_unpaged(
             "INSERT INTO agent_memory.artifact_link (tenant_id, artifact_id, checksum, uploader_id, captured_path, host_id, host_label, captured_at, uploaded_at, state, display_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (self.tenant_id, artifact.artifact_id.clone(), artifact.checksum.clone(), artifact.uploader_id.clone(), artifact.captured_path.clone(), artifact.host_id.clone(), artifact.host_label.clone(), now, now, "pending", artifact.display_name.clone()),
+            (self.tenant_id, artifact.artifact_id.clone(), artifact.checksum.clone(), artifact.uploader_id.clone(), artifact.captured_path.clone(), artifact.host_id.clone(), artifact.host_label.clone(), cql_ts_value(now), cql_ts_value(now), "pending", artifact.display_name.clone()),
         ).await.context("writing artifact link")?;
         self.session.query_unpaged(
             "INSERT INTO agent_memory.artifact_by_state (tenant_id, state, page_key, artifact_id, uploader_id, checksum) VALUES (?, ?, ?, ?, ?, ?)",
-            (self.tenant_id, "pending", format!("{:013}-{}", now.timestamp_millis(), artifact.artifact_id), artifact.artifact_id.clone(), artifact.uploader_id.clone(), artifact.checksum.clone()),
+            (self.tenant_id, "pending", format!("{:013}-{}", now.as_millisecond(), artifact.artifact_id), artifact.artifact_id.clone(), artifact.uploader_id.clone(), artifact.checksum.clone()),
         ).await.context("writing artifact pending index")?;
         for tag in artifact.tags.iter() {
             self.session.query_unpaged(
@@ -216,7 +217,7 @@ impl ArtifactView {
         }
         let page_key = format!(
             "{:013}-{}",
-            chrono::Utc::now().timestamp_millis(),
+            jiff::Timestamp::now().as_millisecond(),
             artifact_id
         );
         self.session.query_unpaged(
@@ -229,7 +230,7 @@ impl ArtifactView {
         ).await.context("removing artifact pending marker")?;
         self.session.query_unpaged(
             "INSERT INTO agent_memory.artifact_approval (tenant_id, artifact_id, approval_id, action, state, reviewer_id, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (self.tenant_id, artifact_id.to_owned(), Uuid::now_v7(), if policy_expanding { "policy_change" } else { "activate" }, "approved", reviewer_id.to_owned(), chrono::Utc::now()),
+            (self.tenant_id, artifact_id.to_owned(), Uuid::now_v7(), if policy_expanding { "policy_change" } else { "activate" }, "approved", reviewer_id.to_owned(), cql_ts_value(jiff::Timestamp::now())),
         ).await.context("recording artifact approval")?;
         Ok(true)
     }

@@ -448,7 +448,7 @@ fn write_if_changed(path: &Path, content: &str) -> anyhow::Result<()> {
 }
 
 fn timestamped_backup_path(path: &Path) -> PathBuf {
-    let suffix = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let suffix = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())

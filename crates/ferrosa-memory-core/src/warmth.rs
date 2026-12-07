@@ -27,7 +27,7 @@ pub async fn boost_on_access(
     decay_zone: &DecayZone,
     config: &RmhConfig,
 ) -> anyhow::Result<()> {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     let entry = match storage.warmth_get(ctx, entity_id).await? {
         Some(existing) => WarmthEntry {
@@ -89,9 +89,9 @@ pub async fn compute_warmth_score(
         None => return Ok(0.0),
     };
 
-    let elapsed_hours = chrono::Utc::now()
-        .signed_duration_since(entry.last_accessed_at)
-        .num_milliseconds() as f64
+    let elapsed_hours = jiff::Timestamp::now()
+        .duration_since(entry.last_accessed_at)
+        .as_millis() as f64
         / 3_600_000.0;
 
     let score = entry.warmth
@@ -117,14 +117,10 @@ pub async fn run_decay_pass(
         return Ok(0);
     }
 
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let elapsed_hours = entries
         .iter()
-        .map(|e| {
-            now.signed_duration_since(e.last_accessed_at)
-                .num_milliseconds() as f64
-                / 3_600_000.0
-        })
+        .map(|e| now.duration_since(e.last_accessed_at).as_millis() as f64 / 3_600_000.0)
         .fold(0.0_f64, f64::max);
 
     let _ = config; // config passed through for future threshold tuning
@@ -169,15 +165,13 @@ pub async fn get_warmth_scores(
     config: &RmhConfig,
 ) -> anyhow::Result<HashMap<Uuid, f64>> {
     let entries = storage.warmth_list_session(ctx, session_id).await?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     let scores = entries
         .iter()
         .map(|entry| {
-            let elapsed_hours = now
-                .signed_duration_since(entry.last_accessed_at)
-                .num_milliseconds() as f64
-                / 3_600_000.0;
+            let elapsed_hours =
+                now.duration_since(entry.last_accessed_at).as_millis() as f64 / 3_600_000.0;
 
             let score = entry.warmth
                 * (-config.decay_lambda * entry.decay_zone.decay_multiplier() * elapsed_hours)
@@ -205,7 +199,7 @@ pub async fn apply_outcome_boost(
     succeeded: bool,
     latency_ms: i32,
 ) -> anyhow::Result<()> {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let entry = match storage.warmth_get(ctx, entity_id).await? {
         Some(mut existing) => {
             let delta = if succeeded {
@@ -249,7 +243,7 @@ pub async fn warmth_penalty(
         .ok();
     // If entity exists, subtract additional `amount` from warmth
     if let Some(mut existing) = storage.warmth_get(ctx, entity_id).await? {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         existing.warmth = (existing.warmth - amount).max(0.0);
         existing.last_accessed_at = now;
         existing.updated_at = now;

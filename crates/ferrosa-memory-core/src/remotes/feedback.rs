@@ -195,7 +195,7 @@ impl TrustLedger {
                 namespace: key.source_namespace.clone(),
                 deny: format!("not_trusted_for:{}", key.scope),
             }),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             expires_at: None,
         })
     }

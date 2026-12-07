@@ -59,7 +59,7 @@ async fn persist_scene(
         member_ids: members.iter().map(|e| e.entity_id).collect(),
         summary: scene_summary(members),
         scene_embedding: mean_embedding(members),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     match storage.scene_put(ctx, &scene).await {
         Ok(()) => true,
@@ -159,7 +159,7 @@ async fn persist_profile(
             parts.join("; ")
         ),
         scene_count: scenes.len() as i32,
-        updated_at: chrono::Utc::now(),
+        updated_at: jiff::Timestamp::now(),
     };
     if let Err(e) = storage.profile_put(ctx, &profile).await {
         tracing::warn!(error = %e, "failed to persist session profile");
@@ -452,7 +452,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: Default::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }
     }
@@ -878,11 +878,15 @@ mod tests {
 
         // Create entities with distinct timestamps
         let mut e1 = make_entity(ctx.tenant_id, session_id, "Old", None);
-        e1.created_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        e1.created_at = jiff::Timestamp::now()
+            .checked_sub(jiff::Span::new().hours(2))
+            .expect("timestamp arithmetic stays in range");
         let mut e2 = make_entity(ctx.tenant_id, session_id, "Middle", None);
-        e2.created_at = chrono::Utc::now() - chrono::Duration::hours(1);
+        e2.created_at = jiff::Timestamp::now()
+            .checked_sub(jiff::Span::new().hours(1))
+            .expect("timestamp arithmetic stays in range");
         let mut e3 = make_entity(ctx.tenant_id, session_id, "Recent", None);
-        e3.created_at = chrono::Utc::now();
+        e3.created_at = jiff::Timestamp::now();
         {
             // Insert in non-chronological order
             let mut entities = store.entities.lock().await;

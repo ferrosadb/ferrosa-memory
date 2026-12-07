@@ -32,7 +32,11 @@ ed25519-dalek = { workspace = true }
 rand = { workspace = true }
 hex = { workspace = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
+# jiff replaces chrono here: chrono is unmaintained (RUSTSEC-2026-0543) and the
+# suite is standardising on jiff 1.x. `serde` is on because several entry
+# structs in `types`/`remotes` derive Serialize/Deserialize, and those
+# timestamps were serialised as RFC 3339 strings by chrono's serde impl.
+jiff = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 dirs = { workspace = true }

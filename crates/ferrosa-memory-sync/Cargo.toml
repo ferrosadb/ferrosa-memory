@@ -27,7 +27,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { workspace = true }
 serde = { workspace = true }

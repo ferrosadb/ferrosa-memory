@@ -91,7 +91,7 @@ use std::pin::Pin;
 use futures_util::{Stream, StreamExt};
 use scylla::serialize::row::SerializeRow;
 
-use crate::cql_storage::{CqlSession, build_col_map, cql_get};
+use crate::cql_storage::{CqlSession, build_col_map, cql_get, cql_ts_value};
 use crate::migration_backfill::{BackfillReport, Checkpoints, Cursor, RowSink, RowStream};
 
 /// Checkpoint store backed by a `migration_backfill_progress` table.
@@ -122,7 +122,7 @@ impl Checkpoints for CqlCheckpoints<'_> {
             self.keyspace
         );
         self.session
-            .query_unpaged(q, (job, cursor, chrono::Utc::now()))
+            .query_unpaged(q, (job, cursor, cql_ts_value(jiff::Timestamp::now())))
             .await?;
         Ok(())
     }

@@ -688,7 +688,7 @@ pub async fn run_enrichment(
                                             None => None,
                                         };
 
-                                        let now = chrono::Utc::now();
+                                        let now = jiff::Timestamp::now();
                                         // Write to the dedicated description field (Sprint 1).
                                         // Leave context_snippet alone — it's the raw
                                         // extraction source, not a retrieval signal.
@@ -773,7 +773,7 @@ pub async fn run_enrichment(
                                         let edge = &edge_refs[ann.edge_index - 1];
                                         let annotated = TypedEdge {
                                             metadata: Some(ann.annotation.clone()),
-                                            created_at: chrono::Utc::now(),
+                                            created_at: jiff::Timestamp::now(),
                                             ..edge.clone()
                                         };
                                         if let Err(e) = crate::graph_write::create_typed_edge(
@@ -848,7 +848,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }));
         assert_eq!(strip_enrichment(&enriched), original);
@@ -876,7 +876,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             description: Some("Foo manages bar state.".into()),
             ..Default::default()
         };
@@ -896,7 +896,7 @@ mod tests {
             entity_embedding: None,
             confidence: 1.0,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         assert!(!is_enriched(&plain));
@@ -928,7 +928,7 @@ Done."#;
             entity_embedding: None,
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }];
         let report = run_lint(&entities, &[]);
@@ -951,7 +951,7 @@ Done."#;
                 entity_embedding: None,
                 confidence: 0.9,
                 state: crate::types::MemoryState::Active,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 ..Default::default()
             },
             EntityEntry {
@@ -965,7 +965,7 @@ Done."#;
                 entity_embedding: None,
                 confidence: 0.9,
                 state: crate::types::MemoryState::Active,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 ..Default::default()
             },
         ];
@@ -978,7 +978,7 @@ Done."#;
             dst_id: fn_id,
             weight: 1.0,
             metadata: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }];
         let report = run_lint(&entities, &edges);
         assert!(

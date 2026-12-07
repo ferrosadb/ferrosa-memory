@@ -182,7 +182,7 @@ pub struct StagedPack {
     pub edges: Vec<TypedEdge>,
     pub provenance: Vec<MemoryProvenance>,
     /// UTC-anchored TTL committed alongside the rows.
-    pub ttl_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub ttl_expires_at: Option<jiff::Timestamp>,
     /// Channel-attested remote id (sender identity is channel-attested).
     pub remote_id: Uuid,
 }
@@ -352,7 +352,7 @@ mod tests {
             context_snippet: "ctx".into(),
             confidence: 0.9,
             state: MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }
     }
@@ -366,7 +366,7 @@ mod tests {
             item_id: id(n + 6000),
             content_hash: ContentHash("ch".into()),
             signature_hash: ContentHash("sh".into()),
-            imported_at: chrono::Utc::now(),
+            imported_at: jiff::Timestamp::now(),
         }
     }
 
@@ -385,7 +385,7 @@ mod tests {
             items: vec![],
             provenance_rows: vec![provenance_row(1), provenance_row(2)],
         };
-        let created = chrono::Utc::now();
+        let created = jiff::Timestamp::now();
         let manifest = PackManifest {
             pack_id: id(1000),
             schema_version: PACK_SCHEMA_VERSION,
@@ -420,7 +420,7 @@ mod tests {
                 source_namespace: "ns".into(),
             },
             created_at: created,
-            ttl_expires_at: Some(created + chrono::Duration::hours(1)),
+            ttl_expires_at: Some(created + jiff::SignedDuration::from_hours(1)),
             summary_first: false,
         };
         let pack = KnowledgePack { manifest, payload };
@@ -433,7 +433,7 @@ mod tests {
         applied_versions: Mutex<HashMap<Uuid, u64>>,
         committed_entities: Mutex<Vec<EntityEntry>>,
         committed_provenance: Mutex<Vec<MemoryProvenance>>,
-        committed_ttl: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+        committed_ttl: Mutex<Option<jiff::Timestamp>>,
         fail_stage: bool,
         /// Fail the flip after this many entity writes (simulate interrupt).
         fail_flip_after: Option<usize>,

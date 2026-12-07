@@ -11,7 +11,7 @@
 
 use ferrosa_memory_core::config::load_config;
 use ferrosa_memory_core::cql_storage::CqlStorage;
-use ferrosa_memory_core::cql_storage::{build_col_map, cql_get};
+use ferrosa_memory_core::cql_storage::{build_col_map, cql_get, cql_ts, cql_ts_value};
 use futures_util::StreamExt;
 
 #[tokio::main]
@@ -143,7 +143,7 @@ async fn main() -> anyhow::Result<()> {
         sid: uuid::Uuid,
         weight: f64,
         metadata: String,
-        created_at: chrono::DateTime<chrono::Utc>,
+        created_at: jiff::Timestamp,
     }
 
     let mut te_rows: Vec<TypedEdgeRow> = Vec::new();
@@ -182,7 +182,7 @@ async fn main() -> anyhow::Result<()> {
                 sid,
                 weight,
                 metadata: cql_get::<String>(&row, &col_map, "metadata").unwrap_or_default(),
-                created_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+                created_at: cql_ts::<jiff::Timestamp>(&row, &col_map, "created_at")
                     .unwrap_or_default(),
             });
         }
@@ -217,13 +217,19 @@ async fn main() -> anyhow::Result<()> {
             // Delete old row
             let del = "DELETE FROM agent_memory.typed_edges \
                        WHERE tenant_id = ? AND session_id = ? AND src_id = ? AND edge_type = ? AND dst_id = ?";
+            // A failed DELETE must not be followed by the INSERT: the edge
+            // would then exist under both session ids.
             #[allow(deprecated)]
-            let _ = session
+            if let Err(e) = session
                 .query_unpaged(
                     del,
                     (edge.tid, edge.sid, edge.src, edge.etype.clone(), edge.dst),
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(src=%edge.src, dst=%edge.dst, error=%e, "delete failed; edge left under its old session");
+                continue;
+            }
 
             // Insert with correct session_id
             let ins = "INSERT INTO agent_memory.typed_edges \
@@ -241,7 +247,7 @@ async fn main() -> anyhow::Result<()> {
                         edge.dst,
                         edge.weight,
                         edge.metadata.clone(),
-                        edge.created_at,
+                        cql_ts_value(edge.created_at),
                     ),
                 )
                 .await

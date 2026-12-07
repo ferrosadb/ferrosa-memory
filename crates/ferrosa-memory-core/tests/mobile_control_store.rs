@@ -1,4 +1,3 @@
-use chrono::Utc;
 use ferrosa_memory_core::control_store::{
     CommandInsert, ControlCommand, ControlCommandState, ControlCommandUpdate, ControlEventDraft,
     ControlStore, InMemoryControlStore,
@@ -42,7 +41,7 @@ async fn mobile_control_cursor_blocks_never_reuse_and_replay_is_strictly_after()
                     command_id: None,
                     kind: "heartbeat".to_owned(),
                     payload: json!({"cursor": cursor}),
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -75,8 +74,8 @@ async fn mobile_control_command_id_is_an_idempotency_key() {
         state: ControlCommandState::Queued,
         result: None,
         result_cursor: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
+        updated_at: jiff::Timestamp::now(),
     };
 
     let first = store
@@ -104,8 +103,8 @@ async fn command_state_transitions_are_validated_and_terminal_retries_are_idempo
         state: ControlCommandState::Queued,
         result: None,
         result_cursor: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
+        updated_at: jiff::Timestamp::now(),
     };
     store
         .put_command_if_absent(&ctx, server, &command)
@@ -121,14 +120,14 @@ async fn command_state_transitions_are_validated_and_terminal_retries_are_idempo
                 state: ControlCommandState::Running,
                 result: None,
                 result_cursor: None,
-                updated_at: Utc::now(),
+                updated_at: jiff::Timestamp::now(),
             },
         )
         .await
         .expect("queued to running");
     assert_eq!(running.state, ControlCommandState::Running);
 
-    let completed_at = Utc::now();
+    let completed_at = jiff::Timestamp::now();
     let completed = ControlCommandUpdate {
         state: ControlCommandState::Succeeded,
         result: Some(json!({"message": "alive", "thread_id": command.command_id})),
@@ -154,7 +153,7 @@ async fn command_state_transitions_are_validated_and_terminal_retries_are_idempo
                 state: ControlCommandState::Failed,
                 result: Some(json!({"error": "rewrite"})),
                 result_cursor: Some(18),
-                updated_at: Utc::now(),
+                updated_at: jiff::Timestamp::now(),
             },
         )
         .await;
@@ -181,7 +180,7 @@ async fn replay_high_water_never_skips_an_undelivered_bounded_event() {
                     command_id: None,
                     kind: "heartbeat".to_owned(),
                     payload: json!({}),
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await

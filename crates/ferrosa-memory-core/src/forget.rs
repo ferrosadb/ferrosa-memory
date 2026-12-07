@@ -47,7 +47,6 @@
 //!   directions) in one atomic engine op. The blast radius reports legacy edges
 //!   either way so the user sees the true reference count.
 
-use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -111,7 +110,7 @@ pub struct ProposedCandidate {
     pub snippet: String,
     pub match_score: f64,
     pub state: String,
-    pub last_accessed: DateTime<Utc>,
+    pub last_accessed: jiff::Timestamp,
     pub content_hash: String,
     pub blast_radius: BlastRadius,
     pub high_impact: bool,
@@ -154,7 +153,7 @@ pub struct SkippedItem {
 pub struct ConfirmResult {
     pub forgotten: Vec<ForgottenItem>,
     pub skipped: Vec<SkippedItem>,
-    pub restorable_until: Option<DateTime<Utc>>,
+    pub restorable_until: Option<jiff::Timestamp>,
     pub forget_id: Uuid,
 }
 
@@ -210,7 +209,7 @@ pub fn decode(
     s: &str,
     key: &[u8],
     ttl_seconds: u64,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<ForgetToken> {
     let (body_hex, tag) = s
         .split_once('.')
@@ -233,7 +232,7 @@ pub fn decode(
     let token: ForgetToken = serde_json::from_slice(&json)
         .map_err(|_| anyhow::anyhow!("token expired/invalid: bad payload"))?;
 
-    let age = now.timestamp() - token.created_at;
+    let age = now.as_second() - token.created_at;
     if age < 0 || age as u64 > ttl_seconds {
         anyhow::bail!("token expired/invalid: ttl exceeded");
     }
@@ -328,7 +327,7 @@ pub async fn propose(
     candidate_max: usize,
     high_impact_edge_threshold: usize,
     key: &[u8],
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<ProposeResult> {
     anyhow::ensure!(!query.is_empty(), "forget propose: query must not be empty");
 
@@ -407,7 +406,7 @@ pub async fn propose(
             })
             .collect(),
         scope_hash: scope_hash(query, scope_filters),
-        created_at: now.timestamp(),
+        created_at: now.as_second(),
     };
     let forget_token = encode(&token, key)?;
 
@@ -442,7 +441,7 @@ pub async fn confirm(
     ttl_seconds: u64,
     purge_days: u32,
     high_impact_edge_threshold: usize,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<ConfirmResult> {
     let token = decode(token_str, key, ttl_seconds, now)?;
     let forget_id = Uuid::new_v4();
@@ -457,7 +456,7 @@ pub async fn confirm(
         );
     }
 
-    let restorable_until = now + chrono::Duration::days(purge_days as i64);
+    let restorable_until = now + jiff::SignedDuration::from_hours((purge_days as i64) * 24);
     let mut forgotten = Vec::new();
     let mut skipped = Vec::new();
 
@@ -723,7 +722,7 @@ pub async fn recover_unfinished_forgets(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<usize> {
     let unfinished = storage.forget_journal_list_unfinished(ctx).await?;
     let mut recovered = 0usize;
@@ -772,7 +771,7 @@ async fn recover_entity_target(
     object_id: Uuid,
     entry: &ForgetJournalEntry,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<()> {
     match mode {
         ForgetMode::Retract => {
@@ -793,7 +792,7 @@ async fn recover_entity_target(
                 return Ok(());
             }
             teardown_typed_edges(storage, ctx, session_id, object_id).await?;
-            let restorable_until = now + chrono::Duration::days(purge_days as i64);
+            let restorable_until = now + jiff::SignedDuration::from_hours((purge_days as i64) * 24);
             crate::entity::retract_entity(
                 storage,
                 ctx,
@@ -850,7 +849,7 @@ async fn recover_entity_target(
 pub async fn purge_expired_retractions(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<usize> {
     let purgeable = storage.retraction_list_purgeable(ctx, now).await?;
     let total = purgeable.len();
@@ -1015,7 +1014,7 @@ mod tests {
             entity_embedding: None,
             confidence: 1.0,
             state: MemoryState::Active,
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
             description: None,
             description_embedding: None,
             tags: Vec::new(),
@@ -1045,7 +1044,7 @@ mod tests {
             dst_id: dst,
             weight: 1.0,
             metadata: None,
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
         });
     }
 
@@ -1059,10 +1058,10 @@ mod tests {
                 content_hash: "abc".into(),
             }],
             scope_hash: "scope".into(),
-            created_at: Utc::now().timestamp(),
+            created_at: jiff::Timestamp::now().as_second(),
         };
         let encoded = encode(&token, KEY).unwrap();
-        let decoded = decode(&encoded, KEY, 600, Utc::now()).unwrap();
+        let decoded = decode(&encoded, KEY, 600, jiff::Timestamp::now()).unwrap();
         assert_eq!(decoded, token);
 
         // Wrong key fails.
@@ -1071,13 +1070,15 @@ mod tests {
                 &encoded,
                 b"different-key-aaaaaaaaaaaaaaaaaaa",
                 600,
-                Utc::now()
+                jiff::Timestamp::now()
             )
             .is_err()
         );
 
         // Expired fails.
-        let later = Utc::now() + chrono::Duration::seconds(601);
+        let later = jiff::Timestamp::now()
+            .checked_add(jiff::Span::new().seconds(601))
+            .expect("timestamp arithmetic stays in range");
         assert!(decode(&encoded, KEY, 600, later).is_err());
     }
 
@@ -1109,7 +1110,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1117,7 +1118,7 @@ mod tests {
         assert!(!res.candidates.is_empty(), "should find candidates");
         assert!(res.candidates.iter().any(|c| c.name.contains("outbound")));
         // Token decodes.
-        assert!(decode(&res.forget_token, KEY, 600, Utc::now()).is_ok());
+        assert!(decode(&res.forget_token, KEY, 600, jiff::Timestamp::now()).is_ok());
         // Nothing mutated.
         assert_eq!(store.entities.lock().await.len(), before_entities);
         assert_eq!(store.retractions.lock().await.len(), before_retractions);
@@ -1141,11 +1142,11 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let confirmed = confirm(
             &store,
             &ctx,
@@ -1225,7 +1226,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1242,7 +1243,7 @@ mod tests {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1298,7 +1299,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1323,7 +1324,7 @@ mod tests {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1347,12 +1348,14 @@ mod tests {
         let sid = Uuid::new_v4();
         let id = put_entity(&store, &ctx, sid, "Old", "stale").await;
 
-        let propose_time = Utc::now();
+        let propose_time = jiff::Timestamp::now();
         let res = propose(&store, &ctx, sid, "Old", &[], 10, 50, 25, KEY, propose_time)
             .await
             .unwrap();
 
-        let later = propose_time + chrono::Duration::seconds(601);
+        let later = propose_time
+            .checked_add(jiff::Span::new().seconds(601))
+            .expect("timestamp arithmetic stays in range");
         let err = confirm(
             &store,
             &ctx,
@@ -1388,9 +1391,20 @@ mod tests {
             add_typed_edge(&store, &ctx, sid, id, "RELATES_TO", Uuid::new_v4()).await;
         }
 
-        let res = propose(&store, &ctx, sid, "Hub", &[], 10, 50, 2, KEY, Utc::now())
-            .await
-            .unwrap();
+        let res = propose(
+            &store,
+            &ctx,
+            sid,
+            "Hub",
+            &[],
+            10,
+            50,
+            2,
+            KEY,
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
         assert!(res.candidates.iter().any(|c| c.high_impact));
 
         let confirmed = confirm(
@@ -1406,7 +1420,7 @@ mod tests {
             600,
             7,
             2,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1441,7 +1455,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1458,7 +1472,7 @@ mod tests {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1495,8 +1509,8 @@ mod tests {
         ctx: &TenantContext,
         session_id: Uuid,
         object_id: Uuid,
-        retracted_at: DateTime<Utc>,
-        restorable_until: DateTime<Utc>,
+        retracted_at: jiff::Timestamp,
+        restorable_until: jiff::Timestamp,
     ) {
         store
             .retraction_put(
@@ -1522,7 +1536,7 @@ mod tests {
         let store = MockStorage::new();
         let ctx = ctx();
         let sid = Uuid::new_v4();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
 
         // Expired (past restore window) -> should be purged.
         let expired_id = put_entity(&store, &ctx, sid, "Expired", "gone soon").await;
@@ -1531,8 +1545,10 @@ mod tests {
             &ctx,
             sid,
             expired_id,
-            now - chrono::Duration::days(10),
-            now - chrono::Duration::days(1),
+            now.checked_sub(jiff::Span::new().hours(10 * 24))
+                .expect("timestamp arithmetic stays in range"),
+            now.checked_sub(jiff::Span::new().hours(24))
+                .expect("timestamp arithmetic stays in range"),
         )
         .await;
 
@@ -1543,8 +1559,10 @@ mod tests {
             &ctx,
             sid,
             future_id,
-            now - chrono::Duration::days(1),
-            now + chrono::Duration::days(5),
+            now.checked_sub(jiff::Span::new().hours(24))
+                .expect("timestamp arithmetic stays in range"),
+            now.checked_add(jiff::Span::new().hours(5 * 24))
+                .expect("timestamp arithmetic stays in range"),
         )
         .await;
 
@@ -1638,7 +1656,7 @@ mod tests {
         targets: &[(Uuid, Uuid)], // (object_id, session_id)
         mode: &str,
         status: &str,
-        created_at: DateTime<Utc>,
+        created_at: jiff::Timestamp,
     ) {
         let arr: Vec<_> = targets
             .iter()
@@ -1675,7 +1693,7 @@ mod tests {
     async fn recover_no_unfinished_journals_is_noop() {
         let store = MockStorage::new();
         let ctx = ctx();
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 0);
@@ -1696,11 +1714,11 @@ mod tests {
             &[(id, sid)],
             "retract",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 1);
@@ -1740,11 +1758,11 @@ mod tests {
             &[(id, sid)],
             "hard",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 1);
@@ -1765,14 +1783,16 @@ mod tests {
         let ctx = ctx();
         let sid = Uuid::new_v4();
         let id = put_entity(&store, &ctx, sid, "already gone", "snip").await;
-        let original_ts = Utc::now();
+        let original_ts = jiff::Timestamp::now();
         put_retraction(
             &store,
             &ctx,
             sid,
             id,
             original_ts,
-            original_ts + chrono::Duration::days(7),
+            original_ts
+                .checked_add(jiff::Span::new().hours(7 * 24))
+                .expect("timestamp arithmetic stays in range"),
         )
         .await;
         put_journal(
@@ -1788,7 +1808,9 @@ mod tests {
 
         // Recover with a LATER clock; if it wrongly re-retracted, the latest
         // record's timestamp would advance.
-        let later = original_ts + chrono::Duration::hours(1);
+        let later = original_ts
+            .checked_add(jiff::Span::new().hours(1))
+            .expect("timestamp arithmetic stays in range");
         let n = recover_unfinished_forgets(&store, &ctx, 7, later)
             .await
             .unwrap();
@@ -1818,11 +1840,11 @@ mod tests {
             &[(id, sid)],
             "retract",
             "completed",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 0);
@@ -1850,11 +1872,11 @@ mod tests {
             &[(gone, sid)],
             "hard",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 1);

@@ -33,6 +33,11 @@ pub mod context_segment;
 pub mod contradiction;
 pub mod control_store;
 pub mod cql_storage;
+
+// CQL `timestamp` column helpers. The scylla driver converts `chrono` and
+// `time` but no jiff type, so every crate that reads or binds a `timestamp`
+// column goes through these rather than re-deriving epoch millis locally.
+pub use cql_storage::{FromCqlTimestamp, cql_ts, cql_ts_value, cql_ts_value_opt};
 pub mod datalog;
 pub mod datalog_filter_expr;
 pub mod debug_stop;

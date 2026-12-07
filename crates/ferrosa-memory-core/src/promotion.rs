@@ -88,7 +88,7 @@ pub async fn batch_materialize(
     }
 
     let batch_id = Uuid::new_v4().to_string();
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     // Clear old materializations
     storage.materialized_edges_clear(ctx, predicate).await?;
@@ -332,7 +332,7 @@ mod tests {
                         entity_embedding: None,
                         confidence: 0.9,
                         state: MemoryState::Active,
-                        created_at: chrono::Utc::now(),
+                        created_at: jiff::Timestamp::now(),
                         ..Default::default()
                     },
                 )

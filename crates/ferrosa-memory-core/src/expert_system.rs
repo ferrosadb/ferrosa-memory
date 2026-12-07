@@ -136,7 +136,7 @@ pub fn claim_entity(
     support_count: i32,
     workspace_scope: Option<&str>,
 ) -> EntityEntry {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     EntityEntry {
         tenant_id: ctx.tenant_id,
         entity_id: claim_entity_id(claim_id),
@@ -245,7 +245,7 @@ pub async fn record_approval(
         workspace_scope,
         session_scope,
         mirror_entity_id: approval_mirror_entity_id(artifact_kind, artifact_ref),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
 
     storage.approval_append(ctx, &entry).await?;
@@ -346,8 +346,10 @@ mod property_tests {
         scope_ref: &str,
         updated_minutes: i64,
     ) -> AliasEntry {
-        let base = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let updated_at = base + chrono::Duration::minutes(updated_minutes);
+        let base = jiff::Timestamp::from_second(1_700_000_000).unwrap();
+        let updated_at = base
+            .checked_add(jiff::Span::new().minutes(updated_minutes))
+            .expect("timestamp arithmetic stays in range");
         AliasEntry {
             tenant_id,
             alias_id: Uuid::new_v4(),

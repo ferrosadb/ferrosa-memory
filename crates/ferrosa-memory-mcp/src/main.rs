@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use ferrosa_memory_core::FromCqlTimestamp;
 use ferrosa_memory_core::auth;
 use ferrosa_memory_core::config::FerrosaCqlConfig;
 use ferrosa_memory_core::config::{Config, ConsolidationConfig, validate_shared_http_config};
@@ -605,9 +606,9 @@ fn cql_cell_to_json(row: &Row, index: usize) -> serde_json::Value {
             // ts.0 is milliseconds since epoch (CqlTimestamp wraps i64)
             let millis = ts.0;
             serde_json::Value::String(
-                chrono::DateTime::from_timestamp_millis(millis)
-                    .map(|dt| dt.to_rfc3339())
-                    .unwrap_or_else(|| format!("<ts:{millis}>")),
+                FromCqlTimestamp::from_cql_timestamp(Some(millis))
+                    .map(|at: jiff::Timestamp| at.to_string())
+                    .unwrap_or_else(|_| format!("<ts:{millis}>")),
             )
         }
         Some(CqlValue::Blob(bytes)) => {
@@ -1068,7 +1069,7 @@ impl Storage for ReconnectingStorage {
         ctx: &TenantContext,
         session_id: uuid::Uuid,
         lease_owner: &str,
-        lease_expires_at: chrono::DateTime<chrono::Utc>,
+        lease_expires_at: jiff::Timestamp,
     ) -> anyhow::Result<bool> {
         delegate!(
             self,
@@ -1085,7 +1086,7 @@ impl Storage for ReconnectingStorage {
         ctx: &TenantContext,
         session_id: uuid::Uuid,
         lease_owner: &str,
-        lease_expires_at: chrono::DateTime<chrono::Utc>,
+        lease_expires_at: jiff::Timestamp,
     ) -> anyhow::Result<bool> {
         delegate!(
             self,
@@ -1596,7 +1597,7 @@ impl Storage for ReconnectingStorage {
     async fn retraction_list_purgeable(
         &self,
         ctx: &TenantContext,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> anyhow::Result<Vec<RetractionRecord>> {
         delegate!(self, retraction_list_purgeable, ctx, now)
     }
@@ -1605,7 +1606,7 @@ impl Storage for ReconnectingStorage {
         &self,
         ctx: &TenantContext,
         object_id: uuid::Uuid,
-        retracted_at: chrono::DateTime<chrono::Utc>,
+        retracted_at: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         delegate!(self, retraction_delete, ctx, object_id, retracted_at)
     }
@@ -1624,7 +1625,7 @@ impl Storage for ReconnectingStorage {
         forget_id: uuid::Uuid,
         status: &str,
         step_states_json: &str,
-        updated_at: chrono::DateTime<chrono::Utc>,
+        updated_at: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         delegate!(
             self,
@@ -1921,7 +1922,7 @@ impl Storage for ReconnectingStorage {
     async fn edge_prune_stale(
         &self,
         ctx: &TenantContext,
-        cutoff: chrono::DateTime<chrono::Utc>,
+        cutoff: jiff::Timestamp,
     ) -> anyhow::Result<usize> {
         let graph = self.graph_client()?;
         let edges = graph.list_co_occurs_edges(ctx.tenant_id).await?;
@@ -2036,8 +2037,8 @@ impl Storage for ReconnectingStorage {
         repo: &str,
         id: uuid::Uuid,
         status: &str,
-        triggered_at: Option<chrono::DateTime<chrono::Utc>>,
-        completed_at: Option<chrono::DateTime<chrono::Utc>>,
+        triggered_at: Option<jiff::Timestamp>,
+        completed_at: Option<jiff::Timestamp>,
     ) -> anyhow::Result<()> {
         delegate!(
             self,
@@ -3160,7 +3161,8 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
                     break;
                 }
             };
-            let lease_expires = chrono::Utc::now() + chrono::Duration::seconds(lease_secs as i64);
+            let lease_expires =
+                jiff::Timestamp::now() + jiff::SignedDuration::from_secs(lease_secs as i64);
             let claimed = match storage
                 .consolidation_request_claim(&ctx, sid, &lease_owner, lease_expires)
                 .await
@@ -3194,7 +3196,7 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
                 session_id: sid,
                 run_id,
                 lease_owner: Some(lease_owner.clone()),
-                started_at: chrono::Utc::now(),
+                started_at: jiff::Timestamp::now(),
                 finished_at: None,
                 status: "running".to_string(),
                 entities_processed: 0,
@@ -3359,7 +3361,8 @@ async fn run_consolidation_with_lease<S: Storage>(
             &mut last_renew,
         )
         .await;
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(cfg.stale_edge_max_days as i64);
+        let cutoff = jiff::Timestamp::now()
+            - jiff::SignedDuration::from_hours((cfg.stale_edge_max_days as i64) * 24);
         match storage.edge_prune_stale(ctx, cutoff).await {
             Ok(pruned) if pruned > 0 => {
                 tracing::info!(pruned, "edge pruning complete")
@@ -3382,7 +3385,7 @@ async fn renew_lease_if_due<S: Storage>(
     last_renew: &mut Instant,
 ) {
     if last_renew.elapsed() >= renew_threshold {
-        let expires = chrono::Utc::now() + chrono::Duration::seconds(lease_secs as i64);
+        let expires = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(lease_secs as i64);
         match storage
             .consolidation_request_renew(ctx, session_id, lease_owner, expires)
             .await
@@ -3560,7 +3563,7 @@ async fn main() -> anyhow::Result<()> {
         &config,
         tenant_id,
         default_session_id,
-        chrono::Utc::now().to_rfc3339(),
+        jiff::Timestamp::now().to_string(),
     ));
     let metrics = Arc::new(ferrosa_memory_core::metrics::MemoryMetrics::new()?);
     tracing::info!("metrics registered");

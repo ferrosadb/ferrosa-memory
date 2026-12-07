@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
 use scylla::frame::response::result::CqlValue;
+use scylla::frame::value::CqlTimestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -28,7 +28,7 @@ use uuid::Uuid;
 use crate::config::FerrosaCqlConfig;
 use crate::cql_storage::{
     CqlSession, build_col_map, connect_admin_session, connect_session,
-    connect_session_to_configured_nodes, cql_get,
+    connect_session_to_configured_nodes, cql_get, cql_ts, cql_ts_value,
 };
 use crate::migration::{MIGRATIONS, run_migrations};
 use crate::types::TenantContext;
@@ -88,8 +88,8 @@ pub struct ControlCommand {
     pub state: ControlCommandState,
     pub result: Option<Value>,
     pub result_cursor: Option<u64>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 /// Mutable fields of a durable command lifecycle row.
@@ -98,7 +98,7 @@ pub struct ControlCommandUpdate {
     pub state: ControlCommandState,
     pub result: Option<Value>,
     pub result_cursor: Option<u64>,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: jiff::Timestamp,
 }
 
 /// Outcome of inserting a command using its idempotency key.
@@ -116,7 +116,7 @@ pub struct ControlEventDraft {
     pub command_id: Option<Uuid>,
     pub kind: String,
     pub payload: Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// One persisted event returned during replay.
@@ -127,7 +127,7 @@ pub struct ControlEvent {
     pub command_id: Option<Uuid>,
     pub kind: String,
     pub payload: Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Bounded ordered replay result. `high_water_cursor` includes allocator gaps.
@@ -556,7 +556,7 @@ impl ControlStore for CqlControlStore {
                 .filter(|value| *value <= i64::MAX as u64)
                 .ok_or_else(|| anyhow::anyhow!("mobile control cursor space exhausted"))?;
             let next = i64::try_from(end + 1)?;
-            let now = Utc::now();
+            let now = jiff::Timestamp::now();
             let reservation_token = Uuid::now_v7();
             let query = if existing.is_none() {
                 format!(
@@ -582,7 +582,7 @@ impl ControlStore for CqlControlStore {
                             ctx.tenant_id,
                             server_fingerprint,
                             next,
-                            now,
+                            CqlTimestamp(now.as_millisecond()),
                             reservation_token,
                         ),
                     )
@@ -594,7 +594,7 @@ impl ControlStore for CqlControlStore {
                         query,
                         (
                             next,
-                            now,
+                            CqlTimestamp(now.as_millisecond()),
                             reservation_token,
                             ctx.tenant_id,
                             server_fingerprint,
@@ -670,7 +670,7 @@ impl ControlStore for CqlControlStore {
                     draft.command_id,
                     draft.kind.as_str(),
                     payload,
-                    draft.created_at,
+                    CqlTimestamp(draft.created_at.as_millisecond()),
                 ),
             )
             .await?;
@@ -790,7 +790,7 @@ impl ControlStore for CqlControlStore {
                         command_id: cql_get::<Uuid>(&row, &columns, "command_id").ok(),
                         kind: cql_get(&row, &columns, "event_type")?,
                         payload: serde_json::from_str(&payload)?,
-                        created_at: cql_get(&row, &columns, "created_at")?,
+                        created_at: cql_ts(&row, &columns, "created_at")?,
                     });
                 }
             }
@@ -843,8 +843,8 @@ impl ControlStore for CqlControlStore {
                     command.state.as_str(),
                     result_payload,
                     result_cursor,
-                    command.created_at,
-                    command.updated_at,
+                    CqlTimestamp(command.created_at.as_millisecond()),
+                    cql_ts_value(command.updated_at),
                 ),
             )
             .await?;
@@ -897,8 +897,8 @@ impl ControlStore for CqlControlStore {
             state: ControlCommandState::parse(&state)?,
             result: result_payload,
             result_cursor,
-            created_at: cql_get(&row, &columns, "created_at")?,
-            updated_at: cql_get(&row, &columns, "updated_at")?,
+            created_at: cql_ts(&row, &columns, "created_at")?,
+            updated_at: cql_ts(&row, &columns, "updated_at")?,
         }))
     }
 
@@ -941,7 +941,7 @@ impl ControlStore for CqlControlStore {
                     update.state.as_str(),
                     result_payload,
                     result_cursor,
-                    update.updated_at,
+                    CqlTimestamp(update.updated_at.as_millisecond()),
                     ctx.tenant_id,
                     server_fingerprint,
                     command_id,

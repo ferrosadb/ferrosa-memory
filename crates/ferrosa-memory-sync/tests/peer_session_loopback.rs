@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use ferrosa_memory_core::remote_identity::{InstanceId, InstanceSigningIdentity};
@@ -245,7 +245,7 @@ fn entity(entity_id: Uuid) -> EntityEntry {
         entity_embedding: None,
         confidence: 0.9,
         state: MemoryState::Active,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         ..Default::default()
     }
 }
@@ -264,7 +264,7 @@ fn loopback_config() -> PeerSessionConfig {
 }
 
 fn params(teacher: &InstanceSigningIdentity, pack_id: Uuid) -> PackBuildParams {
-    let created = Utc::now();
+    let created = Timestamp::now();
     let public = teacher.public_identity();
     PackBuildParams {
         pack_id,
@@ -275,7 +275,7 @@ fn params(teacher: &InstanceSigningIdentity, pack_id: Uuid) -> PackBuildParams {
         embedding_dim: 4,
         summary_first: false,
         created_at: created,
-        ttl_expires_at: Some(created + chrono::Duration::hours(1)),
+        ttl_expires_at: Some(created + jiff::SignedDuration::from_hours(1)),
         provenance: PackProvenanceEnvelope {
             teacher_instance_id: public.instance_id,
             // Placeholder fingerprints — run_teacher_session overwrites them

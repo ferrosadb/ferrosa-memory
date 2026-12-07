@@ -16,6 +16,7 @@ use ferrosa_memory_core::cql_storage::build_col_map;
 use ferrosa_memory_core::test_cluster::TestClusterConfig;
 use scylla::{
     LegacySession, SessionBuilder,
+    frame::value::CqlTimestamp,
     statement::{Consistency, query::Query},
 };
 use uuid::Uuid;
@@ -188,7 +189,7 @@ async fn debug_dynamic_query_with_bind_values() {
             "concept".to_string(),
             "test context".to_string(),
             1.0_f32,
-            chrono::Utc::now(),
+            CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
         ),
     )
     .await
@@ -390,7 +391,7 @@ async fn fixed_phonetic_match() {
     let tenant_id = Uuid::new_v4();
     let session_id = Uuid::new_v4();
     let entity_id = Uuid::new_v4();
-    let created_at = chrono::Utc::now().timestamp_millis();
+    let created_at = jiff::Timestamp::now().as_millisecond();
     #[allow(deprecated)]
     s.query_unpaged(
         local_quorum_query(format!(
@@ -480,7 +481,7 @@ async fn fixed_document_search_survives_fts_stopword_absent_from_corpus() {
     };
 
     // Corpus deliberately contains "reports" and "emitted" but NOT "were".
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let chunk = DocumentChunk {
         tenant_id,
         session_id,
@@ -572,7 +573,7 @@ async fn ghost_rows_do_not_crash_queries() {
     // Insert a valid entity
     let valid_id = Uuid::new_v4();
     let session = storage.session();
-    let inserted_at = chrono::Utc::now();
+    let inserted_at = CqlTimestamp(jiff::Timestamp::now().as_millisecond());
     #[allow(deprecated)]
     session
         .query_unpaged(

@@ -82,7 +82,7 @@ async fn seed_minimal_fixture(tenant_id: Uuid, session_origin: &str) -> (Uuid, U
     let session_id = Uuid::new_v4();
     let a = Uuid::new_v4();
     let b = Uuid::new_v4();
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     for (entity_id, name) in [(a, "seed-a"), (b, "seed-b")] {
         storage
             .entity_put(
@@ -107,7 +107,7 @@ async fn seed_minimal_fixture(tenant_id: Uuid, session_origin: &str) -> (Uuid, U
     // have something to read — issue them via raw CQL on the admin
     // session, matching the schema the graph engine would persist.
     let admin = connect_plain("127.0.0.1:19042").await;
-    let created_ts = scylla::frame::value::CqlTimestamp(now.timestamp_millis());
+    let created_ts = scylla::frame::value::CqlTimestamp(now.as_millisecond());
     #[allow(deprecated)]
     admin
         .query_unpaged(
@@ -164,7 +164,7 @@ async fn assert_derived_cache_count_streams_past_cap(rows: usize) {
     let tenant_id = ctx.tenant_id;
     let src_id = Uuid::new_v4();
     let dst_id = Uuid::new_v4();
-    let computed_at = chrono::Utc::now();
+    let computed_at = scylla::frame::value::CqlTimestamp(jiff::Timestamp::now().as_millisecond());
     let insert = "INSERT INTO agent_memory.derived_cache_by_query \
                   (tenant_id, cache_key, seq, src_id, pred, dst_id, confidence, rule_id, computed_at) \
                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";

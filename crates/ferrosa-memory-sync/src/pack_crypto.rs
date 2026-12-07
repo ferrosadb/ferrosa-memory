@@ -566,7 +566,7 @@ mod tests {
             context_snippet: "ctx".into(),
             confidence: 0.9,
             state: MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }
     }
@@ -587,7 +587,7 @@ mod tests {
             ContentHash::sha256_json(&payload.edges).unwrap_or(ContentHash(String::new())),
             ContentHash::sha256_json(&payload.items).unwrap_or(ContentHash(String::new())),
         );
-        let created = chrono::Utc::now();
+        let created = jiff::Timestamp::now();
         let manifest = PackManifest {
             pack_id: id(1000),
             schema_version: PACK_SCHEMA_VERSION,
@@ -617,7 +617,7 @@ mod tests {
                 source_namespace: "ns".into(),
             },
             created_at: created,
-            ttl_expires_at: Some(created + chrono::Duration::hours(1)),
+            ttl_expires_at: Some(created + jiff::SignedDuration::from_hours(1)),
             summary_first: false,
         };
         KnowledgePack { manifest, payload }

@@ -571,7 +571,6 @@ mod preview_tests {
     use super::*;
     use crate::tier_store::{InMemoryTierStore, SourceDraft, TierStore, seed_tier_rules};
     use crate::types::TenantContext;
-    use chrono::Utc;
 
     fn tenant() -> TenantContext {
         TenantContext {
@@ -740,7 +739,7 @@ mod preview_tests {
                     tier: Tier::Wisdom,
                     actor: "ben".to_owned(),
                     reason: "curated".to_owned(),
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await

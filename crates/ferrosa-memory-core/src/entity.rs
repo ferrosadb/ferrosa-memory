@@ -17,8 +17,6 @@
 
 use uuid::Uuid;
 
-use chrono::{DateTime, Utc};
-
 use crate::storage::Storage;
 use crate::types::{EntityEntry, MemoryState, RetractionRecord, TenantContext};
 
@@ -127,7 +125,7 @@ pub async fn upsert_entity_with_limit(
         entity_embedding: embedding,
         confidence,
         state: crate::types::MemoryState::default(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         ..Default::default()
     };
 
@@ -285,7 +283,7 @@ pub async fn demote_memory(
 /// [`RetractionRecord`] capturing its prior state, so the operation is audited
 /// and reversible via [`restore_entity`].
 ///
-/// `now` is passed in (rather than calling `Utc::now()`) so the retraction
+/// `now` is passed in (rather than calling `jiff::Timestamp::now()`) so the retraction
 /// timestamp is deterministic and testable; it becomes the record's clustering
 /// key. Returns the entity's prior state. Errors if the entity does not exist.
 #[allow(clippy::too_many_arguments)]
@@ -297,8 +295,8 @@ pub async fn retract_entity(
     reason: &str,
     actor: &str,
     forget_id: Uuid,
-    restorable_until: DateTime<Utc>,
-    now: DateTime<Utc>,
+    restorable_until: jiff::Timestamp,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<MemoryState> {
     let entity = storage
         .entity_get_by_id(ctx, session_id, entity_id)
@@ -755,7 +753,7 @@ mod tests {
             .unwrap();
         assert_eq!(before.len(), 1);
 
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let forget_id = Uuid::new_v4();
         let prior = retract_entity(
             &store,
@@ -765,7 +763,8 @@ mod tests {
             "test forget",
             "tester",
             forget_id,
-            now + chrono::Duration::days(7),
+            now.checked_add(jiff::Span::new().hours(7 * 24))
+                .expect("timestamp arithmetic stays in range"),
             now,
         )
         .await
@@ -819,7 +818,7 @@ mod tests {
             .await
             .unwrap();
 
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         retract_entity(
             &store,
             &ctx,
@@ -828,7 +827,8 @@ mod tests {
             "test forget",
             "tester",
             Uuid::new_v4(),
-            now + chrono::Duration::days(7),
+            now.checked_add(jiff::Span::new().hours(7 * 24))
+                .expect("timestamp arithmetic stays in range"),
             now,
         )
         .await
@@ -870,7 +870,7 @@ mod tests {
     async fn retract_missing_entity_errors() {
         let store = MockStorage::new();
         let ctx = test_ctx();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let result = retract_entity(
             &store,
             &ctx,

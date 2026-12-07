@@ -219,7 +219,7 @@ impl PackApplyStore for DirPackApplyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     /// `parse_hex32` decodes every byte value, and rejects malformed input.
     ///
@@ -276,7 +276,7 @@ mod tests {
             temporal: vec![],
             edges: vec![],
             provenance: vec![],
-            ttl_expires_at: Some(Utc::now()),
+            ttl_expires_at: Some(Timestamp::now()),
             remote_id: Uuid::new_v4(),
         };
         assert_eq!(

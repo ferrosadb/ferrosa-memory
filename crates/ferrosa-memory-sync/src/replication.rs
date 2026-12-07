@@ -51,10 +51,10 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
 use ferrosa_memory_core::remote_identity::{ContentHash, PublicKeyFingerprint};
 use ferrosa_memory_core::remotes::types::{MemoryProvenance, TeachingItem};
 use ferrosa_memory_core::types::{EntityEntry, FoldEntry, TemporalEvent, TypedEdge};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::pack::PackRef;
@@ -104,9 +104,9 @@ pub struct PackBuildParams {
     /// When set, redact every full body (summaries only) — MR-P2P-08.
     pub summary_first: bool,
     /// Pack creation timestamp (UTC).
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Optional best-effort TTL; must be after `created_at` if present.
-    pub ttl_expires_at: Option<DateTime<Utc>>,
+    pub ttl_expires_at: Option<Timestamp>,
     /// Provenance envelope (teacher + learner identity) — MR-P2P-09.
     pub provenance: PackProvenanceEnvelope,
 }
@@ -381,7 +381,7 @@ mod tests {
             entity_embedding: embedding,
             confidence: 0.9,
             state: MemoryState::Active,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             ..Default::default()
         }
     }
@@ -395,7 +395,7 @@ mod tests {
             dst_id: dst,
             weight: 1.0,
             metadata: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 
@@ -403,7 +403,7 @@ mod tests {
         TemporalEvent {
             tenant_id: id(99),
             entity_id,
-            event_time: Utc::now(),
+            event_time: Timestamp::now(),
             event_id: id(entity_id.as_u128() + 7000),
             fact_text: "fact".into(),
             supersedes_id: None,
@@ -426,7 +426,7 @@ mod tests {
             token_count: 10,
             compression_ratio: None,
             status: FoldStatus::Active,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             folded_at: None,
         }
     }
@@ -457,7 +457,7 @@ mod tests {
             },
             detail_ref: None,
             metadata: serde_json::Value::Null,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 
@@ -470,7 +470,7 @@ mod tests {
             item_id,
             content_hash: ContentHash("ch".into()),
             signature_hash: ContentHash("sh".into()),
-            imported_at: Utc::now(),
+            imported_at: Timestamp::now(),
         }
     }
 
@@ -485,7 +485,7 @@ mod tests {
     }
 
     fn params(summary_first: bool, embedding_dim: u32) -> PackBuildParams {
-        let created = Utc::now();
+        let created = Timestamp::now();
         PackBuildParams {
             pack_id: id(1000),
             pack_version: 7,
@@ -495,7 +495,7 @@ mod tests {
             embedding_dim,
             summary_first,
             created_at: created,
-            ttl_expires_at: Some(created + chrono::Duration::hours(1)),
+            ttl_expires_at: Some(created + jiff::SignedDuration::from_hours(1)),
             provenance: envelope(),
         }
     }

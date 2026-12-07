@@ -17,9 +17,10 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use futures_util::StreamExt;
+use jiff::Timestamp;
 use scylla::frame::response::cql_to_rust::FromCqlVal;
 use scylla::frame::response::result::{CqlValue, Row};
-use scylla::frame::value::CqlTimeuuid;
+use scylla::frame::value::{CqlTimestamp, CqlTimeuuid};
 use scylla::prepared_statement::PreparedStatement;
 use scylla::{LegacySession, SessionBuilder};
 use serde_json::json;
@@ -92,6 +93,57 @@ where
     T::from_cql(val).map_err(|e| anyhow::anyhow!("column '{}': {}", name, e))
 }
 
+/// A `jiff` timestamp (or `Option` thereof) read from a CQL `timestamp` column.
+///
+/// The driver's typed conversions cover `chrono` and `time` but no jiff type,
+/// so the column is read as a [`CqlTimestamp`] — epoch milliseconds, which is
+/// exactly what a CQL `timestamp` stores — and converted here. The trait is what lets
+/// [`cql_ts`] keep the same call shape for `Timestamp` and `Option<Timestamp>`,
+/// so a call site reads `cql_ts(row, col_map, "created_at")` either way.
+pub trait FromCqlTimestamp: Sized {
+    fn from_cql_timestamp(millis: Option<i64>) -> anyhow::Result<Self>;
+}
+
+impl FromCqlTimestamp for Timestamp {
+    fn from_cql_timestamp(millis: Option<i64>) -> anyhow::Result<Self> {
+        let millis =
+            millis.ok_or_else(|| anyhow::anyhow!("timestamp column was null, expected a value"))?;
+        Timestamp::from_millisecond(millis).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+}
+
+impl FromCqlTimestamp for Option<Timestamp> {
+    fn from_cql_timestamp(millis: Option<i64>) -> anyhow::Result<Self> {
+        millis
+            .map(|millis| Timestamp::from_millisecond(millis).map_err(|e| anyhow::anyhow!("{e}")))
+            .transpose()
+    }
+}
+
+/// Read a CQL `timestamp` column as a `jiff::Timestamp` (`Option` and `?`/`.ok()`
+/// call sites work unchanged: the target type picks the conversion).
+pub fn cql_ts<T: FromCqlTimestamp>(row: &Row, col_map: &ColMap, name: &str) -> anyhow::Result<T> {
+    match cql_get::<Option<CqlValue>>(row, col_map, name)? {
+        None => T::from_cql_timestamp(None),
+        Some(CqlValue::Timestamp(ts)) => T::from_cql_timestamp(Some(ts.0)),
+        Some(other) => anyhow::bail!("column '{}': expected timestamp, got {other:?}", name),
+    }
+}
+
+/// Bind a `jiff::Timestamp` as a CQL `timestamp` (epoch milliseconds).
+///
+/// The counterpart of [`cql_ts`] on the write path: `CqlTimestamp` is the
+/// driver's own type, and its conversion is the one the driver applied to
+/// `chrono::DateTime<Utc>` before this crate moved to jiff.
+pub fn cql_ts_value(at: Timestamp) -> CqlTimestamp {
+    CqlTimestamp(at.as_millisecond())
+}
+
+/// Bind an optional `jiff::Timestamp` as a nullable CQL `timestamp`.
+pub fn cql_ts_value_opt(at: Option<Timestamp>) -> Option<CqlTimestamp> {
+    at.map(cql_ts_value)
+}
+
 fn session_task_status_string(status: &SessionTaskStatus) -> anyhow::Result<String> {
     Ok(serde_json::to_string(status)?.trim_matches('"').to_string())
 }
@@ -142,9 +194,9 @@ fn row_to_session_task(
             .and_then(|client| serde_json::from_str(&client).ok())
             .unwrap_or_default(),
         outcome_summary: cql_get(row, col_map, "outcome_summary").ok(),
-        created_at: cql_get(row, col_map, "created_at").unwrap_or_else(|_| chrono::Utc::now()),
-        updated_at: cql_get(row, col_map, "updated_at").unwrap_or_else(|_| chrono::Utc::now()),
-        completed_at: cql_get(row, col_map, "completed_at").ok(),
+        created_at: cql_ts(row, col_map, "created_at").unwrap_or_else(|_| jiff::Timestamp::now()),
+        updated_at: cql_ts(row, col_map, "updated_at").unwrap_or_else(|_| jiff::Timestamp::now()),
+        completed_at: cql_ts(row, col_map, "completed_at").ok(),
     })
 }
 
@@ -157,17 +209,12 @@ fn consolidation_request_from_row(
         tenant_id: cql_get(row, col_map, "tenant_id")?,
         session_id: cql_get(row, col_map, "session_id")?,
         state: parse_consolidation_request_state(&state),
-        requested_at: cql_get(row, col_map, "requested_at")?,
+        requested_at: cql_ts(row, col_map, "requested_at")?,
         lease_owner: cql_get::<String>(row, col_map, "lease_owner").ok(),
-        lease_expires_at: cql_get::<chrono::DateTime<chrono::Utc>>(
-            row,
-            col_map,
-            "lease_expires_at",
-        )
-        .ok(),
+        lease_expires_at: cql_ts(row, col_map, "lease_expires_at").ok(),
         attempt_count: cql_get(row, col_map, "attempt_count").unwrap_or_default(),
         last_error: cql_get::<String>(row, col_map, "last_error").ok(),
-        completed_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "completed_at").ok(),
+        completed_at: cql_ts::<jiff::Timestamp>(row, col_map, "completed_at").ok(),
     })
 }
 
@@ -180,8 +227,8 @@ fn consolidation_run_from_row(row: &Row, col_map: &ColMap) -> anyhow::Result<Con
         session_id: cql_get(row, col_map, "session_id")?,
         run_id,
         lease_owner: cql_get::<String>(row, col_map, "lease_owner").ok(),
-        started_at: cql_get(row, col_map, "started_at")?,
-        finished_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "finished_at").ok(),
+        started_at: cql_ts(row, col_map, "started_at")?,
+        finished_at: cql_ts(row, col_map, "finished_at").ok(),
         status: cql_get(row, col_map, "status")?,
         entities_processed: cql_get(row, col_map, "entities_processed").unwrap_or_default(),
         connections_created: cql_get(row, col_map, "connections_created").unwrap_or_default(),
@@ -586,8 +633,8 @@ fn remote_from_row(row: &Row, col_map: &ColMap) -> anyhow::Result<MemoryRemote> 
             "public_key_fingerprint",
         )?),
         enabled: cql_get(row, col_map, "enabled")?,
-        created_at: cql_get(row, col_map, "created_at")?,
-        updated_at: cql_get(row, col_map, "updated_at")?,
+        created_at: cql_ts(row, col_map, "created_at")?,
+        updated_at: cql_ts(row, col_map, "updated_at")?,
     })
 }
 
@@ -600,7 +647,7 @@ fn provenance_from_row(row: &Row, col_map: &ColMap) -> anyhow::Result<MemoryProv
         item_id: cql_get(row, col_map, "item_id")?,
         content_hash: ContentHash(cql_get(row, col_map, "content_hash")?),
         signature_hash: ContentHash(cql_get(row, col_map, "signature_hash")?),
-        imported_at: cql_get(row, col_map, "imported_at")?,
+        imported_at: cql_ts(row, col_map, "imported_at")?,
     })
 }
 
@@ -612,8 +659,8 @@ fn conflict_from_row(row: &Row, col_map: &ColMap) -> anyhow::Result<MemoryConfli
         item_id: cql_get(row, col_map, "item_id")?,
         reason: cql_get(row, col_map, "reason")?,
         resolved: cql_get(row, col_map, "resolved")?,
-        created_at: cql_get(row, col_map, "created_at")?,
-        resolved_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "resolved_at").ok(),
+        created_at: cql_ts(row, col_map, "created_at")?,
+        resolved_at: cql_ts(row, col_map, "resolved_at").ok(),
     })
 }
 
@@ -624,7 +671,7 @@ fn feedback_from_row(row: &Row, col_map: &ColMap) -> anyhow::Result<MemoryFeedba
         target_id: cql_get(row, col_map, "target_id")?,
         feedback_type: parse_feedback_type(&cql_get::<String>(row, col_map, "feedback_type")?)?,
         note: cql_get::<String>(row, col_map, "note").ok(),
-        created_at: cql_get(row, col_map, "created_at")?,
+        created_at: cql_ts(row, col_map, "created_at")?,
     })
 }
 
@@ -974,8 +1021,8 @@ fn document_chunk_from_row(
         overlap_from_prev: cql_get::<bool>(row, col_map, "overlap_from_prev").unwrap_or(false),
         overlap_to_next: cql_get::<bool>(row, col_map, "overlap_to_next").unwrap_or(false),
         metadata,
-        created_at: cql_get(row, col_map, "created_at").unwrap_or_default(),
-        updated_at: cql_get(row, col_map, "updated_at").unwrap_or_default(),
+        created_at: cql_ts(row, col_map, "created_at").unwrap_or_default(),
+        updated_at: cql_ts(row, col_map, "updated_at").unwrap_or_default(),
     })
 }
 
@@ -998,8 +1045,8 @@ fn context_segment_from_row(
         segment_index: cql_get(row, col_map, "segment_index")?,
         start_turn: cql_get(row, col_map, "start_turn")?,
         end_turn: cql_get(row, col_map, "end_turn")?,
-        start_time: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "start_time").ok(),
-        end_time: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "end_time").ok(),
+        start_time: cql_ts(row, col_map, "start_time").ok(),
+        end_time: cql_ts(row, col_map, "end_time").ok(),
         segment_text: cql_get(row, col_map, "segment_text")?,
         segment_summary: cql_get::<String>(row, col_map, "segment_summary").ok(),
         bm25_text: cql_get(row, col_map, "bm25_text")?,
@@ -1008,8 +1055,7 @@ fn context_segment_from_row(
         content_hash: cql_get(row, col_map, "content_hash")?,
         prev_segment_id: cql_get::<Uuid>(row, col_map, "prev_segment_id").ok(),
         next_segment_id: cql_get::<Uuid>(row, col_map, "next_segment_id").ok(),
-        created_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "created_at")
-            .unwrap_or_else(|_| chrono::Utc::now()),
+        created_at: cql_ts(row, col_map, "created_at").unwrap_or_else(|_| jiff::Timestamp::now()),
     })
 }
 
@@ -1024,11 +1070,10 @@ fn temporal_edge_from_row(
         src_id: cql_get(row, col_map, "src_id")?,
         edge_type: cql_get(row, col_map, "edge_type")?,
         dst_id: cql_get(row, col_map, "dst_id")?,
-        relation_time: cql_get(row, col_map, "relation_time")?,
+        relation_time: cql_ts(row, col_map, "relation_time")?,
         ordinal: cql_get(row, col_map, "ordinal")?,
         metadata: cql_get(row, col_map, "metadata").unwrap_or_default(),
-        created_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "created_at")
-            .unwrap_or_else(|_| chrono::Utc::now()),
+        created_at: cql_ts(row, col_map, "created_at").unwrap_or_else(|_| jiff::Timestamp::now()),
     })
 }
 
@@ -1037,15 +1082,15 @@ fn rule_entry_from_row(
     row: &Row,
     col_map: &ColMap,
 ) -> anyhow::Result<RuleEntry> {
-    let created = cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "created_at")
+    let created = cql_ts(row, col_map, "created_at")
         .unwrap_or_else(|e| {
             tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
-            chrono::DateTime::UNIX_EPOCH
+            jiff::Timestamp::UNIX_EPOCH
         });
-    let updated = cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "updated_at")
+    let updated = cql_ts(row, col_map, "updated_at")
         .unwrap_or_else(|e| {
             tracing::warn!(col = "updated_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
-            chrono::DateTime::UNIX_EPOCH
+            jiff::Timestamp::UNIX_EPOCH
         });
     let state_str: String = cql_get(row, col_map, "state").unwrap_or_default();
 
@@ -1081,7 +1126,7 @@ fn extract_rich_entity_fields(
     Vec<String>,
     serde_json::Value,
     Option<String>,
-    Option<chrono::DateTime<chrono::Utc>>,
+    Option<jiff::Timestamp>,
     EntityScope,
     Option<Uuid>,
 ) {
@@ -1099,7 +1144,7 @@ fn extract_rich_entity_fields(
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .unwrap_or(serde_json::Value::Null);
     let content_hash = cql_get::<String>(row, col_map, "content_hash").ok();
-    let updated_at = cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "updated_at").ok();
+    let updated_at = cql_ts(row, col_map, "updated_at").ok();
     let scope = cql_get::<String>(row, col_map, "scope")
         .ok()
         .and_then(|s| match s.as_str() {
@@ -1151,7 +1196,7 @@ fn row_to_entity_entry(
         return Ok(None);
     };
 
-    let created = cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "created_at")
+    let created = cql_ts(row, col_map, "created_at")
         .unwrap_or_else(|e| {
             tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
             Default::default()
@@ -1210,8 +1255,8 @@ fn row_to_forget_journal_entry(row: &Row, col_map: &ColMap) -> Option<ForgetJour
         status: cql_get::<String>(row, col_map, "status").unwrap_or_default(),
         reason: cql_get::<String>(row, col_map, "reason").unwrap_or_default(),
         actor: cql_get::<String>(row, col_map, "actor").unwrap_or_default(),
-        created_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "created_at").ok()?,
-        updated_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "updated_at").ok()?,
+        created_at: cql_ts::<jiff::Timestamp>(row, col_map, "created_at").ok()?,
+        updated_at: cql_ts::<jiff::Timestamp>(row, col_map, "updated_at").ok()?,
     })
 }
 
@@ -1220,17 +1265,11 @@ fn row_to_retraction_record(row: &Row, col_map: &ColMap) -> Option<RetractionRec
         object_id: cql_get::<Uuid>(row, col_map, "object_id").ok()?,
         object_type: cql_get::<String>(row, col_map, "object_type").ok()?,
         session_id: cql_get::<Uuid>(row, col_map, "session_id").ok()?,
-        retracted_at: cql_get::<chrono::DateTime<chrono::Utc>>(row, col_map, "retracted_at")
-            .ok()?,
+        retracted_at: cql_ts::<jiff::Timestamp>(row, col_map, "retracted_at").ok()?,
         reason: cql_get::<String>(row, col_map, "reason").unwrap_or_default(),
         actor: cql_get::<String>(row, col_map, "actor").unwrap_or_default(),
         prior_state: cql_get::<String>(row, col_map, "prior_state").unwrap_or_default(),
-        restorable_until: cql_get::<chrono::DateTime<chrono::Utc>>(
-            row,
-            col_map,
-            "restorable_until",
-        )
-        .ok()?,
+        restorable_until: cql_ts::<jiff::Timestamp>(row, col_map, "restorable_until").ok()?,
         forget_id: cql_get::<Uuid>(row, col_map, "forget_id").ok()?,
     })
 }
@@ -2133,7 +2172,7 @@ impl CqlStorage {
                     share.note_id,
                     share.recipient_account_id,
                     serde_json::to_string(&payload)?,
-                    share.policy.expires_at,
+                    CqlTimestamp(share.policy.expires_at.as_millisecond()),
                     false,
                 ),
             )
@@ -2209,7 +2248,7 @@ impl CqlStorage {
                 audit,
                 (
                     share_id,
-                    chrono::Utc::now(),
+                    CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
                     event_id,
                     recipient_account_id,
                     result,
@@ -2309,11 +2348,11 @@ impl CqlStorage {
             let name = name.to_string();
             let desc = desc.to_string();
             async move {
-                let created_at = chrono::Utc::now();
+                let created_at = jiff::Timestamp::now();
                 #[allow(deprecated)]
                 let res = self
                     .session
-                    .query_unpaged(q, (name.clone(), desc, created_at))
+                    .query_unpaged(q, (name.clone(), desc, cql_ts_value(created_at)))
                     .await;
                 fail_loud_write(
                     res,
@@ -2350,11 +2389,11 @@ impl CqlStorage {
             let src = src.to_string();
             let dst = dst.to_string();
             async move {
-                let created_at = chrono::Utc::now();
+                let created_at = jiff::Timestamp::now();
                 #[allow(deprecated)]
                 let res = self
                     .session
-                    .query_unpaged(q, (name.clone(), desc, src, dst, created_at))
+                    .query_unpaged(q, (name.clone(), desc, src, dst, cql_ts_value(created_at)))
                     .await;
                 fail_loud_write(
                     res,
@@ -2566,7 +2605,7 @@ impl CqlStorage {
         session_id: Uuid,
         entity_id: Uuid,
         embedding: &[f32],
-        updated_at: chrono::DateTime<chrono::Utc>,
+        updated_at: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         let vec_literal: String = format!(
             "[{}]",
@@ -2594,7 +2633,12 @@ impl CqlStorage {
         self.session
             .query_unpaged(
                 updated_at_q,
-                (updated_at, ctx.tenant_id, session_id, entity_id),
+                (
+                    cql_ts_value(updated_at),
+                    ctx.tenant_id,
+                    session_id,
+                    entity_id,
+                ),
             )
             .await?;
         Ok(())
@@ -2611,10 +2655,10 @@ impl CqlStorage {
 
         let mut results = Vec::new();
         for row in rows {
-            let created_at = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created_at = cql_ts(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
-                    chrono::DateTime::UNIX_EPOCH
+                    jiff::Timestamp::UNIX_EPOCH
                 });
             results.push(MemoEntry {
                 content_hash: cql_get(&row, &col_map, "content_hash")?,
@@ -2626,14 +2670,8 @@ impl CqlStorage {
                     .map(|v| crate::vector::decode_vector(&v)),
                 hit_count: cql_get(&row, &col_map, "hit_count").unwrap_or(0),
                 created_at,
-                last_hit_at: cql_get::<chrono::DateTime<chrono::Utc>>(
-                    &row,
-                    &col_map,
-                    "last_hit_at",
-                )
-                .ok(),
-                expires_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "expires_at")
-                    .ok(),
+                last_hit_at: cql_ts(&row, &col_map, "last_hit_at").ok(),
+                expires_at: cql_ts(&row, &col_map, "expires_at").ok(),
             });
         }
         Ok(results)
@@ -2756,7 +2794,7 @@ impl Storage for CqlStorage {
     // --- Remote teacher/learner storage operations ---
 
     async fn remote_put(&self, ctx: &TenantContext, remote: &MemoryRemote) -> anyhow::Result<()> {
-        self.session.query_unpaged(format!("INSERT INTO {}.memory_remotes (tenant_id, remote_id, instance_id, name, endpoint, trust_class, public_key_fingerprint, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, remote.remote_id, remote.instance_id.0, &remote.name, &remote.endpoint, serde_json::to_string(&remote.trust_class)?.trim_matches('"').to_string(), &remote.public_key_fingerprint.0, remote.enabled, remote.created_at, remote.updated_at)).await?;
+        self.session.query_unpaged(format!("INSERT INTO {}.memory_remotes (tenant_id, remote_id, instance_id, name, endpoint, trust_class, public_key_fingerprint, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, remote.remote_id, remote.instance_id.0, &remote.name, &remote.endpoint, serde_json::to_string(&remote.trust_class)?.trim_matches('"').to_string(), &remote.public_key_fingerprint.0, remote.enabled, cql_ts_value(remote.created_at), cql_ts_value(remote.updated_at))).await?;
         Ok(())
     }
 
@@ -2793,7 +2831,7 @@ impl Storage for CqlStorage {
         ctx: &TenantContext,
         fact: &RemotePolicyFact,
     ) -> anyhow::Result<()> {
-        self.session.query_unpaged(format!("INSERT INTO {}.remote_policy_facts (tenant_id, remote_id, fact_id, kind_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, fact.remote_id, fact.fact_id, serde_json::to_string(&fact.kind)?, fact.created_at, fact.expires_at)).await?;
+        self.session.query_unpaged(format!("INSERT INTO {}.remote_policy_facts (tenant_id, remote_id, fact_id, kind_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, fact.remote_id, fact.fact_id, serde_json::to_string(&fact.kind)?, cql_ts_value(fact.created_at), cql_ts_value_opt(fact.expires_at))).await?;
         Ok(())
     }
 
@@ -2816,9 +2854,8 @@ impl Storage for CqlStorage {
                     fact_id: cql_get(r, &col_map, "fact_id")?,
                     remote_id: cql_get(r, &col_map, "remote_id")?,
                     kind: serde_json::from_str(&cql_get::<String>(r, &col_map, "kind_json")?)?,
-                    created_at: cql_get(r, &col_map, "created_at")?,
-                    expires_at: cql_get::<chrono::DateTime<chrono::Utc>>(r, &col_map, "expires_at")
-                        .ok(),
+                    created_at: cql_ts(r, &col_map, "created_at")?,
+                    expires_at: cql_ts::<jiff::Timestamp>(r, &col_map, "expires_at").ok(),
                 })
             })
             .collect()
@@ -2830,7 +2867,7 @@ impl Storage for CqlStorage {
         remote_id: Uuid,
         packet: &TeachingPacket,
     ) -> anyhow::Result<()> {
-        self.session.query_unpaged(format!("INSERT INTO {}.teaching_packets (tenant_id, remote_id, packet_id, teacher_instance_id, request_id, source_namespace, query, packet_json, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, remote_id, packet.packet_id, packet.teacher_instance_id.0, packet.request_id, &packet.source_namespace, &packet.query, serde_json::to_string(packet)?, packet.expires_at, packet.created_at)).await?;
+        self.session.query_unpaged(format!("INSERT INTO {}.teaching_packets (tenant_id, remote_id, packet_id, teacher_instance_id, request_id, source_namespace, query, packet_json, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, remote_id, packet.packet_id, packet.teacher_instance_id.0, packet.request_id, &packet.source_namespace, &packet.query, serde_json::to_string(packet)?, cql_ts_value_opt(packet.expires_at), cql_ts_value(packet.created_at))).await?;
         Ok(())
     }
 
@@ -2866,7 +2903,7 @@ impl Storage for CqlStorage {
         items: &[TeachingItem],
     ) -> anyhow::Result<()> {
         for item in items {
-            self.session.query_unpaged(format!("INSERT INTO {}.teaching_items (tenant_id, packet_id, item_id, remote_id, kind, title, summary, item_json, content_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, item.packet_id, item.item_id, remote_id, serde_json::to_string(&item.kind)?.trim_matches('"').to_string(), &item.title, &item.summary, serde_json::to_string(item)?, &item.content_hash.0, item.created_at)).await?;
+            self.session.query_unpaged(format!("INSERT INTO {}.teaching_items (tenant_id, packet_id, item_id, remote_id, kind, title, summary, item_json, content_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, item.packet_id, item.item_id, remote_id, serde_json::to_string(&item.kind)?.trim_matches('"').to_string(), &item.title, &item.summary, serde_json::to_string(item)?, &item.content_hash.0, cql_ts_value(item.created_at))).await?;
         }
         Ok(())
     }
@@ -2894,7 +2931,7 @@ impl Storage for CqlStorage {
     }
 
     async fn remote_stub_put(&self, ctx: &TenantContext, stub: &RemoteStub) -> anyhow::Result<()> {
-        self.session.query_unpaged(format!("INSERT INTO {}.remote_stubs (tenant_id, remote_id, state, stub_id, packet_id, item_id, local_entity_id, title, summary, stub_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, stub.remote_id, stub.state.to_string(), stub.stub_id, stub.packet_id, stub.item_id, stub.local_entity_id, &stub.title, &stub.summary, serde_json::to_string(stub)?, stub.created_at, stub.updated_at)).await?;
+        self.session.query_unpaged(format!("INSERT INTO {}.remote_stubs (tenant_id, remote_id, state, stub_id, packet_id, item_id, local_entity_id, title, summary, stub_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, stub.remote_id, stub.state.to_string(), stub.stub_id, stub.packet_id, stub.item_id, stub.local_entity_id, &stub.title, &stub.summary, serde_json::to_string(stub)?, cql_ts_value(stub.created_at), cql_ts_value(stub.updated_at))).await?;
         Ok(())
     }
 
@@ -2935,7 +2972,7 @@ impl Storage for CqlStorage {
         if let Some(mut stub) = stubs.into_iter().find(|s| s.stub_id == stub_id) {
             self.session.query_unpaged(format!("DELETE FROM {}.remote_stubs WHERE tenant_id = ? AND remote_id = ? AND state = ? AND stub_id = ?", self.keyspace), (ctx.tenant_id, remote_id, old_state.to_string(), stub_id)).await?;
             stub.state = new_state;
-            stub.updated_at = chrono::Utc::now();
+            stub.updated_at = jiff::Timestamp::now();
             self.remote_stub_put(ctx, &stub).await?;
         }
         Ok(())
@@ -2946,7 +2983,7 @@ impl Storage for CqlStorage {
         ctx: &TenantContext,
         provenance: &MemoryProvenance,
     ) -> anyhow::Result<()> {
-        self.session.query_unpaged(format!("INSERT INTO {}.memory_provenance (tenant_id, local_entity_id, provenance_id, remote_id, packet_id, item_id, content_hash, signature_hash, imported_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, provenance.local_entity_id, provenance.provenance_id, provenance.remote_id, provenance.packet_id, provenance.item_id, &provenance.content_hash.0, &provenance.signature_hash.0, provenance.imported_at)).await?;
+        self.session.query_unpaged(format!("INSERT INTO {}.memory_provenance (tenant_id, local_entity_id, provenance_id, remote_id, packet_id, item_id, content_hash, signature_hash, imported_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, provenance.local_entity_id, provenance.provenance_id, provenance.remote_id, provenance.packet_id, provenance.item_id, &provenance.content_hash.0, &provenance.signature_hash.0, cql_ts_value(provenance.imported_at))).await?;
         Ok(())
     }
 
@@ -2970,7 +3007,7 @@ impl Storage for CqlStorage {
         ctx: &TenantContext,
         conflict: &MemoryConflict,
     ) -> anyhow::Result<()> {
-        self.session.query_unpaged(format!("INSERT INTO {}.memory_conflicts (tenant_id, local_entity_id, conflict_id, remote_id, item_id, reason, resolved, created_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, conflict.local_entity_id, conflict.conflict_id, conflict.remote_id, conflict.item_id, &conflict.reason, conflict.resolved, conflict.created_at, conflict.resolved_at)).await?;
+        self.session.query_unpaged(format!("INSERT INTO {}.memory_conflicts (tenant_id, local_entity_id, conflict_id, remote_id, item_id, reason, resolved, created_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, conflict.local_entity_id, conflict.conflict_id, conflict.remote_id, conflict.item_id, &conflict.reason, conflict.resolved, cql_ts_value(conflict.created_at), cql_ts_value_opt(conflict.resolved_at))).await?;
         Ok(())
     }
 
@@ -2995,7 +3032,7 @@ impl Storage for CqlStorage {
         local_entity_id: Uuid,
         conflict_id: Uuid,
     ) -> anyhow::Result<()> {
-        self.session.query_unpaged(format!("UPDATE {}.memory_conflicts SET resolved = ?, resolved_at = ? WHERE tenant_id = ? AND local_entity_id = ? AND conflict_id = ?", self.keyspace), (true, chrono::Utc::now(), ctx.tenant_id, local_entity_id, conflict_id)).await?;
+        self.session.query_unpaged(format!("UPDATE {}.memory_conflicts SET resolved = ?, resolved_at = ? WHERE tenant_id = ? AND local_entity_id = ? AND conflict_id = ?", self.keyspace), (true, cql_ts_value(jiff::Timestamp::now()), ctx.tenant_id, local_entity_id, conflict_id)).await?;
         Ok(())
     }
 
@@ -3004,7 +3041,7 @@ impl Storage for CqlStorage {
         ctx: &TenantContext,
         feedback: &MemoryFeedback,
     ) -> anyhow::Result<()> {
-        self.session.query_unpaged(format!("INSERT INTO {}.memory_feedback (tenant_id, remote_id, target_id, feedback_id, feedback_type, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, feedback.remote_id, feedback.target_id, feedback.feedback_id, serde_json::to_string(&feedback.feedback_type)?.trim_matches('"').to_string(), &feedback.note, feedback.created_at)).await?;
+        self.session.query_unpaged(format!("INSERT INTO {}.memory_feedback (tenant_id, remote_id, target_id, feedback_id, feedback_type, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, feedback.remote_id, feedback.target_id, feedback.feedback_id, serde_json::to_string(&feedback.feedback_type)?.trim_matches('"').to_string(), &feedback.note, cql_ts_value(feedback.created_at))).await?;
         Ok(())
     }
 
@@ -3029,7 +3066,7 @@ impl Storage for CqlStorage {
         ctx: &TenantContext,
         batch: &ImportBatch,
     ) -> anyhow::Result<()> {
-        self.session.query_unpaged(format!("INSERT INTO {}.import_batches (tenant_id, remote_id, batch_id, packet_id, state, imported_count, rejected_count, conflict_count, explanation, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, batch.remote_id, batch.batch_id, batch.packet_id, batch.state.to_string(), batch.imported_count, batch.rejected_count, batch.conflict_count, &batch.explanation, batch.created_at, batch.completed_at)).await?;
+        self.session.query_unpaged(format!("INSERT INTO {}.import_batches (tenant_id, remote_id, batch_id, packet_id, state, imported_count, rejected_count, conflict_count, explanation, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", self.keyspace), (ctx.tenant_id, batch.remote_id, batch.batch_id, batch.packet_id, batch.state.to_string(), batch.imported_count, batch.rejected_count, batch.conflict_count, &batch.explanation, cql_ts_value(batch.created_at), cql_ts_value_opt(batch.completed_at))).await?;
         Ok(())
     }
 
@@ -3058,13 +3095,8 @@ impl Storage for CqlStorage {
                     rejected_count: cql_get(r, &col_map, "rejected_count")?,
                     conflict_count: cql_get(r, &col_map, "conflict_count")?,
                     explanation: cql_get(r, &col_map, "explanation")?,
-                    created_at: cql_get(r, &col_map, "created_at")?,
-                    completed_at: cql_get::<chrono::DateTime<chrono::Utc>>(
-                        r,
-                        &col_map,
-                        "completed_at",
-                    )
-                    .ok(),
+                    created_at: cql_ts(r, &col_map, "created_at")?,
+                    completed_at: cql_ts(r, &col_map, "completed_at").ok(),
                 })
             })
             .transpose()
@@ -3090,7 +3122,7 @@ impl Storage for CqlStorage {
         if let Some(row) = rows.into_iter().next() {
             let result: String = cql_get(&row, &col_map, "result")?;
             let hit_count: i64 = cql_get(&row, &col_map, "hit_count")?;
-            let created_at: chrono::DateTime<chrono::Utc> = cql_get(&row, &col_map, "created_at")?;
+            let created_at: jiff::Timestamp = cql_ts(&row, &col_map, "created_at")?;
 
             Ok(Some(MemoEntry {
                 content_hash: content_hash.to_string(),
@@ -3102,14 +3134,8 @@ impl Storage for CqlStorage {
                     .map(|v| crate::vector::decode_vector(&v)),
                 hit_count,
                 created_at,
-                last_hit_at: cql_get::<chrono::DateTime<chrono::Utc>>(
-                    &row,
-                    &col_map,
-                    "last_hit_at",
-                )
-                .ok(),
-                expires_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "expires_at")
-                    .ok(),
+                last_hit_at: cql_ts(&row, &col_map, "last_hit_at").ok(),
+                expires_at: cql_ts(&row, &col_map, "expires_at").ok(),
             }))
         } else {
             Ok(None)
@@ -3122,11 +3148,11 @@ impl Storage for CqlStorage {
         content_hash: &str,
         model_version: &str,
     ) -> anyhow::Result<()> {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         self.exec_prepared_rows(
             &self.stmts.memo_touch,
             (
-                now,
+                CqlTimestamp(now.as_millisecond()),
                 content_hash.to_string(),
                 model_version.to_string(),
                 ctx.tenant_id,
@@ -3137,8 +3163,8 @@ impl Storage for CqlStorage {
     }
 
     async fn memo_put(&self, ctx: &TenantContext, entry: &MemoEntry) -> anyhow::Result<()> {
-        let now = chrono::Utc::now();
-        let expires: Option<chrono::DateTime<chrono::Utc>> = entry.expires_at;
+        let now = jiff::Timestamp::now();
+        let expires: Option<jiff::Timestamp> = entry.expires_at;
 
         self.exec_prepared_rows(
             &self.stmts.memo_put,
@@ -3151,10 +3177,10 @@ impl Storage for CqlStorage {
                     .result_embedding
                     .as_ref()
                     .map(|e| crate::vector::encode_vector(e)),
-                now,
-                now,  // last_hit_at = created_at initially
-                0i64, // hit_count
-                expires,
+                CqlTimestamp(now.as_millisecond()),
+                cql_ts_value(now), // last_hit_at = created_at initially
+                0i64,              // hit_count
+                cql_ts_value_opt(expires),
             ),
         )
         .await?;
@@ -3176,7 +3202,7 @@ impl Storage for CqlStorage {
                 node.parent_subtask.clone(),
                 node.goal_text.clone(),
                 status,
-                chrono::Utc::now(),
+                CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
             ),
         )
         .await?;
@@ -3206,10 +3232,10 @@ impl Storage for CqlStorage {
             let status: PlanStatus =
                 serde_json::from_str(&format!("\"{status_str}\"")).unwrap_or(PlanStatus::Pending);
 
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created = cql_ts(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
-                    chrono::DateTime::UNIX_EPOCH
+                    jiff::Timestamp::UNIX_EPOCH
                 });
 
             nodes.push(PlanNode {
@@ -3221,12 +3247,7 @@ impl Storage for CqlStorage {
                 status,
                 outcome_summary: cql_get::<String>(&row, &col_map, "outcome_summary").ok(),
                 created_at: created,
-                completed_at: cql_get::<chrono::DateTime<chrono::Utc>>(
-                    &row,
-                    &col_map,
-                    "completed_at",
-                )
-                .ok(),
+                completed_at: cql_ts(&row, &col_map, "completed_at").ok(),
             });
         }
 
@@ -3245,9 +3266,9 @@ impl Storage for CqlStorage {
         let status_str = serde_json::to_string(&status)?
             .trim_matches('"')
             .to_string();
-        let completed: Option<chrono::DateTime<chrono::Utc>> =
+        let completed: Option<jiff::Timestamp> =
             if status == PlanStatus::Complete || status == PlanStatus::Failed {
-                Some(chrono::Utc::now())
+                Some(jiff::Timestamp::now())
             } else {
                 None
             };
@@ -3257,7 +3278,7 @@ impl Storage for CqlStorage {
             (
                 status_str,
                 outcome_summary.map(String::from),
-                completed,
+                cql_ts_value_opt(completed),
                 session_id,
                 ctx.tenant_id,
                 depth,
@@ -3285,7 +3306,7 @@ impl Storage for CqlStorage {
                     existing.session_id,
                     old_status.clone(),
                     existing.priority,
-                    existing.updated_at,
+                    CqlTimestamp(existing.updated_at.as_millisecond()),
                     existing.task_id,
                 ),
             )
@@ -3298,7 +3319,7 @@ impl Storage for CqlStorage {
                         workspace,
                         old_status,
                         existing.priority,
-                        existing.updated_at,
+                        CqlTimestamp(existing.updated_at.as_millisecond()),
                         existing.session_id,
                         existing.task_id,
                     ),
@@ -3323,9 +3344,9 @@ impl Storage for CqlStorage {
                 task.focus_rank,
                 serde_json::to_string(&task.client)?,
                 task.outcome_summary.clone(),
-                task.created_at,
-                task.updated_at,
-                task.completed_at,
+                CqlTimestamp(task.created_at.as_millisecond()),
+                cql_ts_value(task.updated_at),
+                cql_ts_value_opt(task.completed_at),
             ),
         )
         .await?;
@@ -3337,7 +3358,7 @@ impl Storage for CqlStorage {
                 task.session_id,
                 status.clone(),
                 task.priority,
-                task.updated_at,
+                CqlTimestamp(task.updated_at.as_millisecond()),
                 task.task_id,
                 task.title.clone(),
                 task.parent_task_id,
@@ -3353,7 +3374,7 @@ impl Storage for CqlStorage {
                     workspace,
                     status,
                     task.priority,
-                    task.updated_at,
+                    CqlTimestamp(task.updated_at.as_millisecond()),
                     task.session_id,
                     task.task_id,
                     task.title.clone(),
@@ -3482,8 +3503,8 @@ impl Storage for CqlStorage {
                 alias.alias_scope.clone(),
                 alias.alias.clone(),
                 alias.task_id,
-                alias.created_at,
-                alias.updated_at,
+                CqlTimestamp(alias.created_at.as_millisecond()),
+                cql_ts_value(alias.updated_at),
             ),
         )
         .await?;
@@ -3516,8 +3537,8 @@ impl Storage for CqlStorage {
             alias_scope: alias_scope.to_string(),
             alias: alias.to_string(),
             task_id: cql_get(&row, &col_map, "task_id")?,
-            created_at: cql_get(&row, &col_map, "created_at")?,
-            updated_at: cql_get(&row, &col_map, "updated_at")?,
+            created_at: cql_ts(&row, &col_map, "created_at")?,
+            updated_at: cql_ts(&row, &col_map, "updated_at")?,
         }))
     }
 
@@ -3541,7 +3562,7 @@ impl Storage for CqlStorage {
                     entry.stack_index,
                     entry.task_id,
                     entry.reason.clone(),
-                    entry.created_at,
+                    CqlTimestamp(entry.created_at.as_millisecond()),
                 ),
             )
             .await?;
@@ -3567,7 +3588,7 @@ impl Storage for CqlStorage {
                 stack_index: cql_get(&row, &col_map, "stack_index")?,
                 task_id: cql_get(&row, &col_map, "task_id")?,
                 reason: cql_get(&row, &col_map, "reason")?,
-                created_at: cql_get(&row, &col_map, "created_at")?,
+                created_at: cql_ts(&row, &col_map, "created_at")?,
             });
         }
         entries.sort_by_key(|entry| entry.stack_index);
@@ -3584,7 +3605,7 @@ impl Storage for CqlStorage {
             (
                 ctx.tenant_id,
                 event.session_id,
-                event.created_at,
+                CqlTimestamp(event.created_at.as_millisecond()),
                 event.event_id,
                 event.task_id,
                 event.event_type.clone(),
@@ -3620,7 +3641,7 @@ impl Storage for CqlStorage {
                 "max_children_before_subagents",
             )?,
             confidence_threshold: cql_get(&row, &col_map, "confidence_threshold")?,
-            updated_at: cql_get(&row, &col_map, "updated_at")?,
+            updated_at: cql_ts(&row, &col_map, "updated_at")?,
         }))
     }
 
@@ -3639,7 +3660,7 @@ impl Storage for CqlStorage {
                 policy.max_active_before_subagents,
                 policy.max_children_before_subagents,
                 policy.confidence_threshold,
-                policy.updated_at,
+                CqlTimestamp(policy.updated_at.as_millisecond()),
             ),
         )
         .await?;
@@ -3664,7 +3685,7 @@ impl Storage for CqlStorage {
                 entry.raw_trajectory.clone(),
                 entry.token_count,
                 status,
-                chrono::Utc::now(),
+                CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
             ),
         )
         .await?;
@@ -3685,10 +3706,10 @@ impl Storage for CqlStorage {
             let status_str: String = cql_get(&row, &col_map, "status")?;
             let status: FoldStatus =
                 serde_json::from_str(&format!("\"{status_str}\"")).unwrap_or(FoldStatus::Active);
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created = cql_ts(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
-                    chrono::DateTime::UNIX_EPOCH
+                    jiff::Timestamp::UNIX_EPOCH
                 });
 
             Ok(Some(FoldEntry {
@@ -3707,8 +3728,7 @@ impl Storage for CqlStorage {
                 compression_ratio: cql_get::<f64>(&row, &col_map, "compression_ratio").ok(),
                 status,
                 created_at: created,
-                folded_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "folded_at")
-                    .ok(),
+                folded_at: cql_ts(&row, &col_map, "folded_at").ok(),
             }))
         } else {
             Ok(None)
@@ -3760,7 +3780,7 @@ impl Storage for CqlStorage {
                 summary.to_string(),
                 embedding_bytes,
                 compression_ratio,
-                chrono::Utc::now(),
+                cql_ts_value(jiff::Timestamp::now()),
                 session_id,
                 ctx.tenant_id,
                 fold_id,
@@ -3831,7 +3851,7 @@ impl Storage for CqlStorage {
                 entry.entity_type.clone(),
                 entry.context_snippet.clone(),
                 entry.confidence as f32,
-                chrono::Utc::now(),
+                CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
             ),
         )
         .await?;
@@ -3900,7 +3920,7 @@ impl Storage for CqlStorage {
                     q,
                     (
                         scope_str.to_string(),
-                        updated_at,
+                        CqlTimestamp(updated_at.as_millisecond()),
                         ctx.tenant_id,
                         entry.session_id,
                         entry.entity_id,
@@ -4108,7 +4128,7 @@ impl Storage for CqlStorage {
             let Ok(entity_type) = cql_get::<String>(&row, &col_map, "entity_type") else {
                 continue;
             };
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created = cql_ts::<jiff::Timestamp>(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -4193,8 +4213,8 @@ impl Storage for CqlStorage {
             if !state.is_retrievable() {
                 continue;
             }
-            let created_at = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
-                .unwrap_or_default();
+            let created_at =
+                cql_ts::<jiff::Timestamp>(&row, &col_map, "created_at").unwrap_or_default();
             out.push(EntityEntry {
                 tenant_id: ctx.tenant_id,
                 entity_id,
@@ -4316,7 +4336,7 @@ impl Storage for CqlStorage {
                 cql_get::<String>(row, &col_map, "context_snippet").map_err(|e| {
                     anyhow::anyhow!("required column `context_snippet` read failed: {e}")
                 })?;
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(row, &col_map, "created_at")
+            let created = cql_ts::<jiff::Timestamp>(row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -4429,7 +4449,7 @@ impl Storage for CqlStorage {
             let Ok(entity_name) = cql_get::<String>(&row, &col_map, "entity_name") else {
                 continue;
             };
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created = cql_ts(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -4630,7 +4650,7 @@ impl Storage for CqlStorage {
                     &scene.summary,
                     scene.member_count(),
                     &scene.scene_embedding,
-                    scene.created_at,
+                    CqlTimestamp(scene.created_at.as_millisecond()),
                 ),
             )
             .await;
@@ -4662,8 +4682,7 @@ impl Storage for CqlStorage {
                 scene_embedding: cql_get::<Vec<f32>>(&row, &col_map, "scene_embedding")
                     .ok()
                     .filter(|v| !v.is_empty()),
-                created_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
-                    .unwrap_or_default(),
+                created_at: cql_ts(&row, &col_map, "created_at").unwrap_or_default(),
             });
         }
         Ok(out)
@@ -4689,7 +4708,7 @@ impl Storage for CqlStorage {
                     profile.session_id,
                     &profile.summary,
                     profile.scene_count,
-                    profile.updated_at,
+                    CqlTimestamp(profile.updated_at.as_millisecond()),
                 ),
             )
             .await;
@@ -4715,8 +4734,7 @@ impl Storage for CqlStorage {
             session_id,
             summary: cql_get::<String>(&row, &col_map, "summary").unwrap_or_default(),
             scene_count: cql_get::<i32>(&row, &col_map, "scene_count").unwrap_or(0),
-            updated_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "updated_at")
-                .unwrap_or_default(),
+            updated_at: cql_ts(&row, &col_map, "updated_at").unwrap_or_default(),
         }))
     }
 
@@ -4741,7 +4759,7 @@ impl Storage for CqlStorage {
                 (
                     ctx.tenant_id,
                     trace.session_id,
-                    trace.created_at,
+                    CqlTimestamp(trace.created_at.as_millisecond()),
                     trace.trace_id,
                     &trace.query,
                     source_counts,
@@ -4784,7 +4802,7 @@ impl Storage for CqlStorage {
                 query: cql_get::<String>(&row, &col_map, "query").unwrap_or_default(),
                 source_counts,
                 result_ids: cql_get::<Vec<Uuid>>(&row, &col_map, "result_ids").unwrap_or_default(),
-                created_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+                created_at: cql_ts::<jiff::Timestamp>(&row, &col_map, "created_at")
                     .unwrap_or_default(),
             });
         }
@@ -4800,7 +4818,7 @@ impl Storage for CqlStorage {
         // facts are reclaimed by the engine instead of accumulating forever.
         // Open-ended / far-future facts get no TTL. The read-time is_valid_at
         // filter remains the correctness guarantee; this just reaps dead rows.
-        let ttl_clause = match fact.storage_ttl_seconds(chrono::Utc::now()) {
+        let ttl_clause = match fact.storage_ttl_seconds(jiff::Timestamp::now()) {
             Some(secs) => format!(" USING TTL {secs}"),
             None => String::new(),
         };
@@ -4820,9 +4838,9 @@ impl Storage for CqlStorage {
                     fact.session_id,
                     fact.fact_id,
                     &fact.content,
-                    fact.valid_from,
-                    fact.valid_until,
-                    fact.created_at,
+                    cql_ts_value_opt(fact.valid_from),
+                    cql_ts_value_opt(fact.valid_until),
+                    CqlTimestamp(fact.created_at.as_millisecond()),
                 ),
             )
             .await;
@@ -4850,16 +4868,9 @@ impl Storage for CqlStorage {
                 session_id,
                 fact_id,
                 content: cql_get::<String>(&row, &col_map, "content").unwrap_or_default(),
-                valid_from: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "valid_from")
-                    .ok(),
-                valid_until: cql_get::<chrono::DateTime<chrono::Utc>>(
-                    &row,
-                    &col_map,
-                    "valid_until",
-                )
-                .ok(),
-                created_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
-                    .unwrap_or_default(),
+                valid_from: cql_ts(&row, &col_map, "valid_from").ok(),
+                valid_until: cql_ts(&row, &col_map, "valid_until").ok(),
+                created_at: cql_ts(&row, &col_map, "created_at").unwrap_or_default(),
             });
         }
         Ok(out)
@@ -5064,7 +5075,7 @@ impl Storage for CqlStorage {
             let status_str: String = cql_get(&row, &col_map, "status").unwrap_or_default();
             let status: FoldStatus =
                 serde_json::from_str(&format!("\"{status_str}\"")).unwrap_or(FoldStatus::Active);
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created = cql_ts(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -5090,8 +5101,7 @@ impl Storage for CqlStorage {
                 compression_ratio: cql_get::<f64>(&row, &col_map, "compression_ratio").ok(),
                 status,
                 created_at: created,
-                folded_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "folded_at")
-                    .ok(),
+                folded_at: cql_ts(&row, &col_map, "folded_at").ok(),
             });
         }
         Ok(results)
@@ -5124,9 +5134,7 @@ impl Storage for CqlStorage {
                 let status_str: String = cql_get(&row, &col_map, "status").unwrap_or_default();
                 let status: FoldStatus = serde_json::from_str(&format!("\"{status_str}\""))
                     .unwrap_or(FoldStatus::Active);
-                let created_at =
-                    cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
-                        .unwrap_or_default();
+                let created_at = cql_ts(&row, &col_map, "created_at").unwrap_or_default();
                 Ok(FoldEntry {
                     session_id: cql_get(&row, &col_map, "session_id")?,
                     fold_id: cql_get(&row, &col_map, "fold_id")?,
@@ -5140,12 +5148,7 @@ impl Storage for CqlStorage {
                     compression_ratio: cql_get::<f64>(&row, &col_map, "compression_ratio").ok(),
                     status,
                     created_at,
-                    folded_at: cql_get::<chrono::DateTime<chrono::Utc>>(
-                        &row,
-                        &col_map,
-                        "folded_at",
-                    )
-                    .ok(),
+                    folded_at: cql_ts(&row, &col_map, "folded_at").ok(),
                 })
             }) {
                 Ok(fold) => {
@@ -5189,7 +5192,7 @@ impl Storage for CqlStorage {
                     "temporal_list_all exceeded {CQL_TEMPORAL_LIST_MAX_ROWS} rows; add a scoped temporal query for unbounded scans"
                 );
             }
-            let event_time: chrono::DateTime<chrono::Utc> = cql_get(&row, &col_map, "event_time")?;
+            let event_time: jiff::Timestamp = cql_ts(&row, &col_map, "event_time")?;
             results.push(TemporalEvent {
                 tenant_id: ctx.tenant_id,
                 entity_id: cql_get(&row, &col_map, "entity_id")?,
@@ -5197,12 +5200,7 @@ impl Storage for CqlStorage {
                 event_id: cql_get(&row, &col_map, "event_id")?,
                 fact_text: cql_get(&row, &col_map, "fact_text")?,
                 supersedes_id: cql_get::<Uuid>(&row, &col_map, "supersedes_id").ok(),
-                valid_until: cql_get::<chrono::DateTime<chrono::Utc>>(
-                    &row,
-                    &col_map,
-                    "valid_until",
-                )
-                .ok(),
+                valid_until: cql_ts(&row, &col_map, "valid_until").ok(),
                 source_session: cql_get(&row, &col_map, "source_session")?,
                 confidence: f64::from(cql_get::<f32>(&row, &col_map, "confidence").unwrap_or(1.0)),
             });
@@ -5291,11 +5289,11 @@ impl Storage for CqlStorage {
                     rec.object_id,
                     rec.object_type.clone(),
                     rec.session_id,
-                    rec.retracted_at,
+                    CqlTimestamp(rec.retracted_at.as_millisecond()),
                     rec.reason.clone(),
                     rec.actor.clone(),
                     rec.prior_state.clone(),
-                    rec.restorable_until,
+                    cql_ts_value(rec.restorable_until),
                     rec.forget_id,
                 ),
             )
@@ -5325,7 +5323,7 @@ impl Storage for CqlStorage {
     async fn retraction_list_purgeable(
         &self,
         ctx: &TenantContext,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> anyhow::Result<Vec<RetractionRecord>> {
         // v1 limitation: `restorable_until` is not part of the primary key and
         // has no secondary index, so we full-table scan this tenant's
@@ -5350,7 +5348,7 @@ impl Storage for CqlStorage {
         &self,
         ctx: &TenantContext,
         object_id: Uuid,
-        retracted_at: chrono::DateTime<chrono::Utc>,
+        retracted_at: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         let query = format!(
             "DELETE FROM {}.retraction \
@@ -5359,7 +5357,10 @@ impl Storage for CqlStorage {
         );
         #[allow(deprecated)]
         self.session
-            .query_unpaged(query, (ctx.tenant_id, object_id, retracted_at))
+            .query_unpaged(
+                query,
+                (ctx.tenant_id, object_id, cql_ts_value(retracted_at)),
+            )
             .await?;
         Ok(())
     }
@@ -5391,8 +5392,8 @@ impl Storage for CqlStorage {
                     entry.status.clone(),
                     entry.reason.clone(),
                     entry.actor.clone(),
-                    entry.created_at,
-                    entry.updated_at,
+                    cql_ts_value(entry.created_at),
+                    cql_ts_value(entry.updated_at),
                 ),
             )
             .await?;
@@ -5405,7 +5406,7 @@ impl Storage for CqlStorage {
         forget_id: Uuid,
         status: &str,
         step_states_json: &str,
-        updated_at: chrono::DateTime<chrono::Utc>,
+        updated_at: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         // `created_at` is part of the clustering key, so the row can only be
         // rewritten once we know it. Recover it via the `forget_id` index.
@@ -5424,9 +5425,9 @@ impl Storage for CqlStorage {
                 (
                     status.to_string(),
                     step_states_json.to_string(),
-                    updated_at,
+                    CqlTimestamp(updated_at.as_millisecond()),
                     ctx.tenant_id,
-                    existing.created_at,
+                    cql_ts_value(existing.created_at),
                     forget_id,
                 ),
             )
@@ -5483,11 +5484,11 @@ impl Storage for CqlStorage {
                 (
                     ctx.tenant_id,
                     event.entity_id,
-                    event.event_time,
+                    CqlTimestamp(event.event_time.as_millisecond()),
                     event.event_id,
                     event.fact_text.clone(),
                     event.supersedes_id,
-                    event.valid_until,
+                    cql_ts_value_opt(event.valid_until),
                     event.source_session,
                     event.confidence as f32,
                 ),
@@ -5507,10 +5508,9 @@ impl Storage for CqlStorage {
 
         // Filter for valid_until IS NULL (current facts) — CQL can't filter on NULL
         for row in rows {
-            if cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "valid_until").is_err() {
+            if cql_ts::<jiff::Timestamp>(&row, &col_map, "valid_until").is_err() {
                 // NULL means this is the current fact
-                let event_time: chrono::DateTime<chrono::Utc> =
-                    cql_get(&row, &col_map, "event_time")?;
+                let event_time: jiff::Timestamp = cql_ts(&row, &col_map, "event_time")?;
                 return Ok(Some(TemporalEvent {
                     tenant_id: ctx.tenant_id,
                     entity_id,
@@ -5543,10 +5543,10 @@ impl Storage for CqlStorage {
                 .execute_unpaged(
                     &self.stmts.temporal_invalidate,
                     (
-                        chrono::Utc::now(),
+                        CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
                         ctx.tenant_id,
                         entity_id,
-                        event.event_time,
+                        cql_ts_value(event.event_time),
                         event_id,
                     ),
                 )
@@ -5580,7 +5580,7 @@ impl Storage for CqlStorage {
                     outcome.succeeded,
                     outcome.latency_ms,
                     outcome.token_cost,
-                    chrono::Utc::now(),
+                    CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
                 ),
             )
             .await?;
@@ -5610,7 +5610,7 @@ impl Storage for CqlStorage {
             let succeeded: bool = cql_get(&row, &col_map, "succeeded")?;
             let latency_ms: i32 = cql_get(&row, &col_map, "latency_ms")?;
             let token_cost: i32 = cql_get(&row, &col_map, "token_cost")?;
-            let created_at: chrono::DateTime<chrono::Utc> = cql_get(&row, &col_map, "created_at")?;
+            let created_at: jiff::Timestamp = cql_ts(&row, &col_map, "created_at")?;
 
             outcomes.push(FeedbackOutcome {
                 tenant_id,
@@ -5815,7 +5815,7 @@ impl Storage for CqlStorage {
     async fn edge_prune_stale(
         &self,
         _ctx: &TenantContext,
-        _cutoff: chrono::DateTime<chrono::Utc>,
+        _cutoff: jiff::Timestamp,
     ) -> anyhow::Result<usize> {
         Err(Self::graph_write_error("edge_prune_stale"))
     }
@@ -6088,9 +6088,9 @@ impl Storage for CqlStorage {
                     trigger_json,
                     priority_str,
                     status_str,
-                    intention.created_at,
-                    intention.triggered_at,
-                    intention.completed_at,
+                    CqlTimestamp(intention.created_at.as_millisecond()),
+                    cql_ts_value_opt(intention.triggered_at),
+                    cql_ts_value_opt(intention.completed_at),
                 ),
             )
             .await?;
@@ -6124,7 +6124,7 @@ impl Storage for CqlStorage {
                 serde_json::from_str(&format!("\"{status_str}\""))
                     .unwrap_or(crate::intention::IntentionStatus::Pending);
 
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created = cql_ts(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -6141,18 +6141,8 @@ impl Storage for CqlStorage {
                 priority,
                 status,
                 created_at: created,
-                triggered_at: cql_get::<chrono::DateTime<chrono::Utc>>(
-                    &row,
-                    &col_map,
-                    "triggered_at",
-                )
-                .ok(),
-                completed_at: cql_get::<chrono::DateTime<chrono::Utc>>(
-                    &row,
-                    &col_map,
-                    "completed_at",
-                )
-                .ok(),
+                triggered_at: cql_ts(&row, &col_map, "triggered_at").ok(),
+                completed_at: cql_ts(&row, &col_map, "completed_at").ok(),
             });
         }
         Ok(results)
@@ -6189,7 +6179,7 @@ impl Storage for CqlStorage {
                 serde_json::from_str(&format!("\"{status_str}\""))
                     .unwrap_or(crate::intention::IntentionStatus::Pending);
 
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created = cql_ts(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -6205,18 +6195,8 @@ impl Storage for CqlStorage {
                 priority,
                 status,
                 created_at: created,
-                triggered_at: cql_get::<chrono::DateTime<chrono::Utc>>(
-                    &row,
-                    &col_map,
-                    "triggered_at",
-                )
-                .ok(),
-                completed_at: cql_get::<chrono::DateTime<chrono::Utc>>(
-                    &row,
-                    &col_map,
-                    "completed_at",
-                )
-                .ok(),
+                triggered_at: cql_ts(&row, &col_map, "triggered_at").ok(),
+                completed_at: cql_ts(&row, &col_map, "completed_at").ok(),
             });
         }
         Ok(results)
@@ -6228,16 +6208,16 @@ impl Storage for CqlStorage {
         repo: &str,
         id: Uuid,
         status: &str,
-        triggered_at: Option<chrono::DateTime<chrono::Utc>>,
-        completed_at: Option<chrono::DateTime<chrono::Utc>>,
+        triggered_at: Option<jiff::Timestamp>,
+        completed_at: Option<jiff::Timestamp>,
     ) -> anyhow::Result<()> {
         self.session
             .execute_unpaged(
                 &self.stmts.intention_update_status,
                 (
                     status.to_string(),
-                    triggered_at,
-                    completed_at,
+                    cql_ts_value_opt(triggered_at),
+                    cql_ts_value_opt(completed_at),
                     ctx.tenant_id,
                     repo.to_string(),
                     id,
@@ -6260,7 +6240,7 @@ impl Storage for CqlStorage {
         latency_ms: i32,
         error: bool,
     ) -> anyhow::Result<()> {
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
         self.session
             .execute_unpaged(
                 &self.stmts.tool_usage_put,
@@ -6303,8 +6283,8 @@ impl Storage for CqlStorage {
                 estimated_tokens: cql_get(&row, &col_map, "estimated_tokens")?,
                 latency_ms: cql_get(&row, &col_map, "latency_ms")?,
                 error: cql_get(&row, &col_map, "error")?,
-                created_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
-                    .unwrap_or_else(|_| chrono::Utc::now()),
+                created_at: cql_ts(&row, &col_map, "created_at")
+                    .unwrap_or_else(|_| jiff::Timestamp::now()),
             });
         }
         Ok(results)
@@ -6323,7 +6303,7 @@ impl Storage for CqlStorage {
                     entry.target_table.clone(),
                     entry.target_id.clone(),
                     entry.session_id,
-                    entry.created_at,
+                    CqlTimestamp(entry.created_at.as_millisecond()),
                 ),
             )
             .await?;
@@ -6342,12 +6322,12 @@ impl Storage for CqlStorage {
             .await?;
 
         if let Some(row) = rows.into_iter().next() {
-            let last_accessed = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "last_accessed_at")
+            let last_accessed = cql_ts(&row, &col_map, "last_accessed_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "last_accessed_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
                 });
-            let updated = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "updated_at")
+            let updated = cql_ts(&row, &col_map, "updated_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "updated_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -6384,10 +6364,10 @@ impl Storage for CqlStorage {
                     entry.warmth,
                     entry.pagerank,
                     entry.reputation,
-                    entry.last_accessed_at,
+                    CqlTimestamp(entry.last_accessed_at.as_millisecond()),
                     entry.access_count as i32,
                     entry.decay_zone.to_string(),
-                    entry.updated_at,
+                    cql_ts_value(entry.updated_at),
                 ),
             )
             .await?;
@@ -6401,7 +6381,7 @@ impl Storage for CqlStorage {
         amount: f64,
         session_id: Uuid,
     ) -> anyhow::Result<()> {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let entry = if let Some(existing) = self.warmth_get(ctx, entity_id).await? {
             WarmthEntry {
                 warmth: existing.warmth + amount,
@@ -6438,12 +6418,12 @@ impl Storage for CqlStorage {
 
         let mut results = Vec::with_capacity(rows.len());
         for row in rows {
-            let last_accessed = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "last_accessed_at")
+            let last_accessed = cql_ts(&row, &col_map, "last_accessed_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "last_accessed_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
                 });
-            let updated = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "updated_at")
+            let updated = cql_ts(&row, &col_map, "updated_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "updated_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -6482,7 +6462,7 @@ impl Storage for CqlStorage {
         elapsed_hours: f64,
     ) -> anyhow::Result<usize> {
         let entries = self.warmth_list_session(ctx, session_id).await?;
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let mut pruned = 0;
 
         for entry in &entries {
@@ -6513,7 +6493,7 @@ impl Storage for CqlStorage {
 
     async fn rule_put(&self, ctx: &TenantContext, entry: &RuleEntry) -> anyhow::Result<()> {
         let state_str = entry.state.to_string();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         // Denormalized write: rules_by_id
         self.session
@@ -6529,8 +6509,8 @@ impl Storage for CqlStorage {
                     entry.rule_body.clone(),
                     entry.rule_weight,
                     entry.incremental,
-                    entry.created_at,
-                    now,
+                    CqlTimestamp(entry.created_at.as_millisecond()),
+                    cql_ts_value(now),
                 ),
             )
             .await?;
@@ -6545,7 +6525,7 @@ impl Storage for CqlStorage {
                     state_str.clone(),
                     entry.rule_id.clone(),
                     entry.version,
-                    now,
+                    CqlTimestamp(now.as_millisecond()),
                 ),
             )
             .await?;
@@ -6558,7 +6538,7 @@ impl Storage for CqlStorage {
                     entry.family.clone(),
                     entry.rule_id.clone(),
                     entry.version,
-                    now,
+                    CqlTimestamp(now.as_millisecond()),
                 ),
             )
             .await?;
@@ -6667,7 +6647,7 @@ impl Storage for CqlStorage {
                     ctx.tenant_id,
                     entry.artifact_kind.to_string(),
                     entry.artifact_ref.clone(),
-                    entry.created_at,
+                    CqlTimestamp(entry.created_at.as_millisecond()),
                     entry.approval_id,
                     entry.decision.to_string(),
                     entry.review_note.clone().unwrap_or_default(),
@@ -6710,8 +6690,7 @@ impl Storage for CqlStorage {
 
         let mut results = Vec::new();
         for row in rows {
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
-                .unwrap_or_default();
+            let created = cql_ts(&row, &col_map, "created_at").unwrap_or_default();
             results.push(ApprovalEntry {
                 tenant_id: ctx.tenant_id,
                 approval_id: cql_get(&row, &col_map, "approval_id")?,
@@ -6778,8 +6757,8 @@ impl Storage for CqlStorage {
                     entry.fixed_arguments.to_string(),
                     entry.args_templates.to_string(),
                     entry.status.to_string(),
-                    entry.created_at,
-                    entry.updated_at,
+                    CqlTimestamp(entry.created_at.as_millisecond()),
+                    cql_ts_value(entry.updated_at),
                 ),
             )
             .await?;
@@ -6830,10 +6809,8 @@ impl Storage for CqlStorage {
                 status: parse_claim_status(
                     &cql_get::<String>(&row, &col_map, "status").unwrap_or_default(),
                 ),
-                created_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
-                    .unwrap_or_default(),
-                updated_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "updated_at")
-                    .unwrap_or_default(),
+                created_at: cql_ts(&row, &col_map, "created_at").unwrap_or_default(),
+                updated_at: cql_ts(&row, &col_map, "updated_at").unwrap_or_default(),
             });
         }
         results.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
@@ -6974,7 +6951,7 @@ impl Storage for CqlStorage {
         cache_key: &str,
         facts: &[DerivedFact],
     ) -> anyhow::Result<()> {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         for (idx, fact) in facts.iter().enumerate() {
             let src_uuid: Uuid = fact.src_id.parse().map_err(|e| {
@@ -7004,7 +6981,7 @@ impl Storage for CqlStorage {
                         dst_uuid,
                         fact.confidence,
                         fact.rule_id.clone(),
-                        now,
+                        CqlTimestamp(now.as_millisecond()),
                     ),
                 )
                 .await?;
@@ -7047,8 +7024,7 @@ impl Storage for CqlStorage {
             let dst_id: Uuid = cql_get(&row, &col_map, "dst_id").unwrap_or_default();
             let confidence: f64 = cql_get(&row, &col_map, "confidence").unwrap_or_default();
             let rule_id: String = cql_get(&row, &col_map, "rule_id").unwrap_or_default();
-            let computed_at: Option<chrono::DateTime<chrono::Utc>> =
-                cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "computed_at").ok();
+            let computed_at: Option<jiff::Timestamp> = cql_ts(&row, &col_map, "computed_at").ok();
 
             results.push(crate::types::DerivedFactRow {
                 source_id: src_id.to_string(),
@@ -7088,7 +7064,7 @@ impl Storage for CqlStorage {
         cache_key: &str,
         facts: &[crate::types::TtlTrackEntry],
     ) -> anyhow::Result<()> {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         for fact in facts {
             let src_uuid: Uuid = fact.src_id.parse().map_err(|e| {
@@ -7118,7 +7094,7 @@ impl Storage for CqlStorage {
                         dst_uuid,
                         fact.ttl_seconds,
                         fact.rule_id.clone(),
-                        now,
+                        CqlTimestamp(now.as_millisecond()),
                         fact.next_maintenance.clone(),
                     ),
                 )
@@ -7308,7 +7284,7 @@ impl Storage for CqlStorage {
             if edge_type.is_empty() {
                 continue;
             };
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created = cql_ts(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -7350,7 +7326,7 @@ impl Storage for CqlStorage {
                 continue;
             }
             let session_id = cql_get::<Uuid>(&row, &col_map, "session_id").unwrap_or(Uuid::nil());
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created = cql_ts(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -7401,9 +7377,7 @@ impl Storage for CqlStorage {
                 }
                 let session_id =
                     cql_get::<Uuid>(&row, &col_map, "session_id").unwrap_or(Uuid::nil());
-                let created_at =
-                    cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
-                        .unwrap_or_default();
+                let created_at = cql_ts(&row, &col_map, "created_at").unwrap_or_default();
                 let weight = cql_get::<f64>(&row, &col_map, "weight").map_err(|e| {
                     // typed_edge_stream_all's caller treats Err here as
                     // "skip malformed row" (see the bail!-then-warn pattern
@@ -7489,9 +7463,7 @@ impl Storage for CqlStorage {
                 if edge_type.is_empty() {
                     anyhow::bail!("typed edge row has empty edge_type");
                 }
-                let created_at =
-                    cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
-                        .unwrap_or_default();
+                let created_at = cql_ts(&row, &col_map, "created_at").unwrap_or_default();
                 let weight = cql_get::<f64>(&row, &col_map, "weight").map_err(|e| {
                     anyhow::anyhow!(
                         "typed_edges row has null/corrupt weight ({e}); skipping rather than \
@@ -7555,7 +7527,7 @@ impl Storage for CqlStorage {
 
         let mut edges = Vec::new();
         for row in rows {
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created = cql_ts::<jiff::Timestamp>(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -7600,7 +7572,7 @@ impl Storage for CqlStorage {
 
         let mut edges = Vec::new();
         for row in rows {
-            let created = cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+            let created = cql_ts::<jiff::Timestamp>(&row, &col_map, "created_at")
                 .unwrap_or_else(|e| {
                     tracing::warn!(col = "created_at", err = %e, "row has null/corrupt timestamp; defaulting to epoch");
                     Default::default()
@@ -7661,13 +7633,13 @@ impl Storage for CqlStorage {
                     segment.segment_index,
                     segment.start_turn,
                     segment.end_turn,
-                    segment.start_time,
-                    segment.end_time,
+                    cql_ts_value_opt(segment.start_time),
+                    cql_ts_value_opt(segment.end_time),
                     segment.segment_text.clone(),
                     segment.bm25_text.clone(),
                     segment.token_count,
                     segment.content_hash.clone(),
-                    segment.created_at,
+                    CqlTimestamp(segment.created_at.as_millisecond()),
                 ),
             )
             .await?;
@@ -7768,8 +7740,8 @@ impl Storage for CqlStorage {
                     chunk.bm25_text.clone(),
                     chunk.token_count,
                     chunk.content_hash.clone(),
-                    chunk.created_at,
-                    chunk.updated_at,
+                    CqlTimestamp(chunk.created_at.as_millisecond()),
+                    cql_ts_value(chunk.updated_at),
                 ),
             )
             .await?;
@@ -8143,10 +8115,10 @@ impl Storage for CqlStorage {
                     edge.src_id,
                     edge.edge_type.clone(),
                     edge.dst_id,
-                    edge.relation_time,
+                    CqlTimestamp(edge.relation_time.as_millisecond()),
                     edge.ordinal,
                     edge.metadata.clone(),
-                    edge.created_at,
+                    cql_ts_value(edge.created_at),
                 ),
             )
             .await?;
@@ -8312,7 +8284,7 @@ impl Storage for CqlStorage {
                 score.fact_hash.clone(),
                 score.confidence,
                 score.source_count,
-                score.last_confirmed_at,
+                CqlTimestamp(score.last_confirmed_at.as_millisecond()),
                 score.contradiction_count,
             ),
         )
@@ -8335,8 +8307,7 @@ impl Storage for CqlStorage {
         if let Some(row) = rows.into_iter().next() {
             let confidence: f64 = cql_get(&row, &col_map, "confidence")?;
             let source_count: i32 = cql_get(&row, &col_map, "source_count")?;
-            let last_confirmed_at: chrono::DateTime<chrono::Utc> =
-                cql_get(&row, &col_map, "last_confirmed_at")?;
+            let last_confirmed_at: jiff::Timestamp = cql_ts(&row, &col_map, "last_confirmed_at")?;
             let contradiction_count: i32 = cql_get(&row, &col_map, "contradiction_count")?;
             Ok(Some(crate::types::ConfidenceScore {
                 entity_id,
@@ -8365,7 +8336,14 @@ impl Storage for CqlStorage {
             self.keyspace
         );
         self.session
-            .query_unpaged(query, (ctx.tenant_id, session_id, chrono::Utc::now()))
+            .query_unpaged(
+                query,
+                (
+                    ctx.tenant_id,
+                    session_id,
+                    cql_ts_value(jiff::Timestamp::now()),
+                ),
+            )
             .await?;
         Ok(())
     }
@@ -8375,9 +8353,9 @@ impl Storage for CqlStorage {
         ctx: &TenantContext,
         session_id: Uuid,
         lease_owner: &str,
-        lease_expires_at: chrono::DateTime<chrono::Utc>,
+        lease_expires_at: jiff::Timestamp,
     ) -> anyhow::Result<bool> {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let Some(existing) = self.consolidation_request_get(ctx, session_id).await? else {
             return Ok(false);
         };
@@ -8409,11 +8387,11 @@ impl Storage for CqlStorage {
                     query,
                     (
                         lease_owner.to_string(),
-                        lease_expires_at,
+                        cql_ts_value(lease_expires_at),
                         next_attempt,
                         ctx.tenant_id,
                         session_id,
-                        previous_expires_at,
+                        cql_ts_value(previous_expires_at),
                     ),
                 )
                 .await?
@@ -8423,7 +8401,7 @@ impl Storage for CqlStorage {
                     query,
                     (
                         lease_owner.to_string(),
-                        lease_expires_at,
+                        cql_ts_value(lease_expires_at),
                         next_attempt,
                         ctx.tenant_id,
                         session_id,
@@ -8445,7 +8423,7 @@ impl Storage for CqlStorage {
         ctx: &TenantContext,
         session_id: Uuid,
         lease_owner: &str,
-        lease_expires_at: chrono::DateTime<chrono::Utc>,
+        lease_expires_at: jiff::Timestamp,
     ) -> anyhow::Result<bool> {
         let query = format!(
             "UPDATE {}.consolidation_requests SET lease_expires_at = ? \
@@ -8458,7 +8436,7 @@ impl Storage for CqlStorage {
             .query_unpaged(
                 query,
                 (
-                    lease_expires_at,
+                    cql_ts_value(lease_expires_at),
                     ctx.tenant_id,
                     session_id,
                     lease_owner.to_string(),
@@ -8492,7 +8470,7 @@ impl Storage for CqlStorage {
             );
         }
 
-        let completed_at = chrono::Utc::now();
+        let completed_at = jiff::Timestamp::now();
         let next_state = if result.error.is_some() || result.status.eq_ignore_ascii_case("failed") {
             ConsolidationRequestState::Failed
         } else {
@@ -8514,7 +8492,7 @@ impl Storage for CqlStorage {
                 (
                     next_state,
                     result.error.clone(),
-                    completed_at,
+                    cql_ts_value(completed_at),
                     ctx.tenant_id,
                     session_id,
                     lease_owner.to_string(),
@@ -8604,7 +8582,7 @@ impl Storage for CqlStorage {
              WHERE tenant_id = ? AND state = 'leased' AND lease_expires_at <= ? ALLOW FILTERING",
             self.keyspace
         );
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         let mut pending_iter = match self
             .session
@@ -8631,7 +8609,7 @@ impl Storage for CqlStorage {
 
         let mut stale_iter = match self
             .session
-            .query_iter(stale_query, (ctx.tenant_id, now))
+            .query_iter(stale_query, (ctx.tenant_id, cql_ts_value(now)))
             .await
         {
             Ok(iter) => iter,
@@ -8672,8 +8650,8 @@ impl Storage for CqlStorage {
                     run.session_id,
                     CqlTimeuuid::from(run.run_id),
                     run.lease_owner.clone(),
-                    run.started_at,
-                    run.finished_at,
+                    CqlTimestamp(run.started_at.as_millisecond()),
+                    cql_ts_value_opt(run.finished_at),
                     run.status.clone(),
                     run.entities_processed,
                     run.connections_created,

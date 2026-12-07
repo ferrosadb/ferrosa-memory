@@ -22,7 +22,7 @@
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
-use ferrosa_memory_core::cql_storage::{build_col_map, cql_get};
+use ferrosa_memory_core::cql_storage::{build_col_map, cql_get, cql_ts, cql_ts_value};
 use ferrosa_memory_core::tier_store::page_key;
 use ferrosa_memory_core::tier_store::{
     CqlTierStore, EntitySource, TierStore, TierSummary, load_rules, summarise,
@@ -94,7 +94,7 @@ pub struct MemoryItem {
     pub tier: Tier,
     pub source_path: String,
     pub source_root: Option<String>,
-    pub recorded_at: chrono::DateTime<chrono::Utc>,
+    pub recorded_at: jiff::Timestamp,
 }
 
 /// A page of a tier, and where to resume.
@@ -272,7 +272,7 @@ impl MemoryView {
             "description": cql_get::<String>(row, &columns, "description").ok().filter(|v| !v.is_empty()),
             "tags": tags, "properties": properties,
             "confidence": cql_get::<f32>(row, &columns, "confidence").unwrap_or(1.0),
-            "created_at": cql_get::<chrono::DateTime<chrono::Utc>>(row, &columns, "created_at").ok().map(|v| v.to_rfc3339()),
+            "created_at": cql_ts::<jiff::Timestamp>(row, &columns, "created_at").ok().map(|v| v.to_string()),
             "edges": edges,
             "more_edges": { "outgoing": more_outgoing, "incoming": more_incoming },
         }))
@@ -399,7 +399,7 @@ impl MemoryView {
                     share.note_id,
                     Uuid::nil(),
                     serde_json::to_string(&payload)?,
-                    share.policy.expires_at,
+                    cql_ts_value(share.policy.expires_at),
                     false,
                 ),
             )

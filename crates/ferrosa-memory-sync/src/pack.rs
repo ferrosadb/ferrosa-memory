@@ -124,8 +124,8 @@ pub enum PackError {
 
     #[error("ttl_expires_at {expires} is not after created_at {created}")]
     TtlNotInFuture {
-        created: chrono::DateTime<chrono::Utc>,
-        expires: chrono::DateTime<chrono::Utc>,
+        created: jiff::Timestamp,
+        expires: jiff::Timestamp,
     },
 }
 
@@ -237,12 +237,12 @@ pub struct PackManifest {
     pub provenance: PackProvenanceEnvelope,
 
     /// When the pack was produced (UTC).
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 
     /// Optional best-effort TTL, UTC-anchored. `None` means no expiry hint.
     /// "Best-effort" — the learner MAY drop expired content but is not required
     /// to delete it the instant it expires.
-    pub ttl_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub ttl_expires_at: Option<jiff::Timestamp>,
 
     /// If true, the pack is "summary-first": item bodies may be omitted and the
     /// learner should treat items as stubs unless detail is fetched.
@@ -581,7 +581,7 @@ mod tests {
             entity_embedding: embedding,
             confidence: 0.9,
             state: MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }
     }
@@ -595,7 +595,7 @@ mod tests {
             dst_id: dst,
             weight: 1.0,
             metadata: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 
@@ -615,7 +615,7 @@ mod tests {
             provenance_rows: vec![],
         };
         let hashes = payload.section_hashes().expect("hash");
-        let created = chrono::Utc::now();
+        let created = jiff::Timestamp::now();
         let manifest = PackManifest {
             pack_id: id(1000),
             schema_version: PACK_SCHEMA_VERSION,
@@ -645,7 +645,7 @@ mod tests {
                 source_namespace: "ns".into(),
             },
             created_at: created,
-            ttl_expires_at: Some(created + chrono::Duration::hours(1)),
+            ttl_expires_at: Some(created + jiff::SignedDuration::from_hours(1)),
             summary_first: false,
         };
         KnowledgePack { manifest, payload }
@@ -785,7 +785,8 @@ mod tests {
     #[test]
     fn ttl_in_past_rejected() {
         let mut pack = build_pack(vec![sample_entity(id(1), None)], vec![], 4);
-        pack.manifest.ttl_expires_at = Some(pack.manifest.created_at - chrono::Duration::hours(1));
+        pack.manifest.ttl_expires_at =
+            Some(pack.manifest.created_at - jiff::SignedDuration::from_hours(1));
         assert!(matches!(
             pack.validate(),
             Err(PackError::TtlNotInFuture { .. })

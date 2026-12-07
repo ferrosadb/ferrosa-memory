@@ -41,12 +41,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::cql_storage::{CqlSession, build_col_map, cql_get};
+use crate::cql_storage::{CqlSession, build_col_map, cql_get, cql_ts};
 use crate::tiers::{Promotion, RootResolver, Tier, TierAssignment, TierRules};
 use crate::types::{FactSet, TenantContext, Term};
+use scylla::frame::value::CqlTimestamp;
 
 /// Where one entity came from, and what that resolved to when it was written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +63,7 @@ pub struct EntitySource {
     pub source_root: Option<String>,
     /// Which alias produced `source_root`. `None` when nothing matched.
     pub matched_alias: Option<String>,
-    pub recorded_at: DateTime<Utc>,
+    pub recorded_at: jiff::Timestamp,
 }
 
 /// What ingest supplies. The root, alias and timestamp are worked out here,
@@ -82,7 +82,7 @@ pub struct RootAlias {
     pub alias_prefix: String,
     pub canonical_root: String,
     pub created_by: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// A root's tier.
@@ -93,7 +93,7 @@ pub struct RootRule {
     pub created_by: String,
     /// Why this root earns this tier. Read by whoever questions it later.
     pub note: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// A person overriding the derived tier for one entity.
@@ -103,7 +103,7 @@ pub struct TierPromotion {
     pub tier: Tier,
     pub actor: String,
     pub reason: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// What a restate actually did. Every field is a number someone can act on.
@@ -161,8 +161,8 @@ pub const NO_ROOT: &str = "";
 /// `recorded_at` is stamped at write time -- so it is a corrupt row rather
 /// than a case to handle, and this says so instead of emitting a key that
 /// silently sorts in the wrong place.
-pub fn page_key(recorded_at: DateTime<Utc>, entity_id: Uuid) -> anyhow::Result<String> {
-    let millis = recorded_at.timestamp_millis();
+pub fn page_key(recorded_at: jiff::Timestamp, entity_id: Uuid) -> anyhow::Result<String> {
+    let millis = recorded_at.as_millisecond();
     anyhow::ensure!(
         millis >= 0,
         "source recorded_at {recorded_at} is before 1970; it cannot be ordered \
@@ -304,7 +304,7 @@ pub async fn seed_tier_rules(
     research_root: &str,
     actor: &str,
 ) -> anyhow::Result<SeedReport> {
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     let mut report = SeedReport::default();
 
     for (root, tier) in TierRules::builtin().entries() {
@@ -707,7 +707,7 @@ impl TierStore for InMemoryTierStore {
                 source_path: draft.source_path,
                 source_root,
                 matched_alias,
-                recorded_at: Utc::now(),
+                recorded_at: jiff::Timestamp::now(),
             };
             tenant.sources.insert(record.entity_id, record.clone());
             record
@@ -921,7 +921,7 @@ impl CqlTierStore {
                     record.source_path.as_str(),
                     record.source_root.as_deref(),
                     record.matched_alias.as_deref(),
-                    record.recorded_at,
+                    CqlTimestamp(record.recorded_at.as_millisecond()),
                 ),
             )
             .await
@@ -978,7 +978,7 @@ impl CqlTierStore {
                     record.title.as_str(),
                     record.source_path.as_str(),
                     record.matched_alias.as_deref(),
-                    record.recorded_at,
+                    CqlTimestamp(record.recorded_at.as_millisecond()),
                 ),
             )
             .await
@@ -1144,7 +1144,7 @@ fn source_from_row(
         source_path: cql_get(row, columns, "source_path")?,
         source_root: cql_get::<String>(row, columns, "source_root").ok(),
         matched_alias: cql_get::<String>(row, columns, "matched_alias").ok(),
-        recorded_at: cql_get(row, columns, "recorded_at")?,
+        recorded_at: cql_ts(row, columns, "recorded_at")?,
     })
 }
 
@@ -1173,7 +1173,7 @@ impl TierStore for CqlTierStore {
             source_path: draft.source_path,
             source_root,
             matched_alias,
-            recorded_at: Utc::now(),
+            recorded_at: jiff::Timestamp::now(),
         };
         self.write_source(ctx, &record).await?;
         Ok(record)
@@ -1246,7 +1246,7 @@ impl TierStore for CqlTierStore {
                     ctx.tenant_id,
                     alias.alias_prefix.as_str(),
                     alias.canonical_root.as_str(),
-                    alias.created_at,
+                    CqlTimestamp(alias.created_at.as_millisecond()),
                     alias.created_by.as_str(),
                 ),
             )
@@ -1276,7 +1276,7 @@ impl TierStore for CqlTierStore {
                     alias_prefix: cql_get(&row, &columns, "alias_prefix")?,
                     canonical_root: cql_get(&row, &columns, "canonical_root")?,
                     created_by: cql_get::<String>(&row, &columns, "created_by").unwrap_or_default(),
-                    created_at: cql_get(&row, &columns, "created_at")?,
+                    created_at: cql_ts(&row, &columns, "created_at")?,
                 })
             })
             .collect()
@@ -1296,7 +1296,7 @@ impl TierStore for CqlTierStore {
                     ctx.tenant_id,
                     rule.root.as_str(),
                     rule.tier.as_str(),
-                    rule.created_at,
+                    CqlTimestamp(rule.created_at.as_millisecond()),
                     rule.created_by.as_str(),
                     rule.note.as_str(),
                 ),
@@ -1331,7 +1331,7 @@ impl TierStore for CqlTierStore {
                     tier,
                     created_by: cql_get::<String>(&row, &columns, "created_by").unwrap_or_default(),
                     note: cql_get::<String>(&row, &columns, "note").unwrap_or_default(),
-                    created_at: cql_get(&row, &columns, "created_at")?,
+                    created_at: cql_ts(&row, &columns, "created_at")?,
                 })
             })
             .collect()
@@ -1353,7 +1353,7 @@ impl TierStore for CqlTierStore {
                     promotion.tier.as_str(),
                     promotion.actor.as_str(),
                     promotion.reason.as_str(),
-                    promotion.created_at,
+                    CqlTimestamp(promotion.created_at.as_millisecond()),
                 ),
             )
             .await
@@ -1387,7 +1387,7 @@ impl TierStore for CqlTierStore {
             tier: parse_tier(&raw, &format!("entity {entity_id}"))?,
             actor: cql_get::<String>(&row, &columns, "actor").unwrap_or_default(),
             reason: cql_get::<String>(&row, &columns, "reason").unwrap_or_default(),
-            created_at: cql_get(&row, &columns, "created_at")?,
+            created_at: cql_ts(&row, &columns, "created_at")?,
         }))
     }
 
@@ -1475,7 +1475,7 @@ impl TierStore for CqlTierStore {
                     tier: parse_tier(&raw, &format!("entity {entity_id}"))?,
                     actor: cql_get::<String>(&row, &columns, "actor").unwrap_or_default(),
                     reason: cql_get::<String>(&row, &columns, "reason").unwrap_or_default(),
-                    created_at: cql_get(&row, &columns, "created_at")?,
+                    created_at: cql_ts(&row, &columns, "created_at")?,
                 })
             })
             .collect()
@@ -1539,7 +1539,7 @@ mod tests {
             alias_prefix: prefix.to_owned(),
             canonical_root: root.to_owned(),
             created_by: "ben".to_owned(),
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 
@@ -1549,7 +1549,7 @@ mod tests {
             tier,
             created_by: "ben".to_owned(),
             note: "test".to_owned(),
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 
@@ -1664,7 +1664,7 @@ mod tests {
                     tier: Tier::Knowledge,
                     actor: "ben".to_owned(),
                     reason: "adjudicated".to_owned(),
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -1863,7 +1863,7 @@ mod tests {
                     tier: Tier::Data,
                     actor: "ben".to_owned(),
                     reason: "unreviewed draft".to_owned(),
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -1957,7 +1957,7 @@ mod tests {
                     tier: Tier::Wisdom,
                     actor: "ben".to_owned(),
                     reason: "curated".to_owned(),
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -2143,14 +2143,14 @@ mod tests {
     /// is synthetic.
     #[test]
     fn paging_a_tied_millisecond_loses_nothing() {
-        let tied = DateTime::from_timestamp_millis(1_767_225_600_000).expect("epoch millis");
+        let tied = jiff::Timestamp::from_millisecond(1_767_225_600_000).expect("epoch millis");
         // Ten rows in one millisecond, then three in later ones -- the shape
         // an ingest of a directory actually produces.
         let mut keys: Vec<String> = (0..10)
             .map(|i| page_key(tied, Uuid::from_u128(i + 1)).expect("key"))
             .chain((1..=3).map(|i| {
                 let later =
-                    DateTime::from_timestamp_millis(1_767_225_600_000 + i).expect("epoch millis");
+                    jiff::Timestamp::from_millisecond(1_767_225_600_000 + i).expect("epoch millis");
                 page_key(later, Uuid::from_u128(100 + i as u128)).expect("key")
             }))
             .collect();
@@ -2200,12 +2200,12 @@ mod tests {
     fn page_keys_sort_chronologically_across_a_digit_boundary() {
         let id = Uuid::from_u128(1);
         let early = page_key(
-            DateTime::from_timestamp_millis(999_999_999_999).expect("epoch millis"),
+            jiff::Timestamp::from_millisecond(999_999_999_999).expect("epoch millis"),
             id,
         )
         .expect("key");
         let late = page_key(
-            DateTime::from_timestamp_millis(1_000_000_000_000).expect("epoch millis"),
+            jiff::Timestamp::from_millisecond(1_000_000_000_000).expect("epoch millis"),
             id,
         )
         .expect("key");
@@ -2216,7 +2216,7 @@ mod tests {
     /// beats emitting a key that sorts in the wrong place forever.
     #[test]
     fn a_pre_epoch_timestamp_is_refused_rather_than_mis_sorted() {
-        let before = DateTime::from_timestamp_millis(-1).expect("epoch millis");
+        let before = jiff::Timestamp::from_millisecond(-1).expect("epoch millis");
         assert!(page_key(before, Uuid::from_u128(1)).is_err());
     }
 }

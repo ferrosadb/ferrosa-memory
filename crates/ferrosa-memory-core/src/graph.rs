@@ -16,7 +16,6 @@
 //! - `MENTIONED_IN` — entity -> fold
 //! - `SUPERSEDES` — new temporal fact -> old fact
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -68,7 +67,7 @@ pub struct CoOccursEdgeRow {
     pub src_id: Uuid,
     pub dst_id: Uuid,
     pub strength: f32,
-    pub last_reinforced: Option<DateTime<Utc>>,
+    pub last_reinforced: Option<jiff::Timestamp>,
 }
 
 impl GraphClient {
@@ -447,9 +446,8 @@ impl GraphClient {
             let last_reinforced = row
                 .get(3)
                 .and_then(|value| value.as_str())
-                .map(DateTime::parse_from_rfc3339)
-                .transpose()?
-                .map(|dt| dt.with_timezone(&Utc));
+                .map(str::parse::<jiff::Timestamp>)
+                .transpose()?;
             rows.push(CoOccursEdgeRow {
                 src_id: Uuid::parse_str(src_id)?,
                 dst_id: Uuid::parse_str(dst_id)?,
@@ -599,7 +597,7 @@ fn build_typed_edge_merge_query(
     weight: f64,
     metadata: Option<&str>,
 ) -> String {
-    let created_at = Utc::now().to_rfc3339();
+    let created_at = jiff::Timestamp::now().to_string();
     let metadata_clause = match metadata {
         Some(value) => format!(", r.metadata = {}", quote_cypher(value)),
         None => String::new(),
@@ -678,7 +676,7 @@ fn build_folded_into_merge_query(
     source_fold_id: Uuid,
     target_fold_id: Uuid,
 ) -> String {
-    let created_at = Utc::now().to_rfc3339();
+    let created_at = jiff::Timestamp::now().to_string();
     format!(
         "MERGE (a:Fold {{fold_id: {}}})\
          MERGE (b:Fold {{fold_id: {}}})\
@@ -698,7 +696,7 @@ fn build_mentioned_in_merge_query(
     entity_id: Uuid,
     fold_id: Uuid,
 ) -> String {
-    let created_at = Utc::now().to_rfc3339();
+    let created_at = jiff::Timestamp::now().to_string();
     format!(
         "MERGE (e:Entity {{entity_id: {}}})\
          MERGE (f:Fold {{fold_id: {}}})\
@@ -719,7 +717,7 @@ fn build_co_occurs_merge_query(
     entity_b: Uuid,
     strength: f32,
 ) -> String {
-    let now = Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     format!(
         "MERGE (a:Entity {{tenant_id: {}, session_id: {}, entity_id: {}}})\
          MERGE (b:Entity {{tenant_id: {}, session_id: {}, entity_id: {}}})\
@@ -784,7 +782,7 @@ fn build_supersedes_merge_query(
     new_event_id: Uuid,
     old_event_id: Uuid,
 ) -> String {
-    let created_at = Utc::now().to_rfc3339();
+    let created_at = jiff::Timestamp::now().to_string();
     format!(
         "MERGE (n:Fact {{event_id: {}}})\
          MERGE (o:Fact {{event_id: {}}})\

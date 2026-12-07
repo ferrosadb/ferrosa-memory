@@ -75,8 +75,17 @@ hex = "0.4"
 # UUIDs
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 
-# Time
-chrono = { version = "0.4", features = ["serde"] }
+# Time. jiff 1.x, with `serde` on so timestamps render as RFC 3339 strings in
+# JSON, which is what chrono's serde impl wrote before the migration.
+# `tz-system`/`tzdb-zoneinfo`: fmem-cli's doctor reads `ps -o lstart=` (a local
+# wall-clock time) and reports times in the operator's zone, so the system time
+# zone must resolve rather than fall back to UTC.
+jiff = { version = "1", default-features = false, features = [
+    "std",
+    "serde",
+    "tz-system",
+    "tzdb-zoneinfo",
+] }
 
 # Error handling
 thiserror = "2"
@@ -89,7 +98,11 @@ dirs = "7"
 # Replaces an earlier cdrs-tokio fork on the feature/vector-type branch.
 # The fork existed only for VECTOR type support; scylla 0.15 supports bytes/blob
 # round-trips which we use for vector embedding storage (encode_vector/decode_vector).
-scylla = { version = "0.15", features = ["chrono-04", "ssl"] }
+# No `chrono-04`: the driver's chrono conversions are unused now that `timestamp`
+# columns are bound and read as `CqlTimestamp` through ferrosa-memory-core's
+# `cql_ts`/`cql_ts_value`. The fork rev below makes chrono optional in the
+# driver, so nothing in the tree pulls it.
+scylla = { version = "0.15", features = ["ssl"] }
 # TLS for the CQL client; must track scylla's `ssl` feature (openssl 0.10).
 # `vendored` makes openssl-sys compile its own OpenSSL from source, removing
 # the system-library dependency that broke musl cross-compile in CI (the musl
@@ -120,6 +133,10 @@ tempfile = "3"
 # "Support for custom types is not yet implemented".
 # Upstream PR: https://github.com/scylladb/scylla-rust-driver/pull/1624
 [patch.crates-io]
-scylla = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "1b146bf1" }
-scylla-cql = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "1b146bf1" }
-scylla-macros = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "1b146bf1" }
+# Rev 6b28c385 is the merge of ferrosadb/scylla-rust-driver#7 into
+# ferrosa/0.15 (1b146bf1 plus six commits): chrono is optional in `scylla`
+# (RUSTSEC-2026-0543), history::TimePoint is SystemTime and date printing
+# uses jiff.
+scylla = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "6b28c385eba88c59d4efeb865ed4b62cdd94fb92" }
+scylla-cql = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "6b28c385eba88c59d4efeb865ed4b62cdd94fb92" }
+scylla-macros = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "6b28c385eba88c59d4efeb865ed4b62cdd94fb92" }

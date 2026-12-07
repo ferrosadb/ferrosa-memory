@@ -989,7 +989,7 @@ pub fn evaluate(
         initial_facts,
         max_iterations,
         max_facts,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
 }
 
@@ -1006,7 +1006,7 @@ pub fn evaluate_at(
     initial_facts: &FactSet,
     max_iterations: usize,
     max_facts: usize,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> (FactSet, Vec<DerivedFact>) {
     let stamped: Vec<DatalogRule> = rules.iter().map(|r| stamp_clock(r, now)).collect();
     let rules = &stamped[..];
@@ -1692,7 +1692,7 @@ fn finish_retained(
 /// Done once up front rather than per row, so the whole run agrees about when
 /// it is. A rule with no `now()` is returned unchanged, which is what keeps
 /// this free for every rule that does not ask.
-fn stamp_clock(rule: &DatalogRule, now: chrono::DateTime<chrono::Utc>) -> DatalogRule {
+fn stamp_clock(rule: &DatalogRule, now: jiff::Timestamp) -> DatalogRule {
     if !rule_reads_the_clock(rule) {
         return rule.clone();
     }
@@ -1709,7 +1709,7 @@ fn stamp_clock(rule: &DatalogRule, now: chrono::DateTime<chrono::Utc>) -> Datalo
     out
 }
 
-fn stamp_filter(f: &mut BuiltinFilter, now: chrono::DateTime<chrono::Utc>) {
+fn stamp_filter(f: &mut BuiltinFilter, now: jiff::Timestamp) {
     match f {
         BuiltinFilter::Compare { lhs, rhs, .. } => {
             stamp_expr(lhs, now);
@@ -1732,7 +1732,7 @@ fn stamp_filter(f: &mut BuiltinFilter, now: chrono::DateTime<chrono::Utc>) {
     }
 }
 
-fn stamp_expr(e: &mut crate::types::FilterExpr, now: chrono::DateTime<chrono::Utc>) {
+fn stamp_expr(e: &mut crate::types::FilterExpr, now: jiff::Timestamp) {
     use crate::types::FilterExpr;
     match e {
         FilterExpr::Call { func, args } => {
@@ -1792,21 +1792,18 @@ fn rule_reads_the_clock(rule: &DatalogRule) -> bool {
 }
 
 /// Shift a time by a duration in milliseconds.
-fn shift_time(t: chrono::DateTime<chrono::Utc>, ms: f64) -> Eval {
+fn shift_time(t: jiff::Timestamp, ms: f64) -> Eval {
     if !ms.is_finite() {
         return Eval::Undefined;
     }
-    match chrono::Duration::try_milliseconds(ms as i64) {
-        Some(d) => match t.checked_add_signed(d) {
-            Some(shifted) => Eval::Value(EvalValue::Time(shifted)),
-            // Beyond what a timestamp can represent. A wrapped or clamped
-            // instant would be a value the caller cannot tell from a real one.
-            None => {
-                tracing::warn!("datalog: shifting this time overflows the calendar");
-                Eval::Undefined
-            }
-        },
-        None => Eval::Undefined,
+    match t.checked_add(jiff::SignedDuration::from_millis(ms as i64)) {
+        Ok(shifted) => Eval::Value(EvalValue::Time(shifted)),
+        // Beyond what a timestamp can represent. A wrapped or clamped
+        // instant would be a value the caller cannot tell from a real one.
+        Err(_) => {
+            tracing::warn!("datalog: shifting this time overflows the calendar");
+            Eval::Undefined
+        }
     }
 }
 
@@ -1814,14 +1811,16 @@ fn shift_time(t: chrono::DateTime<chrono::Utc>, ms: f64) -> Eval {
 ///
 /// Both because a corpus holds both: a full RFC-3339 stamp from a machine, and
 /// a plain day from a person.
-fn parse_iso8601(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    use chrono::TimeZone;
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text) {
-        return Some(dt.with_timezone(&chrono::Utc));
+fn parse_iso8601(text: &str) -> Option<jiff::Timestamp> {
+    if let Ok(ts) = text.parse::<jiff::Timestamp>() {
+        return Some(ts);
     }
-    let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
-    let midnight = day.and_hms_opt(0, 0, 0)?;
-    chrono::Utc.from_local_datetime(&midnight).single()
+    let day = jiff::civil::Date::strptime("%Y-%m-%d", text).ok()?;
+    Some(
+        day.to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .ok()?
+            .timestamp(),
+    )
 }
 
 /// Compare two ground terms of the same kind.
@@ -2087,7 +2086,7 @@ enum EvalValue {
     Num(f64),
     Str(String),
     Uuid(uuid::Uuid),
-    Time(chrono::DateTime<chrono::Utc>),
+    Time(jiff::Timestamp),
 }
 
 /// The outcome of evaluating a filter expression.
@@ -2174,7 +2173,9 @@ fn eval_expr(
                 }
                 // Two times subtract to the duration between them.
                 (EvalValue::Time(a), EvalValue::Time(b)) => match op {
-                    ArithOp::Sub => Eval::Value(EvalValue::Num((a - b).num_milliseconds() as f64)),
+                    ArithOp::Sub => {
+                        Eval::Value(EvalValue::Num(a.duration_since(b).as_millis() as f64))
+                    }
                     _ => {
                         tracing::warn!("datalog: two times may only be subtracted");
                         Eval::Undefined
@@ -2447,7 +2448,7 @@ fn term_to_string(t: &Term) -> String {
         Term::ConstStr(s) => s.clone(),
         Term::ConstFloat(f) => f.to_string(),
         // RFC-3339, so a rendered time reads back through `date()`.
-        Term::ConstTime(t) => t.to_rfc3339(),
+        Term::ConstTime(t) => t.to_string(),
         Term::ConstNull => "null".to_string(),
     }
 }
@@ -2547,7 +2548,7 @@ pub fn builtin_rules() -> Vec<DatalogRule> {
 }
 
 pub fn synthetic_builtin_rule_entries(tenant_id: Uuid) -> Vec<RuleEntry> {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     BUILTIN_RULES_TEXT
         .iter()
         .enumerate()
@@ -3700,7 +3701,7 @@ mod tests {
                     entity_embedding: None,
                     confidence: 0.9,
                     state: crate::types::MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -3720,7 +3721,7 @@ mod tests {
                     entity_embedding: None,
                     confidence: 0.8,
                     state: crate::types::MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -3866,7 +3867,7 @@ mod tests {
                         entity_embedding: None,
                         confidence: 1.0,
                         state: crate::types::MemoryState::Active,
-                        created_at: chrono::Utc::now(),
+                        created_at: jiff::Timestamp::now(),
                         ..Default::default()
                     },
                 )
@@ -4391,7 +4392,7 @@ mod tests {
         use proptest::prelude::*;
 
         async fn register_approved_rule(store: &MockStorage, ctx: &TenantContext, rule_id: &str) {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             store
                 .rule_put(
                     ctx,
@@ -6177,10 +6178,8 @@ mod grammar_tests {
 
     // ── Time ──────────────────────────────────────────────────────
 
-    fn at(iso: &str) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339(iso)
-            .expect("test timestamp")
-            .with_timezone(&chrono::Utc)
+    fn at(iso: &str) -> jiff::Timestamp {
+        iso.parse::<jiff::Timestamp>().expect("test timestamp")
     }
 
     /// Documents dated across three weeks, as ISO-8601 STRINGS — which is how

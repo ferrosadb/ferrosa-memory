@@ -65,7 +65,7 @@ async fn migration_43_finds_entity_content_without_an_embedding() {
                 context_snippet: format!("Migration 43 content-FTS sentinel {token}."),
                 entity_embedding: None,
                 confidence: 1.0,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 ..Default::default()
             },
         )

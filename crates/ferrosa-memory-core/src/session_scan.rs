@@ -32,7 +32,6 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -49,7 +48,7 @@ pub struct Deliverable {
     /// The session that made it, so feedback reaches the agent that can act on
     /// it — or a replacement can pick up where it left off.
     pub session_id: Option<Uuid>,
-    pub at: Option<DateTime<Utc>>,
+    pub at: Option<jiff::Timestamp>,
 }
 
 /// A `pr-link` record, which Claude Code writes when a pull request is opened.
@@ -167,8 +166,7 @@ where
                 at: link
                     .timestamp
                     .as_deref()
-                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-                    .map(|t| t.with_timezone(&Utc)),
+                    .and_then(|t| t.parse::<jiff::Timestamp>().ok()),
             },
         );
     }
@@ -343,8 +341,8 @@ mod tests {
         ]);
         assert_eq!(found.len(), 1);
         assert_eq!(
-            found[0].at.expect("a time").to_rfc3339(),
-            "2026-08-25T12:00:00+00:00",
+            found[0].at.expect("a time").to_string(),
+            "2026-08-25T12:00:00Z",
             "the first sighting is when it was opened"
         );
     }

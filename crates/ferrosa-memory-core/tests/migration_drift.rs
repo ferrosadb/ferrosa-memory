@@ -993,7 +993,7 @@ async fn replay_bootstrap_prefix(
     keyspace: &str,
     files: usize,
 ) {
-    let applied_at = chrono::Utc::now();
+    let applied_at = jiff::Timestamp::now();
     for ddl in BOOTSTRAP_DDLS.iter().take(files) {
         let rewritten = ferrosa_memory_core::migration::qualify_ddl(ddl, keyspace);
         for stmt in ferrosa_memory_core::migration::split_cql(&rewritten) {

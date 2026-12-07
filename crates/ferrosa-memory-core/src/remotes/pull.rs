@@ -4,7 +4,6 @@
 //! Last changed: Implemented Packet F learner pull preview/commit core.
 
 use anyhow::{anyhow, bail};
-use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use uuid::Uuid;
@@ -52,7 +51,7 @@ pub struct PullPreviewRequest {
     pub policy: RemotePolicy,
     pub public_identity: InstancePublicIdentity,
     pub local_applicability: Option<ApplicabilityFrame>,
-    pub preview_ttl: Duration,
+    pub preview_ttl: jiff::SignedDuration,
 }
 
 impl PullPreviewRequest {
@@ -68,7 +67,7 @@ impl PullPreviewRequest {
                 public_key_fingerprint: crate::remote_identity::PublicKeyFingerprint(String::new()),
             },
             local_applicability: None,
-            preview_ttl: Duration::minutes(15),
+            preview_ttl: jiff::SignedDuration::from_mins(15),
         }
     }
 
@@ -130,8 +129,8 @@ pub struct PullPreviewPlan {
     pub query: String,
     pub packet: SignedEnvelope<TeachingPacket>,
     pub items: Vec<PullPreviewItem>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub expires_at: jiff::Timestamp,
     pub dry_run: bool,
 }
 
@@ -143,7 +142,7 @@ pub struct ImportDecisionPayload {
     pub active_item_ids: Vec<Uuid>,
     pub stub_item_ids: Vec<Uuid>,
     pub quarantined_item_ids: Vec<Uuid>,
-    pub decided_at: chrono::DateTime<chrono::Utc>,
+    pub decided_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -181,7 +180,7 @@ impl PullCommitRequest {
                 .filter(|i| i.state == ImportState::Quarantined)
                 .map(|i| i.item.item_id)
                 .collect(),
-            decided_at: Utc::now(),
+            decided_at: jiff::Timestamp::now(),
         };
         let learner_decision = learner
             .sign(payload)
@@ -218,7 +217,7 @@ where
     if signed
         .payload
         .expires_at
-        .is_some_and(|expires| expires <= Utc::now())
+        .is_some_and(|expires| expires <= jiff::Timestamp::now())
     {
         bail!("teaching packet expired");
     }
@@ -241,7 +240,7 @@ where
         });
     }
 
-    let created_at = Utc::now();
+    let created_at = jiff::Timestamp::now();
     Ok(PullPreviewPlan {
         preview_id: Uuid::new_v4(),
         remote_id: request.remote_id,
@@ -306,7 +305,7 @@ pub async fn pull_commit<S: Storage>(
     if request.preview.preview_id != request.learner_decision.payload.preview_id {
         bail!("learner decision does not match preview_id");
     }
-    if request.preview.expires_at <= Utc::now() {
+    if request.preview.expires_at <= jiff::Timestamp::now() {
         bail!("preview is stale or expired; refresh pull_preview before commit");
     }
     if request.preview.items.iter().any(|preview_item| {
@@ -330,7 +329,7 @@ pub async fn pull_commit<S: Storage>(
         match preview_item.state {
             ImportState::Active => {
                 let entity_id = Uuid::new_v4();
-                let now = Utc::now();
+                let now = jiff::Timestamp::now();
                 let entity = EntityEntry {
                     tenant_id: ctx.tenant_id,
                     entity_id,
@@ -393,7 +392,7 @@ pub async fn pull_commit<S: Storage>(
                 imported += 1;
             }
             ImportState::ActiveStub | ImportState::NeedsActivation | ImportState::Quarantined => {
-                let now = Utc::now();
+                let now = jiff::Timestamp::now();
                 storage
                     .remote_stub_put(
                         ctx,
@@ -445,8 +444,8 @@ pub async fn pull_commit<S: Storage>(
                 explanation: format!(
                     "imported {imported}, stored {stubs} stubs, quarantined {quarantined}"
                 ),
-                created_at: Utc::now(),
-                completed_at: Some(Utc::now()),
+                created_at: jiff::Timestamp::now(),
+                completed_at: Some(jiff::Timestamp::now()),
             },
         )
         .await?;
@@ -660,7 +659,6 @@ mod tests {
     use crate::storage::Storage;
     use crate::storage::mock::MockStorage;
     use crate::types::{EntityEntry, MemoryState, TenantContext};
-    use chrono::{Duration, Utc};
     use serde_json::json;
     use uuid::Uuid;
 
@@ -708,7 +706,7 @@ mod tests {
             },
             detail_ref: None,
             metadata: json!({}),
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 
@@ -720,8 +718,12 @@ mod tests {
             source_namespace: "gpu_builds".into(),
             query: "cuda build".into(),
             items,
-            expires_at: Some(Utc::now() + Duration::hours(1)),
-            created_at: Utc::now(),
+            expires_at: Some(
+                jiff::Timestamp::now()
+                    .checked_add(jiff::Span::new().hours(1))
+                    .expect("timestamp arithmetic stays in range"),
+            ),
+            created_at: jiff::Timestamp::now(),
         }
     }
 
@@ -989,7 +991,11 @@ mod tests {
         let teacher = InstanceSigningIdentity::generate(InstanceId(id(10)));
         let public = teacher.public_identity();
         let mut expired = packet(vec![item(41, "gpu_builds", "Old GPU build", "obsolete")]);
-        expired.expires_at = Some(Utc::now() - Duration::seconds(1));
+        expired.expires_at = Some(
+            jiff::Timestamp::now()
+                .checked_sub(jiff::Span::new().seconds(1))
+                .expect("timestamp arithmetic stays in range"),
+        );
         let signed = teacher.sign(expired).unwrap();
 
         let err = pull_preview(
@@ -1030,7 +1036,9 @@ mod tests {
         )
         .await
         .unwrap();
-        preview.expires_at = Utc::now() - Duration::seconds(1);
+        preview.expires_at = jiff::Timestamp::now()
+            .checked_sub(jiff::Span::new().seconds(1))
+            .expect("timestamp arithmetic stays in range");
 
         let err = pull_commit(
             &storage,

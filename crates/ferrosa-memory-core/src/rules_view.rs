@@ -254,10 +254,7 @@ impl LiveReason {
 /// Both conditions must hold to materialise, and they are independent: expiry
 /// is about the clock, monotonicity is about whether a conclusion can be
 /// unmade. A rule that merely does not expire is not therefore safe to store.
-pub fn execution_mode(
-    monotonic: bool,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-) -> ExecutionMode {
+pub fn execution_mode(monotonic: bool, expires_at: Option<jiff::Timestamp>) -> ExecutionMode {
     let mut reasons = Vec::new();
     if expires_at.is_some() {
         reasons.push(LiveReason::Expires);
@@ -358,10 +355,8 @@ mod tests {
         );
     }
 
-    use chrono::{DateTime, Utc};
-
-    fn now() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_767_225_600, 0).expect("epoch")
+    fn now() -> jiff::Timestamp {
+        jiff::Timestamp::from_second(1_767_225_600).expect("epoch")
     }
 
     fn rule(root: &str, tier: Tier) -> RootRule {

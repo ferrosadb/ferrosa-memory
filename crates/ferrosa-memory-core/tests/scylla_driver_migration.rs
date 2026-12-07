@@ -211,7 +211,7 @@ async fn t03_memo_put_get_roundtrip() {
         result: "test result string".to_string(),
         result_embedding: None,
         hit_count: 0,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         last_hit_at: None,
         expires_at: None,
     };
@@ -303,7 +303,7 @@ async fn t05_memo_put_with_embedding_roundtrip() {
         result: "embedding test".to_string(),
         result_embedding: Some(embedding.clone()),
         hit_count: 0,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         last_hit_at: None,
         expires_at: None,
     };
@@ -359,7 +359,7 @@ async fn t06_memo_touch_increments_hit_count() {
         result: "touch test".to_string(),
         result_embedding: None,
         hit_count: 0,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         last_hit_at: None,
         expires_at: None,
     };
@@ -502,7 +502,7 @@ async fn t10_memo_tenant_isolation() {
         result: "tenant A result".to_string(),
         result_embedding: None,
         hit_count: 0,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         last_hit_at: None,
         expires_at: None,
     };

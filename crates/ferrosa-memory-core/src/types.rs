@@ -35,8 +35,8 @@ pub struct PlanNode {
     pub goal_text: String,
     pub status: PlanStatus,
     pub outcome_summary: Option<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: jiff::Timestamp,
+    pub completed_at: Option<jiff::Timestamp>,
 }
 
 /// Durable lifecycle state for a session task.
@@ -92,10 +92,10 @@ pub struct SessionTask {
     pub client: SessionTaskClient,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome_summary: Option<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<jiff::Timestamp>,
 }
 
 /// A scoped, caller-friendly alias that resolves to a canonical fmem task id.
@@ -105,8 +105,8 @@ pub struct SessionTaskAlias {
     pub alias_scope: String,
     pub alias: String,
     pub task_id: Uuid,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 /// Explicit focus stack entry. Lower `stack_index` is closer to the foreground.
@@ -116,7 +116,7 @@ pub struct SessionTaskFocusEntry {
     pub stack_index: i32,
     pub task_id: Uuid,
     pub reason: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Append-only audit/recovery event for task lifecycle changes.
@@ -128,7 +128,7 @@ pub struct SessionTaskEvent {
     pub task_id: Option<Uuid>,
     pub event_type: String,
     pub payload: serde_json::Value,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Per-session behavior knobs for deterministic v1 task observation.
@@ -140,7 +140,7 @@ pub struct SessionTaskPolicy {
     pub max_active_before_subagents: i32,
     pub max_children_before_subagents: i32,
     pub confidence_threshold: f64,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: jiff::Timestamp,
 }
 
 impl Default for SessionTaskPolicy {
@@ -152,7 +152,7 @@ impl Default for SessionTaskPolicy {
             max_active_before_subagents: 5,
             max_children_before_subagents: 4,
             confidence_threshold: 0.72,
-            updated_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
         }
     }
 }
@@ -165,9 +165,9 @@ pub struct MemoEntry {
     pub result: String,
     pub result_embedding: Option<Vec<f32>>,
     pub hit_count: i64,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub last_hit_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: jiff::Timestamp,
+    pub last_hit_at: Option<jiff::Timestamp>,
+    pub expires_at: Option<jiff::Timestamp>,
 }
 
 /// Result of checking the memo cache.
@@ -212,8 +212,8 @@ pub struct FoldEntry {
     pub token_count: i32,
     pub compression_ratio: Option<f64>,
     pub status: FoldStatus,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub folded_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: jiff::Timestamp,
+    pub folded_at: Option<jiff::Timestamp>,
 }
 
 /// Summary returned by fold retrieval (without raw trajectory by default).
@@ -278,12 +278,12 @@ pub struct RetractionRecord {
     pub object_id: Uuid,
     pub object_type: String,
     pub session_id: Uuid,
-    pub retracted_at: chrono::DateTime<chrono::Utc>,
+    pub retracted_at: jiff::Timestamp,
     pub reason: String,
     pub actor: String,
     /// State the object was in before retraction, so restore can put it back.
     pub prior_state: String,
-    pub restorable_until: chrono::DateTime<chrono::Utc>,
+    pub restorable_until: jiff::Timestamp,
     pub forget_id: Uuid,
 }
 
@@ -313,8 +313,8 @@ pub struct ForgetJournalEntry {
     pub status: String,
     pub reason: String,
     pub actor: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 /// Scope of an entity: session-local (default) or global to the tenant.
@@ -349,7 +349,7 @@ pub struct MemScene {
     /// scene matching. `None` when no member carried an embedding.
     #[serde(default)]
     pub scene_embedding: Option<Vec<f32>>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 impl MemScene {
@@ -367,9 +367,9 @@ pub struct ForesightFact {
     pub session_id: Uuid,
     pub fact_id: Uuid,
     pub content: String,
-    pub valid_from: Option<chrono::DateTime<chrono::Utc>>,
-    pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub valid_from: Option<jiff::Timestamp>,
+    pub valid_until: Option<jiff::Timestamp>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Grace window kept after a foresight fact's `valid_until` before its storage
@@ -386,7 +386,7 @@ pub const FORESIGHT_TTL_MAX_SECS: i64 = 630_720_000; // 20 years
 
 impl ForesightFact {
     /// True when `now` is within `[valid_from, valid_until]` (either bound open).
-    pub fn is_valid_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub fn is_valid_at(&self, now: jiff::Timestamp) -> bool {
         self.valid_from.is_none_or(|from| from <= now)
             && self.valid_until.is_none_or(|until| now <= until)
     }
@@ -402,9 +402,9 @@ impl ForesightFact {
     ///
     /// This is a storage-reclamation optimization layered under the read-time
     /// `is_valid_at` filter, which remains the correctness guarantee.
-    pub fn storage_ttl_seconds(&self, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+    pub fn storage_ttl_seconds(&self, now: jiff::Timestamp) -> Option<i64> {
         let until = self.valid_until?;
-        let secs = (until - now).num_seconds() + FORESIGHT_TTL_GRACE_SECS;
+        let secs = until.duration_since(now).as_secs() + FORESIGHT_TTL_GRACE_SECS;
         if secs > FORESIGHT_TTL_MAX_SECS {
             return None;
         }
@@ -424,7 +424,7 @@ pub struct RetrievalTrace {
     /// Compact map of candidate source -> count (e.g. {"entity_ann": 18}).
     pub source_counts: std::collections::BTreeMap<String, usize>,
     pub result_ids: Vec<Uuid>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// A compact, durable per-session profile / workspace-state summary derived
@@ -436,7 +436,7 @@ pub struct MemProfile {
     pub session_id: Uuid,
     pub summary: String,
     pub scene_count: i32,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: jiff::Timestamp,
 }
 
 /// A named entity discovered during trajectory traversal.
@@ -453,7 +453,7 @@ pub struct EntityEntry {
     pub confidence: f64,
     #[serde(default)]
     pub state: MemoryState,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 
     // --- Richer entity model (Sprint 1) ---
     /// Curated, retrieval-optimized description (distinct from `context_snippet`,
@@ -479,7 +479,7 @@ pub struct EntityEntry {
     /// Last modification timestamp. `None` for legacy rows — callers should
     /// fall back to `created_at`.
     #[serde(default)]
-    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub updated_at: Option<jiff::Timestamp>,
     /// Session vs global storage partition.
     #[serde(default)]
     pub scope: EntityScope,
@@ -552,8 +552,8 @@ pub struct DocumentChunk {
     pub overlap_to_next: bool,
     #[serde(default)]
     pub metadata: serde_json::Value,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 impl Default for EntityEntry {
@@ -569,7 +569,7 @@ impl Default for EntityEntry {
             entity_embedding: None,
             confidence: 0.0,
             state: MemoryState::default(),
-            created_at: chrono::DateTime::<chrono::Utc>::default(),
+            created_at: jiff::Timestamp::UNIX_EPOCH,
             description: None,
             description_embedding: None,
             tags: Vec::new(),
@@ -587,11 +587,11 @@ impl Default for EntityEntry {
 pub struct TemporalEvent {
     pub tenant_id: Uuid,
     pub entity_id: Uuid,
-    pub event_time: chrono::DateTime<chrono::Utc>,
+    pub event_time: jiff::Timestamp,
     pub event_id: Uuid,
     pub fact_text: String,
     pub supersedes_id: Option<Uuid>,
-    pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub valid_until: Option<jiff::Timestamp>,
     pub source_session: Uuid,
     pub confidence: f64,
 }
@@ -607,7 +607,7 @@ pub struct FeedbackOutcome {
     pub succeeded: bool,
     pub latency_ms: i32,
     pub token_cost: i32,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// An audit log entry recording a write operation.
@@ -619,7 +619,7 @@ pub struct AuditEntry {
     pub target_table: String,
     pub target_id: String,
     pub session_id: Uuid,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 // ─── Tool usage logging ────────────────────────────────────────
@@ -634,7 +634,7 @@ pub struct ToolUsageRow {
     pub estimated_tokens: i32,
     pub latency_ms: i32,
     pub error: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 // ─── Sprint 5: Warmth types ────────────────────────────────────
@@ -678,10 +678,10 @@ pub struct WarmthEntry {
     /// Accumulated via supersede events (-0.2) and retrieval misses (-0.05).
     #[serde(default)]
     pub reputation: f64,
-    pub last_accessed_at: chrono::DateTime<chrono::Utc>,
+    pub last_accessed_at: jiff::Timestamp,
     pub access_count: i64,
     pub decay_zone: DecayZone,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: jiff::Timestamp,
 }
 
 // ─── Sprint 5: Datalog types ───────────────────────────────────
@@ -698,7 +698,7 @@ pub enum Term {
     /// Reached from the ISO-8601 strings timestamps are stored as via
     /// `date(S)`, which is what makes this usable against real data rather
     /// than only against literals.
-    ConstTime(chrono::DateTime<chrono::Utc>),
+    ConstTime(jiff::Timestamp),
     /// A known-absent value, written `null`.
     ///
     /// Distinct from a variable that is unbound, which means "not decided
@@ -809,7 +809,7 @@ pub enum FilterExpr {
     Null,
     /// A stamped instant. Not written by hand — it is what `now()` becomes
     /// once the clock has been read for an evaluation.
-    LitTime(chrono::DateTime<chrono::Utc>),
+    LitTime(jiff::Timestamp),
     /// A call to one of a closed set of pure functions.
     ///
     /// Closed on purpose: an open extension point would mean an unknown name
@@ -1118,8 +1118,8 @@ pub struct RuleEntry {
     pub rule_body: String,
     pub rule_weight: f64,
     pub incremental: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1209,7 +1209,7 @@ pub struct ApprovalEntry {
     pub workspace_scope: Option<String>,
     pub session_scope: Option<Uuid>,
     pub mirror_entity_id: Uuid,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1242,8 +1242,8 @@ pub struct AliasEntry {
     pub fixed_arguments: serde_json::Value,
     pub args_templates: serde_json::Value,
     pub status: ClaimStatus,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1439,7 +1439,7 @@ pub struct TypedEdge {
     pub dst_id: Uuid,
     pub weight: f64,
     pub metadata: Option<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 // ─── Sprint 6: Confidence, Contradiction, Consolidation, Schema ──
@@ -1450,7 +1450,7 @@ pub struct ConfidenceScore {
     pub fact_hash: String,
     pub confidence: f64,
     pub source_count: i32,
-    pub last_confirmed_at: chrono::DateTime<chrono::Utc>,
+    pub last_confirmed_at: jiff::Timestamp,
     pub contradiction_count: i32,
 }
 
@@ -1462,8 +1462,8 @@ pub struct ContradictionEntry {
     pub new_fact_hash: String,
     pub old_fact_text: String,
     pub new_fact_text: String,
-    pub detected_at: chrono::DateTime<chrono::Utc>,
-    pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub detected_at: jiff::Timestamp,
+    pub resolved_at: Option<jiff::Timestamp>,
     pub resolution: Option<String>,
     pub resolver: Option<String>,
 }
@@ -1496,8 +1496,8 @@ pub struct DomainSchema {
     pub description: Option<String>,
     pub skill_names: Vec<String>,
     pub routing_guidelines: Option<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 // ─── B10: Materialization + Promotion types ────────────────────
@@ -1514,7 +1514,7 @@ pub struct MaterializedEdge {
     pub support_count: i32,
     pub confidence: f64,
     pub batch_id: String,
-    pub materialized_at: chrono::DateTime<chrono::Utc>,
+    pub materialized_at: jiff::Timestamp,
 }
 
 /// Promotion status for a predicate.
@@ -1543,7 +1543,7 @@ pub struct PromotedPredicate {
     pub pred: String,
     pub promotion_score: f64,
     pub estimated_rows: i32,
-    pub materialized_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub materialized_at: Option<jiff::Timestamp>,
     pub batch_id: Option<String>,
     pub status: PromotionStatus,
 }
@@ -1661,7 +1661,7 @@ mod tests {
     fn entity_entry_deserializes_from_legacy_json_with_defaults() {
         // Old rows on disk won't have the new fields. Deserialization must
         // succeed and populate sensible defaults so existing data is readable.
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let legacy = serde_json::json!({
             "tenant_id": Uuid::nil(),
             "entity_id": Uuid::nil(),
@@ -1687,7 +1687,7 @@ mod tests {
 
     #[test]
     fn entity_entry_round_trip_preserves_new_fields() {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let ingester = Uuid::new_v4();
         let original = EntityEntry {
             tenant_id: Uuid::new_v4(),
@@ -1854,7 +1854,7 @@ mod tests {
 
     #[test]
     fn foresight_storage_ttl_seconds_covers_each_window() {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let mk = |valid_from, valid_until| ForesightFact {
             tenant_id: Uuid::nil(),
             session_id: Uuid::nil(),
@@ -1869,23 +1869,35 @@ mod tests {
         assert_eq!(mk(None, None).storage_ttl_seconds(now), None);
 
         // Bounded, in the future -> time-to-expiry + grace.
-        let until = now + chrono::Duration::days(3);
+        let until = now
+            .checked_add(jiff::Span::new().hours(3 * 24))
+            .expect("timestamp arithmetic stays in range");
         let ttl = mk(None, Some(until)).storage_ttl_seconds(now).unwrap();
         let expected = 3 * 24 * 3600 + FORESIGHT_TTL_GRACE_SECS;
         assert!((ttl - expected).abs() <= 1, "ttl={ttl} expected≈{expected}");
 
         // A future valid_from doesn't shorten the TTL (it lives until valid_until).
-        let ttl_future_from = mk(Some(now + chrono::Duration::days(2)), Some(until))
-            .storage_ttl_seconds(now)
-            .unwrap();
+        let ttl_future_from = mk(
+            Some(
+                now.checked_add(jiff::Span::new().hours(2 * 24))
+                    .expect("timestamp arithmetic stays in range"),
+            ),
+            Some(until),
+        )
+        .storage_ttl_seconds(now)
+        .unwrap();
         assert_eq!(ttl_future_from, ttl);
 
         // Already long-expired (past the grace) -> clamped to a positive minimum.
-        let past = now - chrono::Duration::days(100);
+        let past = now
+            .checked_sub(jiff::Span::new().hours(100 * 24))
+            .expect("timestamp arithmetic stays in range");
         assert_eq!(mk(None, Some(past)).storage_ttl_seconds(now), Some(1));
 
         // Too far out to TTL safely -> None (persist; never risk early reaping).
-        let far = now + chrono::Duration::days(365 * 30);
+        let far = now
+            .checked_add(jiff::Span::new().hours((365 * 30) * 24))
+            .expect("timestamp arithmetic stays in range");
         assert_eq!(mk(None, Some(far)).storage_ttl_seconds(now), None);
     }
 }
@@ -1907,12 +1919,12 @@ pub struct ConsolidationRequest {
     pub tenant_id: Uuid,
     pub session_id: Uuid,
     pub state: ConsolidationRequestState,
-    pub requested_at: chrono::DateTime<chrono::Utc>,
+    pub requested_at: jiff::Timestamp,
     pub lease_owner: Option<String>,
-    pub lease_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub lease_expires_at: Option<jiff::Timestamp>,
     pub attempt_count: i32,
     pub last_error: Option<String>,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<jiff::Timestamp>,
 }
 
 /// Durable consolidation run audit record. `run_id` is a timeuuid so rows
@@ -1923,8 +1935,8 @@ pub struct ConsolidationRun {
     pub session_id: Uuid,
     pub run_id: Uuid,
     pub lease_owner: Option<String>,
-    pub started_at: chrono::DateTime<chrono::Utc>,
-    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub started_at: jiff::Timestamp,
+    pub finished_at: Option<jiff::Timestamp>,
     pub status: String,
     pub entities_processed: i32,
     pub connections_created: i32,

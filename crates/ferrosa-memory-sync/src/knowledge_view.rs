@@ -79,7 +79,7 @@ pub struct KnowledgeRow {
     pub state: KnowledgeState,
     pub priority: i32,
     pub repo: Option<String>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<jiff::Timestamp>,
     /// The agent that made it, so a claim can be sent back rather than
     /// silently rejected.
     pub author_agent: Option<String>,
@@ -148,7 +148,7 @@ impl KnowledgeView {
     /// looked at.
     pub async fn claims(&self, limit: usize) -> Result<Vec<KnowledgeRow>> {
         anyhow::ensure!(limit > 0, "a list of no claims is not a list");
-        let today = chrono::Utc::now();
+        let today = jiff::Timestamp::now();
         let mut rows: Vec<KnowledgeRow> = Vec::new();
         // Inclusive: a claim expiring exactly at the horizon is still a claim,
         // and an exclusive range put every default-expiry claim one day out of
@@ -157,7 +157,7 @@ impl KnowledgeView {
             if rows.len() >= limit {
                 break;
             }
-            let day = expiry_day(today + chrono::Duration::days(offset));
+            let day = expiry_day(today + jiff::SignedDuration::from_hours((offset) * 24));
             for state in [KnowledgeState::Proposed, KnowledgeState::Revisit] {
                 let due = self
                     .store
@@ -259,13 +259,13 @@ mod tests {
     /// items showed nothing — identical to having no claims at all.
     #[test]
     fn a_claim_at_the_default_expiry_falls_inside_the_horizon() {
-        let today = chrono::Utc::now();
+        let today = jiff::Timestamp::now();
         let walked: Vec<String> = (0..=CLAIM_HORIZON_DAYS)
-            .map(|offset| expiry_day(today + chrono::Duration::days(offset)))
+            .map(|offset| expiry_day(today + jiff::SignedDuration::from_hours((offset) * 24)))
             .collect();
 
         for filed_with in [1, 7, 14, DEFAULT_EXPIRY_DAYS] {
-            let lands_on = expiry_day(today + chrono::Duration::days(filed_with));
+            let lands_on = expiry_day(today + jiff::SignedDuration::from_hours((filed_with) * 24));
             assert!(
                 walked.contains(&lands_on),
                 "a claim filed with {filed_with} days expires on {lands_on}, which the \

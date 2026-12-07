@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Eval modes for ablations across current fmem behavior and the proposed stack.
@@ -85,13 +85,13 @@ impl MemoryLane {
 pub struct ForesightSignal {
     pub content: String,
     #[serde(default)]
-    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_from: Option<Timestamp>,
     #[serde(default)]
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
 }
 
 impl ForesightSignal {
-    pub fn is_valid_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_valid_at(&self, now: Timestamp) -> bool {
         self.valid_from.is_none_or(|start| start <= now)
             && self.valid_until.is_none_or(|end| now <= end)
     }
@@ -104,7 +104,7 @@ pub struct MemoryMetadata {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
 }
 
 impl MemoryMetadata {
@@ -176,9 +176,9 @@ pub struct ContextCandidate {
     #[serde(default)]
     pub has_provenance: bool,
     #[serde(default)]
-    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_from: Option<Timestamp>,
     #[serde(default)]
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<Timestamp>,
 }
 
 impl ContextCandidate {
@@ -218,8 +218,8 @@ impl ContextCandidate {
 
     pub fn validity(
         mut self,
-        valid_from: Option<DateTime<Utc>>,
-        valid_until: Option<DateTime<Utc>>,
+        valid_from: Option<Timestamp>,
+        valid_until: Option<Timestamp>,
     ) -> Self {
         self.valid_from = valid_from;
         self.valid_until = valid_until;
@@ -310,7 +310,7 @@ pub struct ControllerTrace {
 pub struct RetrievalTraceRecord {
     pub trace_id: String,
     pub query: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub mode: ContextEvalMode,
     pub candidates_seen: usize,
     pub accepted: Vec<AcceptedEvidence>,
@@ -323,7 +323,7 @@ impl RetrievalTraceRecord {
         trace_id: impl Into<String>,
         query: impl Into<String>,
         trace: ControllerTrace,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
     ) -> Self {
         Self {
             trace_id: trace_id.into(),
@@ -462,7 +462,7 @@ pub fn consolidate_mem_scenes(cells: &[MemCell], max_cells_per_scene: usize) -> 
     scenes
 }
 
-pub fn active_foresight_candidates(cells: &[MemCell], now: DateTime<Utc>) -> Vec<ContextCandidate> {
+pub fn active_foresight_candidates(cells: &[MemCell], now: Timestamp) -> Vec<ContextCandidate> {
     cells
         .iter()
         .flat_map(|cell| {
@@ -534,7 +534,7 @@ pub fn build_profile_workspace_summary(scenes: &[MemScene]) -> ProfileWorkspaceS
 pub fn evaluate_context_candidates(
     candidates: &[ContextCandidate],
     policy: &ControllerPolicy,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> ControllerTrace {
     let mut accepted = Vec::new();
     let mut dropped = Vec::new();
@@ -616,7 +616,7 @@ pub fn evaluate_context_candidates(
 fn classify_drop(
     candidate: &ContextCandidate,
     policy: &ControllerPolicy,
-    now: DateTime<Utc>,
+    now: Timestamp,
     seen_ids: &HashSet<String>,
     injected_tokens: usize,
 ) -> Option<DropReason> {
@@ -724,12 +724,10 @@ pub fn score_controller_trace(
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
-
     use super::*;
 
-    fn now() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap()
+    fn now() -> Timestamp {
+        "2026-06-15T12:00:00Z".parse().expect("a fixed instant")
     }
 
     #[test]
@@ -797,7 +795,7 @@ mod tests {
             .sourced("foresight") // expired (valid_until in the past)
             .provenance(true)
             .tokens(60)
-            .validity(None, Some(now - chrono::Duration::days(5))),
+            .validity(None, Some(now - jiff::SignedDuration::from_hours(5 * 24))),
         ];
         let truth = ContextGroundTruth {
             required_ids: vec!["api-decision".into(), "schema-fact".into()],
@@ -910,7 +908,7 @@ mod tests {
     #[test]
     fn controller_filters_expired_foresight() {
         let policy = ControllerPolicy::combined_default();
-        let expired_until = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let expired_until = "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let candidates = vec![
             ContextCandidate::new("expired", MemoryLane::Foresight, 0.98, "temporary reminder")
                 .sourced("foresight")
@@ -1047,7 +1045,11 @@ mod tests {
         let metadata = |session: &str, minute| MemoryMetadata {
             source_id: Some(format!("turn-{minute}")),
             session_id: Some(session.into()),
-            created_at: Some(Utc.with_ymd_and_hms(2026, 6, 15, 12, minute, 0).unwrap()),
+            created_at: Some(
+                format!("2026-06-15T12:{minute:02}:00Z")
+                    .parse::<Timestamp>()
+                    .expect("a fixed instant"),
+            ),
         };
         let cells = vec![
             MemCell::new("a", "User preference: better silent than noisy context")
@@ -1078,9 +1080,9 @@ mod tests {
 
     #[test]
     fn active_foresight_candidates_include_only_valid_time_windows() {
-        let valid_until = Utc.with_ymd_and_hms(2026, 6, 16, 0, 0, 0).unwrap();
-        let expired_until = Utc.with_ymd_and_hms(2026, 6, 14, 0, 0, 0).unwrap();
-        let future_start = Utc.with_ymd_and_hms(2026, 6, 20, 0, 0, 0).unwrap();
+        let valid_until = "2026-06-16T00:00:00Z".parse::<Timestamp>().unwrap();
+        let expired_until = "2026-06-14T00:00:00Z".parse::<Timestamp>().unwrap();
+        let future_start = "2026-06-20T00:00:00Z".parse::<Timestamp>().unwrap();
         let cell = MemCell::new("cell", "Plan eval follow-up")
             .with_metadata(MemoryMetadata {
                 source_id: Some("turn-1".into()),

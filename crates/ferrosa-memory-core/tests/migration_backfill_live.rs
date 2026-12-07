@@ -104,7 +104,7 @@ async fn derived_cache_uuid_to_text_round_trip() {
                     dst,
                     0.9f64,
                     "isa:-instance_of",
-                    chrono::Utc::now(),
+                    scylla::frame::value::CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
                 ),
             )
             .await

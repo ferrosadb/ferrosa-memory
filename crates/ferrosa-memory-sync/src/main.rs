@@ -343,12 +343,12 @@ async fn cmd_p2p_share(
     selection_path: &std::path::Path,
     namespace: &str,
 ) -> anyhow::Result<()> {
-    use chrono::Utc;
     use ferrosa_memory_sync::pack::{CipherSuite, PackProvenanceEnvelope};
     use ferrosa_memory_sync::peer_cli;
     use ferrosa_memory_sync::peer_session::{PeerSessionConfig, run_teacher_session};
     use ferrosa_memory_sync::replication::{PackBuildParams, TeacherSelection};
     use ferrosa_memory_sync::signaling_client::{Credential, HttpSignalingClient, SignalingApi};
+    use jiff::Timestamp;
 
     let identity = std::sync::Arc::new(peer_cli::load_identity(identity_path)?);
     let selection: TeacherSelection = serde_json::from_slice(&std::fs::read(selection_path)?)?;
@@ -365,7 +365,7 @@ async fn cmd_p2p_share(
     println!("offer created: session {session_id} pack {pack_id}");
     println!("waiting for the learner to accept…");
 
-    let created = Utc::now();
+    let created = Timestamp::now();
     let mut params = PackBuildParams {
         pack_id,
         pack_version: 1,

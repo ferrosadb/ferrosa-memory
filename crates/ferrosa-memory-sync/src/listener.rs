@@ -952,7 +952,7 @@ where
                                 "session_id": session_id,
                                 "controller_device_id": controller_device_id,
                             }),
-                            created_at: chrono::Utc::now(),
+                            created_at: jiff::Timestamp::now(),
                         },
                     )
                     .await
