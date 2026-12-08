@@ -74,15 +74,8 @@ const MAX_CONCURRENT_CONTROL_SESSIONS: usize = 8;
 /// inline form is unreadable: the tuple is (session id, controller device id,
 /// the peer connection to close). Naming it also makes the ORDER of the two
 /// uuids explicit at every use, which an anonymous `(Uuid, Uuid, _)` does not.
-pub(crate) type LiveSessions = std::sync::Arc<
-    tokio::sync::Mutex<
-        Vec<(
-            Uuid,
-            Uuid,
-            std::sync::Arc<webrtc::peer_connection::RTCPeerConnection>,
-        )>,
-    >,
->;
+pub(crate) type LiveSessions =
+    std::sync::Arc<tokio::sync::Mutex<Vec<(Uuid, Uuid, crate::rtc_stack::RtcPeer)>>>;
 
 /// which is the behaviour before this existed.
 pub(crate) struct SupersedeRegistry {
@@ -219,7 +212,7 @@ pub trait SessionExtension: Send + Sync {
 pub struct SessionHandle {
     session_id: uuid::Uuid,
     controller_device_id: uuid::Uuid,
-    peer: std::sync::Arc<webrtc::peer_connection::RTCPeerConnection>,
+    peer: crate::rtc_stack::RtcPeer,
     sink: crate::control_session::ControlFrameSink,
 }
 
@@ -240,8 +233,8 @@ impl SessionHandle {
     ///
     /// A caller that adds a track owns the renegotiation that follows, and
     /// [`Self::send`] is how it does that.
-    pub fn peer(&self) -> std::sync::Arc<webrtc::peer_connection::RTCPeerConnection> {
-        std::sync::Arc::clone(&self.peer)
+    pub fn peer(&self) -> crate::rtc_stack::RtcPeer {
+        self.peer.clone()
     }
 
     /// Write one frame on the control channel.
@@ -270,9 +263,9 @@ impl SessionHandle {
 /// and none of them needs this crate to know its name.
 #[derive(Default, Clone)]
 pub struct SessionExtensions {
-    /// A WebRTC API built by the caller, when it needs one this crate would not
-    /// build. `None` uses the data-channel-only default. Never inspected here.
-    pub rtc_api: Option<std::sync::Arc<webrtc::api::API>>,
+    /// A peer stack built by the caller, so every session shares one profile.
+    /// `None` builds the data-channel-only default from the session config.
+    pub rtc_api: Option<crate::rtc_stack::PeerStack>,
     /// Attached in order once a session's hello is attested, and driven for
     /// the life of the session.
     pub attach: Vec<std::sync::Arc<dyn SessionExtension>>,
@@ -529,7 +522,7 @@ async fn serve_control_session<S, R, T>(
     control_store: &std::sync::Arc<T>,
     fingerprint: &str,
     offer: crate::signaling_client::ControlBrokerSessionView,
-    rtc: Option<std::sync::Arc<webrtc::api::API>>,
+    rtc: Option<crate::rtc_stack::PeerStack>,
     attach: Vec<std::sync::Arc<dyn SessionExtension>>,
     supersede: Option<SupersedeRegistry>,
 ) where
@@ -555,7 +548,7 @@ async fn serve_control_session<S, R, T>(
             }
         };
     println!("control session {} bound directly", offer.session_id);
-    let peer_state = watch_peer_state(&channel.peer_connection());
+    let peer_state = channel.peer_state();
     let handle = SessionHandle {
         session_id: offer.session_id,
         controller_device_id: offer.controller_device_id,
@@ -580,12 +573,12 @@ async fn serve_control_session<S, R, T>(
             let pairs: Vec<(Uuid, Uuid, bool)> = live
                 .iter()
                 .map(|(s, d, peer)| {
-                    let state = peer.connection_state();
+                    let state = *peer.state().borrow();
                     let healthy = matches!(
                         state,
-                        webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::New
-                            | webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Connecting
-                            | webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Connected
+                        crate::rtc_stack::PeerState::New
+                            | crate::rtc_stack::PeerState::Connecting
+                            | crate::rtc_stack::PeerState::Connected
                     );
                     (*s, *d, healthy)
                 })
@@ -594,7 +587,7 @@ async fn serve_control_session<S, R, T>(
                 sessions_superseded_by(offer.session_id, registry.controller_device_id, &pairs);
             live.iter()
                 .filter(|(id, _, _)| ids.contains(id))
-                .map(|(id, _, peer)| (*id, std::sync::Arc::clone(peer)))
+                .map(|(id, _, peer)| (*id, peer.clone()))
                 .collect::<Vec<_>>()
         };
         for (old, peer) in doomed {
@@ -607,7 +600,9 @@ async fn serve_control_session<S, R, T>(
                 device = %registry.controller_device_id,
                 "a newer session from this device supersedes an older one"
             );
-            let _ = peer.close().await;
+            if let Err(error) = peer.close().await {
+                tracing::warn!(superseded = %old, %error, "closing the superseded session failed");
+            }
         }
     }
     for extension in &attach {
@@ -640,7 +635,7 @@ async fn serve_control_session<S, R, T>(
 
     // The peer connection, not just the extensions. This comment used to claim
     // an "unconditional close" that was never here: `channel` was dropped at
-    // the end of scope, and dropping an RTCPeerConnection does NOT release its
+    // the end of scope, and dropping a peer connection does NOT release its
     // ICE agent's UDP sockets. Every completed session leaked one per gathered
     // candidate, which on a real machine reached 226 sockets against a 256
     // descriptor limit in about eleven hours — after which the process could
@@ -669,9 +664,7 @@ async fn session_work<R, T>(
     offer: &crate::signaling_client::ControlBrokerSessionView,
     handle: &SessionHandle,
     attach: &[std::sync::Arc<dyn SessionExtension>],
-    peer_state: tokio::sync::watch::Receiver<
-        webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState,
-    >,
+    peer_state: tokio::sync::watch::Receiver<crate::rtc_stack::PeerState>,
 ) where
     R: crate::control_session::AgentRuntime,
     T: ferrosa_memory_core::control_store::ControlStore + 'static,
@@ -1269,26 +1262,6 @@ fn session_config_store(workspace: &std::path::Path) -> std::path::PathBuf {
     workspace.join(".ferrosa").join("sessions.json")
 }
 
-/// Publish the peer connection's state to anyone waiting on it.
-fn watch_peer_state(
-    peer: &std::sync::Arc<webrtc::peer_connection::RTCPeerConnection>,
-) -> tokio::sync::watch::Receiver<
-    webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState,
-> {
-    use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-    let (sender, receiver) = tokio::sync::watch::channel(RTCPeerConnectionState::New);
-    peer.on_peer_connection_state_change(Box::new(move |state| {
-        let sender = sender.clone();
-        Box::pin(async move {
-            // `send_replace`, not `send`: a state change matters even when
-            // nobody is currently listening, and `send` fails with no
-            // receivers.
-            sender.send_replace(state);
-        })
-    }));
-    receiver
-}
-
 /// Resolve once the peer should be considered gone.
 ///
 /// `Failed` and `Closed` are terminal and reported at once. `Disconnected` is
@@ -1296,12 +1269,10 @@ fn watch_peer_state(
 /// window the wait restarts against the new state — so a connection that
 /// flickers Disconnected → Connected keeps its session.
 async fn peer_lost(
-    mut states: tokio::sync::watch::Receiver<
-        webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState,
-    >,
+    mut states: tokio::sync::watch::Receiver<crate::rtc_stack::PeerState>,
     grace: Duration,
-) -> webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState {
-    use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState as State;
+) -> crate::rtc_stack::PeerState {
+    use crate::rtc_stack::PeerState as State;
     loop {
         let current = *states.borrow_and_update();
         match current {
@@ -1472,7 +1443,7 @@ mod tests {
     // peer state, so a viewer whose connection dropped left the session — and
     // its screen capture — running indefinitely.
 
-    use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState as State;
+    use crate::rtc_stack::PeerState as State;
 
     const GRACE: Duration = Duration::from_secs(10);
 

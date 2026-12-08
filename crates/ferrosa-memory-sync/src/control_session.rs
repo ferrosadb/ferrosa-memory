@@ -18,23 +18,16 @@ use ferrosa_memory_core::remote_identity::{
 use ferrosa_memory_core::types::TenantContext;
 use serde::{Deserialize, Serialize};
 use sha2_kdf::{Digest, Sha256};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::watch;
 use uuid::Uuid;
-use webrtc::api::APIBuilder;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::data_channel::data_channel_message::DataChannelMessage;
-use webrtc::data_channel::data_channel_state::RTCDataChannelState;
-use webrtc::ice_transport::ice_server::RTCIceServer;
-use webrtc::interceptor::registry::Registry;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
 use crate::codex_runtime::{CodexRunResult, CodexTmuxRuntime, MAX_CODEX_INSTRUCTION_BYTES};
 use crate::pack_crypto::Secret;
+use crate::rtc_stack::{
+    AddressFamilies, ChannelInbox, ChannelPolicy, Gathering, IceServer, InboundPolicy, InboxEnd,
+    IncomingChannels, OfferGathering, Overflow, PeerProfile, PeerStack, PeerState, RtcChannel,
+    RtcPeer,
+};
 use crate::signaling_client::{BrokerSignal, ControlSignalingApi, SignalingClientError};
 
 /// Exact RTC data-channel label for interactive control traffic.
@@ -47,6 +40,9 @@ pub const MAX_CONTROL_CAPABILITIES: usize = 32;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 /// Maximum frames retained for a temporarily slow local consumer.
 pub const MAX_CONTROL_INBOUND_FRAMES: usize = 256;
+/// Most bytes the control channel holds handed to it and not yet acknowledged
+/// before a send waits: four maximum frames.
+const CONTROL_SEND_MARK_BYTES: usize = 4 * MAX_CONTROL_FRAME_BYTES;
 
 /// Output text bound leaves room for JSON keys and identifiers inside the
 /// control store's 16 KiB payload limit.
@@ -200,7 +196,7 @@ enum BindingFrame {
 /// detects the peer going away.
 #[derive(Clone)]
 pub struct ControlFrameSink {
-    data_channel: Arc<RTCDataChannel>,
+    data_channel: RtcChannel,
     max_frame_bytes: usize,
 }
 
@@ -214,7 +210,7 @@ impl ControlFrameSink {
             });
         }
         self.data_channel
-            .send_text(text.to_owned())
+            .send_text(text)
             .await
             .map(|_| ())
             .map_err(|error| ControlSessionError::Rtc(format!("send text: {error}")))
@@ -223,8 +219,8 @@ impl ControlFrameSink {
 
 /// Successfully signed and bound direct control data channel.
 pub struct BoundControlChannel {
-    peer_connection: Arc<RTCPeerConnection>,
-    data_channel: Arc<RTCDataChannel>,
+    peer_connection: RtcPeer,
+    data_channel: RtcChannel,
     inbound: ControlInbound,
     session_key: Secret,
     max_frame_bytes: usize,
@@ -240,7 +236,7 @@ impl BoundControlChannel {
             });
         }
         self.data_channel
-            .send_text(text.to_owned())
+            .send_text(text)
             .await
             .map(|_| ())
             .map_err(|error| ControlSessionError::Rtc(format!("send text: {error}")))
@@ -259,23 +255,25 @@ impl BoundControlChannel {
     }
 
     /// The underlying peer connection.
+    pub fn peer_connection(&self) -> RtcPeer {
+        self.peer_connection.clone()
+    }
+
+    /// The peer connection's state.
     ///
-    /// Exposed so a caller can attach things this crate does not model — a
-    /// media track, for one. Deliberately returns the connection rather than
-    /// growing an `add_video_track` method here: the moment this crate has a
-    /// method with "video" in the name, media has become a capability of a
-    /// repository that is not supposed to have one.
-    ///
-    /// A caller that adds a track owns the renegotiation that follows.
-    pub fn peer_connection(&self) -> Arc<RTCPeerConnection> {
-        Arc::clone(&self.peer_connection)
+    /// The same subscription [`RtcPeer::state`] hands out: the stack registers
+    /// the library's one state handler itself, so no caller can register a
+    /// second that silently replaces the one that closes this channel when the
+    /// peer goes away.
+    pub fn peer_state(&self) -> watch::Receiver<PeerState> {
+        self.peer_connection.state()
     }
 
     /// A send-only handle, for a caller that writes frames but does not read
     /// them.
     pub fn frame_sink(&self) -> ControlFrameSink {
         ControlFrameSink {
-            data_channel: Arc::clone(&self.data_channel),
+            data_channel: self.data_channel.clone(),
             max_frame_bytes: self.max_frame_bytes,
         }
     }
@@ -289,30 +287,86 @@ impl BoundControlChannel {
     }
 }
 
+/// The control channel's inbound half: frames from the stack's inbox, checked
+/// against the protocol before anything reads them.
 struct ControlInbound {
-    frames: mpsc::Receiver<Vec<u8>>,
+    inbox: ChannelInbox,
+    /// Closed by this side on a protocol violation, so the peer is not left
+    /// sending into a channel nobody reads.
+    channel: RtcChannel,
+    max_frame_bytes: usize,
     closed: watch::Receiver<bool>,
     close_signal: watch::Sender<bool>,
 }
 
 impl ControlInbound {
+    fn new(channel: &RtcChannel, inbox: ChannelInbox, max_frame_bytes: usize) -> Self {
+        let (close_signal, closed) = watch::channel(false);
+        Self {
+            inbox,
+            channel: channel.clone(),
+            max_frame_bytes,
+            closed,
+            close_signal,
+        }
+    }
+
     async fn recv(&mut self) -> Result<Vec<u8>, ControlSessionError> {
         if *self.closed.borrow() {
             return Err(ControlSessionError::ChannelClosed);
         }
-        tokio::select! {
-            frame = self.frames.recv() => frame.ok_or(ControlSessionError::ChannelClosed),
+        let message = tokio::select! {
+            message = self.inbox.recv() => message,
             changed = self.closed.changed() => {
-                let _ = changed;
-                Err(ControlSessionError::ChannelClosed)
+                // The sender lives in `self`, so `changed` cannot fail here;
+                // either way the peer is gone.
+                drop(changed);
+                return Err(ControlSessionError::ChannelClosed);
             }
+        };
+        let message = match message {
+            Ok(message) => message,
+            // The stack logged the overflow edge when it closed the channel.
+            Err(InboxEnd::Overflowed) => {
+                tracing::warn!(
+                    "control channel closed: inbound queue full, peer is faster than the consumer"
+                );
+                return Err(ControlSessionError::ChannelClosed);
+            }
+            Err(InboxEnd::Closed) => return Err(ControlSessionError::ChannelClosed),
+        };
+        if !message.is_text || message.data.len() > self.max_frame_bytes {
+            tracing::warn!(
+                is_string = message.is_text,
+                bytes = message.data.len(),
+                max_frame_bytes = self.max_frame_bytes,
+                "closing control channel: frame is binary or over the size bound"
+            );
+            if let Err(error) = self.channel.close().await {
+                tracing::warn!(%error, "closing the control channel after a bad frame failed");
+            }
+            self.close_signal.send_replace(true);
+            return Err(ControlSessionError::ChannelClosed);
         }
+        Ok(message.data)
+    }
+}
+
+/// How the control channel queues what the peer sends: the configured bound,
+/// and a peer faster than its consumer has the channel closed, by name.
+fn control_policy(config: &ControlSessionConfig) -> ChannelPolicy {
+    ChannelPolicy {
+        inbound: InboundPolicy {
+            capacity: config.inbound_capacity,
+            overflow: Overflow::CloseChannel,
+        },
+        send_mark: CONTROL_SEND_MARK_BYTES,
     }
 }
 
 /// Anything that owns an ICE agent and therefore must be closed on every exit.
 ///
-/// A trait rather than the concrete `RTCPeerConnection` for one reason: the
+/// A trait rather than the concrete `RtcPeer` for one reason: the
 /// guarantee is only observable, without it, by counting file descriptors on a
 /// machine that has been up for hours. Behind a trait it is a millisecond
 /// assertion against a fake.
@@ -323,7 +377,7 @@ pub(crate) trait ClosablePeer: Send + Sync {
 
 /// Close `peer` when `result` is an error, and return `result` either way.
 ///
-/// Dropping an `RTCPeerConnection` does NOT release its ICE agent's UDP
+/// Dropping a peer connection does NOT release its ICE agent's UDP
 /// sockets — only `close()` does. Every `?` on a path that has already built a
 /// peer connection therefore leaks one socket per gathered candidate, and the
 /// failure paths are the common ones: a controller that goes away mid-handshake
@@ -343,11 +397,9 @@ async fn close_peer_on_error<T, E>(peer: &impl ClosablePeer, result: Result<T, E
 /// The real peer connection. `close()` is what releases the ICE agent's
 /// sockets; `drop` is not.
 #[async_trait::async_trait]
-impl ClosablePeer for Arc<RTCPeerConnection> {
+impl ClosablePeer for RtcPeer {
     async fn close_peer(&self) -> Result<(), String> {
-        RTCPeerConnection::close(self)
-            .await
-            .map_err(|error| error.to_string())
+        RtcPeer::close(self).await
     }
 }
 
@@ -485,46 +537,31 @@ pub async fn run_control_controller_session<S: ControlSignalingApi>(
         ControlSessionError::Attestation("accepted session lacks server fingerprint".to_owned())
     })?;
 
-    let rtc_api = build_rtc_api(config)?;
-    let peer_connection = Arc::new(
-        rtc_api
-            .new_peer_connection(rtc_config(config))
-            .await
-            .map_err(|error| ControlSessionError::Rtc(format!("peer connection: {error}")))?,
-    );
+    // The offering side opens the control channel itself and accepts none
+    // from the remote: dropping the incoming half has the stack close any the
+    // remote opens rather than leave them unread.
+    let (peer_connection, _refused) = build_peer_stack(config)?
+        .new_peer_connection(ice_servers(config), control_policy(config))
+        .await
+        .map_err(|error| ControlSessionError::Rtc(format!("peer connection: {error}")))?;
     // Same guarantee as the server half, and the same reason: everything below
     // can fail with the peer connection already built and gathering candidates.
     let bind = async {
-        let data_channel = peer_connection
-            .create_data_channel(CONTROL_CHANNEL_LABEL, None)
+        let (data_channel, inbox) = peer_connection
+            .create_channel(CONTROL_CHANNEL_LABEL)
             .await
-            .map_err(|error| ControlSessionError::Rtc(format!("create data channel: {error}")))?;
-        let opened = install_open_notification(&data_channel);
-        let mut inbound = install_bounded_inbound(
-            &data_channel,
-            config.inbound_capacity,
-            config.max_frame_bytes,
-        );
-        install_peer_close_notification(&peer_connection, inbound.close_signal.clone());
+            .map_err(ControlSessionError::Rtc)?;
+        let mut inbound = ControlInbound::new(&data_channel, inbox, config.max_frame_bytes);
+        install_peer_close_notification(peer_connection.state(), inbound.close_signal.clone());
 
-        let mut gather = peer_connection.gathering_complete_promise().await;
-        let offer = peer_connection
-            .create_offer(None)
+        let local_sdp = peer_connection
+            .offer(OfferGathering::Complete)
             .await
-            .map_err(|error| ControlSessionError::Rtc(format!("create offer: {error}")))?;
-        peer_connection
-            .set_local_description(offer)
-            .await
-            .map_err(|error| ControlSessionError::Rtc(format!("set local offer: {error}")))?;
-        let _ = gather.recv().await;
-        let local = peer_connection
-            .local_description()
-            .await
-            .ok_or_else(|| ControlSessionError::Rtc("missing local offer".to_owned()))?;
+            .map_err(ControlSessionError::Rtc)?;
         api.control_post_signal(
             session_id,
             &own_fingerprint,
-            &BrokerSignal::SdpOffer(local.sdp.clone()),
+            &BrokerSignal::SdpOffer(local_sdp.clone()),
         )
         .await?;
 
@@ -540,15 +577,13 @@ pub async fn run_control_controller_session<S: ControlSignalingApi>(
             },
         )
         .await?;
-        let answer = RTCSessionDescription::answer(answer_sdp.clone())
-            .map_err(|error| ControlSessionError::Rtc(format!("answer SDP: {error}")))?;
         peer_connection
-            .set_remote_description(answer)
+            .accept_answer(&answer_sdp)
             .await
-            .map_err(|error| ControlSessionError::Rtc(format!("set remote answer: {error}")))?;
-        wait_channel_open(&data_channel, &opened, config.connect_timeout).await?;
+            .map_err(ControlSessionError::Rtc)?;
+        wait_channel_open(&data_channel, config.connect_timeout).await?;
 
-        let offer_hash = sha256_hex(local.sdp.as_bytes());
+        let offer_hash = sha256_hex(local_sdp.as_bytes());
         let answer_hash = sha256_hex(answer_sdp.as_bytes());
         let (ephemeral_secret, ephemeral_public) = fresh_ephemeral();
         let hello = signed_hello(
@@ -573,7 +608,7 @@ pub async fn run_control_controller_session<S: ControlSignalingApi>(
         let session_key = derive_session_key(ephemeral_secret, &peer_public);
 
         Ok(BoundControlChannel {
-            peer_connection: Arc::clone(&peer_connection),
+            peer_connection: peer_connection.clone(),
             data_channel,
             inbound,
             session_key,
@@ -589,19 +624,14 @@ pub async fn run_control_controller_session<S: ControlSignalingApi>(
 /// only after the controller's first signed hello verifies.
 /// Run the server half of one control session.
 ///
-/// `rtc` is built by the CALLER and used here without inspection. That is the
-/// point: a caller that needs media registers its own codecs and hands the
-/// result in, and this crate never names a codec, a track or a media engine.
-/// Media is not a capability of this repository.
-///
-/// `None` builds the data-channel-only API this crate has always used, so a
-/// caller that does not care negotiates exactly what it did before.
+/// `rtc` is a stack built by the caller, so connections share one profile;
+/// `None` builds the data-channel-only stack from `config`.
 pub async fn run_control_server_session<S: ControlSignalingApi>(
     api: &S,
     identity: &InstanceSigningIdentity,
     session_id: Uuid,
     config: &ControlSessionConfig,
-    rtc: Option<Arc<webrtc::api::API>>,
+    rtc: Option<PeerStack>,
 ) -> Result<BoundControlChannel, ControlSessionError> {
     validate_config(config)?;
     let own_fingerprint = identity.public_identity().public_key_fingerprint.0;
@@ -615,38 +645,18 @@ pub async fn run_control_server_session<S: ControlSignalingApi>(
 
     // Caller-supplied when the caller needs something this crate does not
     // provide; otherwise the data-channel-only default.
-    let rtc_api = match rtc {
+    let stack = match rtc {
         Some(rtc) => rtc,
-        None => Arc::new(build_rtc_api(config)?),
+        None => build_peer_stack(config)?,
     };
-    let peer_connection = Arc::new(
-        rtc_api
-            .new_peer_connection(rtc_config(config))
-            .await
-            .map_err(|error| ControlSessionError::Rtc(format!("peer connection: {error}")))?,
-    );
-    let (channel_sender, mut channel_receiver) = mpsc::channel(1);
-    let inbound_capacity = config.inbound_capacity;
-    let max_frame_bytes = config.max_frame_bytes;
-    let peer_connection_for_channel = Arc::clone(&peer_connection);
-    peer_connection.on_data_channel(Box::new(move |data_channel: Arc<RTCDataChannel>| {
-        let channel_sender = channel_sender.clone();
-        let peer_connection = Arc::clone(&peer_connection_for_channel);
-        Box::pin(async move {
-            if data_channel.label() != CONTROL_CHANNEL_LABEL {
-                let _ = data_channel.close().await;
-                return;
-            }
-            let opened = install_open_notification(&data_channel);
-            let inbound = install_bounded_inbound(&data_channel, inbound_capacity, max_frame_bytes);
-            install_peer_close_notification(&peer_connection, inbound.close_signal.clone());
-            let _ = channel_sender.try_send((data_channel, opened, inbound));
-        })
-    }));
+    let (peer_connection, mut incoming) = stack
+        .new_peer_connection(ice_servers(config), control_policy(config))
+        .await
+        .map_err(|error| ControlSessionError::Rtc(format!("peer connection: {error}")))?;
 
     // Everything below can fail, and by this point the peer connection exists
     // and is about to gather candidates — a UDP socket per candidate. A bare
-    // `?` here drops it WITHOUT closing it, and dropping an RTCPeerConnection
+    // `?` here drops it WITHOUT closing it, and dropping a peer connection
     // does not release its ICE agent's sockets.
     //
     // So the rest of the bind runs in an inner future whose result goes through
@@ -674,28 +684,11 @@ pub async fn run_control_server_session<S: ControlSignalingApi>(
                 .count(),
             "received gathered control offer"
         );
-        let offer = RTCSessionDescription::offer(offer_sdp.clone())
-            .map_err(|error| ControlSessionError::Rtc(format!("offer SDP: {error}")))?;
-        peer_connection
-            .set_remote_description(offer)
+        let local_sdp = peer_connection
+            .answer(&offer_sdp)
             .await
-            .map_err(|error| ControlSessionError::Rtc(format!("set remote offer: {error}")))?;
-        let mut gather = peer_connection.gathering_complete_promise().await;
-        let answer = peer_connection
-            .create_answer(None)
-            .await
-            .map_err(|error| ControlSessionError::Rtc(format!("create answer: {error}")))?;
-        peer_connection
-            .set_local_description(answer)
-            .await
-            .map_err(|error| ControlSessionError::Rtc(format!("set local answer: {error}")))?;
-        let _ = gather.recv().await;
-        let local = peer_connection
-            .local_description()
-            .await
-            .ok_or_else(|| ControlSessionError::Rtc("missing local answer".to_owned()))?;
-        let candidate_count = local
-            .sdp
+            .map_err(ControlSessionError::Rtc)?;
+        let candidate_count = local_sdp
             .lines()
             .filter(|line| line.starts_with("a=candidate:"))
             .count();
@@ -706,19 +699,23 @@ pub async fn run_control_server_session<S: ControlSignalingApi>(
         api.control_post_signal(
             session_id,
             &own_fingerprint,
-            &BrokerSignal::SdpAnswer(local.sdp.clone()),
+            &BrokerSignal::SdpAnswer(local_sdp.clone()),
         )
         .await?;
 
-        let (data_channel, opened, mut inbound) =
-            tokio::time::timeout(config.connect_timeout, channel_receiver.recv())
-                .await
-                .map_err(|_| ControlSessionError::Timeout("control data channel"))?
-                .ok_or(ControlSessionError::ChannelClosed)?;
-        wait_channel_open(&data_channel, &opened, config.connect_timeout).await?;
+        let (data_channel, inbox) = tokio::time::timeout(
+            config.connect_timeout,
+            accept_control_channel(&mut incoming),
+        )
+        .await
+        .map_err(|_| ControlSessionError::Timeout("control data channel"))?
+        .ok_or(ControlSessionError::ChannelClosed)?;
+        let mut inbound = ControlInbound::new(&data_channel, inbox, config.max_frame_bytes);
+        install_peer_close_notification(peer_connection.state(), inbound.close_signal.clone());
+        wait_channel_open(&data_channel, config.connect_timeout).await?;
 
         let offer_hash = sha256_hex(offer_sdp.as_bytes());
-        let answer_hash = sha256_hex(local.sdp.as_bytes());
+        let answer_hash = sha256_hex(local_sdp.as_bytes());
         let peer_hello = recv_binding_hello(&mut inbound, config.bind_timeout).await?;
         let peer_public = verify_control_hello(
             &peer_hello.identity,
@@ -742,7 +739,7 @@ pub async fn run_control_server_session<S: ControlSignalingApi>(
         let session_key = derive_session_key(ephemeral_secret, &peer_public);
 
         Ok(BoundControlChannel {
-            peer_connection: Arc::clone(&peer_connection),
+            peer_connection: peer_connection.clone(),
             data_channel,
             inbound,
             session_key,
@@ -819,140 +816,81 @@ where
     }
 }
 
-/// Address families this control session gathers ICE candidates on.
+/// What a control session's peer connection needs from the stack.
 ///
-/// Both, deliberately. This machine and the controlling phone are routinely
-/// on the same IPv6 /64, which is the most reliable direct pair available.
-/// Gathering IPv4 only discarded that pair and left the session depending on
-/// STUN-reflexive IPv4, which fails intermittently on this unpaid path
-/// because there is no TURN relay to fall back to.
-fn ice_network_types() -> Vec<webrtc::ice::network_type::NetworkType> {
-    use webrtc::ice::network_type::NetworkType;
-    vec![NetworkType::Udp4, NetworkType::Udp6]
-}
-
-fn build_rtc_api(config: &ControlSessionConfig) -> Result<webrtc::api::API, ControlSessionError> {
-    use webrtc::api::setting_engine::SettingEngine;
-    use webrtc::ice::mdns::MulticastDnsMode;
-
-    // The workspace enables both Rustls providers through independent HTTP
-    // and WebRTC dependencies, so auto-selection deliberately refuses. Ring
-    // is already the provider used by the real RTC loopback tests; installing
-    // it is process-global and idempotent (an existing provider wins).
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let mut media = MediaEngine::default();
-    let registry = register_default_interceptors(Registry::new(), &mut media)
-        .map_err(|error| ControlSessionError::Rtc(format!("interceptors: {error}")))?;
-    let mut settings = SettingEngine::default();
-    settings.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
-    // Gather IPv6 as well as IPv4. This machine and the controlling phone are
-    // routinely on the same IPv6 /64, which is the most reliable direct pair
-    // available. Restricting to Udp4 discarded that pair entirely and left the
-    // session depending on STUN-reflexive IPv4, which fails intermittently on
-    // this unpaid path because there is no TURN relay to fall back to.
-    settings.set_network_types(ice_network_types());
-    if config.allow_loopback {
-        settings.set_include_loopback_candidate(true);
+/// Both address families, deliberately. This machine and the controlling
+/// phone are routinely on the same IPv6 /64, which is the most reliable direct
+/// pair available. Gathering IPv4 only discarded that pair and left the session
+/// depending on STUN-reflexive IPv4, which fails intermittently on this unpaid
+/// path because there is no TURN relay to fall back to.
+fn peer_profile(config: &ControlSessionConfig) -> PeerProfile {
+    PeerProfile {
+        families: AddressFamilies::Ipv4AndIpv6,
+        loopback: config.allow_loopback,
+        ice_timeouts: None,
+        gathering: Gathering::AllInterfaces,
     }
-    Ok(APIBuilder::new()
-        .with_media_engine(media)
-        .with_interceptor_registry(registry)
-        .with_setting_engine(settings)
-        .build())
 }
 
-fn rtc_config(config: &ControlSessionConfig) -> RTCConfiguration {
-    RTCConfiguration {
-        ice_servers: vec![RTCIceServer {
-            urls: config.stun_urls.clone(),
-            ..Default::default()
-        }],
+fn build_peer_stack(config: &ControlSessionConfig) -> Result<PeerStack, ControlSessionError> {
+    PeerStack::build(&peer_profile(config)).map_err(ControlSessionError::Rtc)
+}
+
+fn ice_servers(config: &ControlSessionConfig) -> Vec<IceServer> {
+    vec![IceServer {
+        urls: config.stun_urls.clone(),
         ..Default::default()
+    }]
+}
+
+/// The first channel the remote opens with the control label.
+///
+/// Any other is closed, not ignored: a peer must not be able to put traffic on
+/// a differently-named channel that skips the hello, and an unread channel
+/// stalls the association the control channel shares.
+async fn accept_control_channel(
+    incoming: &mut IncomingChannels,
+) -> Option<(RtcChannel, ChannelInbox)> {
+    loop {
+        let (channel, inbox) = incoming.next().await?;
+        if channel.label() == CONTROL_CHANNEL_LABEL {
+            return Some((channel, inbox));
+        }
+        tracing::warn!(
+            label = channel.label(),
+            "closing a data channel that is not the control channel"
+        );
+        if let Err(error) = channel.close().await {
+            tracing::warn!(label = channel.label(), %error, "closing it failed");
+        }
     }
 }
 
-fn install_open_notification(data_channel: &Arc<RTCDataChannel>) -> Arc<Notify> {
-    let opened = Arc::new(Notify::new());
-    let notification = opened.clone();
-    data_channel.on_open(Box::new(move || {
-        let notification = notification.clone();
-        Box::pin(async move {
-            notification.notify_waiters();
-        })
-    }));
-    opened
-}
-
-fn install_bounded_inbound(
-    data_channel: &Arc<RTCDataChannel>,
-    capacity: usize,
-    max_frame_bytes: usize,
-) -> ControlInbound {
-    let (sender, receiver) = mpsc::channel(capacity);
-    let (close_signal, closed) = watch::channel(false);
-    let channel = data_channel.clone();
-    data_channel.on_message(Box::new(move |message: DataChannelMessage| {
-        let sender = sender.clone();
-        let channel = channel.clone();
-        Box::pin(async move {
-            if !message.is_string || message.data.len() > max_frame_bytes {
-                let _ = channel.close().await;
-                return;
-            }
-            if sender.try_send(message.data.to_vec()).is_err() {
-                let _ = channel.close().await;
-            }
-        })
-    }));
-    let channel_close_signal = close_signal.clone();
-    data_channel.on_close(Box::new(move || {
-        let channel_close_signal = channel_close_signal.clone();
-        Box::pin(async move {
-            channel_close_signal.send_replace(true);
-        })
-    }));
-    ControlInbound {
-        frames: receiver,
-        closed,
-        close_signal,
-    }
-}
-
+/// Close the channel when its peer connection fails or closes.
+///
+/// Subscribes to the state the stack publishes rather than registering a
+/// handler of its own; see `BoundControlChannel::peer_state`. The task ends at
+/// the first terminal state, or when the connection, which owns the sender, is
+/// dropped -- also the end of the peer, so the channel is closed then too.
 fn install_peer_close_notification(
-    peer_connection: &Arc<RTCPeerConnection>,
+    mut peer_state: watch::Receiver<PeerState>,
     close_signal: watch::Sender<bool>,
 ) {
-    peer_connection.on_peer_connection_state_change(Box::new(move |state| {
-        let close_signal = close_signal.clone();
-        Box::pin(async move {
-            if matches!(
-                state,
-                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
-            ) {
-                close_signal.send_replace(true);
-            }
-        })
-    }));
+    tokio::spawn(async move {
+        let _terminal_or_gone = peer_state.wait_for(|state| state.is_terminal()).await;
+        close_signal.send_replace(true);
+    });
 }
 
 async fn wait_channel_open(
-    data_channel: &Arc<RTCDataChannel>,
-    opened: &Arc<Notify>,
+    data_channel: &RtcChannel,
     deadline: Duration,
 ) -> Result<(), ControlSessionError> {
-    let start = tokio::time::Instant::now();
-    loop {
-        let notified = opened.notified();
-        if data_channel.ready_state() == RTCDataChannelState::Open {
-            return Ok(());
-        }
-        let remaining = deadline
-            .checked_sub(start.elapsed())
-            .filter(|value| !value.is_zero())
-            .ok_or(ControlSessionError::Timeout("control data channel open"))?;
-        let _ = tokio::time::timeout(remaining.min(Duration::from_millis(250)), notified).await;
+    if let Err(error) = data_channel.wait_open(deadline).await {
+        tracing::warn!(%error, "control data channel did not open");
+        return Err(ControlSessionError::Timeout("control data channel open"));
     }
+    Ok(())
 }
 
 fn signed_hello(
@@ -996,7 +934,7 @@ fn signed_hello(
 }
 
 async fn send_binding_hello(
-    data_channel: &Arc<RTCDataChannel>,
+    data_channel: &RtcChannel,
     hello: &ControlHelloFrame,
     max_frame_bytes: usize,
 ) -> Result<(), ControlSessionError> {
@@ -1011,7 +949,7 @@ async fn send_binding_hello(
         });
     }
     data_channel
-        .send_text(encoded)
+        .send_text(&encoded)
         .await
         .map(|_| ())
         .map_err(|error| ControlSessionError::Rtc(format!("send hello: {error}")))
@@ -2187,12 +2125,11 @@ mod tests {
     /// with no TURN to fall back to, so the handshake failed intermittently.
     #[test]
     fn ice_gathers_both_address_families() {
-        use webrtc::ice::network_type::NetworkType;
-        let types = ice_network_types();
-        assert!(types.contains(&NetworkType::Udp4), "IPv4 must remain");
-        assert!(
-            types.contains(&NetworkType::Udp6),
-            "IPv6 is the reliable same-/64 direct pair"
+        let profile = peer_profile(&ControlSessionConfig::default());
+        assert_eq!(
+            profile.families,
+            crate::rtc_stack::AddressFamilies::Ipv4AndIpv6,
+            "IPv6 is the reliable same-/64 direct pair, and IPv4 must remain"
         );
     }
 

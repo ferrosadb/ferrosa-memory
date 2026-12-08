@@ -291,7 +291,7 @@ fn params(teacher: &InstanceSigningIdentity, pack_id: Uuid) -> PackBuildParams {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real ICE/DTLS/SCTP over UDP loopback; run with --ignored"]
 async fn full_consent_bind_transfer_through_the_mock_broker() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ferrosa_memory_core::tls::install_crypto_provider().expect("install the TLS crypto provider");
 
     let broker = MockBroker::new();
     let (teacher_account, learner_account) = (id(10), id(20));

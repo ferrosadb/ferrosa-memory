@@ -196,6 +196,9 @@ struct SyncStats {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // First, before anything can build a TLS config: the process's one rustls
+    // provider (aws-lc-rs, post-quantum hybrid first). See ferrosa_memory_core::tls.
+    ferrosa_memory_core::tls::install_crypto_provider()?;
     // One init for all three binaries. Each used to build its own subscriber,
     // which is three chances to drift and none of them reported a failure
     // anywhere but a console nobody watches.

@@ -2,17 +2,17 @@
 //!
 //! This module is compiled only under the `webrtc-transport` feature. It wires
 //! the dependency-free transport core in `crate::peer_transport` to a real `webrtc-rs`
-//! `RTCDataChannel`:
+//! data channel, through the stack's library-neutral
+//! [`RtcChannel`](crate::rtc_stack::RtcChannel):
 //!
 //! - [`crate::peer_transport::webrtc::RtcDataChannel`] implements
-//!   [`crate::peer_transport::DataChannel`] over an
-//!   `Arc<RTCDataChannel>` — `ready_state()` → `is_open`,
-//!   `buffered_amount` + `on_buffered_amount_low` → `wait_buffered_below`,
-//!   `send(&Bytes)` → `send`. A [`crate::peer_transport::PeerTransport`] built
+//!   [`crate::peer_transport::DataChannel`] over an `RtcChannel` — its state
+//!   → `is_open`, `buffered` + its room under the send mark →
+//!   `wait_buffered_below`, `send_bytes` → `send`. A [`crate::peer_transport::PeerTransport`] built
 //!   on it inherits
 //!   the MR-P2P-03/04/05/06 guarantees unchanged.
 //! - [`crate::peer_transport::webrtc::PackReceiver`] is the inbound half: it
-//!   feeds each `on_message` frame through [`crate::peer_transport::decode_frame`]
+//!   feeds each inbound message through [`crate::peer_transport::decode_frame`]
 //!   → bounded [`crate::peer_transport::ChunkAssembler`] →
 //!   [`crate::pack::PackRef`] deserialize → [`crate::learner_ingest::ingest_pack`] (which
 //!   AEAD-verifies before parse — T-33/T-27). Every outcome is recorded in a
@@ -46,11 +46,8 @@
 
 use std::sync::{Arc, Mutex as StdMutex};
 
-use bytes::Bytes;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::data_channel::data_channel_message::DataChannelMessage;
-use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+use crate::rtc_stack::{ChannelInbox, ChannelState, InboxEnd, RtcChannel};
+use tokio::sync::Mutex as AsyncMutex;
 
 use super::{
     AssemblerLimits, ChunkAssembler, DataChannel, PeerTransport, TransportError, decode_frame,
@@ -60,68 +57,71 @@ use crate::pack::PackRef;
 use crate::pack_crypto::{CipherFloor, Secret};
 
 // ─────────────────────────────────────────────────────────────────────────
-// Send side: RTCDataChannel → DataChannel
+// Send side: RtcChannel → DataChannel
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Concrete [`DataChannel`] backed by a `webrtc-rs` `RTCDataChannel`.
+/// Concrete [`DataChannel`] backed by the stack's [`RtcChannel`].
 ///
-/// Construct with [`RtcDataChannel::attach`], which registers the
-/// buffered-amount-low callback used for backpressure.
+/// Construct with [`RtcDataChannel::attach`], naming the send mark its
+/// connection was built with.
 #[derive(Clone)]
 pub struct RtcDataChannel {
-    inner: Arc<RTCDataChannel>,
-    /// Notified by the SCTP `on_buffered_amount_low` callback.
-    low: Arc<Notify>,
+    inner: RtcChannel,
+    /// The connection's send mark: the channel's own room wait resolves at
+    /// exactly this many bytes outstanding.
+    send_mark: usize,
     /// Hard cap on `wait_buffered_below` iterations (Power-of-10 R2: bounded).
     max_waits: u32,
 }
 
 impl RtcDataChannel {
-    /// Attach to an open-or-opening `RTCDataChannel`, arming SCTP backpressure.
+    /// Attach to an open-or-opening channel.
     ///
-    /// `low_water` is the buffered-amount threshold below which the channel is
-    /// considered drained; it should equal the [`super::SendLimits::max_buffered_bytes`]
-    /// the [`PeerTransport`] is configured with, so the low-water callback fires
-    /// exactly when [`wait_buffered_below`](DataChannel::wait_buffered_below)
-    /// would unblock.
-    pub async fn attach(inner: Arc<RTCDataChannel>, low_water: usize) -> Self {
-        let low = Arc::new(Notify::new());
-        inner.set_buffered_amount_low_threshold(low_water).await;
-        let notify = low.clone();
-        inner
-            .on_buffered_amount_low(Box::new(move || {
-                let notify = notify.clone();
-                Box::pin(async move {
-                    notify.notify_waiters();
-                })
-            }))
-            .await;
+    /// `send_mark` is the [`ChannelPolicy::send_mark`](crate::rtc_stack::ChannelPolicy::send_mark)
+    /// its connection was built with. It should equal the
+    /// [`super::SendLimits::max_buffered_bytes`] the [`PeerTransport`] is
+    /// configured with: then backpressure waits on the channel's own room,
+    /// level triggered, rather than polling.
+    #[must_use]
+    pub fn attach(inner: RtcChannel, send_mark: usize) -> Self {
         Self {
             inner,
-            low,
+            send_mark,
             max_waits: 10_000,
         }
     }
 
     /// The wrapped channel, e.g. to query `label()` or `close()`.
-    pub fn inner(&self) -> &Arc<RTCDataChannel> {
+    pub fn inner(&self) -> &RtcChannel {
         &self.inner
     }
 }
 
 impl DataChannel for RtcDataChannel {
     fn is_open(&self) -> bool {
-        self.inner.ready_state() == RTCDataChannelState::Open
+        self.inner.current_state() == ChannelState::Open
     }
 
     async fn wait_buffered_below(&self, threshold: usize) {
-        // Bounded wait (R2): re-check buffered_amount, sleeping on the low-water
-        // notification or a short timeout (defends against a missed wakeup).
+        // Bounded wait (R2). At or over the send mark, the channel's room is
+        // exactly "no more than the mark outstanding", so one wait suffices;
+        // under it, the room would resolve early, so the count is re-read on
+        // a short sleep instead.
         let mut waits = 0u32;
-        while self.inner.buffered_amount().await > threshold {
-            tokio::select! {
-                _ = self.low.notified() => {}
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+        loop {
+            match self.inner.buffered().await {
+                Ok(buffered) if buffered > threshold => {}
+                Ok(_) => return,
+                // Gone: the next send fails by name, so there is nothing to
+                // wait for here.
+                Err(_closed) => return,
+            }
+            if threshold >= self.send_mark {
+                if self.inner.room().await.is_err() {
+                    return;
+                }
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             waits += 1;
             if waits >= self.max_waits {
@@ -135,12 +135,11 @@ impl DataChannel for RtcDataChannel {
     }
 
     async fn send(&self, frame: &[u8]) -> Result<(), TransportError> {
-        let bytes = Bytes::copy_from_slice(frame);
         self.inner
-            .send(&bytes)
+            .send_bytes(frame)
             .await
             .map(|_sent| ())
-            .map_err(|e| TransportError::ChannelSend(e.to_string()))
+            .map_err(TransportError::ChannelSend)
     }
 }
 
@@ -197,7 +196,7 @@ pub async fn send_pack_ref<C: DataChannel>(
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Receive side: on_message → assemble → ingest
+// Receive side: inbox → assemble → ingest
 // ─────────────────────────────────────────────────────────────────────────
 
 /// Observable health of a [`PackReceiver`]. Every frame and pack outcome is
@@ -219,10 +218,10 @@ pub struct ReceiverHealth {
 
 /// Inbound pack receiver: bounded reassembly + AEAD-verified ingest.
 ///
-/// Generic over the learner [`PackApplyStore`]. Shareable via `Arc` and
-/// installable as an `RTCDataChannel` `on_message` handler ([`install`]).
+/// Generic over the learner [`PackApplyStore`]. Shareable via `Arc`, and
+/// served from a channel's inbox by [`serve`].
 ///
-/// [`install`]: PackReceiver::install
+/// [`serve`]: PackReceiver::serve
 pub struct PackReceiver<S: PackApplyStore> {
     assembler: AsyncMutex<ChunkAssembler>,
     limits: AssemblerLimits,
@@ -357,18 +356,29 @@ impl<S: PackApplyStore> PackReceiver<S> {
 }
 
 impl<S: PackApplyStore + Send + Sync + 'static> PackReceiver<S> {
-    /// Install this receiver as the `on_message` handler of a data channel.
-    /// Each inbound message is routed through [`handle_frame_bytes`].
+    /// Feed every message on a channel's inbox through
+    /// [`handle_frame_bytes`], one at a time, until the channel ends.
+    ///
+    /// One at a time is the backpressure: while a frame is being ingested the
+    /// inbox fills, and a channel built with `Overflow::Backpressure` then
+    /// stops reading the association rather than dropping anything.
     ///
     /// [`handle_frame_bytes`]: PackReceiver::handle_frame_bytes
-    pub fn install(self: Arc<Self>, dc: &Arc<RTCDataChannel>) {
-        let recv = self;
-        dc.on_message(Box::new(move |msg: DataChannelMessage| {
-            let recv = recv.clone();
-            Box::pin(async move {
-                recv.handle_frame_bytes(&msg.data).await;
-            })
-        }));
+    pub async fn serve(self: Arc<Self>, mut inbox: ChannelInbox) {
+        loop {
+            match inbox.recv().await {
+                Ok(message) => self.handle_frame_bytes(&message.data).await,
+                Err(InboxEnd::Closed) => return,
+                Err(InboxEnd::Overflowed) => {
+                    self.record(|h| {
+                        h.packs_failed += 1;
+                        h.last_error = Some("inbound queue overflowed; channel closed".into());
+                    });
+                    tracing::warn!("pack channel closed: inbound queue overflowed");
+                    return;
+                }
+            }
+        }
     }
 }
 

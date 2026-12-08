@@ -50,6 +50,8 @@ pub mod peer_transport;
 pub mod replication;
 /// When to try a refused dependency again, instead of caching the refusal.
 mod retry_gate;
+#[cfg(feature = "webrtc-transport")]
+pub mod rtc_stack;
 pub mod rules_view;
 pub mod session_config;
 /// Runs a configured session and carries its text both ways.

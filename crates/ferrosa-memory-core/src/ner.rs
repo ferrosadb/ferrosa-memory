@@ -381,7 +381,7 @@ mod tests {
 
     #[tokio::test]
     async fn classify_entity_uses_heuristic_for_known_tool() {
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         // classify_entity should short-circuit on heuristic — no LLM call needed
         let result =
             classify_entity(&http, "http://invalid:99999", "fake-model", "Docker", "").await;
@@ -390,7 +390,7 @@ mod tests {
 
     #[tokio::test]
     async fn classify_entity_uses_heuristic_for_person() {
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         let result = classify_entity(
             &http,
             "http://invalid:99999",
@@ -404,14 +404,14 @@ mod tests {
 
     #[tokio::test]
     async fn classify_entity_uses_heuristic_for_org_acronym() {
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         let result = classify_entity(&http, "http://invalid:99999", "fake-model", "IBM", "").await;
         assert_eq!(result, "organization");
     }
 
     #[tokio::test]
     async fn classify_entity_uses_heuristic_for_org_suffix() {
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         let result = classify_entity(
             &http,
             "http://invalid:99999",
@@ -427,7 +427,7 @@ mod tests {
     async fn classify_entity_falls_back_for_concept() {
         // "Dream Consolidation" is a concept — heuristic returns "concept",
         // so it tries LLM, which fails (invalid URL), then falls back to heuristic again.
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         let result = classify_entity(
             &http,
             "http://invalid:99999",
@@ -442,7 +442,7 @@ mod tests {
 
     #[tokio::test]
     async fn llm_classify_entity_falls_back_on_network_error() {
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         let result = llm_classify_entity(
             &http,
             "http://invalid:99999",
@@ -644,7 +644,7 @@ mod tests {
     /// classify_entity heuristic path for person with common name
     #[tokio::test]
     async fn classify_entity_heuristic_common_name_person() {
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         let result = classify_entity(
             &http,
             "http://invalid:99999",
@@ -659,7 +659,7 @@ mod tests {
     /// classify_entity heuristic path for known tool
     #[tokio::test]
     async fn classify_entity_heuristic_redis_tool() {
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         let result =
             classify_entity(&http, "http://invalid:99999", "fake-model", "Redis", "").await;
         assert_eq!(result, "tool");
@@ -668,7 +668,7 @@ mod tests {
     /// classify_entity heuristic path for org suffix
     #[tokio::test]
     async fn classify_entity_heuristic_org_university() {
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         let result = classify_entity(
             &http,
             "http://invalid:99999",
@@ -683,7 +683,7 @@ mod tests {
     /// llm_classify_entity fallback returns non-empty for ambiguous entity
     #[tokio::test]
     async fn llm_classify_fallback_returns_heuristic_for_ambiguous() {
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         let result = llm_classify_entity(
             &http,
             "http://invalid:99999",
@@ -699,7 +699,7 @@ mod tests {
     /// llm_classify_entity fallback for a known tool still returns "tool"
     #[tokio::test]
     async fn llm_classify_fallback_returns_tool_for_known() {
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         let result = llm_classify_entity(
             &http,
             "http://invalid:99999",
@@ -813,7 +813,7 @@ mod tests {
 
     #[tokio::test]
     async fn extract_entity_from_content_uses_heuristic_when_llm_down() {
-        let http = reqwest::Client::new();
+        let http = crate::tls::http_client();
         let (name, etype) = extract_entity_from_content(
             &http,
             "http://invalid:99999",

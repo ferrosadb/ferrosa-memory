@@ -88,6 +88,9 @@ fn host_help() -> &'static str {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // First, before anything can build a TLS config: the process's one rustls
+    // provider (aws-lc-rs, post-quantum hybrid first). See ferrosa_memory_core::tls.
+    ferrosa_memory_core::tls::install_crypto_provider()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(host) = cql_host(&args) else {
         eprintln!("{}", host_help());

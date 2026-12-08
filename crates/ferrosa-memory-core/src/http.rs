@@ -268,17 +268,13 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> anyhow::Result<tokio_ru
     use std::fs::File;
     use std::io::BufReader;
     use tokio_rustls::rustls;
-
-    // reqwest and tokio-rustls can pull rustls into the same test/runtime
-    // graph with multiple crypto-provider features enabled. Pick one
-    // process-wide provider deterministically before constructing TLS configs.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    use tokio_rustls::rustls::pki_types::pem::{self, PemObject};
 
     let cert_file = File::open(cert_path)
         .map_err(|e| anyhow::anyhow!("failed to open cert file {cert_path}: {e}"))?;
     let mut cert_reader = BufReader::new(cert_file);
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_reader)
+        rustls::pki_types::CertificateDer::pem_reader_iter(&mut cert_reader)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| anyhow::anyhow!("failed to parse certificates: {e}"))?;
 
@@ -289,11 +285,19 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> anyhow::Result<tokio_ru
     let key_file = File::open(key_path)
         .map_err(|e| anyhow::anyhow!("failed to open key file {key_path}: {e}"))?;
     let mut key_reader = BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| anyhow::anyhow!("failed to parse private key: {e}"))?
-        .ok_or_else(|| anyhow::anyhow!("no private key found in {key_path}"))?;
+    let key =
+        rustls::pki_types::PrivateKeyDer::from_pem_reader(&mut key_reader).map_err(
+            |e| match e {
+                pem::Error::NoItemsFound => anyhow::anyhow!("no private key found in {key_path}"),
+                e => anyhow::anyhow!("failed to parse private key: {e}"),
+            },
+        )?;
 
-    let config = rustls::ServerConfig::builder()
+    // The provider explicitly, not the process default: this server offers
+    // the post-quantum hybrid whatever else the process installed.
+    let config = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("TLS config error: {e}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| anyhow::anyhow!("TLS config error: {e}"))?;
@@ -2403,7 +2407,7 @@ async fn handle_judge_models_get(
     };
 
     let timeout = std::time::Duration::from_secs(config.timeout_seconds.clamp(1, 300));
-    let client = reqwest::Client::builder().timeout(timeout).build()?;
+    let client = crate::tls::http_client_builder().timeout(timeout).build()?;
     let mut request = client.get(&url);
     if let Some(token) = config.token.as_deref()
         && !token.is_empty()
@@ -3266,7 +3270,7 @@ async fn handle_enrich_models(
         })
         .unwrap_or_else(|| "http://localhost:1234".to_string());
 
-    let client = match reqwest::Client::builder()
+    let client = match crate::tls::http_client_builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
     {

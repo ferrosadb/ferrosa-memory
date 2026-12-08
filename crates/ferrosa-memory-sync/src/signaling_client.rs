@@ -285,7 +285,7 @@ impl HttpSignalingClient {
         Self {
             base: base.into().trim_end_matches('/').to_string(),
             credential,
-            http: reqwest::Client::new(),
+            http: ferrosa_memory_core::tls::http_client(),
         }
     }
 

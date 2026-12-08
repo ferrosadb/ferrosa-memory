@@ -103,7 +103,7 @@ impl EmbeddingClient {
     /// The HTTP client is configured with a 10-second timeout to fail fast
     /// if the embedding endpoint is unavailable (FMEA F25).
     pub fn new(config: &EmbeddingConfig) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::tls::http_client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("failed to build HTTP client");

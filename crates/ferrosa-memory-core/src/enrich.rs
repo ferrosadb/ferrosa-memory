@@ -110,7 +110,7 @@ struct ChatMessage {
 impl EnrichLlm {
     fn new(base_url: &str, model: &str) -> Self {
         Self {
-            http: reqwest::Client::builder()
+            http: crate::tls::http_client_builder()
                 .timeout(std::time::Duration::from_secs(120))
                 .build()
                 .unwrap_or_default(),

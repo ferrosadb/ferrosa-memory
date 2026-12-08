@@ -43,7 +43,9 @@ dirs = { workspace = true }
 scylla = { workspace = true }
 openssl = { workspace = true }
 tokio-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
+# `tls`: the process's one crypto provider and the HTTP client builder.
+rustls = { workspace = true }
+webpki-roots = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 ordered-float = { workspace = true }
@@ -70,4 +72,4 @@ proptest = "1"
 # bug-http-parser-rejects-split-send spec's acceptance criterion
 # is a Python http.client POST over HTTPS, so we need a throwaway
 # cert to exercise the TLS path end-to-end.
-rcgen = "0.14"
+rcgen = { workspace = true }

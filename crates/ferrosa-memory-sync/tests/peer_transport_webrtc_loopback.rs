@@ -1,6 +1,6 @@
 //! MAAS-T-25b — loopback integration test for the concrete `webrtc-rs` path.
 //!
-//! Stands up two in-process `RTCPeerConnection`s and performs **real**
+//! Stands up two in-process peer connections from the stack and performs **real**
 //! ICE/DTLS/SCTP over UDP loopback: the offerer seals a pack and sends it
 //! through [`RtcDataChannel`] + [`PeerTransport`]; the answerer's
 //! [`PackReceiver`] reassembles, AEAD-opens, and ingests it.
@@ -32,13 +32,10 @@ use ferrosa_memory_sync::peer_transport::webrtc::{PackReceiver, RtcDataChannel, 
 use ferrosa_memory_sync::peer_transport::{AssemblerLimits, PeerTransport, SendLimits};
 use ferrosa_memory_sync::replication::{PackBuildParams, TeacherSelection, build_and_seal};
 
-use tokio::sync::Notify;
-use webrtc::api::APIBuilder;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::interceptor::registry::Registry;
-use webrtc::peer_connection::configuration::RTCConfiguration;
+use ferrosa_memory_sync::rtc_stack::{
+    AddressFamilies, ChannelPolicy, Gathering, InboundPolicy, OfferGathering, Overflow,
+    PeerProfile, PeerStack,
+};
 
 fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
@@ -130,48 +127,50 @@ fn sealed_pack() -> (PackRef, Vec<u8>, ChannelAttestation) {
     (pack_ref, ikm, attestation)
 }
 
-fn build_api() -> webrtc::api::API {
-    use webrtc::api::setting_engine::SettingEngine;
-    use webrtc::ice::mdns::MulticastDnsMode;
-    use webrtc::ice::network_type::NetworkType;
-
-    let mut media = MediaEngine::default();
-    let registry =
-        register_default_interceptors(Registry::new(), &mut media).expect("interceptors");
-    // Disable mDNS so host candidates are real loopback/LAN IPs (mDNS `.local`
-    // candidates don't resolve in-process), and pin to UDP4 for determinism.
-    let mut se = SettingEngine::default();
-    se.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
-    se.set_network_types(vec![NetworkType::Udp4]);
-    // Same-machine: gather 127.0.0.1 candidates so ICE checks can complete even
-    // when the host has no usable routable interface in the test sandbox.
-    se.set_include_loopback_candidate(true);
-    APIBuilder::new()
-        .with_media_engine(media)
-        .with_interceptor_registry(registry)
-        .with_setting_engine(se)
-        .build()
+/// A pack channel, but the same SCTP over the same kind of path as the control
+/// channel, so it is built the one way this system builds a peer connection:
+/// through the stack, with the packet budget already applied. IPv4 and the
+/// loopback candidate, so ICE completes on a host with no routable interface.
+fn build_stack() -> PeerStack {
+    PeerStack::build(&PeerProfile {
+        families: AddressFamilies::Ipv4,
+        loopback: true,
+        ice_timeouts: None,
+        gathering: Gathering::AllInterfaces,
+    })
+    .expect("stack")
 }
+
+/// What the learner side uses: one frame at a time, never shedding.
+/// The pack channel's send mark, and the transport's buffered bound: one
+/// number, as `peer_session` builds it.
+const SEND_MARK: usize = 256 * 1024;
+
+const POLICY: ChannelPolicy = ChannelPolicy {
+    inbound: InboundPolicy {
+        capacity: 64,
+        overflow: Overflow::Backpressure,
+    },
+    send_mark: SEND_MARK,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real ICE/DTLS/SCTP over UDP loopback; run with --ignored"]
 async fn loopback_full_pack_send_assemble_open_ingest() {
-    // rustls 0.23 needs an explicit process-global CryptoProvider when both
-    // ring and aws-lc-rs are present in the dependency tree (they are here).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ferrosa_memory_core::tls::install_crypto_provider().expect("install the TLS crypto provider");
 
     let (pack_ref, ikm, attestation) = sealed_pack();
 
-    let api = build_api();
-    let config = RTCConfiguration::default();
-    let pc_off = Arc::new(
-        api.new_peer_connection(config.clone())
-            .await
-            .expect("off pc"),
-    );
-    let pc_answerer = Arc::new(api.new_peer_connection(config).await.expect("answerer pc"));
+    let stack = build_stack();
+    let (pc_off, _refused) = stack
+        .new_peer_connection(Vec::new(), POLICY)
+        .await
+        .expect("off pc");
+    let (pc_answerer, mut incoming) = stack
+        .new_peer_connection(Vec::new(), POLICY)
+        .await
+        .expect("answerer pc");
 
-    // Answerer: install a PackReceiver on the inbound data channel.
     let receiver = Arc::new(PackReceiver::new(
         MemStore::default(),
         Secret::new(ikm),
@@ -184,69 +183,32 @@ async fn loopback_full_pack_send_assemble_open_ingest() {
         },
         16 * 1024,
     ));
-    let recv_for_cb = receiver.clone();
-    pc_answerer.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
-        let recv = recv_for_cb.clone();
-        Box::pin(async move {
-            recv.install(&dc);
-        })
-    }));
 
-    // Offerer: create the data channel and wait for it to open.
-    let dc = pc_off
-        .create_data_channel("pack", None)
-        .await
-        .expect("create dc");
-    let opened = Arc::new(Notify::new());
-    let opened_sig = opened.clone();
-    dc.on_open(Box::new(move || {
-        let opened_sig = opened_sig.clone();
-        Box::pin(async move {
-            opened_sig.notify_waiters();
-        })
-    }));
+    // Offerer: create the data channel. Non-trickle offer and answer: the
+    // stack waits for gathering so every host candidate is in the SDP.
+    let (dc, _offerer_inbox) = pc_off.create_channel("pack").await.expect("create dc");
+    let offer = pc_off.offer(OfferGathering::Complete).await.expect("offer");
+    let answer = pc_answerer.answer(&offer).await.expect("answer");
+    pc_off.accept_answer(&answer).await.expect("accept answer");
 
-    // SDP offer/answer dance — NON-trickle: wait for ICE gathering to complete
-    // so all host candidates are embedded in the SDP (robust on loopback; avoids
-    // trickle-candidate ordering races).
-    let mut gather_off = pc_off.gathering_complete_promise().await;
-    let offer = pc_off.create_offer(None).await.expect("offer");
-    pc_off.set_local_description(offer).await.expect("off sld");
-    let _ = gather_off.recv().await;
-    let local_off = pc_off.local_description().await.expect("off local desc");
-    pc_answerer
-        .set_remote_description(local_off)
+    // Answerer: serve the PackReceiver from the inbound channel's inbox.
+    let (_answerer_dc, inbox) = tokio::time::timeout(Duration::from_secs(15), incoming.next())
         .await
-        .expect("answerer srd");
+        .expect("inbound channel in time")
+        .expect("inbound channel");
+    tokio::spawn(receiver.clone().serve(inbox));
 
-    let mut gather_answerer = pc_answerer.gathering_complete_promise().await;
-    let answer = pc_answerer.create_answer(None).await.expect("answer");
-    pc_answerer
-        .set_local_description(answer)
-        .await
-        .expect("answerer sld");
-    let _ = gather_answerer.recv().await;
-    let local_answerer = pc_answerer
-        .local_description()
-        .await
-        .expect("answerer local desc");
-    pc_off
-        .set_remote_description(local_answerer)
-        .await
-        .expect("off srd");
-
-    // Wait for the channel to open (bounded).
-    tokio::time::timeout(Duration::from_secs(15), opened.notified())
+    dc.wait_open(Duration::from_secs(15))
         .await
         .expect("data channel opened");
 
     // Send the sealed pack over the real channel through the transport core.
     let max_frame_payload = 16 * 1024usize;
-    let rtc = RtcDataChannel::attach(dc.clone(), 256 * 1024).await;
+    let rtc = RtcDataChannel::attach(dc.clone(), SEND_MARK);
     let mut transport = PeerTransport::new(
         rtc,
         SendLimits {
-            max_buffered_bytes: 256 * 1024,
+            max_buffered_bytes: SEND_MARK,
             max_frame_payload,
             max_chunks: 8192,
         },
@@ -273,6 +235,6 @@ async fn loopback_full_pack_send_assemble_open_ingest() {
     );
     assert_eq!(h.packs_failed, 0, "no failures expected; health={h:?}");
 
-    let _ = pc_off.close().await;
-    let _ = pc_answerer.close().await;
+    pc_off.close().await.expect("close offerer");
+    pc_answerer.close().await.expect("close answerer");
 }

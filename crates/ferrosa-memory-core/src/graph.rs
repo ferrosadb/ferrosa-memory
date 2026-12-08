@@ -77,7 +77,7 @@ impl GraphClient {
     /// depend on graph endpoint availability. Individual graph operations still
     /// fail loudly through their normal request paths if the endpoint is down.
     pub fn from_config(config: &GraphConfig) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls::http_client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()?;
 

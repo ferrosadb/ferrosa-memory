@@ -88,7 +88,9 @@ pub struct LlmClient {
 impl LlmClient {
     pub fn new(config: LlmConfig) -> anyhow::Result<Self> {
         let timeout = Duration::from_secs(config.timeout_seconds.clamp(1, 300));
-        let http = reqwest::Client::builder().timeout(timeout).build()?;
+        let http = ferrosa_memory_core::tls::http_client_builder()
+            .timeout(timeout)
+            .build()?;
         Ok(Self { config, http })
     }
 

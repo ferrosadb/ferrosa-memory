@@ -135,6 +135,9 @@ struct FixtureSmokeConfig<'a> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // First, before anything can build a TLS config: the process's one rustls
+    // provider (aws-lc-rs, post-quantum hybrid first). See ferrosa_memory_core::tls.
+    ferrosa_memory_core::tls::install_crypto_provider()?;
     let cli = Cli::parse();
     match cli.command {
         Some(Command::FixtureSmoke {

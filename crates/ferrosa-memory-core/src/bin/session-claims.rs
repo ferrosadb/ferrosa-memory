@@ -201,6 +201,9 @@ async fn already_filed(store: &CqlKnowledgeStore, ctx: &TenantContext) -> Result
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // First, before anything can build a TLS config: the process's one rustls
+    // provider (aws-lc-rs, post-quantum hybrid first). See ferrosa_memory_core::tls.
+    ferrosa_memory_core::tls::install_crypto_provider()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let all = args.iter().any(|a| a == "--all");

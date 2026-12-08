@@ -45,6 +45,9 @@ struct Cli {
 }
 
 fn main() -> anyhow::Result<()> {
+    // First, before anything can build a TLS config: the process's one rustls
+    // provider (aws-lc-rs, post-quantum hybrid first). See ferrosa_memory_core::tls.
+    ferrosa_memory_core::tls::install_crypto_provider()?;
     let cli = parse_args(std::env::args().skip(1));
     match cli.command {
         Command::Setup => setup(&cli),

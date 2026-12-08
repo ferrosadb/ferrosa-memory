@@ -97,6 +97,7 @@ pub mod tenant_provision;
 pub mod test_cluster;
 pub mod tier_store;
 pub mod tiers;
+pub mod tls;
 pub mod transport;
 pub mod turn_chain;
 pub mod types;

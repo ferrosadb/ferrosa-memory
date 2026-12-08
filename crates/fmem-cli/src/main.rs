@@ -84,6 +84,9 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // First, before anything can build a TLS config: the process's one rustls
+    // provider (aws-lc-rs, post-quantum hybrid first). See ferrosa_memory_core::tls.
+    ferrosa_memory_core::tls::install_crypto_provider()?;
     let cli = Cli::parse();
     let root = settings::root();
 
@@ -140,7 +143,7 @@ async fn login(cli: &Cli, root: &Path, label: Option<&str>) -> Result<()> {
     println!("identity: {}", group(&fingerprint));
     println!();
 
-    let client = reqwest::Client::builder()
+    let client = ferrosa_memory_core::tls::http_client_builder()
         .build()
         .context("building the HTTP client")?;
 
@@ -268,7 +271,7 @@ async fn devices(cli: &Cli, root: &Path) -> Result<()> {
         &identity, "GET", path, b"", timestamp, &nonce,
     );
 
-    let client = reqwest::Client::builder()
+    let client = ferrosa_memory_core::tls::http_client_builder()
         .build()
         .context("building the HTTP client")?;
     let request = signed.pairs().into_iter().fold(

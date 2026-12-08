@@ -5523,7 +5523,7 @@ async fn handle_smart_ingest<S: crate::storage::Storage>(
         .map(|s| s.to_string());
 
     let ner_config = crate::smart_ingest::NerConfig {
-        http: reqwest::Client::builder()
+        http: crate::tls::http_client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_default(),
@@ -6896,7 +6896,7 @@ async fn generate_judge_text(
     // judge-on-by-default search skips the rerank in ~seconds instead of
     // hanging for the full request timeout. A reachable-but-slow judge still
     // gets the full `timeout` to generate once connected.
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client_builder()
         .timeout(timeout)
         .connect_timeout(std::time::Duration::from_secs(
             JUDGE_CONNECT_TIMEOUT_SECONDS,

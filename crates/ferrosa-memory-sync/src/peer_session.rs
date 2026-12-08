@@ -42,24 +42,17 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2_kdf::{Digest, Sha256};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use ferrosa_memory_core::remote_identity::{
     InstancePublicIdentity, InstanceSigningIdentity, PublicKeyFingerprint, SignedEnvelope,
 };
 
-use webrtc::api::APIBuilder;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::data_channel::data_channel_message::DataChannelMessage;
-use webrtc::data_channel::data_channel_state::RTCDataChannelState;
-use webrtc::ice_transport::ice_server::RTCIceServer;
-use webrtc::interceptor::registry::Registry;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use crate::rtc_stack::{
+    AddressFamilies, ChannelInbox, ChannelPolicy, Gathering, IceServer, InboundPolicy, InboxEnd,
+    OfferGathering, Overflow, PeerProfile, PeerStack, RtcChannel, RtcPeer,
+};
 
 use crate::learner_ingest::{ChannelAttestation, PackApplyStore};
 use crate::pack_crypto::{CipherFloor, Secret};
@@ -281,9 +274,9 @@ fn verify_peer_hello(
 // Channel plumbing
 // ---------------------------------------------------------------------------
 
-/// Inbound routing installed as the channel's single permanent `on_message`
-/// handler: text frames go to the control inbox; binary frames go to the pack
-/// receiver once one is armed (early binary is a loud protocol violation).
+/// Inbound routing, the one reader of the channel's inbox: text frames go to
+/// the control inbox; binary frames go to the pack receiver once one is armed
+/// (early binary is a loud protocol violation).
 struct InboundRouter<S: PackApplyStore + Send + Sync + 'static> {
     control_tx: mpsc::UnboundedSender<ControlFrame>,
     receiver: std::sync::Mutex<Option<Arc<PackReceiver<S>>>>,
@@ -303,44 +296,58 @@ impl<S: PackApplyStore + Send + Sync + 'static> InboundRouter<S> {
         }
     }
 
-    fn install(self: &Arc<Self>, dc: &Arc<RTCDataChannel>) {
-        let router = self.clone();
-        dc.on_message(Box::new(move |msg: DataChannelMessage| {
-            let router = router.clone();
-            Box::pin(async move {
-                if msg.is_string {
-                    match serde_json::from_slice::<ControlFrame>(&msg.data) {
-                        Ok(frame) => {
-                            let _ = router.control_tx.send(frame);
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "malformed control frame dropped");
-                        }
-                    }
+    /// Start reading the channel's inbox. The task ends with the channel.
+    fn spawn(self: &Arc<Self>, inbox: ChannelInbox) {
+        tokio::spawn(Arc::clone(self).serve(inbox));
+    }
+
+    async fn serve(self: Arc<Self>, mut inbox: ChannelInbox) {
+        loop {
+            let message = match inbox.recv().await {
+                Ok(message) => message,
+                Err(InboxEnd::Closed) => return,
+                Err(InboxEnd::Overflowed) => {
+                    tracing::warn!("pack session channel closed: inbound queue overflowed");
                     return;
                 }
-                let receiver = match router.receiver.lock() {
-                    Ok(slot) => slot.clone(),
-                    Err(_) => None,
-                };
-                match receiver {
-                    Some(r) => r.handle_frame_bytes(&msg.data).await,
-                    // Binary before the bind completes is a protocol
-                    // violation — dropped loudly, never buffered or parsed.
-                    None => tracing::warn!("binary frame before channel bind — dropped"),
+            };
+            if message.is_text {
+                match serde_json::from_slice::<ControlFrame>(&message.data) {
+                    Ok(frame) => {
+                        // The driver dropping its receiver means the session
+                        // already ended; nothing reads frames after that.
+                        if self.control_tx.send(frame).is_err() {
+                            tracing::debug!("control frame after the session driver ended");
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "malformed control frame dropped");
+                    }
                 }
-            })
-        }));
+                continue;
+            }
+            let receiver = match self.receiver.lock() {
+                Ok(slot) => slot.clone(),
+                Err(_) => {
+                    tracing::error!("pack receiver slot is poisoned; binary frame dropped");
+                    None
+                }
+            };
+            match receiver {
+                Some(r) => r.handle_frame_bytes(&message.data).await,
+                // Binary before the bind completes is a protocol
+                // violation — dropped loudly, never buffered or parsed.
+                None => tracing::warn!("binary frame before channel bind — dropped"),
+            }
+        }
     }
 }
 
-async fn send_control(
-    dc: &Arc<RTCDataChannel>,
-    frame: &ControlFrame,
-) -> Result<(), PeerSessionError> {
+async fn send_control(dc: &RtcChannel, frame: &ControlFrame) -> Result<(), PeerSessionError> {
     let text = serde_json::to_string(frame)
         .map_err(|e| PeerSessionError::Transfer(format!("control encode: {e}")))?;
-    dc.send_text(text)
+    dc.send_text(&text)
         .await
         .map_err(|e| PeerSessionError::Rtc(format!("control send: {e}")))?;
     Ok(())
@@ -357,35 +364,53 @@ async fn next_control(
         .ok_or(PeerSessionError::Rtc("channel closed".into()))
 }
 
-fn build_rtc_api(cfg: &PeerSessionConfig) -> Result<webrtc::api::API, PeerSessionError> {
-    use webrtc::api::setting_engine::SettingEngine;
-    use webrtc::ice::mdns::MulticastDnsMode;
-    use webrtc::ice::network_type::NetworkType;
-
-    let mut media = MediaEngine::default();
-    let registry = register_default_interceptors(Registry::new(), &mut media)
-        .map_err(|e| PeerSessionError::Rtc(format!("interceptors: {e}")))?;
-    let mut se = SettingEngine::default();
-    se.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
-    se.set_network_types(vec![NetworkType::Udp4]);
-    if cfg.allow_loopback {
-        se.set_include_loopback_candidate(true);
+/// What a pack session's peer connection needs from the stack.
+///
+/// This channel is `maas-pack`, not the control channel, but it is the same
+/// SCTP over the same kind of path, so it comes from the same stack and the
+/// same packet budget. IPv4 only, as it has always been.
+fn peer_profile(cfg: &PeerSessionConfig) -> PeerProfile {
+    PeerProfile {
+        families: AddressFamilies::Ipv4,
+        loopback: cfg.allow_loopback,
+        ice_timeouts: None,
+        gathering: Gathering::AllInterfaces,
     }
-    Ok(APIBuilder::new()
-        .with_media_engine(media)
-        .with_interceptor_registry(registry)
-        .with_setting_engine(se)
-        .build())
 }
 
-fn rtc_config(cfg: &PeerSessionConfig) -> RTCConfiguration {
-    RTCConfiguration {
-        ice_servers: vec![RTCIceServer {
-            urls: cfg.stun_urls.clone(),
-            ..Default::default()
-        }],
-        ..Default::default()
+fn build_peer_stack(cfg: &PeerSessionConfig) -> Result<PeerStack, PeerSessionError> {
+    PeerStack::build(&peer_profile(cfg)).map_err(PeerSessionError::Rtc)
+}
+
+/// Messages the `maas-pack` channel queues before the router reads them.
+///
+/// The router ingests one frame at a time; while it is busy the queue fills,
+/// and then the channel stops reading the association instead of dropping a
+/// frame. A pack lost mid-stream is a failed session, so nothing here may
+/// shed load.
+const PACK_INBOX_MESSAGES: usize = 64;
+
+/// What the `maas-pack` channel holds unacknowledged before a send waits.
+///
+/// The connection's send mark and the transport's buffered bound are the one
+/// number, so the transport's backpressure waits on the channel's own room.
+const PACK_SEND_MARK_BYTES: usize = 256 * 1024;
+
+fn pack_channel_policy() -> ChannelPolicy {
+    ChannelPolicy {
+        inbound: InboundPolicy {
+            capacity: PACK_INBOX_MESSAGES,
+            overflow: Overflow::Backpressure,
+        },
+        send_mark: PACK_SEND_MARK_BYTES,
     }
+}
+
+fn ice_servers(cfg: &PeerSessionConfig) -> Result<Vec<IceServer>, PeerSessionError> {
+    Ok(vec![IceServer {
+        urls: cfg.stun_urls.clone(),
+        ..Default::default()
+    }])
 }
 
 /// Poll `take_signals` until a matcher yields, within `deadline`.
@@ -464,46 +489,26 @@ pub async fn run_teacher_session<S: SignalingApi>(
     })?;
 
     // 2. Connect (offerer, non-trickle).
-    let rtc_api = build_rtc_api(cfg)?;
-    let pc = Arc::new(
-        rtc_api
-            .new_peer_connection(rtc_config(cfg))
-            .await
-            .map_err(|e| PeerSessionError::Rtc(format!("new_peer_connection: {e}")))?,
-    );
-    let dc = pc
-        .create_data_channel("maas-pack", None)
+    // The teacher opens the channel and accepts none: dropping the incoming
+    // half has the stack close any the learner opens.
+    let (pc, _refused) = build_peer_stack(cfg)?
+        .new_peer_connection(ice_servers(cfg)?, pack_channel_policy())
         .await
-        .map_err(|e| PeerSessionError::Rtc(format!("create_data_channel: {e}")))?;
-    let opened = Arc::new(Notify::new());
-    {
-        let opened = opened.clone();
-        dc.on_open(Box::new(move || {
-            let opened = opened.clone();
-            Box::pin(async move {
-                opened.notify_waiters();
-            })
-        }));
-    }
+        .map_err(|e| PeerSessionError::Rtc(format!("new_peer_connection: {e}")))?;
+    let (dc, inbox) = pc
+        .create_channel("maas-pack")
+        .await
+        .map_err(PeerSessionError::Rtc)?;
     let (control_tx, mut control_rx) = mpsc::unbounded_channel();
     // The teacher never receives pack frames; the router still guards them.
     let router: Arc<InboundRouter<NullApplyStore>> = InboundRouter::new(control_tx);
-    router.install(&dc);
+    router.spawn(inbox);
 
-    let mut gather = pc.gathering_complete_promise().await;
-    let offer = pc
-        .create_offer(None)
+    let local_sdp = pc
+        .offer(OfferGathering::Complete)
         .await
-        .map_err(|e| PeerSessionError::Rtc(format!("create_offer: {e}")))?;
-    pc.set_local_description(offer)
-        .await
-        .map_err(|e| PeerSessionError::Rtc(format!("set_local_description: {e}")))?;
-    let _ = gather.recv().await;
-    let local = pc
-        .local_description()
-        .await
-        .ok_or_else(|| PeerSessionError::Rtc("missing local description".into()))?;
-    api.post_signal(session_id, &BrokerSignal::SdpOffer(local.sdp.clone()))
+        .map_err(PeerSessionError::Rtc)?;
+    api.post_signal(session_id, &BrokerSignal::SdpOffer(local_sdp.clone()))
         .await?;
 
     let answer_sdp = poll_signal(
@@ -518,19 +523,17 @@ pub async fn run_teacher_session<S: SignalingApi>(
         },
     )
     .await?;
-    let answer = RTCSessionDescription::answer(answer_sdp.clone())
-        .map_err(|e| PeerSessionError::Rtc(format!("answer sdp: {e}")))?;
-    pc.set_remote_description(answer)
+    pc.accept_answer(&answer_sdp)
         .await
-        .map_err(|e| PeerSessionError::Rtc(format!("set_remote_description: {e}")))?;
+        .map_err(PeerSessionError::Rtc)?;
 
-    if !wait_channel_open(&dc, &opened, cfg.connect_timeout).await {
+    if !wait_channel_open(&dc, cfg.connect_timeout).await {
         close_quietly(&pc).await;
         return Err(PeerSessionError::NatTraversalFailed);
     }
 
     // 3. Bind: signed hello exchange (first traffic, before any pack bytes).
-    let offer_hash = sha256_hex(local.sdp.as_bytes());
+    let offer_hash = sha256_hex(local_sdp.as_bytes());
     let answer_hash = sha256_hex(answer_sdp.as_bytes());
     let (eph_secret, eph_pub) = fresh_ephemeral();
     let payload = HelloPayload {
@@ -596,11 +599,11 @@ pub async fn run_teacher_session<S: SignalingApi>(
     )
     .map_err(|e| PeerSessionError::Transfer(format!("build_and_seal: {e}")))?;
 
-    let rtc = RtcDataChannel::attach(dc.clone(), 256 * 1024).await;
+    let rtc = RtcDataChannel::attach(dc.clone(), PACK_SEND_MARK_BYTES);
     let mut transport = PeerTransport::new(
         rtc,
         SendLimits {
-            max_buffered_bytes: 256 * 1024,
+            max_buffered_bytes: PACK_SEND_MARK_BYTES,
             max_frame_payload: cfg.max_frame_payload,
             max_chunks: 8192,
         },
@@ -664,37 +667,12 @@ where
     let teacher_fp = view.teacher_fingerprint.clone();
 
     // 2. Connect (answerer, non-trickle).
-    let rtc_api = build_rtc_api(cfg)?;
-    let pc = Arc::new(
-        rtc_api
-            .new_peer_connection(rtc_config(cfg))
-            .await
-            .map_err(|e| PeerSessionError::Rtc(format!("new_peer_connection: {e}")))?,
-    );
+    let (pc, mut incoming) = build_peer_stack(cfg)?
+        .new_peer_connection(ice_servers(cfg)?, pack_channel_policy())
+        .await
+        .map_err(|e| PeerSessionError::Rtc(format!("new_peer_connection: {e}")))?;
     let (control_tx, mut control_rx) = mpsc::unbounded_channel();
     let router: Arc<InboundRouter<ST>> = InboundRouter::new(control_tx);
-    let (dc_tx, mut dc_rx) = mpsc::unbounded_channel::<Arc<RTCDataChannel>>();
-    let opened = Arc::new(Notify::new());
-    {
-        let router = router.clone();
-        let opened = opened.clone();
-        pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
-            let router = router.clone();
-            let opened = opened.clone();
-            let dc_tx = dc_tx.clone();
-            Box::pin(async move {
-                router.install(&dc);
-                let opened_inner = opened.clone();
-                dc.on_open(Box::new(move || {
-                    let opened_inner = opened_inner.clone();
-                    Box::pin(async move {
-                        opened_inner.notify_waiters();
-                    })
-                }));
-                let _ = dc_tx.send(dc);
-            })
-        }));
-    }
 
     let offer_sdp = poll_signal(
         api,
@@ -708,42 +686,31 @@ where
         },
     )
     .await?;
-    let offer = RTCSessionDescription::offer(offer_sdp.clone())
-        .map_err(|e| PeerSessionError::Rtc(format!("offer sdp: {e}")))?;
-    pc.set_remote_description(offer)
-        .await
-        .map_err(|e| PeerSessionError::Rtc(format!("set_remote_description: {e}")))?;
-    let mut gather = pc.gathering_complete_promise().await;
-    let answer = pc
-        .create_answer(None)
-        .await
-        .map_err(|e| PeerSessionError::Rtc(format!("create_answer: {e}")))?;
-    pc.set_local_description(answer)
-        .await
-        .map_err(|e| PeerSessionError::Rtc(format!("set_local_description: {e}")))?;
-    let _ = gather.recv().await;
-    let local = pc
-        .local_description()
-        .await
-        .ok_or_else(|| PeerSessionError::Rtc("missing local description".into()))?;
-    api.post_signal(session_id, &BrokerSignal::SdpAnswer(local.sdp.clone()))
+    let local_sdp = pc.answer(&offer_sdp).await.map_err(PeerSessionError::Rtc)?;
+    api.post_signal(session_id, &BrokerSignal::SdpAnswer(local_sdp.clone()))
         .await?;
 
-    let dc = match tokio::time::timeout(cfg.connect_timeout, dc_rx.recv()).await {
-        Ok(Some(dc)) => dc,
+    let dc = match tokio::time::timeout(cfg.connect_timeout, incoming.next()).await {
+        Ok(Some((dc, inbox))) => {
+            router.spawn(inbox);
+            dc
+        }
         _ => {
             close_quietly(&pc).await;
             return Err(PeerSessionError::NatTraversalFailed);
         }
     };
-    if !wait_channel_open(&dc, &opened, cfg.connect_timeout).await {
+    // The teacher opens one channel. Any further one is closed by the stack,
+    // because nothing reads `incoming` after this.
+    drop(incoming);
+    if !wait_channel_open(&dc, cfg.connect_timeout).await {
         close_quietly(&pc).await;
         return Err(PeerSessionError::NatTraversalFailed);
     }
 
     // 3. Bind.
     let offer_hash = sha256_hex(offer_sdp.as_bytes());
-    let answer_hash = sha256_hex(local.sdp.as_bytes());
+    let answer_hash = sha256_hex(local_sdp.as_bytes());
     let (eph_secret, eph_pub) = fresh_ephemeral();
     let payload = HelloPayload {
         session_id,
@@ -888,50 +855,26 @@ impl PackApplyStore for NullApplyStore {
     }
 }
 
-/// Wait for a data channel to be open, immune to the lost-notification race:
-/// `Notify::notify_waiters` only wakes CURRENT waiters, and SCTP can open the
-/// channel before the driver reaches its await — so subscribe first, then
-/// check `ready_state`, then wait.
-async fn wait_channel_open(
-    dc: &Arc<RTCDataChannel>,
-    opened: &Arc<Notify>,
-    deadline: Duration,
-) -> bool {
-    let start = tokio::time::Instant::now();
-    loop {
-        let notified = opened.notified();
-        if dc.ready_state() == RTCDataChannelState::Open {
-            return true;
+/// Wait for a data channel to be open. The stack publishes the channel's
+/// state on a watch, so an open that happened before this call is seen.
+async fn wait_channel_open(dc: &RtcChannel, deadline: Duration) -> bool {
+    match dc.wait_open(deadline).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "pack channel did not open");
+            false
         }
-        let remaining = match deadline.checked_sub(start.elapsed()) {
-            Some(r) if !r.is_zero() => r,
-            _ => return false,
-        };
-        // Re-check state at least every 250ms in case the open notification
-        // fired on a handler registered after the state change.
-        let slice = remaining.min(Duration::from_millis(250));
-        let _ = tokio::time::timeout(slice, notified).await;
     }
 }
 
 /// Wait for the peer to close after the final receipt handshake. The learner
 /// must keep the channel alive after sending `Complete`; closing immediately
 /// can discard that last control frame before the teacher receives it.
-async fn wait_channel_closed(dc: &Arc<RTCDataChannel>, deadline: Duration) -> bool {
-    let start = tokio::time::Instant::now();
-    loop {
-        if dc.ready_state() == RTCDataChannelState::Closed {
-            return true;
-        }
-        let remaining = match deadline.checked_sub(start.elapsed()) {
-            Some(r) if !r.is_zero() => r,
-            _ => return false,
-        };
-        tokio::time::sleep(remaining.min(Duration::from_millis(250))).await;
-    }
+async fn wait_channel_closed(dc: &RtcChannel, deadline: Duration) -> bool {
+    dc.wait_closed(deadline).await
 }
 
-async fn close_quietly(pc: &Arc<RTCPeerConnection>) {
+async fn close_quietly(pc: &RtcPeer) {
     if let Err(e) = pc.close().await {
         tracing::debug!(error = %e, "peer connection close");
     }
@@ -941,6 +884,27 @@ async fn close_quietly(pc: &Arc<RTCPeerConnection>) {
 mod tests {
     use super::*;
     use ferrosa_memory_core::remote_identity::InstanceId;
+
+    /// The pack session's stack, pinned field by field: what it built before
+    /// the stack had one constructor.
+    #[test]
+    fn peer_profile_is_pinned() {
+        let cfg = PeerSessionConfig::default();
+        assert_eq!(
+            peer_profile(&cfg),
+            PeerProfile {
+                families: AddressFamilies::Ipv4,
+                loopback: cfg.allow_loopback,
+                ice_timeouts: None,
+                gathering: Gathering::AllInterfaces,
+            }
+        );
+        let looped = PeerSessionConfig {
+            allow_loopback: true,
+            ..Default::default()
+        };
+        assert!(peer_profile(&looped).loopback);
+    }
 
     fn identity(seed: u128) -> InstanceSigningIdentity {
         InstanceSigningIdentity::generate(InstanceId(Uuid::from_u128(seed)))

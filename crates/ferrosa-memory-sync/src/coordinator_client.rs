@@ -299,7 +299,7 @@ impl CoordinatorClient {
         let Some(config) = CoordinatorConfig::discover(prefix)? else {
             return Ok(None);
         };
-        let http = reqwest::Client::builder()
+        let http = ferrosa_memory_core::tls::http_client_builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| CoordinatorError::Transport(e.to_string()))?;

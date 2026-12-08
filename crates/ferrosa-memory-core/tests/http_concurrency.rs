@@ -190,11 +190,11 @@ async fn https_split_send_post_gets_response() {
         // Test scope: accept any cert. Production clients pin via CA.
         let mut root_store = rustls::RootCertStore::empty();
         let cert = rustls::pki_types::CertificateDer::from(
-            rustls_pemfile::certs(&mut std::io::Cursor::new(cert_pem.as_bytes()))
-                .next()
-                .unwrap()
-                .unwrap()
-                .to_vec(),
+            <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::from_pem_slice(
+                cert_pem.as_bytes(),
+            )
+            .unwrap()
+            .to_vec(),
         );
         root_store.add(cert).unwrap();
         let config = ClientConfig::builder()
@@ -355,11 +355,11 @@ async fn https_initialize_then_initialized_notification_same_connection() {
         use tokio_rustls::rustls::{self, ClientConfig};
         let mut root_store = rustls::RootCertStore::empty();
         let cert = rustls::pki_types::CertificateDer::from(
-            rustls_pemfile::certs(&mut std::io::Cursor::new(cert_pem.as_bytes()))
-                .next()
-                .unwrap()
-                .unwrap()
-                .to_vec(),
+            <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::from_pem_slice(
+                cert_pem.as_bytes(),
+            )
+            .unwrap()
+            .to_vec(),
         );
         root_store.add(cert).unwrap();
         let c = ClientConfig::builder()

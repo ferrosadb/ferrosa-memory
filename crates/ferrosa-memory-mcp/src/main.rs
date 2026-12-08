@@ -163,7 +163,7 @@ impl SparqlPassthrough {
             http_url,
             username,
             password,
-            client: reqwest::Client::new(),
+            client: ferrosa_memory_core::tls::http_client(),
         }
     }
 
@@ -3497,6 +3497,9 @@ FERROSA_MEMORY_CONFIG (or ferrosa-memory.toml in the working directory).\n\n\
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // First, before anything can build a TLS config: the process's one rustls
+    // provider (aws-lc-rs, post-quantum hybrid first). See ferrosa_memory_core::tls.
+    ferrosa_memory_core::tls::install_crypto_provider()?;
     // Before tracing init and before any config/storage work, so the output is
     // a single clean line a caller can parse rather than log-interleaved.
     if let Some(output) = cli_meta_output(std::env::args().skip(1)) {
@@ -4542,7 +4545,7 @@ enabled = false
                 .unwrap();
         });
 
-        let response = reqwest::Client::new()
+        let response = ferrosa_memory_core::tls::http_client()
             .post(format!("http://{addr}/sparql"))
             .body("SELECT ?s WHERE { ?s ?p ?o }")
             .send()

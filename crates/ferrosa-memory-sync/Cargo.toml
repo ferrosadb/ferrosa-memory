@@ -14,8 +14,8 @@ ferrosa-control-vocabulary = { path = "../ferrosa-control-vocabulary" }
 # would corrupt exactly the control sequences the emulator needs.
 base64 = "0.23"
 ferrosa-memory-core = { path = "../ferrosa-memory-core" }
-# For the SessionExtension seam: a dyn-compatible async trait. Already in the
-# tree via webrtc; this makes the dependency an explicit one.
+# For the SessionExtension seam, and webrtc 0.21's event handler and data
+# channel traits: dyn-compatible async traits.
 async-trait = "0.1"
 # A PTY, not piped stdio. Programs line-buffer and emit progress only when they
 # believe they are on a terminal; piped output arrives in 8 KiB lumps minutes
@@ -47,20 +47,21 @@ rand = { workspace = true }
 # MaaS P2P WebRTC transport (MAAS-T-25b). Optional — only the concrete
 # RTCDataChannel binding needs it; the transport core is dependency-free.
 webrtc = { workspace = true, optional = true }
+rtc = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 # MAAS-T-36 peer session: broker signaling client + signed-ephemeral DH IKM.
 reqwest = { workspace = true, optional = true }
 x25519-dalek = { workspace = true, optional = true }
-# Explicit DTLS crypto-provider selection when the workspace feature graph
-# contains both Ring and AWS-LC through independent clients.
-rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
+# Test servers' config types. The provider is
+# `ferrosa_memory_core::tls::crypto_provider` (aws-lc-rs).
+rustls = { workspace = true, optional = true }
 
 [features]
 # Pulls the webrtc-rs ICE/DTLS/SCTP/SRTP stack and enables the concrete
 # `peer_transport::webrtc` channel. Enabled by default because the
 # `memory-sync` binary's control-listen command requires it.
 default = ["webrtc-transport"]
-webrtc-transport = ["dep:webrtc", "dep:bytes", "dep:reqwest", "dep:x25519-dalek", "dep:rustls"]
+webrtc-transport = ["dep:webrtc", "dep:rtc", "dep:bytes", "dep:reqwest", "dep:x25519-dalek", "dep:rustls"]
 
 [lib]
 name = "ferrosa_memory_sync"
@@ -72,6 +73,10 @@ path = "src/main.rs"
 
 [dev-dependencies]
 proptest = "1"
+# `tests/pq_key_exchange.rs`: a self-signed TLS server that reports the group
+# the production signaling client negotiates.
+rcgen = { workspace = true }
+rustls = { workspace = true }
 tempfile = { workspace = true }
 # `test-util` gives the paused clock. The peer-loss tests turn on a ten-second
 # grace period; without it they would take ten real seconds each and would be

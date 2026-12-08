@@ -152,7 +152,7 @@ impl HttpMcpClient {
     /// Create an HTTP MCP client connected to the given URL.
     pub fn new(url: &str) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: ferrosa_memory_core::tls::http_client(),
             url: url.to_string(),
             next_id: 1,
             basic_auth: None,

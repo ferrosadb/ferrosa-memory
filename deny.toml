@@ -19,11 +19,7 @@ feature-depth = 1
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
-ignore = [
-    # rustls-pemfile is unmaintained but no safe upgrade exists yet — upstream
-    # rustls-pki-types since 1.9.0 replaces it, but our transitive deps still pull it in.
-    { id = "RUSTSEC-2025-0134", reason = "No safe upgrade path yet" },
-]
+ignore = []
 [licenses]
 # Workspace crates don't declare `license = ...` individually — they're
 # private. Skip license checks on them.
@@ -59,4 +55,7 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/ferrosadb/scylla-rust-driver",
+    # webrtc 0.21.1 with the connect-latency and socket-release fixes, and its
+    # rtc submodule from ferrosadb/rtc; pinned by rev in Cargo.toml.
+    "https://github.com/ferrosadb/webrtc",
 ]

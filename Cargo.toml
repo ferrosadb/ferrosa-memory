@@ -16,8 +16,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 
-# HTTP client (embedding endpoint)
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# HTTP client (embedding endpoint). `-no-provider`: reqwest's `rustls-tls`
+# silently falls back to rustls's ring provider, which has no post-quantum key
+# exchange (deprecated in rustls 0.23.48). Every client is built by
+# `ferrosa_memory_core::tls::http_client_builder`, which hands reqwest a TLS
+# config on the aws-lc-rs provider; one that bypasses it panics with "No
+# provider set" instead of quietly negotiating X25519.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
+# The one TLS provider: aws-lc-rs, X25519MLKEM768 first (`prefer-post-quantum`).
+# No crate in the workspace enables `ring` on rustls; see `ferrosa_memory_core::tls`.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
+webpki-roots = "1"
+# Self-signed certificates, on the same aws-lc-rs backend.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 
 # Logging
 tracing = "0.1"
@@ -61,12 +72,17 @@ rand = "0.8"
 # MaaS P2P WebRTC transport (ferrosa-memory-sync, behind the `webrtc-transport`
 # feature so non-P2P builds don't pull the ICE/DTLS/SCTP/SRTP tree). Provides
 # the concrete RTCDataChannel that backs peer_transport::DataChannel (MAAS-T-25b).
-# Held at 0.17 deliberately. 0.20 restructured the crate into a thin async
-# layer over a Sans-I/O `rtc` core: webrtc::api, webrtc::interceptor and
-# webrtc::ice_transport are gone, APIBuilder became PeerConnectionBuilder, and
-# every on_*() callback became a PeerConnectionEventHandler method. That is a
-# port of the P2P event model, not an upgrade. See .github/dependabot.yml.
-webrtc = "0.17"
+# 0.21: a thin async layer over the Sans-I/O `rtc` core. 0.17's dtls pinned
+# elliptic-curve 0.13 (crypto-bigint 0.5, RUSTSEC-2026-0387), x25519-dalek 2
+# (curve25519-dalek 4, RUSTSEC-2026-0620) and, through webrtc-util, nix 0.26
+# (pin-utils). Only `crate::rtc_stack` in ferrosa-memory-sync names its types.
+# Taken from the public fork by [patch] below, for the ICE socket-release and
+# SCTP fixes.
+# `crypto-aws-lc-rs`: the same backend as every other TLS path, so rustls is
+# built without its ring provider. DTLS 1.2 itself has no post-quantum key
+# exchange on either backend; rtc-dtls uses rustls only to verify certificates.
+webrtc = { version = "0.21", default-features = false, features = ["runtime-tokio", "crypto-aws-lc-rs"] }
+rtc = { version = "0.21", default-features = false }
 bytes = "1"
 # digest 0.11 changed finalize() output to hybrid_array::Array, which doesn't
 # implement LowerHex — encode digests via hex::encode instead of "{:x}".
@@ -112,7 +128,6 @@ openssl = { version = "0.10", features = ["vendored"] }
 
 # TLS
 tokio-rustls = "0.26"
-rustls-pemfile = "2"
 
 # WebSocket (viz dashboard)
 tokio-tungstenite = "0.30"
@@ -133,6 +148,10 @@ tempfile = "3"
 # "Support for custom types is not yet implemented".
 # Upstream PR: https://github.com/scylladb/scylla-rust-driver/pull/1624
 [patch.crates-io]
+# webrtc 0.21.1 with the connect-latency and socket-release fixes, and its rtc
+# submodule from ferrosadb/rtc (both public). Remove when upstream ships them.
+webrtc = { git = "https://github.com/ferrosadb/webrtc", rev = "8b0bc4b8ff33742948baa7a44127f8dfe58e1d37" }
+rtc = { git = "https://github.com/ferrosadb/webrtc", rev = "8b0bc4b8ff33742948baa7a44127f8dfe58e1d37" }
 # Rev 6b28c385 is the merge of ferrosadb/scylla-rust-driver#7 into
 # ferrosa/0.15 (1b146bf1 plus six commits): chrono is optional in `scylla`
 # (RUSTSEC-2026-0543), history::TimePoint is SystemTime and date printing

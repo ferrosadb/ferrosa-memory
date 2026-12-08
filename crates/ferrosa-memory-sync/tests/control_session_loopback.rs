@@ -193,7 +193,7 @@ fn config() -> ControlSessionConfig {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real ICE/DTLS/SCTP over UDP loopback; run with --ignored"]
 async fn direct_control_bind_and_ping_pong() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ferrosa_memory_core::tls::install_crypto_provider().expect("install the TLS crypto provider");
     let broker = Arc::new(Broker::default());
     let account_id = Uuid::new_v4();
     let controller_device_id = Uuid::new_v4();
