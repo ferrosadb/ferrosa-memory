@@ -171,7 +171,7 @@ fetch a full schema with `{"names":["search"]}`. When `has_more` is true, send
 the returned `hint.next_arguments` unchanged; it includes the opaque,
 catalog-versioned cursor. Final pages include a named-schema lookup hint, and a
 stale cursor returns current version plus safe restart arguments. See the
-[tool catalog architecture](specs/tool-catalog-pagination/README.md).
+the tool catalog contract.
 
 | Group | Tools | Purpose |
 |-------|-------|---------|
@@ -253,203 +253,75 @@ it, and stops if you say so; see [`docs/agent-hooks.md`](docs/agent-hooks.md).
 
 See [`skills/README.md`](skills/README.md).
 
-## Quick Start
-
-### Build
+## Install
 
 ```sh
-cargo build --workspace
+curl -fsSL https://downloads.ferrosa.ai/memory/install.sh | bash
 ```
 
-### Run (stdio mode, for Claude Code)
+That installs the free, standalone memory service — the `ferrosa-memory-mcp`
+server and the `fmem` CLI — from a checksum-verified release tarball into
+`~/.ferrosa-memory`, writes a config template, and prints exactly which files
+to edit to connect your MCP services. Nothing else is installed: no VMs, no
+product components.
+
+Supported: macOS (Apple silicon and Intel) and Linux (musl, with a glibc
+fallback). Pin a version or move the install root with `FERROSA_MEMORY_VERSION`
+and `FERROSA_MEMORY_PREFIX`. Build from source instead? See
+[Development](#development) below.
+
+### Configure your MCP services
+
+The installer prints these steps; they are two files.
+
+**1. The memory server** — `~/.ferrosa-memory/config/ferrosa-memory.toml`
+
+```toml
+[ferrosa]
+contact_points = ["localhost:9042"]   # your Ferrosa instance
+keyspace = "agent_memory"
+```
+
+Start it:
 
 ```sh
-# Create a config file
-cp examples/ferrosa-memory.toml ./ferrosa-memory.toml
-# Edit contact_points to your Ferrosa instance
-
-# Run
-cargo run --bin ferrosa-memory-mcp
+~/.ferrosa-memory/bin/ferrosa-memory-mcp                    # stdio
+FERROSA_MEMORY_CONFIG=~/.ferrosa-memory/config/ferrosa-memory.toml \
+  ~/.ferrosa-memory/bin/ferrosa-memory-mcp                  # explicit config
 ```
 
-### Run (Shared HTTP mode)
+**2. Your agent's MCP config** — the file your harness already reads:
 
-```sh
-cp examples/ferrosa-memory-http.toml ./ferrosa-memory-http.toml
-cp examples/http-auth-single-tenant.toml ./http-auth.toml
-# Update TLS paths, contact points, graph URL, and the single auth principal.
-# This example maps ferrosa_user to the default stdio tenant, preserving data
-# already written with config/ferrosa-memory.example.toml.
+Claude Code (`.mcp.json` in the project, or `~/.claude.json`):
 
-FERROSA_MEMORY_CONFIG=./ferrosa-memory-http.toml cargo run --bin ferrosa-memory-mcp
-# Listens on port 8765 by default and exposes:
-#   GET /health
-#   GET /healthz/live
-#   GET /healthz/ready
-#   POST /mcp
+```json
+{"mcpServers": {"ferrosa-memory": {
+  "command": "/Users/you/.ferrosa-memory/bin/ferrosa-memory-mcp",
+  "env": {"FERROSA_MEMORY_CONFIG": "/Users/you/.ferrosa-memory/config/ferrosa-memory.toml"}}}}
 ```
 
-For a binary install, do not replace the generated
-`~/.ferrosa/config/http-auth.toml` with the repository example. The installer
-provisions that file and the installed config with one matching per-install
-tenant. The HTTP-auth comments in
-`~/.ferrosa/config/ferrosa-memory.toml` contain the exact reconciliation
-command to run after changing transport or auth settings. The published
-templates are available without a source checkout at
-`~/.ferrosa/share/ferrosa-memory/examples/`.
-
-For a shared deployment with separate tenant data, start from
-[`examples/http-auth.toml`](examples/http-auth.toml) or
-[`examples/http-auth-multi-tenant.toml`](examples/http-auth-multi-tenant.toml).
-Seed or migrate data into each listed tenant before clients connect; principal
-credentials select that tenant and cannot see the local single-user tenant.
-Shared HTTP startup is fail-closed. The binary refuses to bind the listener unless all of the following are true:
-
-- `server.require_tls = true`
-- `server.cert_path` and `server.key_path` are set
-- `server.auth_file` is set
-- `server.tenant_id` is omitted
-
-For a source checkout, run `./setup.sh --config <path>` after building or
-upgrading. Setup reconciles the per-install tenant across the HTTP auth file,
-`[viz].tenant_id`, and agent-hook environment before restarting the service;
-it removes obsolete `server.tenant_id` fallbacks from HTTP configs. Hook
-verification sends a representative per-turn write and fails the setup rather
-than claiming success when that write is rejected.
-
-Probe semantics differ on purpose:
-
-- `GET /healthz/live` reports process liveness only
-- `GET /health` is an alias of `/healthz/live`
-- `GET /healthz/ready` returns HTTP 200 only after schema setup and the current serving session's transport, metadata, application point read, and tenant-registry point read succeed. HTTP 503 includes a sanitized JSON report with the connection generation, current phase and elapsed time, observed checks (unobserved checks are `null`), failure class, and the next scheduled retry when known. It does not require graph-table `MODIFY`; this CQL readiness report does not attest individual query endpoints or tenant-worker coverage. The library's existing `serve_http` API retains its boolean callback and text responses; `serve_http_with_readiness_report` opts into structured reports.
-- The structured report's `tenant_registry` observation is `null` until the first registry poll completes. It separately reports registration writes, adoption-marker writes, registry reads, traversal progress, the last successful read/full traversal, actual owned live worker tasks, and eligible tenants still pending in the current poll. A completed traversal does not imply complete worker coverage; unvisited pages remain uncounted, and disabled consolidation leaves pending worker coverage unknown. These observations do not change the database readiness boolean.
-- Registry discovery reads at most 32 rows and starts at most 32 new workers per poll by default. `FERROSA_REGISTRY_PAGE_SIZE` and `FERROSA_REGISTRY_MAX_NEW_WORKERS` configure those batch sizes (1–1024 rows and 1–32 new workers, respectively). There is no worker-population cap: existing tenant lease/backoff loops remain live while later registrations are discovered. Batch limits are policy defaults, not measured capacity or performance claims.
-
-Identity and counters (unauthenticated, like `/health`):
-
-- `GET /version` returns `{"version": "<workspace semver>", "git_sha": "<sha>"}`
-  from build-time values. `git_sha` comes from `FERROSA_BUILD_SHA` (or git at
-  build time) and is `null` when the build could not learn it, never a guess.
-- `GET /metrics` is the Prometheus scrape. It always carries
-  `ferrosa_memory_build_info{version,git_sha} 1`; every other series is a
-  labelled vector that appears once a tool call first records into it:
-  `ferrosa_memory_entity_upserts_total{tenant_id,result}` (result `new`,
-  `matched`, `updated`, `superseded`),
-  `ferrosa_memory_retrieval_latency_ms{strategy}` (strategy is the retrieval
-  tool: `hybrid_search`, `retrieve_entities`, `search_context_segments`,
-  `retrieve_fold_context`, `retrieve_skills_for_context`),
-  `ferrosa_memory_memo_hits_total` / `ferrosa_memory_memo_misses_total`
-  `{model_version,tenant_id}`, `ferrosa_memory_consolidation_runs_total{tenant_id,status}`,
-  and `ferrosa_memory_search_step_latency_ms{step}`.
-
-```sh
-curl -sk https://127.0.0.1:8765/version
-curl -sk https://127.0.0.1:8765/health
-curl -sk https://127.0.0.1:8765/healthz/live
-curl -sk https://127.0.0.1:8765/healthz/ready
-```
-
-Streaming and request safety defaults:
-
-| Limit | Default |
-|-------|---------|
-| Request body cap | 8 MiB |
-| Per-connection request budget | 30 seconds |
-| TLS accept budget | 10 seconds |
-| Per-IP rate limit | 50 requests/minute |
-| SPARQL passthrough response cap | 4 MiB |
-
-The shared HTTP template keeps `viz` disabled. If you enable it under HTTP mode, the viz listener stays loopback-only and requires an explicit `[viz].tenant_id`.
-
-For Podman-based container startup on macOS, prefer `PODMAN_COMPOSE_PROVIDER=podman-compose`
-so `podman compose` does not delegate to Docker Desktop's `docker-compose`.
-
-### Start On Login (macOS)
-
-```sh
-./scripts/install-launch-agent.sh
-```
-
-This installs a per-user `launchd` agent that, at login:
-
-- starts the Podman machine if needed
-- runs `podman compose up -d` from this repo
-- brings up the Ferrosa stack defined in [docker-compose.yml](docker-compose.yml)
-
-To remove it later:
-
-```sh
-./scripts/uninstall-launch-agent.sh
-```
-
-### Client Configs
-
-Shared HTTP example for Codex-compatible remote MCP clients:
+Codex (`~/.codex/config.toml`):
 
 ```toml
 [mcp_servers.ferrosa-memory]
-url = "https://ferrosa_user:ferrosa_user@memory.example.com:8765/mcp"
+command = "/Users/you/.ferrosa-memory/bin/ferrosa-memory-mcp"
 ```
 
-Use [`examples/codex-shared-http.toml`](examples/codex-shared-http.toml) as the copy-pasteable template. The URL encodes one seeded principal from [`examples/http-auth.toml`](examples/http-auth.toml), and it must point at `/mcp`.
+Any other MCP client: run the binary with `FERROSA_MEMORY_CONFIG` set and
+speak MCP over stdio — or serve HTTP (see [Configuration](#configuration)).
 
-- `ferrosa_user / ferrosa_user`: standard/shared operator client
-- `ferrosa_admin / ferrosa_admin`: admin-capable operator client for readiness or bootstrap checks
-
-Local stdio fallback for Claude Code:
-
-Add to `~/.claude/settings.json`:
-
-```json
-{
-  "mcpServers": {
-    "ferrosa-memory": {
-      "command": "/path/to/ferrosa-memory-mcp",
-      "env": {
-        "FERROSA_MEMORY_CONFIG": "/path/to/ferrosa-memory.toml"
-      }
-    }
-  }
-}
-```
-
-Use [`examples/claude-code-settings.json`](examples/claude-code-settings.json) with [`examples/ferrosa-memory.toml`](examples/ferrosa-memory.toml) for that local fallback path.
-
-### Modern MCP draft clients
-
-Draft clients can use the per-request HTTP protocol by adding the modern protocol headers and `_meta` fields to each JSON-RPC request. Start with `server/discover`:
+Verify:
 
 ```sh
-curl -sS -u ferrosa_user:ferrosa_user \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json' \
-  -H 'MCP-Protocol-Version: 2026-07-28' \
-  -H 'Mcp-Method: server/discover' \
-  --data '{
-    "jsonrpc":"2.0",
-    "id":1,
-    "method":"server/discover",
-    "params":{
-      "_meta":{
-        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
-        "io.modelcontextprotocol/clientCapabilities":{},
-        "io.modelcontextprotocol/clientInfo":{"name":"example-client","version":"0.1.0"}
-      }
-    }
-  }' \
-  https://memory.example.com:8765/mcp
+~/.ferrosa-memory/bin/ferrosa-memory-mcp --version
+~/.ferrosa-memory/bin/fmem doctor
 ```
 
-A successful discovery response advertises tools, prompts, resources, and `subscriptions/listen`. See [`docs/mcp-draft-support.md`](docs/mcp-draft-support.md) for complete examples, including `tools/call`, `prompts/get`, `resources/read`, and workspace task updates.
-
-### Database Setup
-
-Apply the DDL scripts against your Ferrosa instance:
-
-```sh
-cqlsh -f ddl/001_keyspace.cql
-cqlsh -f ddl/002_folds_entities.cql
-```
+For an auth-protected shared HTTP deployment, do not replace the generated
+`~/.ferrosa/config/http-auth.toml` with the repository example — the installed
+config and the auth file must carry one matching per-install tenant. The
+published templates are available without a source checkout at
+`~/.ferrosa-memory/share/`.
 
 ## Configuration
 
@@ -540,16 +412,13 @@ crates/
   ferrosa-memory-core/   Shared library, storage abstractions, tool handlers, HTTP/workbench
   ferrosa-memory-mcp/    MCP server binary
   fmem-cli/              The `fmem` command-line client
-  ferrosa-memory-p2p/    Peer-to-peer memory sharing: packs, pack crypto, peer sessions
-  ferrosa-peer-path/     WebRTC data-channel transport and its packet budget
   ferrosa-memory-batch/  Nightly routing guideline job
   ferrosa-memory-eval/   Evaluation runner and scenarios
 ddl/                     CQL schema definitions
-specs/                   Architecture, DSM, threat model, FMEA, project plan
-product/                 Product specification
 examples/                Config file templates
 skills/                  Portable agent skills (installed by install-memory.sh)
-docs/                    Guides (recall-quality.md), brand assets, the installer
+docs/                    Guides (recall-quality.md), brand assets, operations
+scripts/                 install.sh (the curl installer) and its test
 ```
 
 ## Security
@@ -563,7 +432,7 @@ The design addresses threats identified by MCPShield, MemoryGraft, and the LLM A
 - **Human-only approval** — rules and claims authorize only through a person approving from a controller device; agent tool calls and self-approval are refused
 - **Optional two-person rule** — with `enhanced_security_mode` on (`[security] enhanced_security_mode = true` in the config, or `FERROSA_MEMORY_ENHANCED_SECURITY_MODE=1`/`true` in the environment; the env var wins), a rule or claim authorizes only after approvals by two different controller devices of the same artifact kind, reference, and reviewed version, each with a required review note. The mode is read once at startup and logged with its source; changing it requires a restart, and disabling it does not cancel approvals recorded while it was on. The same device approving twice is refused with `duplicate_device_approval`, and artifacts waiting for their second approval stay unauthorized — fail closed.
 
-See [`specs/threat-model.md`](specs/threat-model.md) for the full STRIDE analysis.
+The security section above summarises the threat analysis.
 
 ## Research Foundation
 
@@ -577,7 +446,7 @@ The design is grounded in recent work on recursive language models, agent memory
 - **ACON** — failure-pair datasets for guideline refinement
 - **MCPShield / MemoryGraft** — MCP trust model, memory poisoning attacks
 
-Full citations in [`product/spec.md`](product/spec.md).
+Citations for the underlying research are listed above.
 
 ## Development
 
