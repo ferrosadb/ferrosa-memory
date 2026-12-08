@@ -52,41 +52,9 @@ ed25519-dalek = { version = "3", features = ["rand_core"] }
 # MAAS-T-36 peer session: signed-ephemeral X25519 DH derives the per-session
 # pack IKM; static_secrets lets us feed locally generated random bytes without
 # rand_core version coupling.
-x25519-dalek = { version = "3", features = ["static_secrets"] }
-rand_core = { version = "0.10", features = ["getrandom"] }
 
-# MaaS P2P transfer crypto (ferrosa-memory-sync). RustCrypto 0.10/0.12
-# generation — internally consistent AEAD + KDF stack (aead 0.5, digest 0.10).
-# Kept distinct from the workspace `sha2 = "0.11"` above (used by content
-# hashing elsewhere); the AEAD stack must use its own self-consistent digest.
-aes-gcm = "0.10"
-chacha20poly1305 = "0.10"
-hkdf = "0.12"
-sha2_kdf = { package = "sha2", version = "0.10" }
-aead = { version = "0.5", features = ["alloc"] }
-zeroize = { version = "1", features = ["derive"] }
-rand = "0.8"
 
-# MaaS P2P WebRTC transport (ferrosa-memory-sync, behind the `webrtc-transport`
-# feature so non-P2P builds don't pull the ICE/DTLS/SCTP/SRTP tree). Provides
-# the concrete RTCDataChannel that backs peer_transport::DataChannel (MAAS-T-25b).
-# Named only by `ferrosa_peer_path::{stack, settings}` (data channels, public)
-# and `ferrosa_control_vocabulary::media` (video, private); no other production
-# code in the workspace imports it, so a library upgrade is a change to those
-# three files.
-#
-# `rtc` is the sans-io core under webrtc 0.21, named directly only for what
-# webrtc does not re-export (the mDNS mode, the media sample and track types).
-# Both are caret requirements, not exact pins: webrtc itself depends on
-# `rtc ^0.21.1`, and two caret requirements inside one minor always unify to a
-# single `rtc` in the graph, so there is never a second core. The minor is the
-# boundary on purpose -- 0.x minors break API -- and nightly catches drift
-# within it.
-webrtc = { version = "0.21", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
-rtc = { version = "0.21", default-features = false }
-# webrtc 0.21's event handler and data channel are async-trait traits.
 async-trait = "0.1"
-bytes = "1"
 # digest 0.11 changed finalize() output to hybrid_array::Array, which doesn't
 # implement LowerHex — encode digests via hex::encode instead of "{:x}".
 hex = "0.4"
@@ -140,47 +108,9 @@ tempfile = "3"
 # Also carries ferrosadb/scylla-rust-driver#5: await_schema_agreement checks
 # before it sleeps, so a DDL on a node that already agrees no longer costs a
 # 200 ms interval (first-start migration 85 s -> see migration_drift t10b).
+rand = "0.8"
+
 [patch.crates-io]
-# The ferrosadb/webrtc fork is gone. It carried three 0.17 fixes, and the 0.21
-# registry release has an equivalent of each, each asserted by a test here
-# rather than assumed:
-#
-# ferrosadb/webrtc#4, dtls on elliptic-curve 0.14 so crypto-bigint is 0.7, not
-# the 0.5 that branches on secret values (RUSTSEC-2026-0387): 0.21's DTLS is
-# already on the current RustCrypto line; `cargo deny check` is the assertion.
-#
-# ferrosadb/webrtc#3, `set_sctp_mtu`: 0.21 has `SettingEngineBuilder::with_sctp_mtu`
-# with the same packet math. 0.21 raises a low value with a warning instead of
-# refusing it, so the fork's 508-byte floor is enforced in `path::settings`.
-# The budget reaching the wire is `control_frame_path_mtu`.
-#
-# ferrosadb/webrtc#2, the per-packet log flood on teardown: 0.21's SCTP is
-# sans-io and has no send loop of its own to keep running against a closed conn.
-#
-# ferrosadb/webrtc#1, a closed ICE agent keeping one UDP socket per candidate
-# (243 of 256 descriptors in ten hours, then empty answers): 0.21's driver owns
-# the sockets and `close()` stops it. `closing_releases_every_socket` in
-# `path::stack` counts them through a recording runtime.
-#
-# The fork is back for 0.21.1, for two connect-latency fixes upstream has not
-# released (t_5baa8881, t_eae67d95):
-#
-# - the driver flushes writes that events and reads produce before it sleeps,
-#   and drains the core before the TURN relayer. Without it each handshake
-#   step (DTLS start, SCTP INIT, DCEP open) waited for an unrelated timer.
-# - a DTLS client sends its ClientHello when the pair is selected, not on the
-#   next timeout. The listener answers, so it is the DTLS client: this is its
-#   side of the handshake.
-#
-# Both crates come from ONE git source, the webrtc fork whose `rtc` submodule
-# is ferrosadb/rtc. Patching `rtc` from ferrosadb/rtc directly would give the
-# graph two `rtc` packages, since webrtc's path dependency resolves inside its
-# own checkout. Pinned by rev. Branches: ferrosadb/webrtc
-# fix/ice-stale-transaction (ferrosadb/webrtc#5), ferrosadb/rtc
-# fix/ice-nominate-on-success (ferrosadb/rtc#1).
-# ferrosa-mobile pins the same rev.
-webrtc = { git = "https://github.com/ferrosadb/webrtc", rev = "1b54ef4b01bbf0ef0d88de90b2ca9fe07275b283" }
-rtc = { git = "https://github.com/ferrosadb/webrtc", rev = "1b54ef4b01bbf0ef0d88de90b2ca9fe07275b283" }
 scylla = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "7f610215" }
 scylla-cql = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "7f610215" }
 scylla-macros = { git = "https://github.com/ferrosadb/scylla-rust-driver", rev = "7f610215" }
