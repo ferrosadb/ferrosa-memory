@@ -50,9 +50,13 @@ else
   version="${FERROSA_INSTALL_VERSION:?FERROSA_INSTALL_VERSION required with FERROSA_INSTALL_TARBALL}"
   target="${FERROSA_INSTALL_TARGET:?FERROSA_INSTALL_TARGET required with FERROSA_INSTALL_TARBALL}"
   asset="ferrosa-memory-${version}-${target}.tar.gz"
-  cp "$TARBALL/$asset" "$WORK/releases-tmp" 2>/dev/null || { mkdir -p "$WORK/releases"; cp "$TARBALL/$asset" "$WORK/releases/"; }
-  [ -f "$WORK/releases/$asset" ] || { mkdir -p "$WORK/releases"; cp "$TARBALL/$asset" "$WORK/releases/"; }
-  [ -f "$TARBALL/SHA256SUMS" ] && cp "$TARBALL/SHA256SUMS" "$WORK/releases/" || fail "no SHA256SUMS beside the tarball"
+  # FERROSA_INSTALL_TARBALL is a directory laid out like the release feed:
+  # releases/<asset> + releases/SHA256SUMS (the layout the installer fetches).
+  mkdir -p "$WORK/releases"
+  [ -f "$TARBALL/releases/$asset" ] && cp "$TARBALL/releases/$asset" "$WORK/releases/" \
+    || fail "no $asset under $TARBALL/releases/"
+  [ -f "$TARBALL/releases/SHA256SUMS" ] && cp "$TARBALL/releases/SHA256SUMS" "$WORK/releases/" \
+    || fail "no SHA256SUMS under $TARBALL/releases/"
   echo "$version" > "$WORK/latest-version"
 fi
 pass "artifact ready: $asset"
