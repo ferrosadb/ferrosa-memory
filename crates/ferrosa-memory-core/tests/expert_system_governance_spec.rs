@@ -1,6 +1,6 @@
 //! Expert-system governance contract tests.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use ferrosa_memory_core::dispatch::{SessionState, dispatch};
 use ferrosa_memory_core::expert_system;
 use ferrosa_memory_core::storage::Storage;
@@ -9,7 +9,10 @@ use ferrosa_memory_core::types::{ClaimStatus, TenantContext, TypedEdge};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// A request reaching a running server, which installed the single-approver
+/// default at startup before it served anything.
 fn test_ctx() -> TenantContext {
+    ferrosa_memory_core::enhanced_security::install_single_approver_for_tests();
     TenantContext {
         tenant_id: Uuid::new_v4(),
         session_origin: "http:alice".into(),
@@ -76,26 +79,25 @@ async fn tu007_claim_state_transitions_enforce_runtime_gating() {
     let default_list = unwrap_tool_result(default_list);
     assert_eq!(default_list["count"], 0);
 
-    let approved = dispatch(
-        "tools/call",
-        json!({
-            "name": "manage_approvals",
-            "arguments": {
-                "action": "record",
-                "artifact_kind": "claim",
-                "artifact_ref": "claim-1",
-                "decision": "approved",
-                "session_scope": session_id,
-            }
-        }),
+    // Approved by a person on the control channel. The MCP tool can no longer
+    // approve (t_1e3244f0); `human_only_approval_spec` pins that refusal.
+    let approved = expert_system::record_human_approval(
         &store,
         &ctx,
-        &session,
+        &expert_system::HumanApprover::control_device(Uuid::new_v4()),
+        expert_system::ApprovalTarget::Claim {
+            claim_id: "claim-1",
+            session_id,
+        },
+        ferrosa_memory_core::types::ApprovalDecision::Approved,
+        "confirmed",
     )
     .await
     .unwrap();
-    let approved = unwrap_tool_result(approved);
-    assert_eq!(approved["approval"]["decision"], "approved");
+    assert_eq!(
+        approved.decision,
+        ferrosa_memory_core::types::ApprovalDecision::Approved
+    );
 
     let approved_list = dispatch(
         "tools/call",
@@ -119,6 +121,10 @@ async fn tu007_claim_state_transitions_enforce_runtime_gating() {
 
 /// T-U-008
 /// Approval reviewer identity must come from auth context only.
+///
+/// Recorded as a rejection: an agent-path approval is refused outright now
+/// (t_1e3244f0), and the reviewer stamping this pins is the same for any
+/// decision the tool may still record.
 #[tokio::test]
 async fn tu008_approval_reviewer_is_auth_derived() {
     let store = MockStorage::new();
@@ -133,7 +139,7 @@ async fn tu008_approval_reviewer_is_auth_derived() {
                 "action": "record",
                 "artifact_kind": "rule",
                 "artifact_ref": "custom-related-1",
-                "decision": "approved",
+                "decision": "rejected",
                 "reviewer": "mallory",
             }
         }),
@@ -228,7 +234,7 @@ async fn tu010_explanation_bounds_emit_metrics() {
                     dst_id: dst,
                     weight: 1.0,
                     metadata: None,
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -287,18 +293,30 @@ async fn tc003_approval_log_stays_authoritative_over_mirror() {
     dispatch(
         "tools/call",
         json!({
-            "name": "manage_approvals",
+            "name": "manage_claims",
             "arguments": {
-                "action": "record",
-                "artifact_kind": "claim",
-                "artifact_ref": "claim-authority",
-                "decision": "approved",
-                "session_scope": session_id,
+                "action": "put",
+                "claim_id": "claim-authority",
+                "claim_text": "the approval log is authoritative",
+                "session_id": session_id,
             }
         }),
         &store,
         &ctx,
         &session,
+    )
+    .await
+    .unwrap();
+    expert_system::record_human_approval(
+        &store,
+        &ctx,
+        &expert_system::HumanApprover::control_device(Uuid::new_v4()),
+        expert_system::ApprovalTarget::Claim {
+            claim_id: "claim-authority",
+            session_id,
+        },
+        ferrosa_memory_core::types::ApprovalDecision::Approved,
+        "reviewed",
     )
     .await
     .unwrap();
@@ -340,13 +358,13 @@ async fn tc003_approval_log_stays_authoritative_over_mirror() {
         entity_embedding: None,
         confidence: 1.0,
         state: ferrosa_memory_core::types::MemoryState::Active,
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
         description: None,
         description_embedding: None,
         tags: vec![],
         properties: json!({ "decision": ClaimStatus::Approved }),
         content_hash: None,
-        updated_at: Some(Utc::now()),
+        updated_at: Some(jiff::Timestamp::now()),
         scope: ferrosa_memory_core::types::EntityScope::Global,
         ingested_by_session: Some(session_id),
     };
@@ -495,4 +513,60 @@ async fn tc005_query_surfaces_reject_writes_and_scope_breaks() {
     .unwrap();
     assert_eq!(scoped["count"], 0);
     assert_eq!(scoped["rows"].as_array().unwrap().len(), 0);
+}
+
+/// A successful governed write must schedule the consolidation it makes due.
+///
+/// Regression guard for the frozen oracle in `tool_registry_contract.rs`: an
+/// approval record mutates stored state, so the session must be marked dirty and
+/// a consolidation request upserted. Before this, `manage_approvals` was
+/// classified read-only and neither happened — the write succeeded and the
+/// follow-up pass silently never ran.
+#[tokio::test]
+async fn a_recorded_approval_dirties_the_session_and_queues_consolidation() {
+    let store = MockStorage::new();
+    let ctx = test_ctx();
+    let session = SessionState::default();
+    let session_id = Uuid::new_v4();
+
+    assert!(
+        !session.dirty.load(std::sync::atomic::Ordering::Relaxed),
+        "a fresh session is not dirty"
+    );
+
+    let result = dispatch(
+        "tools/call",
+        json!({
+            "name": "manage_approvals",
+            "arguments": {
+                "action": "record",
+                "artifact_kind": "rule",
+                "artifact_ref": "custom-related-1",
+                "decision": "rejected",
+                "session_id": session_id.to_string(),
+            }
+        }),
+        &store,
+        &ctx,
+        &session,
+    )
+    .await
+    .unwrap();
+    let result = unwrap_tool_result(result);
+    assert_eq!(result["approval"]["artifact_ref"], "custom-related-1");
+
+    // Given the write succeeded, it must be treated as a write: the idle
+    // consolidation pass is now due for this session.
+    assert!(
+        session.dirty.load(std::sync::atomic::Ordering::Relaxed),
+        "a successful approval record must dirty the session"
+    );
+    let pending = store
+        .consolidation_request_get(&ctx, session_id)
+        .await
+        .expect("consolidation request lookup succeeds");
+    assert!(
+        pending.is_some(),
+        "a successful approval record must queue a consolidation request"
+    );
 }

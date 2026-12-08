@@ -155,7 +155,7 @@ pub fn grade(traces: &[ToolCallTrace]) -> ToolUsageScore {
             total_calls: 0,
             unnecessary_calls: 0,
             total_tokens: 0,
-            total_latency: Duration::ZERO,
+            total_latency: jiff::SignedDuration::ZERO,
             efficiency: 1.0,
         };
     }
@@ -179,7 +179,7 @@ pub fn grade(traces: &[ToolCallTrace]) -> ToolUsageScore {
         total_calls,
         unnecessary_calls,
         total_tokens,
-        total_latency: Duration::from_millis(total_latency_ms),
+        total_latency: jiff::SignedDuration::from_millis(total_latency_ms),
         efficiency,
     }
 }

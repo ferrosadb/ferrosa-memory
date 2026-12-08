@@ -3,23 +3,41 @@ repos:
     rev: v5.0.0
     hooks:
       - id: trailing-whitespace
+        stages: [pre-commit]
       - id: end-of-file-fixer
+        stages: [pre-commit]
       - id: check-yaml
+        stages: [pre-commit]
       - id: check-toml
+        stages: [pre-commit]
       - id: check-merge-conflict
+        stages: [pre-commit]
       - id: check-added-large-files
         args: ['--maxkb=500']
+        stages: [pre-commit]
 
   - repo: https://github.com/codespell-project/codespell
     rev: v2.4.1
     hooks:
       - id: codespell
         args: ['--skip=Cargo.lock,target', '--ignore-words-list=wit,allEdges,crate,ser']
+        stages: [pre-commit]
 
   - repo: https://github.com/compilerla/conventional-pre-commit
     rev: v4.0.0
     hooks:
       - id: conventional-pre-commit
+        stages: [commit-msg]
+
+  # Semver: the same header rule scripts/semver-bump computes bumps from. There
+  # is no local bump requirement: the release bot bumps main after each merge
+  # from the PR title (see CONTRIBUTING.md "Versioning").
+  - repo: local
+    hooks:
+      - id: semver-commit-msg
+        name: semver-bump commit message (Conventional Commit header)
+        entry: python3 scripts/semver-bump --check-message
+        language: system
         stages: [commit-msg]
 
   - repo: local
@@ -30,6 +48,7 @@ repos:
         language: system
         types: [rust]
         pass_filenames: false
+        stages: [pre-commit]
 
       - id: cargo-clippy
         name: cargo clippy
@@ -37,6 +56,7 @@ repos:
         language: system
         types: [rust]
         pass_filenames: false
+        stages: [pre-commit]
 
 
       - id: cargo-clippy-prepush
@@ -59,23 +79,45 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-push]
+      # nextest, not `cargo test`: its default profile is the one CI runs, and
+      # it leaves out needs_<requirement> modules (see .config/nextest.toml).
+      # All targets, not --lib --bins: tests/*.rs is where most tests live.
       - id: cargo-test
-        name: cargo test
-        entry: cargo test --workspace --lib --bins
+        name: cargo nextest (default profile)
+        entry: cargo nextest run --workspace --all-features
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+      - id: no-ignored-tests
+        name: "no ignored tests; every needs_* module has a profile and a CI step"
+        entry: bash .github/scripts/check-no-ignored-tests.sh
         language: system
         pass_filenames: false
         stages: [pre-push]
 
-  # The same check CI runs, run locally: a version that has drifted from its
-  # tag is cheapest to notice before it is pushed. One script, two callers --
+  # The same check CI runs, run locally: a version that has fallen BEHIND the
+  # latest release tag is cheapest to notice before it is pushed. One script, two callers --
   # a second implementation is how the local rule and the gate come to
   # disagree about what "in step" means.
   - repo: local
     hooks:
       - id: version-sync
-        name: workspace version matches the latest release tag
+        name: workspace version is at or above the latest release tag
         entry: .github/scripts/check-version-sync.sh
         language: system
         pass_filenames: false
         # Only when the thing it reads actually changes.
         files: '^Cargo\.toml$'
+        stages: [pre-commit]
+
+  # Refuse to add a new spec to this published repository. The private specs
+  # tree lives in the coordination repo; see the script header for why.
+  - repo: local
+    hooks:
+      - id: published-specs-guard
+        name: no new specs in a published repo
+        entry: .github/scripts/check-published-specs.sh
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]

@@ -3,20 +3,31 @@ name = "fmem-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "fmem"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 ferrosa-memory-core = { path = "../ferrosa-memory-core" }
-ferrosa-memory-sync = { path = "../ferrosa-memory-sync" }
+# Without the WebRTC stack: fmem uses the key, signing and pack modules only,
+# and the memory server's fan-out mux links this crate for enrolled gateways.
+# The uid and private-directory checks the mux applies to a remote's credential
+# file, so `fmem remote credential` writes exactly what the mux will read; and
+# `fmem broker`, the broker's policy file and its editor.
 
 anyhow.workspace = true
+base64 = "0.23"
+rand = "0.8"
+jiff = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
@@ -24,3 +35,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# The enrolment round trip signs a fixture provider's registration.
+ed25519-dalek = { workspace = true }

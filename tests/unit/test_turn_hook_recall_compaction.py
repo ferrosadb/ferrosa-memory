@@ -146,7 +146,13 @@ class RecallCompactionTests(unittest.TestCase):
 
         entity_call = [call for call in client.calls if call[0] == "ingest_entities"]
         self.assertEqual(len(entity_call), 1)
-        self.assertIn("Assistant: The root cause is fixed.", entity_call[0][1]["entities"][0]["context"])
+        # The turn entity is not necessarily first: the same call also carries the
+        # project entity for the cwd. Selecting by type is what makes this about the
+        # turn, rather than about ingest_entities' ordering.
+        turn_entity = next(
+            entity for entity in entity_call[0][1]["entities"] if entity["entity_type"] == "turn"
+        )
+        self.assertIn("Assistant: The root cause is fixed.", turn_entity["context"])
 
     def test_transcript_tail_reads_codex_response_item_messages(self) -> None:
         lines = [

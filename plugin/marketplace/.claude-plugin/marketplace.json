@@ -1,0 +1,51 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "ferrosa",
+  "description": "Ferrosa's public plugins: Ferrosa Memory, Forge, and the Ferrosa workflow skills and rules.",
+  "owner": {
+    "name": "Ferrosa",
+    "url": "https://www.ferrosa.ai"
+  },
+  "plugins": [
+    {
+      "name": "ferrosa-memory",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/ferrosadb/ferrosa-memory.git",
+        "path": "plugin/ferrosa-memory"
+      },
+      "description": "Durable, typed agent memory on Ferrosa: the MCP server, turn-recording hooks and the memory skills.",
+      "category": "productivity"
+    },
+    {
+      "name": "ferrosa-memory-remote",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/ferrosadb/ferrosa-memory.git",
+        "path": "plugin/ferrosa-memory-remote"
+      },
+      "description": "Ferrosa Memory on a server you reach over HTTP: the MCP server at your URL, turn-recording hooks and the memory skills. Install this or ferrosa-memory, not both.",
+      "category": "productivity"
+    },
+    {
+      "name": "forge",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/ferrosadb/forge.git",
+        "path": "plugin/forge"
+      },
+      "description": "frg as an MCP server and CLI: token-bounded test, build, lint and log summaries, and the Forge task board.",
+      "category": "development"
+    },
+    {
+      "name": "ferrosa-workflow",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/bkearns/research.git",
+        "path": "plugins/ferrosa-workflow"
+      },
+      "description": "Deferred work on the Forge board, Forge checklists driven to done, test first, and forge-first / no-attribution rules as hooks.",
+      "category": "development"
+    }
+  ]
+}

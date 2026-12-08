@@ -26,7 +26,7 @@ fi
 
 if [[ ! -x "${BINARY_PATH}" ]]; then
     echo "error: ${BINARY_PATH} not found or not executable" >&2
-    echo "run: cargo build --package ferrosa-memory-mcp" >&2
+    echo "run: cargo build --package ferrosa-memory-mcp --bin ferrosa-memory-mcp" >&2
     exit 1
 fi
 

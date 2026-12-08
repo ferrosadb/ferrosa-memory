@@ -15,6 +15,36 @@ pub struct TenantContext {
     pub session_origin: String,
 }
 
+/// One immutable JSON-LD application revision stored by fmem.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplicationRevision {
+    pub application_id: String,
+    pub revision_id: String,
+    pub previous_revision: Option<String>,
+    pub digest: String,
+    pub context_uri: String,
+    pub document: serde_json::Value,
+    pub created_by: Uuid,
+    pub created_at: jiff::Timestamp,
+}
+
+/// Request to append a revision and atomically advance the tenant-scoped head.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplicationRevisionAppend {
+    pub application_id: String,
+    pub revision_id: String,
+    pub expected_head: Option<String>,
+    pub context_uri: String,
+    pub document: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ApplicationRevisionAppendResult {
+    Appended { revision: ApplicationRevision },
+    Conflict { current_head: Option<String> },
+}
+
 /// Status of a plan node in the hierarchy.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -35,8 +65,8 @@ pub struct PlanNode {
     pub goal_text: String,
     pub status: PlanStatus,
     pub outcome_summary: Option<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: jiff::Timestamp,
+    pub completed_at: Option<jiff::Timestamp>,
 }
 
 /// Durable lifecycle state for a session task.
@@ -92,10 +122,10 @@ pub struct SessionTask {
     pub client: SessionTaskClient,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome_summary: Option<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<jiff::Timestamp>,
 }
 
 /// A scoped, caller-friendly alias that resolves to a canonical fmem task id.
@@ -105,8 +135,8 @@ pub struct SessionTaskAlias {
     pub alias_scope: String,
     pub alias: String,
     pub task_id: Uuid,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 /// Explicit focus stack entry. Lower `stack_index` is closer to the foreground.
@@ -116,7 +146,7 @@ pub struct SessionTaskFocusEntry {
     pub stack_index: i32,
     pub task_id: Uuid,
     pub reason: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Append-only audit/recovery event for task lifecycle changes.
@@ -128,7 +158,7 @@ pub struct SessionTaskEvent {
     pub task_id: Option<Uuid>,
     pub event_type: String,
     pub payload: serde_json::Value,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Per-session behavior knobs for deterministic v1 task observation.
@@ -140,7 +170,7 @@ pub struct SessionTaskPolicy {
     pub max_active_before_subagents: i32,
     pub max_children_before_subagents: i32,
     pub confidence_threshold: f64,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: jiff::Timestamp,
 }
 
 impl Default for SessionTaskPolicy {
@@ -152,7 +182,7 @@ impl Default for SessionTaskPolicy {
             max_active_before_subagents: 5,
             max_children_before_subagents: 4,
             confidence_threshold: 0.72,
-            updated_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
         }
     }
 }
@@ -165,9 +195,9 @@ pub struct MemoEntry {
     pub result: String,
     pub result_embedding: Option<Vec<f32>>,
     pub hit_count: i64,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub last_hit_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: jiff::Timestamp,
+    pub last_hit_at: Option<jiff::Timestamp>,
+    pub expires_at: Option<jiff::Timestamp>,
 }
 
 /// Result of checking the memo cache.
@@ -212,8 +242,8 @@ pub struct FoldEntry {
     pub token_count: i32,
     pub compression_ratio: Option<f64>,
     pub status: FoldStatus,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub folded_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: jiff::Timestamp,
+    pub folded_at: Option<jiff::Timestamp>,
 }
 
 /// Summary returned by fold retrieval (without raw trajectory by default).
@@ -278,12 +308,12 @@ pub struct RetractionRecord {
     pub object_id: Uuid,
     pub object_type: String,
     pub session_id: Uuid,
-    pub retracted_at: chrono::DateTime<chrono::Utc>,
+    pub retracted_at: jiff::Timestamp,
     pub reason: String,
     pub actor: String,
     /// State the object was in before retraction, so restore can put it back.
     pub prior_state: String,
-    pub restorable_until: chrono::DateTime<chrono::Utc>,
+    pub restorable_until: jiff::Timestamp,
     pub forget_id: Uuid,
 }
 
@@ -313,8 +343,17 @@ pub struct ForgetJournalEntry {
     pub status: String,
     pub reason: String,
     pub actor: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+    /// Fencing token of the lease on this journal (migration 78): bumped by
+    /// every claim and renewal, which compare-and-set on the value they read.
+    /// `None` on a row written before the lease existed.
+    #[serde(default)]
+    pub lease_version: Option<i32>,
+    /// When the current holder's lease runs out (migration 78). `None` on a
+    /// row written before the lease existed.
+    #[serde(default)]
+    pub lease_expires_at: Option<jiff::Timestamp>,
 }
 
 /// Scope of an entity: session-local (default) or global to the tenant.
@@ -349,7 +388,7 @@ pub struct MemScene {
     /// scene matching. `None` when no member carried an embedding.
     #[serde(default)]
     pub scene_embedding: Option<Vec<f32>>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 impl MemScene {
@@ -367,9 +406,9 @@ pub struct ForesightFact {
     pub session_id: Uuid,
     pub fact_id: Uuid,
     pub content: String,
-    pub valid_from: Option<chrono::DateTime<chrono::Utc>>,
-    pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub valid_from: Option<jiff::Timestamp>,
+    pub valid_until: Option<jiff::Timestamp>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Grace window kept after a foresight fact's `valid_until` before its storage
@@ -377,6 +416,49 @@ pub struct ForesightFact {
 /// `foresight_list_session`) for a short while. Retrieval already hides it via
 /// `is_valid_at`, so this only affects raw row lifetime.
 pub const FORESIGHT_TTL_GRACE_SECS: i64 = 7 * 24 * 3600; // 7 days
+
+/// An extracted entity awaiting a decision.
+///
+/// Extraction does not decide. A candidate produced by NER or the LLM is stored
+/// here with the vocabulary term it claims to be and the evidence it came from;
+/// only a decision creates an entity. Without that separation a hallucinated name
+/// and an extracted one become indistinguishable in the entity store.
+///
+/// `evidence_text` is the CHUNK the span indexes into, not a reassembled document:
+/// a document-level offset is invalidated every time the chunker changes, and the
+/// chunker is allowed to change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityProposal {
+    pub tenant_id: Uuid,
+    pub session_id: Uuid,
+    pub proposal_id: Uuid,
+    pub entity_name: String,
+    /// The vocabulary term this candidate claims to be. The authority; the
+    /// extractor's own word for it is never stored as a type.
+    pub term_id: String,
+    pub term_kind: String,
+    pub extractor: String,
+    pub extractor_version: String,
+    pub evidence_text: String,
+    pub evidence_span_start: i32,
+    pub evidence_span_end: i32,
+    /// The chunk the span indexes into, for a document proposal.
+    pub chunk_ordinal: Option<i32>,
+    pub source_doc_id: String,
+    /// `proposed` until a decision moves it. A decided row keeps its reason, so an
+    /// acceptance is auditable rather than inferred from the entity existing.
+    pub status: String,
+    pub decided_by: Option<Uuid>,
+    pub decided_at: Option<jiff::Timestamp>,
+    pub decision_reason: Option<String>,
+    pub created_at: jiff::Timestamp,
+}
+
+/// Status of an [`EntityProposal`]. A string in storage so a future state does not
+/// require a schema change; these are the values the code writes.
+pub const PROPOSAL_PROPOSED: &str = "proposed";
+pub const PROPOSAL_ACCEPTED: &str = "accepted";
+pub const PROPOSAL_REJECTED: &str = "rejected";
 
 /// Upper bound on the per-row TTL we will set. Beyond this we set no TTL and let
 /// the row persist — both to stay within engine TTL limits and to never risk
@@ -386,7 +468,7 @@ pub const FORESIGHT_TTL_MAX_SECS: i64 = 630_720_000; // 20 years
 
 impl ForesightFact {
     /// True when `now` is within `[valid_from, valid_until]` (either bound open).
-    pub fn is_valid_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub fn is_valid_at(&self, now: jiff::Timestamp) -> bool {
         self.valid_from.is_none_or(|from| from <= now)
             && self.valid_until.is_none_or(|until| now <= until)
     }
@@ -402,7 +484,7 @@ impl ForesightFact {
     ///
     /// This is a storage-reclamation optimization layered under the read-time
     /// `is_valid_at` filter, which remains the correctness guarantee.
-    pub fn storage_ttl_seconds(&self, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+    pub fn storage_ttl_seconds(&self, now: jiff::Timestamp) -> Option<i64> {
         let until = self.valid_until?;
         let secs = (until - now).num_seconds() + FORESIGHT_TTL_GRACE_SECS;
         if secs > FORESIGHT_TTL_MAX_SECS {
@@ -424,7 +506,7 @@ pub struct RetrievalTrace {
     /// Compact map of candidate source -> count (e.g. {"entity_ann": 18}).
     pub source_counts: std::collections::BTreeMap<String, usize>,
     pub result_ids: Vec<Uuid>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// A compact, durable per-session profile / workspace-state summary derived
@@ -436,7 +518,7 @@ pub struct MemProfile {
     pub session_id: Uuid,
     pub summary: String,
     pub scene_count: i32,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: jiff::Timestamp,
 }
 
 /// A named entity discovered during trajectory traversal.
@@ -453,7 +535,7 @@ pub struct EntityEntry {
     pub confidence: f64,
     #[serde(default)]
     pub state: MemoryState,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 
     // --- Richer entity model (Sprint 1) ---
     /// Curated, retrieval-optimized description (distinct from `context_snippet`,
@@ -479,7 +561,7 @@ pub struct EntityEntry {
     /// Last modification timestamp. `None` for legacy rows — callers should
     /// fall back to `created_at`.
     #[serde(default)]
-    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub updated_at: Option<jiff::Timestamp>,
     /// Session vs global storage partition.
     #[serde(default)]
     pub scope: EntityScope,
@@ -552,8 +634,62 @@ pub struct DocumentChunk {
     pub overlap_to_next: bool,
     #[serde(default)]
     pub metadata: serde_json::Value,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
+}
+
+/// Which table an id in the item locator names a row of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    Entity,
+    DocumentChunk,
+    ContextSegment,
+    Fold,
+    Scene,
+    Foresight,
+    /// A session's profile. `mem_profiles` is keyed by session alone, so its
+    /// id is derived: [`crate::item_locator::profile_item_id`].
+    Profile,
+}
+
+impl ItemKind {
+    /// The value stored in `item_locator.item_kind`, and the `result_type`
+    /// `search` reports for the same row.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Entity => "entity",
+            Self::DocumentChunk => "document_chunk",
+            Self::ContextSegment => "context_segment",
+            Self::Fold => "fold",
+            Self::Scene => "scene",
+            Self::Foresight => "foresight",
+            Self::Profile => "profile",
+        }
+    }
+
+    /// Parse a stored `item_kind`. An unknown value is an error, never a
+    /// guess: a locator row this binary cannot interpret names a table it
+    /// does not know how to read.
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw {
+            "entity" => Ok(Self::Entity),
+            "document_chunk" => Ok(Self::DocumentChunk),
+            "context_segment" => Ok(Self::ContextSegment),
+            "fold" => Ok(Self::Fold),
+            "scene" => Ok(Self::Scene),
+            "foresight" => Ok(Self::Foresight),
+            "profile" => Ok(Self::Profile),
+            other => anyhow::bail!("item_locator row has unknown item_kind {other:?}"),
+        }
+    }
+}
+
+/// One place an id is stored: the session partition and the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemLocation {
+    pub session_id: Uuid,
+    pub kind: ItemKind,
 }
 
 impl Default for EntityEntry {
@@ -569,7 +705,7 @@ impl Default for EntityEntry {
             entity_embedding: None,
             confidence: 0.0,
             state: MemoryState::default(),
-            created_at: chrono::DateTime::<chrono::Utc>::default(),
+            created_at: jiff::Timestamp::default(),
             description: None,
             description_embedding: None,
             tags: Vec::new(),
@@ -587,11 +723,11 @@ impl Default for EntityEntry {
 pub struct TemporalEvent {
     pub tenant_id: Uuid,
     pub entity_id: Uuid,
-    pub event_time: chrono::DateTime<chrono::Utc>,
+    pub event_time: jiff::Timestamp,
     pub event_id: Uuid,
     pub fact_text: String,
     pub supersedes_id: Option<Uuid>,
-    pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub valid_until: Option<jiff::Timestamp>,
     pub source_session: Uuid,
     pub confidence: f64,
 }
@@ -607,7 +743,7 @@ pub struct FeedbackOutcome {
     pub succeeded: bool,
     pub latency_ms: i32,
     pub token_cost: i32,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// An audit log entry recording a write operation.
@@ -619,7 +755,24 @@ pub struct AuditEntry {
     pub target_table: String,
     pub target_id: String,
     pub session_id: Uuid,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    /// The acting user behind a gateway request, from its signed assertion
+    /// (migration 74). `None` for tenant principals and stdio, whose rows
+    /// carry no actor, exactly as before.
+    #[serde(default)]
+    pub actor: Option<AuditActor>,
+}
+
+/// Who acted, as the gateway's signed assertion names them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditActor {
+    /// `account:<uuid>`, or the system actor's name.
+    pub sub: String,
+    pub device: Option<String>,
+    /// `user`, `system:indexer` or `system:registrar`.
+    pub act: String,
+    pub assertion_jti: Uuid,
+    pub assertion_iss: String,
 }
 
 // ─── Tool usage logging ────────────────────────────────────────
@@ -634,7 +787,7 @@ pub struct ToolUsageRow {
     pub estimated_tokens: i32,
     pub latency_ms: i32,
     pub error: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 // ─── Sprint 5: Warmth types ────────────────────────────────────
@@ -678,10 +831,18 @@ pub struct WarmthEntry {
     /// Accumulated via supersede events (-0.2) and retrieval misses (-0.05).
     #[serde(default)]
     pub reputation: f64,
-    pub last_accessed_at: chrono::DateTime<chrono::Utc>,
+    pub last_accessed_at: jiff::Timestamp,
     pub access_count: i64,
     pub decay_zone: DecayZone,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: jiff::Timestamp,
+    /// When a consolidation decay pass last applied decay to `warmth`.
+    ///
+    /// Decay is measured from here (or from `last_accessed_at`, if later), not
+    /// from `last_accessed_at` alone: measured from the access, every pass
+    /// re-applied the whole idle period, so two passes decayed twice. Not
+    /// `updated_at` either, which PageRank and boosts also move.
+    #[serde(default)]
+    pub decayed_at: Option<jiff::Timestamp>,
 }
 
 // ─── Sprint 5: Datalog types ───────────────────────────────────
@@ -698,7 +859,7 @@ pub enum Term {
     /// Reached from the ISO-8601 strings timestamps are stored as via
     /// `date(S)`, which is what makes this usable against real data rather
     /// than only against literals.
-    ConstTime(chrono::DateTime<chrono::Utc>),
+    ConstTime(jiff::Timestamp),
     /// A known-absent value, written `null`.
     ///
     /// Distinct from a variable that is unbound, which means "not decided
@@ -706,6 +867,13 @@ pub enum Term {
     /// Comparing anything to it is `Unknown`, which propagates by Kleene —
     /// unlike an error, which poisons.
     ConstNull,
+}
+
+impl Term {
+    /// A float constant, as the fact loaders write it.
+    pub fn float(value: f64) -> Self {
+        Self::ConstFloat(OrderedFloat(value))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -809,7 +977,7 @@ pub enum FilterExpr {
     Null,
     /// A stamped instant. Not written by hand — it is what `now()` becomes
     /// once the clock has been read for an evaluation.
-    LitTime(chrono::DateTime<chrono::Utc>),
+    LitTime(jiff::Timestamp),
     /// A call to one of a closed set of pure functions.
     ///
     /// Closed on purpose: an open extension point would mean an unknown name
@@ -1033,26 +1201,29 @@ pub struct Aggregate {
     pub value_var: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Why a rule set has no stratified model. Every message starts with
+/// `unstratifiable_rule_set` so a refusal is recognisable wherever it surfaces
+/// (a write refusal, an evaluation error, a composer message).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, thiserror::Error)]
 pub enum StratifyError {
-    RecursionThroughAggregate {
-        cycle: Vec<String>,
-    },
+    #[error("unstratifiable_rule_set: recursion through an aggregate: {}", cycle.join(" -> "))]
+    RecursionThroughAggregate { cycle: Vec<String> },
     /// A predicate's derivation transitively requires its own negation.
     /// Such a rule set has no stratified model, so it is rejected rather
     /// than evaluated to an arbitrary fixpoint.
-    RecursionThroughNegation {
-        cycle: Vec<String>,
-    },
+    #[error("unstratifiable_rule_set: recursion through negation: {}", cycle.join(" -> "))]
+    RecursionThroughNegation { cycle: Vec<String> },
     /// A rule computes a head argument and that head can reach its own body,
     /// so each round produces a new value and the fixpoint never closes.
     ///
     /// The `max_facts` budget would stop it, but by truncation — the caller
     /// would get an arbitrary prefix with no signal it was cut short.
     /// Rejecting is the only answer that cannot be mistaken for an answer.
-    RecursionThroughHeadExpression {
-        cycle: Vec<String>,
-    },
+    #[error(
+        "unstratifiable_rule_set: recursion through a computed head value: {}",
+        cycle.join(" -> ")
+    )]
+    RecursionThroughHeadExpression { cycle: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1118,8 +1289,8 @@ pub struct RuleEntry {
     pub rule_body: String,
     pub rule_weight: f64,
     pub incremental: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1209,7 +1380,17 @@ pub struct ApprovalEntry {
     pub workspace_scope: Option<String>,
     pub session_scope: Option<Uuid>,
     pub mirror_entity_id: Uuid,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// The exact version of the artifact the person reviewed, when the
+    /// artifact is versioned. Rules carry their rule version; claims carry
+    /// the version of the session entity that holds them. Two-person
+    /// authorization (U45) counts approvals per (kind, ref, version), so a
+    /// v2 approval can never complete a v1 approval. `None` means the legacy
+    /// encoding, before this column existed: those entries authorize in
+    /// default mode as they always did but never compose into a two-person
+    /// approval, because the version a person reviewed was not recorded.
+    #[serde(default)]
+    pub reviewed_version: Option<i64>,
+    pub created_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1242,8 +1423,8 @@ pub struct AliasEntry {
     pub fixed_arguments: serde_json::Value,
     pub args_templates: serde_json::Value,
     pub status: ClaimStatus,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1419,6 +1600,13 @@ pub struct RecursiveExploreResult {
     pub passes: usize,
     pub converged: bool,
     pub derived_facts_count: usize,
+    /// Why Datalog discovery is not the whole answer, when it is not: the
+    /// rule set was refused as unstratifiable, or a budget cut the fixpoint
+    /// short so the derived relations are a prefix. `None` means every pass
+    /// that ran settled (t_c16aac9a). A caller that relies on discovery must
+    /// read this; `converged` is never set on an incomplete pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datalog_incomplete: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1439,7 +1627,7 @@ pub struct TypedEdge {
     pub dst_id: Uuid,
     pub weight: f64,
     pub metadata: Option<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 // ─── Sprint 6: Confidence, Contradiction, Consolidation, Schema ──
@@ -1450,7 +1638,7 @@ pub struct ConfidenceScore {
     pub fact_hash: String,
     pub confidence: f64,
     pub source_count: i32,
-    pub last_confirmed_at: chrono::DateTime<chrono::Utc>,
+    pub last_confirmed_at: jiff::Timestamp,
     pub contradiction_count: i32,
 }
 
@@ -1462,8 +1650,8 @@ pub struct ContradictionEntry {
     pub new_fact_hash: String,
     pub old_fact_text: String,
     pub new_fact_text: String,
-    pub detected_at: chrono::DateTime<chrono::Utc>,
-    pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub detected_at: jiff::Timestamp,
+    pub resolved_at: Option<jiff::Timestamp>,
     pub resolution: Option<String>,
     pub resolver: Option<String>,
 }
@@ -1496,8 +1684,8 @@ pub struct DomainSchema {
     pub description: Option<String>,
     pub skill_names: Vec<String>,
     pub routing_guidelines: Option<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 // ─── B10: Materialization + Promotion types ────────────────────
@@ -1514,7 +1702,7 @@ pub struct MaterializedEdge {
     pub support_count: i32,
     pub confidence: f64,
     pub batch_id: String,
-    pub materialized_at: chrono::DateTime<chrono::Utc>,
+    pub materialized_at: jiff::Timestamp,
 }
 
 /// Promotion status for a predicate.
@@ -1543,7 +1731,7 @@ pub struct PromotedPredicate {
     pub pred: String,
     pub promotion_score: f64,
     pub estimated_rows: i32,
-    pub materialized_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub materialized_at: Option<jiff::Timestamp>,
     pub batch_id: Option<String>,
     pub status: PromotionStatus,
 }
@@ -1661,7 +1849,7 @@ mod tests {
     fn entity_entry_deserializes_from_legacy_json_with_defaults() {
         // Old rows on disk won't have the new fields. Deserialization must
         // succeed and populate sensible defaults so existing data is readable.
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let legacy = serde_json::json!({
             "tenant_id": Uuid::nil(),
             "entity_id": Uuid::nil(),
@@ -1687,7 +1875,7 @@ mod tests {
 
     #[test]
     fn entity_entry_round_trip_preserves_new_fields() {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let ingester = Uuid::new_v4();
         let original = EntityEntry {
             tenant_id: Uuid::new_v4(),
@@ -1854,7 +2042,7 @@ mod tests {
 
     #[test]
     fn foresight_storage_ttl_seconds_covers_each_window() {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let mk = |valid_from, valid_until| ForesightFact {
             tenant_id: Uuid::nil(),
             session_id: Uuid::nil(),
@@ -1869,23 +2057,23 @@ mod tests {
         assert_eq!(mk(None, None).storage_ttl_seconds(now), None);
 
         // Bounded, in the future -> time-to-expiry + grace.
-        let until = now + chrono::Duration::days(3);
+        let until = now + jiff::SignedDuration::new((3) * 86400, 0);
         let ttl = mk(None, Some(until)).storage_ttl_seconds(now).unwrap();
         let expected = 3 * 24 * 3600 + FORESIGHT_TTL_GRACE_SECS;
         assert!((ttl - expected).abs() <= 1, "ttl={ttl} expected≈{expected}");
 
         // A future valid_from doesn't shorten the TTL (it lives until valid_until).
-        let ttl_future_from = mk(Some(now + chrono::Duration::days(2)), Some(until))
+        let ttl_future_from = mk(Some(now + jiff::SignedDuration::new((2) * 86400, 0)), Some(until))
             .storage_ttl_seconds(now)
             .unwrap();
         assert_eq!(ttl_future_from, ttl);
 
         // Already long-expired (past the grace) -> clamped to a positive minimum.
-        let past = now - chrono::Duration::days(100);
+        let past = now - jiff::SignedDuration::new((100) * 86400, 0);
         assert_eq!(mk(None, Some(past)).storage_ttl_seconds(now), Some(1));
 
         // Too far out to TTL safely -> None (persist; never risk early reaping).
-        let far = now + chrono::Duration::days(365 * 30);
+        let far = now + jiff::SignedDuration::new((365 * 30) * 86400, 0);
         assert_eq!(mk(None, Some(far)).storage_ttl_seconds(now), None);
     }
 }
@@ -1901,18 +2089,78 @@ pub enum ConsolidationRequestState {
     Failed,
 }
 
+/// How far replica clocks may disagree before a lease can be taken over early.
+///
+/// A lease's expiry is written by its holder from the holder's clock and
+/// judged by a would-be claimer from the claimer's clock. The engine cannot
+/// make that comparison for us: an LWT `IF` on a timestamp column never
+/// matches in ferrosa (bound timestamps narrow to `int`; reported upstream),
+/// so the decision has to stay client-side. The margin makes the assumption
+/// explicit instead of silent: a claimer waits until the lease is expired by
+/// MORE than this on its own clock, and the holder stops working (see the
+/// worker's heartbeat) once its own clock passes the last expiry the database
+/// confirmed. Two replicas can therefore overlap only if their clocks differ
+/// by more than this margin — a broken-NTP condition, not routine drift.
+pub const CONSOLIDATION_LEASE_SKEW_MARGIN_SECS: i64 = 30;
+
+/// Whether a lease that expires at `expires_at` may be taken over at `now`.
+///
+/// `None` (no expiry recorded) is not a lease anyone can be holding, so it is
+/// due. The claim's CAS is what decides a race; this only decides whether to
+/// attempt one.
+pub fn consolidation_lease_takeover_due(
+    expires_at: Option<jiff::Timestamp>,
+    now: jiff::Timestamp,
+) -> bool {
+    let margin = jiff::SignedDuration::from_secs(CONSOLIDATION_LEASE_SKEW_MARGIN_SECS);
+    expires_at.is_none_or(|expires_at| expires_at + margin <= now)
+}
+
 /// Durable consolidation coordination row keyed by (tenant_id, session_id).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsolidationRequest {
     pub tenant_id: Uuid,
     pub session_id: Uuid,
     pub state: ConsolidationRequestState,
-    pub requested_at: chrono::DateTime<chrono::Utc>,
+    pub requested_at: jiff::Timestamp,
     pub lease_owner: Option<String>,
-    pub lease_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub lease_expires_at: Option<jiff::Timestamp>,
     pub attempt_count: i32,
     pub last_error: Option<String>,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<jiff::Timestamp>,
+    /// Bumped by every write to the session (migration 76).
+    ///
+    /// A compare-and-set on it is how a write is recorded, so a write is one
+    /// atomic step whatever state the request is in. `None` on rows only ever
+    /// touched by a binary without the migration.
+    #[serde(default)]
+    pub generation: Option<i32>,
+    /// The `generation` the current or last claim saw (migration 76).
+    ///
+    /// The run a claim starts reads the session after the claim, so it covers
+    /// every write up to this generation. If `generation` has moved past it
+    /// by completion, a write may postdate what the run read, and completion
+    /// re-queues the request instead of closing it (decision Q-SYNC-09/10).
+    #[serde(default)]
+    pub claimed_generation: Option<i32>,
+    /// Bumped by every claim and renewal (migration 76).
+    ///
+    /// A takeover compares-and-sets on the version it read, so a renewal that
+    /// lands between the claimer's read and its CAS makes the CAS fail. Keyed
+    /// on `attempt_count` alone, a renewal changed nothing the CAS looked at,
+    /// and a lease renewed a moment ago could still be taken over. `None` on
+    /// rows only ever touched by a binary without the migration.
+    #[serde(default)]
+    pub lease_version: Option<i32>,
+}
+
+impl ConsolidationRequest {
+    /// Whether the request is leased and writes have landed since its claim,
+    /// so that completing it will put it back to pending.
+    pub fn rerun_requested(&self) -> bool {
+        self.state == ConsolidationRequestState::Leased
+            && self.generation != self.claimed_generation
+    }
 }
 
 /// Durable consolidation run audit record. `run_id` is a timeuuid so rows
@@ -1923,8 +2171,8 @@ pub struct ConsolidationRun {
     pub session_id: Uuid,
     pub run_id: Uuid,
     pub lease_owner: Option<String>,
-    pub started_at: chrono::DateTime<chrono::Utc>,
-    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub started_at: jiff::Timestamp,
+    pub finished_at: Option<jiff::Timestamp>,
     pub status: String,
     pub entities_processed: i32,
     pub connections_created: i32,
@@ -1939,4 +2187,22 @@ pub struct ConsolidationResult {
     pub entities_processed: i32,
     pub connections_created: i32,
     pub error: Option<String>,
+}
+
+/// The run row a worker has already opened, so completion CLOSES that row
+/// rather than writing a second one beside it.
+///
+/// `consolidation_runs` is keyed `((tenant_id, session_id), run_id)`, so an
+/// insert reusing `run_id` replaces the open row. Minting a fresh id instead
+/// leaves the "running" row behind forever: the table then holds two rows per
+/// run, roughly half of them permanently mid-flight, and nothing links a start
+/// to its finish.
+///
+/// `started_at` travels with the id because an insert rewrites every column.
+/// Closing a run with the completion's own clock would silently replace the
+/// real start and make every duration wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenRun {
+    pub run_id: Uuid,
+    pub started_at: jiff::Timestamp,
 }

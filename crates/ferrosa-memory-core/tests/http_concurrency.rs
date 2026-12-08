@@ -16,13 +16,22 @@ use ferrosa_memory_core::storage::mock::MockStorage;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Bind to an ephemeral port and return it. The OS-assigned port
-/// avoids collisions when tests run in parallel.
+/// Do not reuse an allocated port within this test process. Binding to :0 then
+/// dropping the probe lets the OS hand that port to a parallel fixture before
+/// serve_http binds it. One test can then connect to another test's server, and
+/// its runtime teardown resets the surviving test's connections.
 async fn free_port() -> u16 {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = l.local_addr().unwrap().port();
-    drop(l);
-    port
+    static USED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    for _ in 0..128 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut used = USED.lock().unwrap();
+        if !used.contains(&port) {
+            used.push(port);
+            return port;
+        }
+    }
+    panic!("could not allocate a distinct HTTP test port");
 }
 
 async fn start_server() -> u16 {
@@ -36,7 +45,7 @@ async fn start_server() -> u16 {
         key_path: None,
         rate_limit_per_minute: Some(50),
         rate_limit_overrides: std::collections::HashMap::new(),
-        readiness_checker: Arc::new(|| true),
+        readiness_checker: Arc::new(|| Ok(())),
         shell_routes: ShellRouteConfig::default(),
         session: Arc::new(dispatch::SessionState::default()),
     };
@@ -44,7 +53,9 @@ async fn start_server() -> u16 {
     let metrics = Arc::new(MemoryMetrics::new().unwrap());
     let validator = Arc::new(|_: &str, _: &str| None);
     tokio::spawn(async move {
-        let _ = serve_http(config, storage, metrics, validator).await;
+        serve_http(config, storage, metrics, validator)
+            .await
+            .expect("HTTP test listener failed");
     });
     // Give the listener time to bind before tests connect.
     for _ in 0..50 {
@@ -167,7 +178,7 @@ async fn https_split_send_post_gets_response() {
         key_path: Some(key_file.path().to_string_lossy().into_owned()),
         rate_limit_per_minute: Some(50),
         rate_limit_overrides: std::collections::HashMap::new(),
-        readiness_checker: Arc::new(|| true),
+        readiness_checker: Arc::new(|| Ok(())),
         shell_routes: ShellRouteConfig::default(),
         session: Arc::new(dispatch::SessionState::default()),
     };
@@ -189,13 +200,10 @@ async fn https_split_send_post_gets_response() {
         use tokio_rustls::rustls::{self, ClientConfig};
         // Test scope: accept any cert. Production clients pin via CA.
         let mut root_store = rustls::RootCertStore::empty();
-        let cert = rustls::pki_types::CertificateDer::from(
-            rustls_pemfile::certs(&mut std::io::Cursor::new(cert_pem.as_bytes()))
-                .next()
-                .unwrap()
-                .unwrap()
-                .to_vec(),
-        );
+        let cert = <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::from_pem_slice(
+            cert_pem.as_bytes(),
+        )
+        .unwrap();
         root_store.add(cert).unwrap();
         let config = ClientConfig::builder()
             .with_root_certificates(root_store)
@@ -332,7 +340,7 @@ async fn https_initialize_then_initialized_notification_same_connection() {
         key_path: Some(key_file.path().to_string_lossy().into_owned()),
         rate_limit_per_minute: Some(50),
         rate_limit_overrides: std::collections::HashMap::new(),
-        readiness_checker: Arc::new(|| true),
+        readiness_checker: Arc::new(|| Ok(())),
         shell_routes: ShellRouteConfig::default(),
         session: Arc::new(dispatch::SessionState::default()),
     };
@@ -354,13 +362,10 @@ async fn https_initialize_then_initialized_notification_same_connection() {
     let tls_connector = {
         use tokio_rustls::rustls::{self, ClientConfig};
         let mut root_store = rustls::RootCertStore::empty();
-        let cert = rustls::pki_types::CertificateDer::from(
-            rustls_pemfile::certs(&mut std::io::Cursor::new(cert_pem.as_bytes()))
-                .next()
-                .unwrap()
-                .unwrap()
-                .to_vec(),
-        );
+        let cert = <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::from_pem_slice(
+            cert_pem.as_bytes(),
+        )
+        .unwrap();
         root_store.add(cert).unwrap();
         let c = ClientConfig::builder()
             .with_root_certificates(root_store)
@@ -530,20 +535,16 @@ async fn python_style_post_without_client_shutdown_gets_response() {
 }
 
 /// End-to-end test using the real `python3 -m http.client` code
-/// path. If `python3` isn't on PATH the test skips; on dev machines
-/// and CI with Python installed, this is the ground-truth check
-/// that the reported `ConnectionResetError` is gone.
+/// path: the ground-truth check that the reported `ConnectionResetError` is
+/// gone. `python3` on PATH is a prerequisite (CI's Tests & Coverage job
+/// requires it as a host tool); without it this fails, it never skips.
 #[tokio::test]
 async fn python_http_client_post_succeeds_end_to_end() {
-    if tokio::process::Command::new("python3")
+    tokio::process::Command::new("python3")
         .arg("--version")
         .output()
         .await
-        .is_err()
-    {
-        eprintln!("python3 not available; skipping");
-        return;
-    }
+        .expect("python3 must be on PATH: this test drives the real python http.client");
     let port = start_server().await;
 
     let script = format!(

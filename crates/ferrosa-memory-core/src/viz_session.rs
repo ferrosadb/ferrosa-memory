@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 pub const VIZ_COOKIE: &str = "ferrosa_viz_session";
 
 /// How long a dashboard session lives without being re-issued.
-pub const VIZ_SESSION_TTL: Duration = Duration::from_secs(60 * 60 * 8);
+pub const VIZ_SESSION_TTL: jiff::SignedDuration = Duration::from_secs(60 * 60 * 8);
 
 /// Issued dashboard sessions.
 ///
@@ -39,7 +39,7 @@ pub const VIZ_SESSION_TTL: Duration = Duration::from_secs(60 * 60 * 8);
 /// need shared state.
 pub struct VizSessions {
     entries: Mutex<HashMap<String, Instant>>,
-    ttl: Duration,
+    ttl: jiff::SignedDuration,
 }
 
 impl VizSessions {
@@ -47,7 +47,7 @@ impl VizSessions {
         Self::with_ttl(VIZ_SESSION_TTL)
     }
 
-    pub fn with_ttl(ttl: Duration) -> Self {
+    pub fn with_ttl(ttl: jiff::SignedDuration) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
             ttl,

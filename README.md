@@ -126,6 +126,37 @@ Ferrosa behavior locally. If a public Ferrosa interface cannot express a needed
 operation, the fix belongs in Ferrosa's public graph/query surface rather than in
 a private backing-table workaround.
 
+## Search review and tuning
+
+Use `fmem search "rust" --review` to inspect and rate results. At the review
+prompt, `+ 1` marks result 1 useful, `- 2` marks result 2 irrelevant, and `0 3`
+marks result 3 neutral. `show 1` displays the full result. `apply` saves the
+ratings and reruns the search; `rerun` discards pending ratings and searches
+again. `q` or end of input exits without saving pending ratings. Feedback names
+the search's query ID, so another attached agent's search cannot redirect it.
+
+Search settings live on the MCP server and apply to every attached agent:
+
+```sh
+fmem tune show
+fmem tune set skill_min_relevance=60% skill_limit=2
+fmem tune set fusion.document_bm25_weight=4
+```
+
+Changes take effect immediately and are persisted to the server's existing
+configuration file. A server without a writable config path refuses a persistent
+edit. Inside review, use `tune skill_limit=2` or another `NAME=VALUE` setting to
+save and rerun. Set a fusion weight to `null` to restore its profile default.
+
+Default searches reserve one skill whose relevance is strictly above 60%, with
+its description included. Both values are tunable; `skill_limit=0` disables the
+reservation. Relevance is a bounded heuristic, not a calibrated probability:
+an explicit whole-name match scores 100%, while other matches use the existing
+skill signals capped at 100%. Skill reservation respects result limits, category
+filters, and session-only scope. Explicit retrieval-leg/profile selections stay
+isolated for comparison. Per-search `--skill-limit` and
+`--skill-min-relevance 75%` overrides leave server defaults unchanged.
+
 ## Tools
 
 The current snapshot contains 95 MCP tool definitions. The default
@@ -140,7 +171,7 @@ fetch a full schema with `{"names":["search"]}`. When `has_more` is true, send
 the returned `hint.next_arguments` unchanged; it includes the opaque,
 catalog-versioned cursor. Final pages include a named-schema lookup hint, and a
 stale cursor returns current version plus safe restart arguments. See the
-[tool catalog architecture](specs/tool-catalog-pagination/README.md).
+the tool catalog contract.
 
 | Group | Tools | Purpose |
 |-------|-------|---------|
@@ -152,7 +183,7 @@ stale cursor returns current version plus safe restart arguments. See the
 | Skills | `ingest_skill`, `invoke_skill`, `verify_skill`, `retrieve_skills_for_context` | Skill lifecycle: ingest, invoke, verify, retrieve |
 | Intentions | `set_intention`, `check_intentions`, `complete_intention`, `list_intentions`, `snooze_intention` | Prospective memory — deferred actions triggered by topic, file pattern, duration, or context |
 | Batch ops | `batch_update_entities`, `batch_delete_entities`, `delete_session` | Bulk entity updates, deletions, and scoped cleanup |
-| Knowledge plane | `run_consolidation`, `enrich_entities`, `importance_score`, `predict_needed`, `spread_activation`, `find_duplicates`, `recursive_explore`, `query_derived`, `list_derived_cache` | Consolidation, scoring, associative recall, recursive search, and derived-fact access |
+| Knowledge plane | `run_consolidation`, `enrich_entities`, `importance_score`, `predict_needed`, `spread_activation`, `find_duplicates`, `recursive_explore`, `query_derived`, `evaluate`, `list_derived_cache` | Consolidation, scoring, associative recall, recursive search, derived-fact access, and read-only evaluation of caller-supplied Datalog rules |
 | Governance | `manage_rules`, `manage_claims`, `manage_approvals`, `manage_aliases`, `explain_derived`, `get_effective_rule_set`, `promote_predicate`, `promote_memory`, `demote_memory` | Rule governance, claims, approvals, explanations, and memory promotion |
 | Maintenance | `get_stats`, `migration_status`, `record_outcome`, `ensure_parent_tag` | Health stats, schema status, strategy feedback, and tag hierarchy |
 | Management | `describe` | Read-only, management-safe self-description (contract `ferrosa-memory.system.describe.v1`): identity, runtime/store health, redacted config, live ferrosa cluster info, summary statistics, schema drift, capabilities, and management actions |
@@ -208,192 +239,89 @@ with recall held at **1.00**.
 
 The [`skills/`](skills/) directory ships portable agent **skills** (slash-command
 playbooks) that the installer copies into your agent skill directory
-(`~/.claude/skills/` by default; `--no-skills` to opt out):
+(`~/.claude/skills/` by default; `--no-skills` to opt out). A same-named entry that is a
+symlink is warned about and skipped — pass `--replace-symlinked-skills` to replace it
+with the released snapshot instead:
 
 - `/memory-session-start` — restore context (`check_intentions` + `hybrid_search`) at session start
 - `/set-foresight` — declare a time-bounded fact
 - `/consolidate-wrapup` — force a consolidation pass at the end of a session
-- `/defer`, `/whats-next`, `/roadmap` — capture and surface follow-up work (needs the [`forge`](https://github.com/ferrosadb/forge) companion task board)
+- `/defer`, `/whats-next`, `/roadmap`, `/forge` — capture, surface and work follow-up items on the [`forge`](https://github.com/ferrosadb/forge) companion task board
+
+Every hook that writes to memory announces what it is about to write, before it writes
+it, and stops if you say so; see [`docs/agent-hooks.md`](docs/agent-hooks.md).
 
 See [`skills/README.md`](skills/README.md).
 
-## Quick Start
-
-### Build
+## Install
 
 ```sh
-cargo build --workspace
+curl -fsSL https://downloads.ferrosa.ai/memory/install.sh | bash
 ```
 
-### Run (stdio mode, for Claude Code)
+That installs the free, standalone memory service — the `ferrosa-memory-mcp`
+server and the `fmem` CLI — from a checksum-verified release tarball into
+`~/.ferrosa-memory`, writes a config template, and prints exactly which files
+to edit to connect your MCP services. Nothing else is installed: no VMs, no
+product components.
+
+Supported: macOS (Apple silicon and Intel) and Linux (musl, with a glibc
+fallback). Pin a version or move the install root with `FERROSA_MEMORY_VERSION`
+and `FERROSA_MEMORY_PREFIX`. Build from source instead? See
+[Development](#development) below.
+
+### Configure your MCP services
+
+The installer prints these steps; they are two files.
+
+**1. The memory server** — `~/.ferrosa-memory/config/ferrosa-memory.toml`
+
+```toml
+[ferrosa]
+contact_points = ["localhost:9042"]   # your Ferrosa instance
+keyspace = "agent_memory"
+```
+
+Start it:
 
 ```sh
-# Create a config file
-cp examples/ferrosa-memory.toml ./ferrosa-memory.toml
-# Edit contact_points to your Ferrosa instance
-
-# Run
-cargo run --bin ferrosa-memory-mcp
+~/.ferrosa-memory/bin/ferrosa-memory-mcp                    # stdio
+FERROSA_MEMORY_CONFIG=~/.ferrosa-memory/config/ferrosa-memory.toml \
+  ~/.ferrosa-memory/bin/ferrosa-memory-mcp                  # explicit config
 ```
 
-### Run (Shared HTTP mode)
+**2. Your agent's MCP config** — the file your harness already reads:
 
-```sh
-cp examples/ferrosa-memory-http.toml ./ferrosa-memory-http.toml
-cp examples/http-auth-single-tenant.toml ./http-auth.toml
-# Update TLS paths, contact points, graph URL, and the single auth principal.
-# This example maps ferrosa_user to the default stdio tenant, preserving data
-# already written with config/ferrosa-memory.example.toml.
+Claude Code (`.mcp.json` in the project, or `~/.claude.json`):
 
-FERROSA_MEMORY_CONFIG=./ferrosa-memory-http.toml cargo run --bin ferrosa-memory-mcp
-# Listens on port 8765 by default and exposes:
-#   GET /health
-#   GET /healthz/live
-#   GET /healthz/ready
-#   POST /mcp
+```json
+{"mcpServers": {"ferrosa-memory": {
+  "command": "/Users/you/.ferrosa-memory/bin/ferrosa-memory-mcp",
+  "env": {"FERROSA_MEMORY_CONFIG": "/Users/you/.ferrosa-memory/config/ferrosa-memory.toml"}}}}
 ```
 
-For a binary install, do not replace the generated
-`~/.ferrosa/config/http-auth.toml` with the repository example. The installer
-provisions that file and the installed config with one matching per-install
-tenant. The HTTP-auth comments in
-`~/.ferrosa/config/ferrosa-memory.toml` contain the exact reconciliation
-command to run after changing transport or auth settings. The published
-templates are available without a source checkout at
-`~/.ferrosa/share/ferrosa-memory/examples/`.
-
-For a shared deployment with separate tenant data, start from
-[`examples/http-auth.toml`](examples/http-auth.toml) or
-[`examples/http-auth-multi-tenant.toml`](examples/http-auth-multi-tenant.toml).
-Seed or migrate data into each listed tenant before clients connect; principal
-credentials select that tenant and cannot see the local single-user tenant.
-Shared HTTP startup is fail-closed. The binary refuses to bind the listener unless all of the following are true:
-
-- `server.require_tls = true`
-- `server.cert_path` and `server.key_path` are set
-- `server.auth_file` is set
-- `server.tenant_id` is omitted
-
-For a source checkout, run `./setup.sh --config <path>` after building or
-upgrading. Setup reconciles the per-install tenant across the HTTP auth file,
-`[viz].tenant_id`, and agent-hook environment before restarting the service;
-it removes obsolete `server.tenant_id` fallbacks from HTTP configs. Hook
-verification sends a representative per-turn write and fails the setup rather
-than claiming success when that write is rejected.
-
-Probe semantics differ on purpose:
-
-- `GET /healthz/live` reports process liveness only
-- `GET /health` is an alias of `/healthz/live`
-- `GET /healthz/ready` reports whether the Ferrosa-facing data-plane clients are currently ready for MCP traffic. Under the role-aware boundary, that means auth + app-table CQL + enabled public query endpoints are healthy. It must not require graph-table `MODIFY` to report ready.
-
-```sh
-curl -sk https://127.0.0.1:8765/health
-curl -sk https://127.0.0.1:8765/healthz/live
-curl -sk https://127.0.0.1:8765/healthz/ready
-```
-
-Streaming and request safety defaults:
-
-| Limit | Default |
-|-------|---------|
-| Request body cap | 8 MiB |
-| Per-connection request budget | 30 seconds |
-| TLS accept budget | 10 seconds |
-| Per-IP rate limit | 50 requests/minute |
-| SPARQL passthrough response cap | 4 MiB |
-
-The shared HTTP template keeps `viz` disabled. If you enable it under HTTP mode, the viz listener stays loopback-only and requires an explicit `[viz].tenant_id`.
-
-For Podman-based container startup on macOS, prefer `PODMAN_COMPOSE_PROVIDER=podman-compose`
-so `podman compose` does not delegate to Docker Desktop's `docker-compose`.
-
-### Start On Login (macOS)
-
-```sh
-./scripts/install-launch-agent.sh
-```
-
-This installs a per-user `launchd` agent that, at login:
-
-- starts the Podman machine if needed
-- runs `podman compose up -d` from this repo
-- brings up the Ferrosa stack defined in [docker-compose.yml](docker-compose.yml)
-
-To remove it later:
-
-```sh
-./scripts/uninstall-launch-agent.sh
-```
-
-### Client Configs
-
-Shared HTTP example for Codex-compatible remote MCP clients:
+Codex (`~/.codex/config.toml`):
 
 ```toml
 [mcp_servers.ferrosa-memory]
-url = "https://ferrosa_user:ferrosa_user@memory.example.com:8765/mcp"
+command = "/Users/you/.ferrosa-memory/bin/ferrosa-memory-mcp"
 ```
 
-Use [`examples/codex-shared-http.toml`](examples/codex-shared-http.toml) as the copy-pasteable template. The URL encodes one seeded principal from [`examples/http-auth.toml`](examples/http-auth.toml), and it must point at `/mcp`.
+Any other MCP client: run the binary with `FERROSA_MEMORY_CONFIG` set and
+speak MCP over stdio — or serve HTTP (see [Configuration](#configuration)).
 
-- `ferrosa_user / ferrosa_user`: standard/shared operator client
-- `ferrosa_admin / ferrosa_admin`: admin-capable operator client for readiness or bootstrap checks
-
-Local stdio fallback for Claude Code:
-
-Add to `~/.claude/settings.json`:
-
-```json
-{
-  "mcpServers": {
-    "ferrosa-memory": {
-      "command": "/path/to/ferrosa-memory-mcp",
-      "env": {
-        "FERROSA_MEMORY_CONFIG": "/path/to/ferrosa-memory.toml"
-      }
-    }
-  }
-}
-```
-
-Use [`examples/claude-code-settings.json`](examples/claude-code-settings.json) with [`examples/ferrosa-memory.toml`](examples/ferrosa-memory.toml) for that local fallback path.
-
-### Modern MCP draft clients
-
-Draft clients can use the per-request HTTP protocol by adding the modern protocol headers and `_meta` fields to each JSON-RPC request. Start with `server/discover`:
+Verify:
 
 ```sh
-curl -sS -u ferrosa_user:ferrosa_user \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json' \
-  -H 'MCP-Protocol-Version: 2026-07-28' \
-  -H 'Mcp-Method: server/discover' \
-  --data '{
-    "jsonrpc":"2.0",
-    "id":1,
-    "method":"server/discover",
-    "params":{
-      "_meta":{
-        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
-        "io.modelcontextprotocol/clientCapabilities":{},
-        "io.modelcontextprotocol/clientInfo":{"name":"example-client","version":"0.1.0"}
-      }
-    }
-  }' \
-  https://memory.example.com:8765/mcp
+~/.ferrosa-memory/bin/ferrosa-memory-mcp --version
+~/.ferrosa-memory/bin/fmem doctor
 ```
 
-A successful discovery response advertises tools, prompts, resources, and `subscriptions/listen`. See [`docs/mcp-draft-support.md`](docs/mcp-draft-support.md) for complete examples, including `tools/call`, `prompts/get`, `resources/read`, and workspace task updates.
-
-### Database Setup
-
-Apply the DDL scripts against your Ferrosa instance:
-
-```sh
-cqlsh -f ddl/001_keyspace.cql
-cqlsh -f ddl/002_folds_entities.cql
-```
+For an auth-protected shared HTTP deployment, do not replace the generated
+`~/.ferrosa/config/http-auth.toml` with the repository example — the installed
+config and the auth file must carry one matching per-install tenant. The
+published templates are available without a source checkout at
+`~/.ferrosa-memory/share/`.
 
 ## Configuration
 
@@ -483,15 +411,14 @@ Shared HTTP mode requires:
 crates/
   ferrosa-memory-core/   Shared library, storage abstractions, tool handlers, HTTP/workbench
   ferrosa-memory-mcp/    MCP server binary
+  fmem-cli/              The `fmem` command-line client
   ferrosa-memory-batch/  Nightly routing guideline job
-  ferrosa-memory-sync/   Cross-device sync binary
   ferrosa-memory-eval/   Evaluation runner and scenarios
 ddl/                     CQL schema definitions
-specs/                   Architecture, DSM, threat model, FMEA, project plan
-product/                 Product specification
 examples/                Config file templates
 skills/                  Portable agent skills (installed by install-memory.sh)
-docs/                    Guides (recall-quality.md), brand assets, the installer
+docs/                    Guides (recall-quality.md), brand assets, operations
+scripts/                 install.sh (the curl installer) and its test
 ```
 
 ## Security
@@ -502,8 +429,10 @@ The design addresses threats identified by MCPShield, MemoryGraft, and the LLM A
 - **Memory poisoning defense** — confidence gating, retrieval anomaly detection (>3σ), append-only audit log
 - **Injection prevention** — all CQL/Cypher queries use parameterized prepared statements
 - **Privacy** — raw trajectories compressed and archived to Glacier within 30 days; cascade delete per session
+- **Human-only approval** — rules and claims authorize only through a person approving from a controller device; agent tool calls and self-approval are refused
+- **Optional two-person rule** — with `enhanced_security_mode` on (`[security] enhanced_security_mode = true` in the config, or `FERROSA_MEMORY_ENHANCED_SECURITY_MODE=1`/`true` in the environment; the env var wins), a rule or claim authorizes only after approvals by two different controller devices of the same artifact kind, reference, and reviewed version, each with a required review note. The mode is read once at startup and logged with its source; changing it requires a restart, and disabling it does not cancel approvals recorded while it was on. The same device approving twice is refused with `duplicate_device_approval`, and artifacts waiting for their second approval stay unauthorized — fail closed.
 
-See [`specs/threat-model.md`](specs/threat-model.md) for the full STRIDE analysis.
+The security section above summarises the threat analysis.
 
 ## Research Foundation
 
@@ -517,7 +446,7 @@ The design is grounded in recent work on recursive language models, agent memory
 - **ACON** — failure-pair datasets for guideline refinement
 - **MCPShield / MemoryGraft** — MCP trust model, memory poisoning attacks
 
-Full citations in [`product/spec.md`](product/spec.md).
+Citations for the underlying research are listed above.
 
 ## Development
 
@@ -525,7 +454,7 @@ Full citations in [`product/spec.md`](product/spec.md).
 # Format, lint, test
 cargo fmt
 cargo clippy --workspace -- -D warnings
-cargo test --workspace
+cargo nextest run --workspace --all-features   # default profile; see CONTRIBUTING.md
 
 # Coverage
 cargo llvm-cov --workspace

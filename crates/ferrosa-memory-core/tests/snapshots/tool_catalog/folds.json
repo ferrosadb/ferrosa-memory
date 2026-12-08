@@ -16,9 +16,6 @@
         "parent_fold_id": {
           "format": "uuid",
           "type": "string"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [
@@ -68,9 +65,6 @@
         },
         "repl_turn": {
           "maxLength": 131072,
-          "type": "string"
-        },
-        "session_id": {
           "type": "string"
         }
       },
@@ -123,9 +117,6 @@
         },
         "fold_id": {
           "format": "uuid",
-          "type": "string"
-        },
-        "session_id": {
           "type": "string"
         },
         "summary": {
@@ -193,9 +184,6 @@
             "type": "number"
           },
           "type": "array"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [

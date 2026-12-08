@@ -38,6 +38,55 @@ pub struct EnrichRunConfig {
     pub ollama_base_url: String,
     pub embed_model: String,
     pub embed_dimensions: u32,
+    /// Optional local bearer credential file for description embeddings.
+    pub embed_api_key_file: Option<std::path::PathBuf>,
+    /// Deadline for description embedding requests.
+    pub embed_request_timeout_seconds: u64,
+}
+
+impl EnrichRunConfig {
+    pub(crate) fn embedding_client(&self) -> Option<crate::embedding::EmbeddingClient> {
+        let provider = self.embed_provider.trim();
+        let provider_disabled = provider.is_empty()
+            || provider.eq_ignore_ascii_case("disabled")
+            || provider.eq_ignore_ascii_case("none");
+        let provider_requires_url = !provider.eq_ignore_ascii_case("synthetic");
+        if !provider_disabled
+            && !self.embed_model.is_empty()
+            && (!provider_requires_url || !self.ollama_base_url.is_empty())
+        {
+            Some(crate::embedding::EmbeddingClient::new(
+                &crate::config::EmbeddingConfig {
+                    provider: self.embed_provider.clone(),
+                    api_key_file: self.embed_api_key_file.clone(),
+                    request_timeout_seconds: self.embed_request_timeout_seconds,
+                    base_url: String::new(),
+                    ollama_base_url: self.ollama_base_url.clone(),
+                    model: self.embed_model.clone(),
+                    dimensions: self.embed_dimensions,
+                    max_input_chars: crate::config::EmbeddingConfig::default().max_input_chars,
+                    ner_model: String::new(),
+                    // KNOWN GAP: SessionState carries no prefix fields, so a
+                    // session-scoped client cannot inherit the operator's configured
+                    // prefixes and falls back to the defaults (empty) the same way
+                    // max_input_chars above does.
+                    //
+                    // A session that overrides the embedding provider therefore writes
+                    // UNPREFIXED vectors while the main path writes prefixed ones, and
+                    // the two are not comparable. That is the mixing problem this whole
+                    // change exists to prevent, reintroduced through a side door.
+                    //
+                    // Left explicit rather than hidden: plumbing prefixes through
+                    // SessionState is tracked separately, and the provenance work will
+                    // make such vectors detectable rather than invisible.
+                    document_prefix: crate::config::EmbeddingConfig::default().document_prefix,
+                    query_prefix: crate::config::EmbeddingConfig::default().query_prefix,
+                },
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -631,29 +680,7 @@ pub async fn run_enrichment(
 
         // Optional embedding client for populating description_embedding
         // alongside each LLM-generated description.
-        let provider = config.embed_provider.trim();
-        let provider_disabled = provider.is_empty()
-            || provider.eq_ignore_ascii_case("disabled")
-            || provider.eq_ignore_ascii_case("none");
-        let provider_requires_url = !provider.eq_ignore_ascii_case("synthetic");
-        let embed_client = if !provider_disabled
-            && !config.embed_model.is_empty()
-            && (!provider_requires_url || !config.ollama_base_url.is_empty())
-        {
-            Some(crate::embedding::EmbeddingClient::new(
-                &crate::config::EmbeddingConfig {
-                    provider: config.embed_provider.clone(),
-                    base_url: String::new(),
-                    ollama_base_url: config.ollama_base_url.clone(),
-                    model: config.embed_model.clone(),
-                    dimensions: config.embed_dimensions,
-                    max_input_chars: crate::config::EmbeddingConfig::default().max_input_chars,
-                    ner_model: String::new(),
-                },
-            ))
-        } else {
-            None
-        };
+        let embed_client = config.embedding_client();
 
         for (batch_idx, batch) in batches.iter().enumerate() {
             let user_prompt = build_enrich_prompt(batch, &entity_map);
@@ -673,7 +700,12 @@ pub async fn run_enrichment(
                                         // configured. Falls back to None on error — we still
                                         // want the description written even if embedding fails.
                                         let desc_embedding = match &embed_client {
-                                            Some(c) => match c.embed(&enrichment.description).await
+                                            Some(c) => match c
+                                                .embed(
+                                                    &enrichment.description,
+                                                    crate::embedding::EmbeddingTask::Document,
+                                                )
+                                                .await
                                             {
                                                 Ok(v) => Some(v),
                                                 Err(e) => {
@@ -688,7 +720,7 @@ pub async fn run_enrichment(
                                             None => None,
                                         };
 
-                                        let now = chrono::Utc::now();
+                                        let now = jiff::Timestamp::now();
                                         // Write to the dedicated description field (Sprint 1).
                                         // Leave context_snippet alone — it's the raw
                                         // extraction source, not a retrieval signal.
@@ -773,7 +805,7 @@ pub async fn run_enrichment(
                                         let edge = &edge_refs[ann.edge_index - 1];
                                         let annotated = TypedEdge {
                                             metadata: Some(ann.annotation.clone()),
-                                            created_at: chrono::Utc::now(),
+                                            created_at: jiff::Timestamp::now(),
                                             ..edge.clone()
                                         };
                                         if let Err(e) = crate::graph_write::create_typed_edge(
@@ -848,7 +880,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }));
         assert_eq!(strip_enrichment(&enriched), original);
@@ -876,7 +908,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             description: Some("Foo manages bar state.".into()),
             ..Default::default()
         };
@@ -896,7 +928,7 @@ mod tests {
             entity_embedding: None,
             confidence: 1.0,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         assert!(!is_enriched(&plain));
@@ -928,7 +960,7 @@ Done."#;
             entity_embedding: None,
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }];
         let report = run_lint(&entities, &[]);
@@ -951,7 +983,7 @@ Done."#;
                 entity_embedding: None,
                 confidence: 0.9,
                 state: crate::types::MemoryState::Active,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 ..Default::default()
             },
             EntityEntry {
@@ -965,7 +997,7 @@ Done."#;
                 entity_embedding: None,
                 confidence: 0.9,
                 state: crate::types::MemoryState::Active,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 ..Default::default()
             },
         ];
@@ -978,7 +1010,7 @@ Done."#;
             dst_id: fn_id,
             weight: 1.0,
             metadata: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }];
         let report = run_lint(&entities, &edges);
         assert!(

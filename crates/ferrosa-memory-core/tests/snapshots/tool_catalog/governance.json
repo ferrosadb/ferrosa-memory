@@ -98,9 +98,6 @@
         "include_unapproved": {
           "type": "boolean"
         },
-        "session_id": {
-          "type": "string"
-        },
         "source_ref": {
           "type": "string"
         },
@@ -345,9 +342,6 @@
           "type": "integer"
         },
         "predicate": {
-          "type": "string"
-        },
-        "session_id": {
           "type": "string"
         },
         "src_id": {

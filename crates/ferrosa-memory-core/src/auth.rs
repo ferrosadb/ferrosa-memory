@@ -1,7 +1,7 @@
 //! Tenant authentication and context extraction.
 //!
-//! Last revised: 2026-08-24
-//! Last changed: Added tenant-set-preserving reloads for HTTP background-worker safety.
+//! Last revised: 2026-10-13
+//! Last changed: A reload applies ADDED tenants live and still refuses a removed one.
 //!
 //! The auth module is the security boundary that ensures every tool handler
 //! receives a validated [`TenantContext`]. The `tenant_id` is NEVER client-supplied —
@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -40,147 +40,358 @@ pub enum AuthError {
     UnrecognizedOrigin(String),
     #[error("failed to load auth file: {0}")]
     AuthFileLoad(String),
-    #[error("auth tenant set changed; restart required to reconcile tenant background workers")]
+    #[error(
+        "auth tenant set changed: a tenant was removed; restart required to reconcile tenant \
+         background workers"
+    )]
     TenantSetChanged,
+}
+
+/// What a [`FileAuthValidator::reload_preserving_tenants`] did.
+#[derive(Debug, Clone)]
+pub struct ReloadOutcome {
+    /// Principals the auth file now holds.
+    pub principals: usize,
+    /// Tenants the reload ADDED — tenants no principal named before. The caller
+    /// must start the background work these need before they serve; an empty
+    /// list means nothing new has to be started.
+    pub added_tenants: Vec<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AuthFile {
     #[serde(default)]
     principal: Vec<AuthPrincipal>,
+    /// How a `kind = "gateway"` principal's per-request assertion is verified
+    /// (see [`crate::gateway_assertion`]).
+    #[serde(default)]
+    gateway_assertion: Option<GatewayAssertionSection>,
 }
 
+/// One `[[principal]]`.
+///
+/// `kind` absent or `"tenant"`: a tenant principal, bound to `tenant_id` —
+/// every pre-existing auth file, unchanged. `kind = "gateway"`: the memory
+/// gateway, which has NO tenant of its own and is served only with a valid
+/// signed assertion.
 #[derive(Debug, Deserialize)]
 struct AuthPrincipal {
     username: String,
     password_sha256: String,
-    tenant_id: String,
+    #[serde(default)]
+    tenant_id: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatewayAssertionSection {
+    issuer: String,
+    audience: String,
+    #[serde(default)]
+    keys: Vec<GatewayKeyEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatewayKeyEntry {
+    kid: String,
+    /// Raw 32-byte Ed25519 public key, base64url without padding.
+    public_key: String,
+}
+
+/// Who a set of credentials belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthenticatedPrincipal {
+    /// A tenant principal: its requests are served as this tenant.
+    Tenant(Uuid),
+    /// The memory gateway: served only with a verified tenant assertion.
+    Gateway { username: String },
+}
+
+/// Whether a file mode lets anyone but the owner read or write it.
+pub fn mode_is_shared(mode: u32) -> bool {
+    mode & 0o077 != 0
+}
+
+/// Who can read the auth file, as far as its mode says.
+#[cfg(unix)]
+#[derive(Debug)]
+enum AuthFileMode {
+    /// Readable and writable by its owner only.
+    Private,
+    /// Open to group or others; the permission bits.
+    Shared(u32),
+    /// The mode could not be read.
+    Unreadable(std::io::Error),
+}
+
+#[cfg(unix)]
+fn auth_file_mode(path: &str) -> AuthFileMode {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode_is_shared(mode) {
+                AuthFileMode::Shared(mode)
+            } else {
+                AuthFileMode::Private
+            }
+        }
+        Err(error) => AuthFileMode::Unreadable(error),
+    }
+}
+
+/// Warn, once per load, when the auth file is open to other users.
+///
+/// Warned rather than refused: installs made before provisioning created it
+/// 0600 (t_d57b3a65) have a 0644 file, and refusing would stop their server
+/// from starting. `ferrosa-memory provision-tenant` tightens it.
+#[cfg(unix)]
+fn warn_if_readable_by_others(path: &str) {
+    match auth_file_mode(path) {
+        AuthFileMode::Private => {}
+        AuthFileMode::Shared(mode) => tracing::warn!(
+            path,
+            mode = %format!("{mode:o}"),
+            "auth file is open to other users; it holds credential hashes, so chmod \
+             600 it (ferrosa-memory provision-tenant does this)"
+        ),
+        AuthFileMode::Unreadable(error) => {
+            tracing::warn!(path, %error, "could not read the auth file's permissions")
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_readable_by_others(_path: &str) {}
 
 #[derive(Debug)]
 pub struct FileAuthValidator {
-    principals: RwLock<HashMap<String, PrincipalRecord>>,
+    state: RwLock<LoadedAuth>,
     path: String,
+}
+
+/// Everything one auth-file load produced, swapped as a unit so a reload can
+/// never pair new principals with old keys.
+#[derive(Debug, Default)]
+struct LoadedAuth {
+    principals: HashMap<String, PrincipalRecord>,
 }
 
 #[derive(Debug, Clone)]
 struct PrincipalRecord {
     password_sha256: String,
-    tenant_id: Uuid,
+    kind: PrincipalKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrincipalKind {
+    Tenant(Uuid),
+    Gateway,
 }
 
 impl FileAuthValidator {
     /// Every distinct tenant this server is configured to serve, sorted.
     ///
-    /// In HTTP mode the tenants ARE the auth principals' tenants — there is no
-    /// other source of truth, because `server.tenant_id` is rejected for HTTP
-    /// (`validate_shared_http_config`). Background work that needs a tenant has
-    /// to ask here rather than invent one.
+    /// These are the tenant principals' tenants. A gateway principal names no
+    /// tenant; the tenants it reaches come from the tenant registry
+    /// ([`crate::tenant_registry`]). Background work that needs a tenant has to
+    /// ask here or there rather than invent one.
     pub fn tenants(&self) -> Vec<Uuid> {
-        let guard = self
-            .principals
+        let guard = self.read_state();
+        Self::tenant_ids(&guard.principals)
+    }
+
+    fn read_state(&self) -> std::sync::RwLockReadGuard<'_, LoadedAuth> {
+        self.state
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::tenant_ids(&guard)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn from_path(path: &str) -> Result<Self, AuthError> {
-        let principals = Self::load_principals(path)?;
-        if principals.is_empty() {
+        let loaded = Self::load(path)?;
+        warn_if_readable_by_others(path);
+        if loaded.principals.is_empty() {
             tracing::warn!(
                 path,
                 "auth file loaded but contains no principals — all requests will be rejected with 401"
             );
         }
         Ok(Self {
-            principals: RwLock::new(principals),
+            state: RwLock::new(loaded),
             path: path.to_string(),
         })
     }
 
     pub fn reload(&self) -> Result<usize, AuthError> {
-        let new_principals = Self::load_principals(&self.path)?;
-        let count = new_principals.len();
+        let loaded = Self::load(&self.path)?;
+        let count = loaded.principals.len();
         if count == 0 {
             tracing::warn!(
                 path = %self.path,
                 "auth file loaded but contains no principals — all requests will be rejected with 401"
             );
         }
-        let mut guard = self.principals.write().unwrap();
-        guard.clear();
-        guard.extend(new_principals);
+        *self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = loaded;
         Ok(count)
     }
 
-    /// Reload credentials while preserving the tenant set observed at startup.
+    /// Reload the auth file, applying ADDITIONS live and refusing REMOVALS.
     ///
-    /// HTTP consolidation workers are created once per tenant. Accepting a new
-    /// tenant set without reconciling those workers would authenticate tenants
-    /// that have no worker, or leave a removed tenant's worker running. Callers
-    /// must restart the server to apply a tenant-set change.
-    pub fn reload_preserving_tenants(&self) -> Result<usize, AuthError> {
-        let new_principals = Self::load_principals(&self.path)?;
-        let count = new_principals.len();
+    /// HTTP consolidation workers are created once per tenant. A tenant the new
+    /// file ADDS has no worker yet, so this reload reports it in
+    /// [`ReloadOutcome::added_tenants`] and the caller starts its worker before
+    /// it serves — that is what makes onboarding a tenant possible without a
+    /// restart. A tenant the new file REMOVES is still refused: its worker would
+    /// keep running against data nobody can authenticate for any more, and
+    /// killing it mid-flight risks dropping that tenant's queued consolidation
+    /// work. Refusing the removal is the fail-closed choice; the operator
+    /// restarts to shrink the tenant set.
+    ///
+    /// The new file is read and parsed BEFORE the write lock is taken, so a bad
+    /// file returns early and leaves the old principals intact.
+    pub fn reload_preserving_tenants(&self) -> Result<ReloadOutcome, AuthError> {
+        let loaded = Self::load(&self.path)?;
+        let count = loaded.principals.len();
         if count == 0 {
             tracing::warn!(
                 path = %self.path,
                 "auth file loaded but contains no principals — all requests will be rejected with 401"
             );
         }
-        let new_tenants = Self::tenant_ids(&new_principals);
+        let new_tenants = Self::tenant_ids(&loaded.principals);
         let mut guard = self
-            .principals
+            .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if Self::tenant_ids(&guard) != new_tenants {
+        let serving_tenants = Self::tenant_ids(&guard.principals);
+        if serving_tenants.iter().any(|old| !new_tenants.contains(old)) {
             return Err(AuthError::TenantSetChanged);
         }
-        guard.clear();
-        guard.extend(new_principals);
-        Ok(count)
+        let added_tenants = new_tenants
+            .iter()
+            .copied()
+            .filter(|tenant| !serving_tenants.contains(tenant))
+            .collect();
+        *guard = loaded;
+        Ok(ReloadOutcome {
+            principals: count,
+            added_tenants,
+        })
     }
 
     pub fn path(&self) -> &str {
         &self.path
     }
 
-    fn load_principals(path: &str) -> Result<HashMap<String, PrincipalRecord>, AuthError> {
+    fn load(path: &str) -> Result<LoadedAuth, AuthError> {
         let raw = fs::read_to_string(path).map_err(|e| AuthError::AuthFileLoad(e.to_string()))?;
         let parsed: AuthFile =
             toml::from_str(&raw).map_err(|e| AuthError::AuthFileLoad(e.to_string()))?;
 
         let mut principals = HashMap::new();
         for principal in parsed.principal {
-            let tenant_id = Uuid::parse_str(&principal.tenant_id)
-                .map_err(|e| AuthError::AuthFileLoad(e.to_string()))?;
+            let kind = principal_kind(&principal).map_err(AuthError::AuthFileLoad)?;
             principals.insert(
                 principal.username,
                 PrincipalRecord {
                     password_sha256: principal.password_sha256.to_ascii_lowercase(),
-                    tenant_id,
+                    kind,
                 },
             );
         }
-        Ok(principals)
+        // The public server serves local principals: a gateway credential is
+        // coordinator territory, and an auth file that names one is refused
+        // loudly rather than silently dropping the principal it describes.
+        if parsed.gateway_assertion.is_some() {
+            return Err(AuthError::AuthFileLoad(
+                "this server serves local principals only; a [gateway_assertion] section is \
+                 coordinator configuration and is not accepted here"
+                    .into(),
+            ));
+        }
+        if principals
+            .values()
+            .any(|record| record.kind == PrincipalKind::Gateway)
+        {
+            return Err(AuthError::AuthFileLoad(
+                "this server serves local principals only; a kind = \"gateway\" principal is \
+                 coordinator configuration and is not accepted here"
+                    .into(),
+            ));
+        }
+        Ok(LoadedAuth { principals })
     }
 
     fn tenant_ids(principals: &HashMap<String, PrincipalRecord>) -> Vec<Uuid> {
-        let mut tenants: Vec<Uuid> = principals.values().map(|p| p.tenant_id).collect();
+        let mut tenants: Vec<Uuid> = principals
+            .values()
+            .filter_map(|p| match p.kind {
+                PrincipalKind::Tenant(tenant) => Some(tenant),
+                PrincipalKind::Gateway => None,
+            })
+            .collect();
         tenants.sort();
         tenants.dedup();
         tenants
     }
 
-    pub fn validate(&self, username: &str, password: &str) -> Option<Uuid> {
-        let guard = self.principals.read().unwrap();
-        let record = guard.get(username)?;
+    /// Who these credentials belong to, of either kind.
+    pub fn authenticate(&self, username: &str, password: &str) -> Option<AuthenticatedPrincipal> {
+        let guard = self.read_state();
+        let record = guard.principals.get(username)?;
         let provided = sha256_hex(password);
-        if constant_time_eq(record.password_sha256.as_bytes(), provided.as_bytes()) {
-            Some(record.tenant_id)
-        } else {
-            None
+        if !constant_time_eq(record.password_sha256.as_bytes(), provided.as_bytes()) {
+            return None;
         }
+        Some(match record.kind {
+            PrincipalKind::Tenant(tenant) => AuthenticatedPrincipal::Tenant(tenant),
+            PrincipalKind::Gateway => AuthenticatedPrincipal::Gateway {
+                username: username.to_string(),
+            },
+        })
+    }
+
+    /// The tenant for TENANT-principal credentials.
+    ///
+    /// A gateway principal is refused here (`None`): every path that serves a
+    /// request as "the principal's tenant" — the workbench, viz, subscriptions,
+    /// and `/mcp` without an assertion — must never serve the gateway, which
+    /// has no tenant of its own.
+    pub fn validate(&self, username: &str, password: &str) -> Option<Uuid> {
+        match self.authenticate(username, password)? {
+            AuthenticatedPrincipal::Tenant(tenant) => Some(tenant),
+            AuthenticatedPrincipal::Gateway { .. } => None,
+        }
+    }
+}
+
+/// Classify one `[[principal]]`, refusing any shape that leaves its tenant
+/// ambiguous.
+fn principal_kind(principal: &AuthPrincipal) -> Result<PrincipalKind, String> {
+    let name = &principal.username;
+    match principal.kind.as_deref() {
+        None | Some("tenant") => {
+            let raw = principal
+                .tenant_id
+                .as_deref()
+                .ok_or_else(|| format!("principal {name:?} has no tenant_id"))?;
+            Uuid::parse_str(raw)
+                .map(PrincipalKind::Tenant)
+                .map_err(|e| format!("principal {name:?} tenant_id: {e}"))
+        }
+        Some("gateway") if principal.tenant_id.is_some() => Err(format!(
+            "gateway principal {name:?} sets tenant_id; a gateway has no tenant of its own"
+        )),
+        Some("gateway") => Ok(PrincipalKind::Gateway),
+        Some(other) => Err(format!(
+            "principal {name:?} has unknown principal kind {other:?} (expected tenant or gateway)"
+        )),
     }
 }
 
@@ -254,6 +465,97 @@ pub fn validate_origin(origin: &str) -> Result<(), AuthError> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_an_owner_only_mode_is_private() {
+        assert!(!super::mode_is_shared(0o600));
+        assert!(!super::mode_is_shared(0o400));
+        assert!(super::mode_is_shared(0o644));
+        assert!(super::mode_is_shared(0o640));
+        assert!(super::mode_is_shared(0o602));
+    }
+
+    /// A temp file with `mode`, removed when the returned guard drops.
+    #[cfg(unix)]
+    struct ModeFile(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl ModeFile {
+        fn new(mode: u32) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let path = std::env::temp_dir().join(format!("fmem-auth-mode-{}.toml", Uuid::new_v4()));
+            std::fs::write(&path, "").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ModeFile {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_file(&self.0) {
+                eprintln!("could not remove test file {}: {error}", self.0.display());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_owner_only_auth_file_is_private() {
+        for mode in [0o600, 0o400] {
+            let file = ModeFile::new(mode);
+            let verdict = super::auth_file_mode(file.path());
+            assert!(
+                matches!(verdict, super::AuthFileMode::Private),
+                "{mode:o}: {verdict:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_or_world_readable_auth_file_is_shared_with_its_mode() {
+        for mode in [0o644, 0o640, 0o604] {
+            let file = ModeFile::new(mode);
+            match super::auth_file_mode(file.path()) {
+                super::AuthFileMode::Shared(seen) => assert_eq!(seen, mode),
+                other => panic!("{mode:o}: {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_auth_file_is_unreadable_with_the_error() {
+        let path = std::env::temp_dir().join(format!("fmem-auth-absent-{}.toml", Uuid::new_v4()));
+        match super::auth_file_mode(path.to_str().unwrap()) {
+            super::AuthFileMode::Unreadable(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The verdict reaches the operator: a shared file is warned about with
+    /// its mode, a private one is not.
+    #[cfg(unix)]
+    #[test]
+    fn loading_a_shared_auth_file_warns_with_its_mode_and_a_private_one_does_not() {
+        let shared = ModeFile::new(0o644);
+        let private = ModeFile::new(0o600);
+        let (log, _guard) = crate::test_log::capture();
+        FileAuthValidator::from_path(shared.path()).unwrap();
+        let warned = log.at("WARN", "auth file is open to other users");
+        assert_eq!(warned.len(), 1, "{:?}", log.lines());
+        assert!(warned[0].contains("mode=644"), "{}", warned[0]);
+
+        FileAuthValidator::from_path(private.path()).unwrap();
+        assert_eq!(log.at("WARN", "open to other users").len(), 1);
+    }
 
     /// The tenant list must come from the principals, and never be invented.
     ///
@@ -480,7 +782,12 @@ mod tests {
         );
         std::fs::write(&path, replacement).unwrap();
 
-        assert_eq!(validator.reload_preserving_tenants().unwrap(), 1);
+        let outcome = validator.reload_preserving_tenants().unwrap();
+        assert_eq!(outcome.principals, 1);
+        assert!(
+            outcome.added_tenants.is_empty(),
+            "a credential change must not look like a tenant addition"
+        );
         assert_eq!(validator.tenants(), vec![tenant]);
         assert_eq!(validator.validate("alice", "old_password"), None);
         assert_eq!(validator.validate("alice", "new_password"), Some(tenant));
@@ -540,5 +847,109 @@ mod tests {
         validator.reload().unwrap();
         assert_eq!(validator.validate("alice", "password_a"), None);
         assert_eq!(validator.validate("bob", "password_b"), Some(tenant_b));
+    }
+
+    /// I1: a reload that cannot parse the new file must leave the OLD principals
+    /// authenticating. This is the reload path the SIGHUP handler calls, and the
+    /// file has to be read BEFORE the write lock is taken — a malformed file must
+    /// not empty the map on its way to failing.
+    #[test]
+    fn reload_preserving_tenants_keeps_the_old_principals_on_a_bad_file() {
+        let tenant_id = Uuid::new_v4();
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"{}\"\ntenant_id = \"{}\"",
+            sha256_hex("s3cret"),
+            tenant_id
+        )
+        .unwrap();
+        let path = file.path().to_str().unwrap().to_string();
+        let validator = FileAuthValidator::from_path(&path).unwrap();
+        assert_eq!(validator.validate("alice", "s3cret"), Some(tenant_id));
+
+        std::fs::write(&path, "this is invalid toml {{{").unwrap();
+        let error = validator.reload_preserving_tenants().unwrap_err();
+        assert!(
+            matches!(error, AuthError::AuthFileLoad(_)),
+            "a malformed file is a load error, not a tenant-set change: {error}"
+        );
+
+        assert_eq!(validator.tenants(), vec![tenant_id]);
+        assert_eq!(
+            validator.validate("alice", "s3cret"),
+            Some(tenant_id),
+            "a bad file must leave the running principals alone"
+        );
+    }
+
+    /// I2: a tenant is never invented. What a reload reports as ADDED must be
+    /// exactly the tenants the file's principals name: a second principal joining
+    /// an existing tenant adds no tenant, and one new tenant shared by two
+
+    fn load(body: &str) -> Result<FileAuthValidator, AuthError> {
+        let mut file = NamedTempFile::new().unwrap();
+        write!(file, "{body}").unwrap();
+        let path = file.into_temp_path().keep().unwrap();
+        FileAuthValidator::from_path(path.to_str().unwrap())
+    }
+
+    #[test]
+    fn explicit_kind_tenant_is_a_tenant_principal() {
+        let tenant = Uuid::new_v4();
+        let body = format!(
+            "[[principal]]\nusername = \"a\"\npassword_sha256 = \"{}\"\nkind = \"tenant\"\ntenant_id = \"{tenant}\"\n",
+            sha256_hex("p")
+        );
+        assert_eq!(load(&body).unwrap().validate("a", "p"), Some(tenant));
+    }
+
+    /// I5: a reload that REMOVES a tenant is still refused, even when it adds one
+    /// in the same edit, and the tenant set that was serving keeps serving.
+    ///
+    /// A removed tenant's worker would keep polling data nobody can authenticate
+    /// for, and cancelling it mid-flight could drop that tenant's queued
+    /// consolidation work. Shrinking the tenant set stays a restart.
+    #[test]
+    fn reload_preserving_tenants_refuses_a_removal_and_keeps_the_old_tenants_serving() {
+        let removed = Uuid::new_v4();
+        let replacement_tenant = Uuid::new_v4();
+        let added = Uuid::new_v4();
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"{}\"\ntenant_id = \"{}\"",
+            sha256_hex("password_a"),
+            removed
+        )
+        .unwrap();
+        let path = file.path().to_str().unwrap().to_string();
+        let validator = FileAuthValidator::from_path(&path).unwrap();
+
+        let replacement = format!(
+            "[[principal]]\nusername = \"bob\"\npassword_sha256 = \"{}\"\ntenant_id = \"{replacement_tenant}\"\n\n\
+             [[principal]]\nusername = \"carol\"\npassword_sha256 = \"{}\"\ntenant_id = \"{added}\"\n",
+            sha256_hex("password_b"),
+            sha256_hex("password_c"),
+        );
+        std::fs::write(&path, replacement).unwrap();
+
+        let error = validator.reload_preserving_tenants().unwrap_err();
+        assert!(
+            error.to_string().contains("restart required"),
+            "the refusal must tell the operator how to apply it: {error}"
+        );
+        assert_eq!(
+            validator.tenants(),
+            vec![removed],
+            "a refused reload must not change which tenants are served"
+        );
+        assert_eq!(validator.validate("alice", "password_a"), Some(removed));
+        assert_eq!(validator.validate("bob", "password_b"), None);
+        assert_eq!(
+            validator.validate("carol", "password_c"),
+            None,
+            "a tenant added alongside a removal must not be half-applied"
+        );
     }
 }

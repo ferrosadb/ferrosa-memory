@@ -1,8 +1,11 @@
 //! Module: Remote memory instance identity and signed payload envelopes.
 //! Correctness: Correct when content hashes are deterministic, signatures verify only
-//! for the original payload, and no private key material is serialized by envelope types.
-//! Last revised: 2026-05-12
-//! Last changed: Added initial Ed25519 signing primitives for remote teaching packets.
+//! for the original payload, a decoded envelope verifies over the payload it received
+//! rather than this build's re-serialisation of it, and no private key material is
+//! serialized by envelope types.
+//! Last revised: 2026-10-23
+//! Last changed: Verify a decoded envelope over its received payload, so builds of
+//! different ages verify each other's signatures.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
@@ -159,6 +162,7 @@ impl InstanceSigningIdentity {
             signer: self.instance_id,
             public_key_fingerprint: public_identity.public_key_fingerprint,
             signature: SignatureBytes(signature.to_bytes().to_vec()),
+            received: None,
         })
     }
 
@@ -172,13 +176,119 @@ impl InstanceSigningIdentity {
 }
 
 /// Signed payload envelope used for teacher packets and learner import decisions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// # Version skew
+///
+/// The signer and the verifier are routinely different builds, so the
+/// verifier's payload type can know more or fewer fields than the signer's.
+/// Re-serialising the TYPED payload to check the signature hashes bytes the
+/// signer never signed in both directions: serde drops a field this build does
+/// not know, and adds a defaulted field the signer never sent. That took down
+/// every control bind on 2026-10-23, when the listener gained three defaulted
+/// hello fields the shipped app does not send.
+///
+/// So an envelope decoded from the wire keeps its payload exactly as received,
+/// and [`Self::verify`] checks the canonical form of THAT, which is what every
+/// shipped signer signs: `canonical(to_value(payload))` in Rust, and the
+/// canonical form of the transmitted object in the apps. The typed
+/// re-serialisation stays as the second candidate, because for an `f32` field
+/// it is the only one that matches what a shipped Rust signer hashed (the wire
+/// carries `0.9`, the signer hashed the widened `0.8999999761581421`).
+///
+/// Re-encoding a decoded envelope emits the received payload verbatim, so a
+/// relay never strips a field a newer build downstream still needs to verify.
+#[derive(Debug, Clone)]
 pub struct SignedEnvelope<T> {
     pub payload: T,
     pub content_hash: ContentHash,
     pub signer: InstanceId,
     pub public_key_fingerprint: PublicKeyFingerprint,
     pub signature: SignatureBytes,
+    /// The payload as it arrived, when this envelope was decoded rather than
+    /// signed here. Private so it can only ever come from a decode.
+    received: Option<ReceivedPayload>,
+}
+
+/// A decoded envelope's payload, as received and as this build read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReceivedPayload {
+    /// The payload object exactly as received, unknown fields included.
+    raw: Value,
+    /// `to_value` of the typed payload at decode time. If the caller has since
+    /// changed `payload`, the two differ and `raw` no longer describes what
+    /// would be acted on, so it is not used.
+    decoded: Value,
+}
+
+impl<T: PartialEq> PartialEq for SignedEnvelope<T> {
+    /// Equality is over the signed content. Whether an envelope was decoded or
+    /// signed here is not part of what it says.
+    fn eq(&self, other: &Self) -> bool {
+        self.payload == other.payload
+            && self.content_hash == other.content_hash
+            && self.signer == other.signer
+            && self.public_key_fingerprint == other.public_key_fingerprint
+            && self.signature == other.signature
+    }
+}
+
+impl<T: Eq> Eq for SignedEnvelope<T> {}
+
+/// The wire shape, borrowed for encoding. Field order matches the shipped
+/// derive so encoded envelopes are byte-for-byte what they were.
+#[derive(Serialize)]
+struct EnvelopeWire<'a, P: Serialize> {
+    payload: &'a P,
+    content_hash: &'a ContentHash,
+    signer: &'a InstanceId,
+    public_key_fingerprint: &'a PublicKeyFingerprint,
+    signature: &'a SignatureBytes,
+}
+
+/// The wire shape, owned for decoding, with the payload left untyped.
+#[derive(Deserialize)]
+struct ReceivedEnvelope {
+    payload: Value,
+    content_hash: ContentHash,
+    signer: InstanceId,
+    public_key_fingerprint: PublicKeyFingerprint,
+    signature: SignatureBytes,
+}
+
+impl<T: Serialize> Serialize for SignedEnvelope<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+
+        let received = self.unchanged_received().map_err(S::Error::custom)?;
+        match received {
+            Some(raw) => self.wire(raw).serialize(serializer),
+            None => self.wire(&self.payload).serialize(serializer),
+        }
+    }
+}
+
+impl<'de, T> Deserialize<'de> for SignedEnvelope<T>
+where
+    T: Serialize + DeserializeOwned,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        let wire = ReceivedEnvelope::deserialize(deserializer)?;
+        let payload: T = serde_json::from_value(wire.payload.clone()).map_err(D::Error::custom)?;
+        let decoded = serde_json::to_value(&payload).map_err(D::Error::custom)?;
+        Ok(Self {
+            payload,
+            content_hash: wire.content_hash,
+            signer: wire.signer,
+            public_key_fingerprint: wire.public_key_fingerprint,
+            signature: wire.signature,
+            received: Some(ReceivedPayload {
+                raw: wire.payload,
+                decoded,
+            }),
+        })
+    }
 }
 
 impl<T> SignedEnvelope<T>
@@ -200,21 +310,54 @@ where
             return Err(RemoteIdentityError::FingerprintMismatch);
         }
 
-        let canonical_payload = canonical_payload_bytes(&self.payload)?;
-        let actual_hash = ContentHash::sha256_bytes(&canonical_payload);
-        if actual_hash != self.content_hash {
-            return Err(RemoteIdentityError::ContentHashMismatch {
-                expected: self.content_hash.clone(),
-                actual: actual_hash,
-            });
-        }
-
+        let signed_payload = self.signed_payload_bytes()?;
         let signature = Signature::try_from(self.signature.0.as_slice())
             .map_err(|_| RemoteIdentityError::InvalidSignatureLength(self.signature.0.len()))?;
         public_identity
             .verifying_key()?
-            .verify(&canonical_payload, &signature)
+            .verify(&signed_payload, &signature)
             .map_err(RemoteIdentityError::Signature)
+    }
+
+    /// The bytes the content hash covers: the received payload's canonical
+    /// form first, then the typed re-serialisation. Each candidate describes
+    /// exactly the payload the caller acts on, so accepting either one never
+    /// authenticates anything but `self.payload`.
+    fn signed_payload_bytes(&self) -> Result<Vec<u8>, RemoteIdentityError> {
+        let received = self
+            .unchanged_received()?
+            .map(|raw| canonical_value_bytes(raw.clone()))
+            .transpose()?;
+        let typed = canonical_payload_bytes(&self.payload)?;
+        // Report the received form's hash: that is what arrived on the wire.
+        let reported = ContentHash::sha256_bytes(received.as_deref().unwrap_or(&typed));
+        received
+            .into_iter()
+            .chain(std::iter::once(typed))
+            .find(|bytes| ContentHash::sha256_bytes(bytes) == self.content_hash)
+            .ok_or_else(|| RemoteIdentityError::ContentHashMismatch {
+                expected: self.content_hash.clone(),
+                actual: reported,
+            })
+    }
+
+    /// The received payload, if this envelope was decoded and its payload has
+    /// not been changed since.
+    fn unchanged_received(&self) -> Result<Option<&Value>, serde_json::Error> {
+        let Some(received) = &self.received else {
+            return Ok(None);
+        };
+        Ok((serde_json::to_value(&self.payload)? == received.decoded).then_some(&received.raw))
+    }
+
+    fn wire<'a, P: Serialize>(&'a self, payload: &'a P) -> EnvelopeWire<'a, P> {
+        EnvelopeWire {
+            payload,
+            content_hash: &self.content_hash,
+            signer: &self.signer,
+            public_key_fingerprint: &self.public_key_fingerprint,
+            signature: &self.signature,
+        }
     }
 }
 
@@ -245,9 +388,11 @@ pub enum RemoteIdentityError {
 }
 
 fn canonical_payload_bytes<T: Serialize>(payload: &T) -> Result<Vec<u8>, RemoteIdentityError> {
-    let value = serde_json::to_value(payload)?;
-    let canonical = canonicalize_json(value);
-    Ok(serde_json::to_vec(&canonical)?)
+    canonical_value_bytes(serde_json::to_value(payload)?)
+}
+
+fn canonical_value_bytes(value: Value) -> Result<Vec<u8>, RemoteIdentityError> {
+    Ok(serde_json::to_vec(&canonicalize_json(value))?)
 }
 
 fn canonicalize_json(value: Value) -> Value {
@@ -357,6 +502,152 @@ mod tests {
             err,
             RemoteIdentityError::ContentHashMismatch { .. }
         ));
+    }
+
+    // --- version skew: verify over what was received -----------------------
+    //
+    // A signer signs the canonical bytes of ITS OWN payload shape. A verifier
+    // that re-serialises the payload through ITS typed struct hashes a
+    // different byte string whenever the two builds disagree on the field set:
+    // serde drops a field the verifier does not know, and adds a defaulted one
+    // the signer never sent. Both directions are pinned here.
+
+    /// The shape an older build knows.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct OldShape {
+        session: String,
+        count: u32,
+    }
+
+    /// The shape a newer build knows: one optional field the older lacks.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct NewShape {
+        session: String,
+        count: u32,
+        #[serde(default)]
+        added: Option<String>,
+    }
+
+    /// What one build puts on the wire, decoded by another build's types.
+    fn transmit<T: Serialize, U: DeserializeOwned>(envelope: &SignedEnvelope<T>) -> U {
+        let wire = serde_json::to_vec(envelope).expect("encode envelope");
+        serde_json::from_slice(&wire).expect("decode envelope")
+    }
+
+    /// A NEWER peer's payload carries a field this build does not know. Before
+    /// the fix this failed exactly as the 2026-10-23 listener log did:
+    /// `content hash mismatch: expected …, actual …`.
+    #[test]
+    fn an_older_verifier_accepts_a_newer_payload_with_an_unknown_field() {
+        let signer = InstanceSigningIdentity::generate(InstanceId::new());
+        let sent = signer
+            .sign(NewShape {
+                session: "s1".to_owned(),
+                count: 3,
+                added: Some("from a newer build".to_owned()),
+            })
+            .unwrap();
+
+        let received: SignedEnvelope<OldShape> = transmit(&sent);
+
+        received
+            .verify(&signer.public_identity())
+            .expect("an unknown field must not break the signature");
+        assert_eq!(
+            received.payload,
+            OldShape {
+                session: "s1".to_owned(),
+                count: 3
+            }
+        );
+    }
+
+    /// An OLDER peer's payload lacks a field this build defaults. Re-serialising
+    /// through the typed struct would add `"added": null`, which the signer
+    /// never signed.
+    #[test]
+    fn a_newer_verifier_accepts_an_older_payload_missing_an_optional_field() {
+        let signer = InstanceSigningIdentity::generate(InstanceId::new());
+        let sent = signer
+            .sign(OldShape {
+                session: "s1".to_owned(),
+                count: 3,
+            })
+            .unwrap();
+
+        let received: SignedEnvelope<NewShape> = transmit(&sent);
+
+        received
+            .verify(&signer.public_identity())
+            .expect("a missing optional field must not break the signature");
+        assert_eq!(received.payload.added, None);
+    }
+
+    /// A build that forwards an envelope it received must forward the bytes it
+    /// was given, not its own narrower re-serialisation: a newer build further
+    /// down the line still has to verify it and still has to see the field.
+    #[test]
+    fn a_relayed_envelope_keeps_the_fields_the_relay_did_not_know() {
+        let signer = InstanceSigningIdentity::generate(InstanceId::new());
+        let sent = signer
+            .sign(NewShape {
+                session: "s1".to_owned(),
+                count: 3,
+                added: Some("kept".to_owned()),
+            })
+            .unwrap();
+
+        let relayed: SignedEnvelope<OldShape> = transmit(&sent);
+        let delivered: SignedEnvelope<NewShape> = transmit(&relayed);
+
+        delivered
+            .verify(&signer.public_identity())
+            .expect("the relayed envelope still verifies");
+        assert_eq!(delivered.payload.added.as_deref(), Some("kept"));
+    }
+
+    /// Verifying the received bytes must not become verifying something other
+    /// than the payload the caller acts on. A payload changed after it was
+    /// decoded is not covered by the signature over what arrived.
+    #[test]
+    fn a_received_payload_mutated_after_decoding_fails_verification() {
+        let signer = InstanceSigningIdentity::generate(InstanceId::new());
+        let sent = signer
+            .sign(OldShape {
+                session: "s1".to_owned(),
+                count: 3,
+            })
+            .unwrap();
+        let mut received: SignedEnvelope<OldShape> = transmit(&sent);
+        received.verify(&signer.public_identity()).unwrap();
+
+        received.payload.count = 4;
+
+        let err = received.verify(&signer.public_identity()).unwrap_err();
+        assert!(matches!(
+            err,
+            RemoteIdentityError::ContentHashMismatch { .. }
+        ));
+    }
+
+    /// A shipped signer hashes `to_value` of its typed payload, and an `f32`
+    /// widens there to its exact `f64` (`0.8999999761581421`) while the wire
+    /// carries the short `f32` text (`0.9`). Those envelopes have always
+    /// verified through the typed re-serialisation, and must keep verifying.
+    #[test]
+    fn a_shipped_signer_with_an_f32_field_still_verifies() {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        struct Scored {
+            score: f32,
+        }
+        let signer = InstanceSigningIdentity::generate(InstanceId::new());
+        let sent = signer.sign(Scored { score: 0.9 }).unwrap();
+
+        let received: SignedEnvelope<Scored> = transmit(&sent);
+
+        received
+            .verify(&signer.public_identity())
+            .expect("an f32 payload verifies as it always has");
     }
 
     #[test]

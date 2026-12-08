@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -82,7 +82,7 @@ pub struct GraphSnapshot {
     pub entity_count: usize,
     pub edge_count: usize,
     pub derived_fact_count: usize,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: jiff::Timestamp,
 }
 
 impl GraphSnapshot {
@@ -92,7 +92,7 @@ impl GraphSnapshot {
             entity_count: 0,
             edge_count: 0,
             derived_fact_count: 0,
-            timestamp: Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         }
     }
 
@@ -116,7 +116,7 @@ impl GraphSnapshot {
                 .get("derived_fact_count")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize,
-            timestamp: Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         }
     }
 
@@ -147,7 +147,7 @@ pub struct ScenarioRun {
     pub traces: Vec<ToolCallTrace>,
     pub graph_snapshot_before: GraphSnapshot,
     pub graph_snapshot_after: GraphSnapshot,
-    pub duration: Duration,
+    pub duration: jiff::SignedDuration,
 }
 
 // ---------------------------------------------------------------------------
@@ -801,7 +801,7 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanupLedger {
     pub run_id: String,
-    pub started_at: DateTime<Utc>,
+    pub started_at: jiff::Timestamp,
     pub sessions: Vec<String>,
 }
 
@@ -816,7 +816,7 @@ impl CleanupLedger {
     pub fn new() -> Self {
         Self {
             run_id: Uuid::new_v4().to_string(),
-            started_at: Utc::now(),
+            started_at: jiff::Timestamp::now(),
             sessions: Vec::new(),
         }
     }
@@ -849,7 +849,7 @@ impl CleanupLedger {
 
     /// Check if this ledger is stale (started_at > 1 hour ago).
     pub fn is_stale(&self) -> bool {
-        let age = Utc::now() - self.started_at;
+        let age = jiff::Timestamp::now() - self.started_at;
         age.num_seconds() > 3600
     }
 
@@ -2236,7 +2236,7 @@ evidence_ids = ["doc:fix"]
             }],
             graph_snapshot_before: GraphSnapshot::empty(),
             graph_snapshot_after: GraphSnapshot::empty(),
-            duration: Duration::from_millis(100),
+            duration: jiff::SignedDuration::from_millis(100),
         };
 
         let json_str = serde_json::to_string(&run).unwrap();
@@ -2324,7 +2324,6 @@ evidence_ids = ["doc:fix"]
     }
 
     #[tokio::test]
-    #[ignore]
     async fn preflight_aborts_eval_on_unhealthy_cluster() {
         // Same as preflight_fails_when_transport_errors, but exercises
         // the run_scenarios path to verify abort propagation.
@@ -2454,7 +2453,6 @@ evidence_ids = ["doc:fix"]
     }
 
     #[tokio::test]
-    #[ignore]
     async fn session_isolation_no_leakage_between_scenarios() {
         // Two sequential scenarios: verify second starts with entity_count=0
         let transport = MockTransport::new().on_tool(
@@ -2657,7 +2655,6 @@ evidence_ids = ["doc:fix"]
     }
 
     #[tokio::test]
-    #[ignore]
     async fn warmup_results_not_in_scoring() {
         // Warm-up scenario runs but its results are not in the returned Vec<ScenarioRun>
         let transport = MockTransport::new().on_tool(
@@ -2694,144 +2691,146 @@ evidence_ids = ["doc:fix"]
     // Integration tests (require live ferrosa cluster)
     // -----------------------------------------------------------------------
 
-    #[tokio::test]
-    #[ignore]
-    #[serial(mcp_live)]
-    async fn live_run_three_step_scenario() {
-        use crate::mcp_client::McpClient;
+    /// Needs the isolated test cluster and a built `ferrosa-memory-mcp`; the
+    /// nextest `needs_cluster` profile runs it, the default profile does not.
+    mod needs_cluster {
+        use super::*;
 
-        // Build path
-        let workspace_root = env!("CARGO_MANIFEST_DIR")
-            .strip_suffix("/crates/ferrosa-memory-eval")
-            .unwrap_or(env!("CARGO_MANIFEST_DIR"));
+        #[tokio::test]
+        #[serial(mcp_live)]
+        async fn live_run_three_step_scenario() {
+            use crate::mcp_client::McpClient;
+            use crate::mcp_client::live_test_support::{find_mcp_binary, live_mcp_test_config};
 
-        let binary = format!("{workspace_root}/target/debug/ferrosa-memory-mcp");
-        if !Path::new(&binary).exists() {
-            panic!(
-                "ferrosa-memory-mcp binary not found at {binary}. \
-                 Build first with: cargo build -p ferrosa-memory-mcp"
-            );
-        }
+            let binary = find_mcp_binary();
+            let server_config = live_mcp_test_config();
+            let server_config_path = server_config.path().to_string_lossy().to_string();
 
-        // Wrap real McpClient in transport adapter
-        struct LiveTransport {
-            client: McpClient,
-        }
+            // Wrap real McpClient in transport adapter
+            struct LiveTransport {
+                client: McpClient,
+            }
 
-        impl McpTransport for LiveTransport {
-            async fn call_tool(
-                &mut self,
-                tool_name: &str,
-                arguments: Value,
-            ) -> Result<(Value, Duration), RunnerError> {
-                match self.client.call_tool(tool_name, arguments).await {
-                    Ok(result) => Ok((result.response, result.latency)),
-                    Err(e) => Err(RunnerError::McpClient(e.to_string())),
+            impl McpTransport for LiveTransport {
+                async fn call_tool(
+                    &mut self,
+                    tool_name: &str,
+                    arguments: Value,
+                ) -> Result<(Value, Duration), RunnerError> {
+                    match self.client.call_tool(tool_name, arguments).await {
+                        Ok(result) => Ok((result.response, result.latency)),
+                        Err(e) => Err(RunnerError::McpClient(e.to_string())),
+                    }
                 }
             }
-        }
 
-        let mut mcp_client = McpClient::spawn(&binary)
+            // The test cluster named by FERROSA_TEST_*, never the server's default
+            // config: on a workstation the default reaches the live cluster.
+            let mut mcp_client = McpClient::spawn_with_env(
+                &binary,
+                [("FERROSA_MEMORY_CONFIG", server_config_path.as_str())],
+            )
             .await
             .expect("failed to spawn MCP server");
 
-        mcp_client.initialize().await.expect("initialize failed");
-        mcp_client
-            .send_initialized_notification()
-            .await
-            .expect("notification failed");
+            mcp_client.initialize().await.expect("initialize failed");
+            mcp_client
+                .send_initialized_notification()
+                .await
+                .expect("notification failed");
 
-        let transport = LiveTransport { client: mcp_client };
+            let transport = LiveTransport { client: mcp_client };
 
-        let config = test_config();
-        let mut runner = EvalRunner::new(transport, config);
+            let config = test_config();
+            let mut runner = EvalRunner::new(transport, config);
 
-        // Build a 3-step scenario
-        let steps = vec![
-            {
-                let mut s = make_step("upsert_entity");
-                s.arguments
-                    .insert("entity_name".to_string(), json!("EvalTestAlice"));
-                s.arguments
-                    .insert("entity_type".to_string(), json!("person"));
-                // upsert_entity now requires context_snippet (free-form prose
-                // grounding the entity); the dispatch layer rejects calls
-                // without it (-32602).
-                s.arguments.insert(
-                    "context_snippet".to_string(),
-                    json!("Alice is a test entity used by the eval runner suite."),
-                );
-                s.arguments.insert(
-                    "observations".to_string(),
-                    json!(["Alice is a test entity for eval"]),
-                );
-                s.arguments.insert("source".to_string(), json!("eval"));
-                s.expect_in_response = vec!["entity_id".to_string()];
-                s.expect_action = Some("Created".to_string());
-                s
-            },
-            {
-                let mut s = make_step("hybrid_search");
-                s.arguments
-                    .insert("query".to_string(), json!("EvalTestAlice"));
-                s.expect_in_response = vec!["EvalTestAlice".to_string()];
-                s
-            },
-            {
-                let mut s = make_step("get_stats");
-                s.expect_in_response = vec!["entity_count".to_string()];
-                s
-            },
-        ];
+            // Build a 3-step scenario
+            let steps = vec![
+                {
+                    let mut s = make_step("upsert_entity");
+                    s.arguments
+                        .insert("entity_name".to_string(), json!("EvalTestAlice"));
+                    s.arguments
+                        .insert("entity_type".to_string(), json!("person"));
+                    // upsert_entity now requires context_snippet (free-form prose
+                    // grounding the entity); the dispatch layer rejects calls
+                    // without it (-32602).
+                    s.arguments.insert(
+                        "context_snippet".to_string(),
+                        json!("Alice is a test entity used by the eval runner suite."),
+                    );
+                    s.arguments.insert(
+                        "observations".to_string(),
+                        json!(["Alice is a test entity for eval"]),
+                    );
+                    s.arguments.insert("source".to_string(), json!("eval"));
+                    s.expect_in_response = vec!["entity_id".to_string()];
+                    s.expect_action = Some("Created".to_string());
+                    s
+                },
+                {
+                    let mut s = make_step("hybrid_search");
+                    s.arguments
+                        .insert("query".to_string(), json!("EvalTestAlice"));
+                    s.expect_in_response = vec!["EvalTestAlice".to_string()];
+                    s
+                },
+                {
+                    let mut s = make_step("get_stats");
+                    s.expect_in_response = vec!["entity_count".to_string()];
+                    s
+                },
+            ];
 
-        let scenario = make_scenario("live-3-step", steps);
+            let scenario = make_scenario("live-3-step", steps);
 
-        let run = runner
-            .run_scenario(scenario)
-            .await
-            .expect("scenario failed");
+            let run = runner
+                .run_scenario(scenario)
+                .await
+                .expect("scenario failed");
 
-        // AC2: traces recorded per step
-        assert_eq!(
-            run.traces.len(),
-            3,
-            "should have 3 traces, got {}",
-            run.traces.len()
-        );
-
-        // AC7: correct latencies
-        for (i, trace) in run.traces.iter().enumerate() {
-            assert!(trace.success, "step {i} ({}) should succeed", trace.tool);
-            assert!(
-                trace.latency_ms > 0,
-                "step {i} ({}) should have non-zero latency",
-                trace.tool
+            // AC2: traces recorded per step
+            assert_eq!(
+                run.traces.len(),
+                3,
+                "should have 3 traces, got {}",
+                run.traces.len()
             );
+
+            // AC7: correct latencies
+            for (i, trace) in run.traces.iter().enumerate() {
+                assert!(trace.success, "step {i} ({}) should succeed", trace.tool);
+                assert!(
+                    trace.latency_ms > 0,
+                    "step {i} ({}) should have non-zero latency",
+                    trace.tool
+                );
+            }
+
+            // AC5: before-snapshot taken before tool calls
+            // entity_count should be 0 at start (we cleaned up)
+            assert_eq!(
+                run.graph_snapshot_before.entity_count, 0,
+                "before-snapshot should show 0 entities"
+            );
+
+            // After-snapshot should show at least 1 entity (the one we created)
+            assert!(
+                run.graph_snapshot_after.entity_count >= 1,
+                "after-snapshot should show >= 1 entity, got {}",
+                run.graph_snapshot_after.entity_count
+            );
+
+            // Grade and verify
+            let grade = runner.grade_run(&run);
+            let prog = grade.programmatic.as_ref().unwrap();
+            assert!(prog.sequence_match, "sequence should match");
+            assert!(prog.schema_valid, "schema should be valid");
+
+            // Cleanup: the runner already called delete_session post-scenario
+            // but let's verify the session_id is valid
+            assert_eq!(run.session_id.get_version_num(), 4);
         }
-
-        // AC5: before-snapshot taken before tool calls
-        // entity_count should be 0 at start (we cleaned up)
-        assert_eq!(
-            run.graph_snapshot_before.entity_count, 0,
-            "before-snapshot should show 0 entities"
-        );
-
-        // After-snapshot should show at least 1 entity (the one we created)
-        assert!(
-            run.graph_snapshot_after.entity_count >= 1,
-            "after-snapshot should show >= 1 entity, got {}",
-            run.graph_snapshot_after.entity_count
-        );
-
-        // Grade and verify
-        let grade = runner.grade_run(&run);
-        let prog = grade.programmatic.as_ref().unwrap();
-        assert!(prog.sequence_match, "sequence should match");
-        assert!(prog.schema_valid, "schema should be valid");
-
-        // Cleanup: the runner already called delete_session post-scenario
-        // but let's verify the session_id is valid
-        assert_eq!(run.session_id.get_version_num(), 4);
     }
 
     // -----------------------------------------------------------------------
@@ -3148,7 +3147,7 @@ evidence_ids = ["doc:fix"]
     fn cleanup_ledger_is_stale_when_old() {
         let mut ledger = CleanupLedger::new();
         // Simulate a ledger from 2 hours ago
-        ledger.started_at = Utc::now() - chrono::Duration::hours(2);
+        ledger.started_at = jiff::Timestamp::now() - jiff::SignedDuration::new((2) * 3600, 0);
         assert!(ledger.is_stale());
     }
 
@@ -3194,7 +3193,7 @@ evidence_ids = ["doc:fix"]
 
         // Create a stale ledger (>1hr old)
         let mut ledger = CleanupLedger::new();
-        ledger.started_at = Utc::now() - chrono::Duration::hours(2);
+        ledger.started_at = jiff::Timestamp::now() - jiff::SignedDuration::new((2) * 3600, 0);
         let s1 = Uuid::new_v4();
         let s2 = Uuid::new_v4();
         ledger.add_session(&s1);

@@ -67,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
         .collect();
     entries.sort_by_key(|e| e.file_name());
 
-    let applied_at = chrono::Utc::now();
+    let applied_at = jiff::Timestamp::now();
     for entry in entries {
         let path = entry.path();
         let body = std::fs::read_to_string(&path)
@@ -232,7 +232,7 @@ fn is_idempotent_already_exists(msg: &str) -> bool {
 fn prepare_statements_for_keyspace(
     body: &str,
     keyspace: &str,
-    applied_at: chrono::DateTime<chrono::Utc>,
+    applied_at: jiff::Timestamp,
     replication_factor: Option<u32>,
 ) -> Vec<String> {
     let qualified = qualify_ddl(body, keyspace);
@@ -515,9 +515,9 @@ mod tests {
     #[test]
     fn split_then_prepare_rewrites_timestamp_functions_before_apply() {
         let body = "INSERT INTO agent_memory.entity_types (type_name, created_at) VALUES ('person', toTimestamp(now()));";
-        let applied_at = chrono::DateTime::parse_from_rfc3339("2026-05-04T22:53:21.123Z")
+        let applied_at = jiff::Timestamp::parse("2026-05-04T22:53:21.123Z")
             .unwrap()
-            .with_timezone(&chrono::Utc);
+            .with_timezone(&jiff::Timestamp);
         let prepared = prepare_statements_for_keyspace(body, "agent_memory", applied_at, None)
             .pop()
             .expect("statement");
@@ -531,9 +531,9 @@ mod tests {
                     USE agent_memory;\n\
                     CREATE TABLE IF NOT EXISTS agent_memory.entity_types (type_name text PRIMARY KEY);\n\
                     INSERT INTO agent_memory.entity_types (type_name, created_at) VALUES ('person', toTimestamp(now()));";
-        let applied_at = chrono::DateTime::parse_from_rfc3339("2026-05-04T22:53:21.123Z")
+        let applied_at = jiff::Timestamp::parse("2026-05-04T22:53:21.123Z")
             .unwrap()
-            .with_timezone(&chrono::Utc);
+            .with_timezone(&jiff::Timestamp);
 
         let prepared =
             prepare_statements_for_keyspace(body, "agent_memory_pr12_keyspace", applied_at, None);

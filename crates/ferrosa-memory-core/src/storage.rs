@@ -20,12 +20,13 @@ use crate::remotes::types::{
     RemotePolicyFact, RemoteStub, TeachingItem, TeachingPacket,
 };
 use crate::types::{
-    AliasEntry, ApprovalEntry, AuditEntry, ConfidenceScore, ConsolidationRequest,
-    ConsolidationResult, ConsolidationRun, DerivedFact, DocumentChunk, EntityEntry,
-    EntityListQuery, EntityListScope, EntityTypeStateCount, FeedbackOutcome, FoldEntry,
-    FoldSummary, ForgetJournalEntry, MaterializedEdge, MemoEntry, MemoryState, PlanNode,
-    PlanStatus, PromotedPredicate, ProvenanceStep, RetractionRecord, RuleEntry, RuleState,
-    SessionTask, SessionTaskAlias, SessionTaskEvent, SessionTaskFocusEntry, SessionTaskPolicy,
+    AliasEntry, ApplicationRevision, ApplicationRevisionAppend, ApplicationRevisionAppendResult,
+    ApprovalEntry, AuditEntry, ConfidenceScore, ConsolidationRequest, ConsolidationResult,
+    ConsolidationRun, DerivedFact, DocumentChunk, EntityEntry, EntityListQuery, EntityListScope,
+    EntityTypeStateCount, FeedbackOutcome, FoldEntry, FoldSummary, ForgetJournalEntry,
+    ItemLocation, MaterializedEdge, MemoEntry, MemoryState, PlanNode, PlanStatus,
+    PromotedPredicate, ProvenanceStep, RetractionRecord, RuleEntry, RuleState, SessionTask,
+    SessionTaskAlias, SessionTaskEvent, SessionTaskFocusEntry, SessionTaskPolicy,
     SessionTaskStatus, TemporalEvent, TenantContext, ToolUsageRow, TypedEdge, WarmthEntry,
 };
 
@@ -165,6 +166,238 @@ pub(crate) fn entity_matches_query_tokens(entry: &EntityEntry, tokens: &[String]
     tokens
         .iter()
         .any(|t| name.contains(t.as_str()) || snippet.contains(t.as_str()))
+}
+
+/// What the bounded lexical fallback may spend on one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextScanBudget {
+    /// Most rows to read from the session partition.
+    pub max_rows: usize,
+    /// Stop reading at this instant, even mid-page.
+    pub deadline: tokio::time::Instant,
+}
+
+/// Why a fallback scan stopped before it had read the whole session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextScanStop {
+    RowBudget,
+    Deadline,
+}
+
+/// Outcome of a bounded, tenant-wide count of entities per session partition.
+#[derive(Debug, Default)]
+pub struct SessionCountScan {
+    /// Entity rows per session id, every state included.
+    pub counts: std::collections::BTreeMap<Uuid, usize>,
+    /// Rows read.
+    pub rows_scanned: usize,
+    /// `Some` when the scan stopped on its budget with rows left unread.
+    pub stopped: Option<TextScanStop>,
+}
+
+/// Outcome of a bounded enumeration of one tenant's entity partitions.
+#[derive(Debug, Default, Clone)]
+pub struct SessionPartitionScan {
+    /// Session ids this tenant has entity rows under.
+    pub sessions: std::collections::BTreeSet<Uuid>,
+    /// Partition keys read: the cost of the scan.
+    pub partitions_scanned: usize,
+    /// `Some` when the scan stopped on its budget with partitions unread.
+    pub stopped: Option<TextScanStop>,
+}
+
+/// Outcome of a bounded lexical fallback scan of one session.
+#[derive(Debug, Default)]
+pub struct TextScan {
+    /// Retrievable entities whose name or snippet contains a query token.
+    pub hits: Vec<EntityEntry>,
+    /// Rows read, matching or not.
+    pub rows_scanned: usize,
+    /// `Some` when the scan stopped on its budget with rows left unread.
+    /// Reaching `cap` hits is not a stop: the scan found what it was for.
+    pub stopped: Option<TextScanStop>,
+}
+
+/// Scan a session's rows for query tokens within a budget.
+///
+/// Reads `rows` in order and keeps retrievable entities matching a token,
+/// stopping at the first of: `cap` hits (done, not truncated), the end of the
+/// rows (done), `budget.max_rows` rows read with more remaining (truncated),
+/// or `budget.deadline` (truncated; enforced while a page is still being
+/// fetched, not only between rows). A row that fails to read fails the scan.
+///
+/// Used by every [`Storage::entity_text_scan_bounded`], so the CQL backend's
+/// paged scan and the default whole-session scan stop by the same rules.
+pub async fn scan_rows_for_text<R>(
+    rows: R,
+    tokens: &[String],
+    cap: usize,
+    budget: TextScanBudget,
+) -> anyhow::Result<TextScan>
+where
+    R: futures_util::Stream<Item = anyhow::Result<EntityEntry>>,
+{
+    use futures_util::StreamExt;
+    let mut rows = std::pin::pin!(rows);
+    let mut scan = TextScan::default();
+    if tokens.is_empty() || cap == 0 {
+        return Ok(scan);
+    }
+    // Bounded by max_rows: each pass reads one row or returns.
+    loop {
+        let next = match tokio::time::timeout_at(budget.deadline, rows.next()).await {
+            Ok(next) => next,
+            Err(_) => {
+                scan.stopped = Some(TextScanStop::Deadline);
+                return Ok(scan);
+            }
+        };
+        let Some(entry) = next else {
+            return Ok(scan);
+        };
+        if scan.rows_scanned >= budget.max_rows {
+            // A row exists past the budget: the session was not read in full.
+            scan.stopped = Some(TextScanStop::RowBudget);
+            return Ok(scan);
+        }
+        let entry = entry?;
+        scan.rows_scanned += 1;
+        if entry.state.is_retrievable() && entity_matches_query_tokens(&entry, tokens) {
+            scan.hits.push(entry);
+            if scan.hits.len() >= cap {
+                return Ok(scan);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod text_scan_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    fn row(name: &str, snippet: &str) -> anyhow::Result<EntityEntry> {
+        Ok(EntityEntry {
+            entity_id: Uuid::new_v4(),
+            entity_name: name.into(),
+            context_snippet: snippet.into(),
+            state: crate::types::MemoryState::Active,
+            ..Default::default()
+        })
+    }
+
+    fn budget(max_rows: usize) -> TextScanBudget {
+        TextScanBudget {
+            max_rows,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(3600),
+        }
+    }
+
+    fn tokens() -> Vec<String> {
+        lexical_query_tokens("quartz lattice")
+    }
+
+    #[tokio::test]
+    async fn scan_stops_reading_once_it_has_cap_matches() {
+        let rows = futures_util::stream::iter(
+            (0..10_000).map(|i| row("n", if i % 10 == 0 { "quartz" } else { "other" })),
+        );
+        let scan = scan_rows_for_text(rows, &tokens(), 3, budget(100_000))
+            .await
+            .unwrap();
+        assert_eq!(scan.hits.len(), 3);
+        assert_eq!(
+            scan.rows_scanned, 21,
+            "the third match is row 20; nothing after it should be read"
+        );
+        assert_eq!(scan.stopped, None, "finding cap matches is not truncation");
+    }
+
+    #[tokio::test]
+    async fn scan_stops_at_its_row_budget_and_says_so() {
+        let rows = futures_util::stream::iter(
+            (0..10_000).map(|i| row("n", if i == 9_999 { "quartz" } else { "other" })),
+        );
+        let scan = scan_rows_for_text(rows, &tokens(), 3, budget(500))
+            .await
+            .unwrap();
+        assert_eq!(scan.rows_scanned, 500);
+        assert!(scan.hits.is_empty());
+        assert_eq!(scan.stopped, Some(TextScanStop::RowBudget));
+    }
+
+    #[tokio::test]
+    async fn scan_that_reads_the_whole_session_is_not_truncated() {
+        let rows = futures_util::stream::iter((0..50).map(|_| row("n", "other")));
+        let scan = scan_rows_for_text(rows, &tokens(), 3, budget(50))
+            .await
+            .unwrap();
+        assert_eq!(scan.rows_scanned, 50);
+        assert_eq!(
+            scan.stopped, None,
+            "a session of exactly max_rows rows was read in full"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scan_stops_at_its_deadline_even_while_a_page_is_blocked() {
+        let first_page = futures_util::stream::iter((0..5).map(|_| row("n", "other")));
+        let blocked_page = futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            row("n", "quartz")
+        });
+        let started = tokio::time::Instant::now();
+        let scan = scan_rows_for_text(
+            first_page.chain(blocked_page),
+            &tokens(),
+            3,
+            TextScanBudget {
+                max_rows: 100_000,
+                deadline: started + Duration::from_millis(1_500),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(1_500));
+        assert_eq!(scan.rows_scanned, 5);
+        assert_eq!(scan.stopped, Some(TextScanStop::Deadline));
+    }
+
+    #[tokio::test]
+    async fn scan_skips_retracted_rows_and_propagates_read_errors() {
+        let mut retracted = row("quartz", "quartz").unwrap();
+        retracted.state = crate::types::MemoryState::Unavailable;
+        let rows = futures_util::stream::iter(vec![Ok(retracted), row("n", "lattice")]);
+        let scan = scan_rows_for_text(rows, &tokens(), 3, budget(10))
+            .await
+            .unwrap();
+        assert_eq!(scan.hits.len(), 1);
+        assert_eq!(scan.hits[0].context_snippet, "lattice");
+
+        let failing = futures_util::stream::iter(vec![
+            row("n", "other"),
+            Err(anyhow::anyhow!("page read failed")),
+        ]);
+        let err = scan_rows_for_text(failing, &tokens(), 3, budget(10))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("page read failed"));
+    }
+}
+
+/// An edge-count sample used in stats responses.
+///
+/// `count` is absent until a first refresh succeeds. `as_of` records when a
+/// sample completed; `stale` and `refreshing` describe cache freshness and
+/// refresh state. This type contains no tenant or session identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct EdgeCountSnapshot {
+    pub count: Option<usize>,
+    pub as_of: Option<std::time::SystemTime>,
+    pub stale: bool,
+    pub refreshing: bool,
 }
 
 #[allow(clippy::manual_async_fn)]
@@ -357,7 +590,42 @@ pub trait Storage: Send + Sync {
         entry: &EntityEntry,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
-    /// Find entities by name match, ranked by relevance.
+    /// Read one immutable application revision from the authenticated tenant's namespace.
+    fn application_revision_get(
+        &self,
+        ctx: &TenantContext,
+        application_id: &str,
+        revision_id: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<ApplicationRevision>>> + Send {
+        let _ = (ctx, application_id, revision_id);
+        async { Ok(None) }
+    }
+
+    /// Read the current revision head for an application.
+    fn application_revision_head_get(
+        &self,
+        ctx: &TenantContext,
+        application_id: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<String>>> + Send {
+        let _ = (ctx, application_id);
+        async { Ok(None) }
+    }
+
+    /// Append an immutable revision and compare-and-set the current head.
+    fn application_revision_append(
+        &self,
+        ctx: &TenantContext,
+        request: &ApplicationRevisionAppend,
+    ) -> impl std::future::Future<Output = anyhow::Result<ApplicationRevisionAppendResult>> + Send
+    {
+        let _ = (ctx, request);
+        async { anyhow::bail!("application revisions are not supported by this storage backend") }
+    }
+
+    /// The applied pointer of a received pack, if one has been applied.    /// Advance a pack's applied pointer to `next` only if it still holds
+    /// `expected_version` (`None`: only if there is no pointer yet). Returns
+    /// whether the write happened; `false` means another writer moved it.    /// Up to `limit` applied pointers of the tenant, in pack id order, after
+    /// `after`. Page through all of them by passing the last id back.    /// Write (or overwrite) a staged pack's bookkeeping row.    /// Write one chunk of a staged pack's bytes.    /// A staged pack's bookkeeping row.    /// One chunk of a staged pack's bytes.    /// Every staged pack row of one pack.    /// Remove a staged pack: its chunks, then its bookkeeping row.    /// Find entities by name match, ranked by relevance.
     /// Matches on exact name, :: segment, and substring (in that priority order).
     fn entity_find_phonetic(
         &self,
@@ -385,43 +653,111 @@ pub trait Storage: Send + Sync {
         async { Ok(Vec::new()) }
     }
 
-    /// Bounded lexical fallback for the zero-candidate search case.
+    /// Bounded lexical fallback: a session's entities whose name or context
+    /// snippet contains a query token.
     ///
-    /// Scans this session's entities via the already-bounded
-    /// [`Storage::entity_list_session`] and returns those whose name or context
-    /// snippet contains a query token, capped at `cap`. This exists ONLY so a
-    /// fresh install with no embeddings (ANN unavailable) and no populated
-    /// lexical index isn't left with an empty `hybrid_search` even though
-    /// `find`/`list` can see the entity — an entity's content body is not
-    /// fts-indexed, only its name is. It is NOT a general retrieval path:
-    /// `hybrid_search` calls it solely when every other strategy returned zero
-    /// candidates, and labels the results `entity_store_fallback`. Capped +
-    /// gated so it never becomes an unbounded scan on a large store.
+    /// This exists so stored text stays reachable when the native content
+    /// index is missing, rebuilding or failing, or when no indexed leg found
+    /// anything. It is NOT a general retrieval path: `hybrid_search` calls it
+    /// only in those cases and labels the results `entity_store_fallback`.
     ///
-    /// Default implementation composes the bounded session scan; storage
-    /// backends do not need to override it.
+    /// Stops by the rules of [`scan_rows_for_text`]: `cap` hits, or `budget`
+    /// (rows read, wall clock), reporting a budget stop in
+    /// [`TextScan::stopped`] so the caller can disclose it.
+    ///
+    /// The default composes [`Storage::entity_list_session`], which loads the
+    /// whole session before the budget applies; fine for small in-memory
+    /// stores. The CQL backend overrides it with a paged scan of only the
+    /// columns the match needs.
     fn entity_text_scan_bounded(
         &self,
         ctx: &TenantContext,
         session_id: Uuid,
         query: &str,
         cap: usize,
-    ) -> impl std::future::Future<Output = anyhow::Result<Vec<EntityEntry>>> + Send {
+        budget: TextScanBudget,
+    ) -> impl std::future::Future<Output = anyhow::Result<TextScan>> + Send {
         async move {
             let tokens = lexical_query_tokens(query);
             if tokens.is_empty() || cap == 0 {
-                return Ok(Vec::new());
+                return Ok(TextScan::default());
             }
-            let mut hits = Vec::new();
-            for entry in self.entity_list_session(ctx, session_id).await? {
-                if entry.state.is_retrievable() && entity_matches_query_tokens(&entry, &tokens) {
-                    hits.push(entry);
-                    if hits.len() >= cap {
-                        break;
-                    }
+            let rows = self.entity_list_session(ctx, session_id).await?;
+            scan_rows_for_text(
+                futures_util::stream::iter(rows.into_iter().map(Ok)),
+                &tokens,
+                cap,
+                budget,
+            )
+            .await
+        }
+    }
+
+    /// Count this tenant's entity rows per session partition, bounded by
+    /// `budget`, reading only the session id.
+    ///
+    /// Used to find partitions earlier server processes stranded
+    /// ([`crate::legacy_sessions`]). The default composes
+    /// [`Storage::entity_list_all`], fine for in-memory stores; the CQL backend
+    /// pages a one-column projection.
+    fn entity_session_counts(
+        &self,
+        ctx: &TenantContext,
+        budget: TextScanBudget,
+    ) -> impl std::future::Future<Output = anyhow::Result<SessionCountScan>> + Send {
+        async move {
+            let mut scan = SessionCountScan::default();
+            for entry in self.entity_list_all(ctx).await? {
+                if scan.rows_scanned >= budget.max_rows {
+                    scan.stopped = Some(TextScanStop::RowBudget);
+                    break;
+                }
+                scan.rows_scanned += 1;
+                *scan.counts.entry(entry.session_id).or_insert(0) += 1;
+            }
+            Ok(scan)
+        }
+    }
+
+    /// This tenant's entity partitions — the distinct session ids its
+    /// entity rows live under — reading one entry per PARTITION rather than
+    /// one per entity row, and reporting the set so far to `progress` every
+    /// `progress_every` partitions.
+    ///
+    /// Used to find partitions earlier server processes stranded
+    /// ([`crate::legacy_sessions`]). The CQL backend reads `SELECT DISTINCT`
+    /// over the full partition key, filtered to the tenant. The default derives the set from
+    /// [`Storage::entity_list_all`], which is per row: fine for in-memory
+    /// stores only.
+    fn entity_session_partitions(
+        &self,
+        ctx: &TenantContext,
+        budget: TextScanBudget,
+        progress_every: usize,
+        progress: &mut (dyn FnMut(&SessionPartitionScan) + Send),
+    ) -> impl std::future::Future<Output = anyhow::Result<SessionPartitionScan>> + Send {
+        async move {
+            anyhow::ensure!(progress_every > 0, "progress_every must be positive");
+            let mut scan = SessionPartitionScan::default();
+            let partitions: std::collections::BTreeSet<Uuid> = self
+                .entity_list_all(ctx)
+                .await?
+                .into_iter()
+                .filter(|entry| entry.tenant_id == ctx.tenant_id)
+                .map(|entry| entry.session_id)
+                .collect();
+            for session_id in partitions {
+                if scan.partitions_scanned >= budget.max_rows {
+                    scan.stopped = Some(TextScanStop::RowBudget);
+                    break;
+                }
+                scan.partitions_scanned += 1;
+                scan.sessions.insert(session_id);
+                if scan.partitions_scanned % progress_every == 0 {
+                    progress(&scan);
                 }
             }
-            Ok(hits)
+            Ok(scan)
         }
     }
 
@@ -566,6 +902,62 @@ pub trait Storage: Send + Sync {
         fact: &crate::types::ForesightFact,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
+    /// Retrieve board tasks whose own fields answer `query`, best first.
+    ///
+    /// `agent_memory.tasks` is forge-owned and carries no embedding column and
+    /// no ANN or native-FTS index, so the vector legs that serve the entity and
+    /// document corpus cannot serve the board. What it has is one tenant
+    /// partition that is cheap to read whole, which makes this a lexical leg
+    /// scored by [`crate::task_board_search`] — the same fold-and-coverage
+    /// analysis the fused reranker applies to every other candidate. An
+    /// implementation whose cluster has no board table returns an empty list
+    /// rather than an error: the table is optional.
+    fn search_task_board(
+        &self,
+        ctx: &TenantContext,
+        query: &str,
+        k: usize,
+    ) -> impl std::future::Future<
+        Output = anyhow::Result<Vec<crate::task_board_search::TaskBoardHit>>,
+    > + Send;
+
+    /// One board task by the board's own id (`t_…`): a single-row read of the
+    /// board partition. `None` when the board has no such task; an error when
+    /// the board cannot be read.
+    fn board_task_get(
+        &self,
+        ctx: &TenantContext,
+        task_id: &str,
+    ) -> impl std::future::Future<
+        Output = anyhow::Result<Option<crate::task_board_search::BoardTask>>,
+    > + Send;
+
+    /// Upsert an extracted entity proposal. Idempotent by `proposal_id`, which is
+    /// derived from the evidence, so re-running extraction does not duplicate or
+    /// re-open a decided item. Implementations must call [`preserve_decision`].
+    fn proposal_put(
+        &self,
+        ctx: &TenantContext,
+        proposal: &crate::types::EntityProposal,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+
+    /// Read one proposal, so a write can carry forward an existing decision.
+    fn proposal_get(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        proposal_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<crate::types::EntityProposal>>> + Send;
+
+    /// List proposals for a session, optionally filtered by status.
+    fn proposal_list_session(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        status: Option<&str>,
+        limit: usize,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<crate::types::EntityProposal>>> + Send;
+
     /// List all foresight facts for a session (retrieval filters by validity).
     fn foresight_list_session(
         &self,
@@ -641,6 +1033,18 @@ pub trait Storage: Send + Sync {
         ctx: &TenantContext,
         draft: crate::tier_store::SourceDraft,
     ) -> impl std::future::Future<Output = anyhow::Result<crate::tier_store::EntitySource>> + Send;
+
+    // --- Item locator ---
+
+    /// Every (session, table) `item_id` is stored under in this tenant, read
+    /// from the item locator in a single partition. Empty when the id is
+    /// unknown. This is what lets a caller holding only an id — from `search`,
+    /// from `fmem search` — read the item without knowing its session.
+    fn item_locate(
+        &self,
+        ctx: &TenantContext,
+        item_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<ItemLocation>>> + Send;
 
     // --- Document chunk retrieval plane ---
 
@@ -799,9 +1203,27 @@ pub trait Storage: Send + Sync {
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<TemporalEvent>>> + Send;
 
     /// Update an entity's memory state (promote/demote lifecycle).
+    /// The session an entity actually lives in, or `None` if the tenant has
+    /// no such entity.
+    ///
+    /// `entity_get_by_id` needs the session because it is the partition key,
+    /// and a caller holding only an id cannot supply it. Every path that had
+    /// this problem solved it privately — `entity_update_state` does the scan
+    /// inline — which is why `forget` could propose a candidate and then fail
+    /// to resolve the very id it proposed.
+    fn entity_find_session(
+        &self,
+        ctx: &TenantContext,
+        entity_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<Uuid>>> + Send;
+
+    /// Set an entity's state. `session_id` is the partition key and must be
+    /// the session the entity actually lives in — see [`Self::entity_find_session`]
+    /// if the caller genuinely has only an id.
     fn entity_update_state(
         &self,
         ctx: &TenantContext,
+        session_id: Uuid,
         entity_id: Uuid,
         state: MemoryState,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
@@ -838,7 +1260,7 @@ pub trait Storage: Send + Sync {
     fn retraction_list_purgeable(
         &self,
         ctx: &TenantContext,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<RetractionRecord>>> + Send;
 
     /// Delete a specific retraction record by its full clustering key.
@@ -846,7 +1268,7 @@ pub trait Storage: Send + Sync {
         &self,
         ctx: &TenantContext,
         object_id: Uuid,
-        retracted_at: chrono::DateTime<chrono::Utc>,
+        retracted_at: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
     // --- Forget journal (forget feature, atomicity backstop) ---
@@ -860,6 +1282,16 @@ pub trait Storage: Send + Sync {
         entry: &ForgetJournalEntry,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
+    /// Insert a journal entry only if no row exists at its key
+    /// (`tenant_id`, `created_at`, `forget_id`): `INSERT ... IF NOT EXISTS`.
+    /// Returns whether this call wrote it. This is how a forget token is
+    /// spent: the row is keyed by the token, so a second confirm finds it.
+    fn forget_journal_insert_if_absent(
+        &self,
+        ctx: &TenantContext,
+        entry: &ForgetJournalEntry,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+
     /// Advance a journal entry's `status` + `step_states` (and `updated_at`).
     /// Looks up the entry by `forget_id` to recover its clustering key
     /// (`created_at`), then rewrites the row.
@@ -869,8 +1301,25 @@ pub trait Storage: Send + Sync {
         forget_id: Uuid,
         status: &str,
         step_states_json: &str,
-        updated_at: chrono::DateTime<chrono::Utc>,
+        updated_at: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+
+    /// Take or renew the lease on a journal row: set `lease_version` to
+    /// `next_version` and `lease_expires_at` to `expires_at`, only if
+    /// `lease_version` still holds `observed` (`UPDATE ... IF lease_version =
+    /// ?`; `None` matches a row from before the lease). Returns whether this
+    /// call won. A row that does not exist is not claimed. The forget workflow
+    /// uses this so one actor at a time works a journal (see `forget`'s module
+    /// docs).
+    fn forget_journal_claim(
+        &self,
+        ctx: &TenantContext,
+        created_at: jiff::Timestamp,
+        forget_id: Uuid,
+        observed: Option<i32>,
+        next_version: i32,
+        expires_at: jiff::Timestamp,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
 
     /// Look up a single journal entry by `forget_id`, or `None`.
     fn forget_journal_get(
@@ -972,15 +1421,21 @@ pub trait Storage: Send + Sync {
     fn edge_prune_stale(
         &self,
         ctx: &TenantContext,
-        cutoff: chrono::DateTime<chrono::Utc>,
+        cutoff: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<usize>> + Send;
 
-    /// Multiply all CO_OCCURS edge weights by `factor` (0.0–1.0).
+    /// Decay the tenant's CO_OCCURS edge weights by `factor` per `period_secs`
+    /// of time since each edge was last reinforced or decayed, and record
+    /// `as_of` as its decay time (see
+    /// [`crate::graph::decayed_co_occurs_strength`]). Decays compose, so
+    /// overlapping consolidation runs decay an edge once, not once per run.
     /// Returns the number of edges decayed.
     fn edge_decay_weights(
         &self,
         ctx: &TenantContext,
         factor: f64,
+        period_secs: u64,
+        as_of: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<usize>> + Send;
 
     /// Create a SUPERSEDES edge (new fact -> old fact).
@@ -1072,6 +1527,44 @@ pub trait Storage: Send + Sync {
         ctx: &TenantContext,
     ) -> impl std::future::Future<Output = anyhow::Result<usize>> + Send;
 
+    /// Return the latest inexpensive graph-count snapshot for stats callers.
+    /// Backends with slow exact counts should override this and refresh in the
+    /// background; `as_of` makes any cached result's age explicit. A failed
+    /// count is unknown (`None`), never a fabricated zero.
+    fn stats_edge_count_snapshot(
+        &self,
+        ctx: &TenantContext,
+        session_id: Option<Uuid>,
+    ) -> impl std::future::Future<Output = EdgeCountSnapshot> + Send {
+        async move {
+            let result = if let Some(session_id) = session_id {
+                async {
+                    let legacy = self.edge_list_session(ctx, session_id).await?.len();
+                    let typed = self.typed_edge_list_session(ctx, session_id).await?.len();
+                    let temporal = self.temporal_edge_count(ctx, Some(session_id)).await?;
+                    Ok::<_, anyhow::Error>(legacy + typed + temporal)
+                }
+                .await
+            } else {
+                self.edge_count(ctx).await
+            };
+            match result {
+                Ok(count) => EdgeCountSnapshot {
+                    count: Some(count),
+                    as_of: Some(std::time::SystemTime::now()),
+                    stale: false,
+                    refreshing: false,
+                },
+                Err(_) => EdgeCountSnapshot {
+                    count: None,
+                    as_of: None,
+                    stale: true,
+                    refreshing: false,
+                },
+            }
+        }
+    }
+
     /// Count graph edges by durable relationship bucket for a tenant.
     fn edge_counts_by_bucket(
         &self,
@@ -1120,8 +1613,8 @@ pub trait Storage: Send + Sync {
         repo: &str,
         id: Uuid,
         status: &str,
-        triggered_at: Option<chrono::DateTime<chrono::Utc>>,
-        completed_at: Option<chrono::DateTime<chrono::Utc>>,
+        triggered_at: Option<jiff::Timestamp>,
+        completed_at: Option<jiff::Timestamp>,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
     // --- Tool usage logging ---
@@ -1188,13 +1681,15 @@ pub trait Storage: Send + Sync {
         session_id: Uuid,
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<WarmthEntry>>> + Send;
 
-    /// Apply time-based decay to all warmth entries in a session.
+    /// Decay every warmth entry in a session to its value at `as_of` (see
+    /// [`crate::warmth::decayed_warmth`]) and stamp it `decayed_at = as_of`,
+    /// so the next pass measures only the time since this one.
     /// Returns the number of entries pruned (dropped below threshold).
     fn warmth_decay_all(
         &self,
         ctx: &TenantContext,
         session_id: Uuid,
-        elapsed_hours: f64,
+        as_of: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<usize>> + Send;
 
     /// Delete a warmth entry by entity_id.
@@ -1530,21 +2025,73 @@ pub trait Storage: Send + Sync {
     /// Hard-delete an entity's graph node and ALL its incident edges via the
     /// graph engine's `DETACH DELETE` (typed + legacy, both directions, atomic).
     ///
-    /// The default is a **no-op** because only the graph-backed storage
-    /// (`ReconnectingStorage`, which wraps a `GraphClient`) has `:Entity` nodes.
-    /// `CqlStorage` and `MockStorage` carry no graph, so there is no node to
-    /// detach and the default `Ok(())` is correct, not a swallowed failure.
+    /// No default: the edge tables live in every keyspace, so a backend that
+    /// cannot reach the graph API must fail here rather than report a delete
+    /// that left the edges. `CqlStorage` does it through the client given by
+    /// `with_graph_client` and fails without one.
     fn delete_entity_node(
         &self,
         ctx: &TenantContext,
         session_id: Uuid,
         entity_id: Uuid,
-    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send {
-        async move {
-            let _ = (ctx, session_id, entity_id);
-            Ok(())
-        }
-    }
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+
+    // --- Retracting an entity (soft marks, migration 78) ---
+    //
+    // A retract does not delete an item's edges or facts: it marks them, and
+    // every read path skips a marked row, so a restore that clears the marks
+    // gives back exactly what was there (MEM-04, Q-RET-01). Each edge carries
+    // one mark per endpoint (`src_`/`dst_retracted_by` on typed edges,
+    // `a_`/`b_retracted_by` on co-occurrences), so retracting two neighbours
+    // writes different columns and restoring one cannot reveal an edge the
+    // other still hides. An edge is visible only while all its marks are null.
+
+    /// Mark (`Some(forget_id)`) or unmark (`None`) `entity_id`'s side of every
+    /// edge on it: typed edges in its session in both directions, its
+    /// `MENTIONED_IN` edges, and `CO_OCCURS_WITH` on either side. A graph
+    /// write: it goes through the graph API.
+    fn entity_edges_set_retracted(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+        mark: Option<Uuid>,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+
+    /// Mark or unmark every `SUPERSEDES` edge between `entity_id`'s facts.
+    /// A graph write: it goes through the graph API.
+    fn supersedes_set_retracted(
+        &self,
+        ctx: &TenantContext,
+        entity_id: Uuid,
+        mark: Option<Uuid>,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+
+    /// Mark or unmark every temporal fact of `entity_id` (`temporal_events`,
+    /// an app-owned table, so this is a CQL write).
+    fn temporal_set_retracted(
+        &self,
+        ctx: &TenantContext,
+        entity_id: Uuid,
+        mark: Option<Uuid>,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+
+    /// The `(new_event_id, old_event_id)` of every `SUPERSEDES` edge between
+    /// `entity_id`'s facts, marked or not: the hard-delete path removes them
+    /// all.
+    fn edge_supersedes_list_for_entity(
+        &self,
+        ctx: &TenantContext,
+        entity_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<(Uuid, Uuid)>>> + Send;
+
+    /// Delete one `SUPERSEDES` edge through the graph API.
+    fn edge_supersedes_delete(
+        &self,
+        ctx: &TenantContext,
+        new_event_id: Uuid,
+        old_event_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
     // --- Durable materialization operations (B10) ---
 
@@ -1974,7 +2521,7 @@ pub trait Storage: Send + Sync {
         ctx: &TenantContext,
         session_id: Uuid,
         lease_owner: &str,
-        lease_expires_at: chrono::DateTime<chrono::Utc>,
+        lease_expires_at: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
 
     /// Renew an existing lease owned by this caller.
@@ -1983,16 +2530,21 @@ pub trait Storage: Send + Sync {
         ctx: &TenantContext,
         session_id: Uuid,
         lease_owner: &str,
-        lease_expires_at: chrono::DateTime<chrono::Utc>,
+        lease_expires_at: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
 
     /// Mark a consolidation request completed or failed and release the lease.
+    ///
+    /// `open_run` is the run row the caller already opened; completion closes
+    /// THAT row. `None` writes a standalone terminal row, for callers that
+    /// never opened one.
     fn consolidation_request_complete(
         &self,
         ctx: &TenantContext,
         session_id: Uuid,
         lease_owner: &str,
         result: ConsolidationResult,
+        open_run: Option<crate::types::OpenRun>,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
     /// Read the current coordination row for a session.
@@ -2080,6 +2632,62 @@ pub trait Storage: Send + Sync {
     ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send {
         async { anyhow::bail!("note-share persistence is unavailable") }
     }
+
+    // --- Tenant registry (ddl/073_tenant_registry.cql) ---
+    //
+    // Cross-tenant by design: the registry is the list of tenants, so these
+    // take no TenantContext. No defaults: every backend states what it does.
+
+    /// Insert a registration unless the tenant already has one; never
+    /// overwrites. Returns whether this call created the row and the row as it
+    /// now stands.
+    fn tenant_registry_insert_if_absent(
+        &self,
+        entry: &crate::tenant_registry::TenantRegistration,
+    ) -> impl std::future::Future<Output = anyhow::Result<crate::tenant_registry::RegistryInsert>> + Send;
+
+    /// One tenant's registration, if it has one.
+    fn tenant_registry_get(
+        &self,
+        tenant_id: Uuid,
+    ) -> impl std::future::Future<
+        Output = anyhow::Result<Option<crate::tenant_registry::TenantRegistration>>,
+    > + Send;
+
+    /// Every registration, active or not.
+    fn tenant_registry_list(
+        &self,
+    ) -> impl std::future::Future<
+        Output = anyhow::Result<Vec<crate::tenant_registry::TenantRegistration>>,
+    > + Send;
+
+    /// One bounded page. Backends must implement paging explicitly; the default
+    /// reports unavailable instead of collecting the complete registry.
+    fn tenant_registry_page(
+        &self,
+        _cursor: Option<crate::tenant_registry::RegistryCursor>,
+        _page_size: usize,
+    ) -> impl std::future::Future<Output = anyhow::Result<crate::tenant_registry::RegistryPage>> + Send
+    {
+        async { anyhow::bail!("bounded tenant registry paging is unavailable") }
+    }
+
+    /// Replace a `legacy` kind with the control plane's kind, conditionally:
+    /// `true` only when the row was `legacy` and now has `to`. No other kind
+    /// ever changes.
+    fn tenant_registry_promote_legacy(
+        &self,
+        tenant_id: Uuid,
+        to: crate::tenant_registry::TenantKind,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+
+    /// Record that an adoption pass completed.
+    fn tenant_registry_mark_adoption(
+        &self,
+        adoption: &str,
+        tenants_seen: usize,
+        now: jiff::Timestamp,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 }
 
 /// Live cluster metadata sourced from the ferrosa CQL system tables. All
@@ -2107,6 +2715,33 @@ pub struct ClusterInfo {
 
 /// In-memory mock storage for unit tests.
 ///
+/// Carry an existing decision onto an incoming proposal for the same identity.
+///
+/// The proposal id is derived from the evidence, so re-running extraction produces
+/// the SAME id. A blanket upsert would therefore overwrite the row and reset
+/// `status` to `proposed`, silently erasing a human's acceptance and making the
+/// proposal reappear for review. The decision fields are carried forward; the
+/// evidence fields are refreshed, because a re-run may legitimately have better
+/// text than a truncated earlier one.
+///
+/// Shared by every backend rather than reimplemented, so the two cannot disagree
+/// about whether a decision survives.
+pub fn preserve_decision(
+    incoming: &crate::types::EntityProposal,
+    existing: Option<&crate::types::EntityProposal>,
+) -> crate::types::EntityProposal {
+    let mut merged = incoming.clone();
+    if let Some(previous) = existing {
+        merged.status = previous.status.clone();
+        merged.decided_by = previous.decided_by;
+        merged.decided_at = previous.decided_at;
+        merged.decision_reason = previous.decision_reason.clone();
+        // The decision time is the earlier one: a re-run did not decide anything.
+        merged.created_at = previous.created_at;
+    }
+    merged
+}
+
 /// Stores data in `Vec`s behind a `tokio::sync::Mutex`. Not for production use.
 #[cfg(any(test, feature = "mock-storage"))]
 pub mod mock {
@@ -2118,13 +2753,119 @@ pub mod mock {
     use tokio::sync::Mutex;
 
     /// An edge stored in mock storage: (source, target, edge_type, session_id).
-    #[derive(Clone)]
+    #[derive(Clone, Debug, PartialEq)]
     pub struct MockEdge {
         pub source: Uuid,
         pub target: Uuid,
         pub edge_type: String,
         pub session_id: Uuid,
+        /// `SUPERSEDES`: the entity whose facts the edge links.
+        pub entity_id: Option<Uuid>,
     }
+
+    /// Which side of an edge a retract mark is on.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum MockMarkSide {
+        Source,
+        Target,
+    }
+
+    /// The row (and, for an edge, the side) a mock retract mark is on. The
+    /// mock keeps marks beside its rows, as the real tables keep them in
+    /// columns of the same row.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub enum MockMarkKey {
+        Typed {
+            session_id: Uuid,
+            src_id: Uuid,
+            edge_type: String,
+            dst_id: Uuid,
+            side: MockMarkSide,
+        },
+        Edge {
+            edge_type: String,
+            source: Uuid,
+            target: Uuid,
+            side: MockMarkSide,
+        },
+        Fact(Uuid),
+    }
+
+    impl MockMarkKey {
+        fn typed(e: &TypedEdge, side: MockMarkSide) -> Self {
+            Self::Typed {
+                session_id: e.session_id,
+                src_id: e.src_id,
+                edge_type: e.edge_type.clone(),
+                dst_id: e.dst_id,
+                side,
+            }
+        }
+
+        fn edge(e: &MockEdge, side: MockMarkSide) -> Self {
+            Self::Edge {
+                edge_type: e.edge_type.clone(),
+                source: e.source,
+                target: e.target,
+                side,
+            }
+        }
+    }
+
+    /// Whether a typed edge is visible: no mark on either side.
+    fn mock_typed_visible(
+        marks: &std::collections::HashMap<MockMarkKey, Uuid>,
+        e: &TypedEdge,
+    ) -> bool {
+        !marks.contains_key(&MockMarkKey::typed(e, MockMarkSide::Source))
+            && !marks.contains_key(&MockMarkKey::typed(e, MockMarkSide::Target))
+    }
+
+    /// Whether a legacy edge is visible: no mark on either side.
+    fn mock_edge_visible(
+        marks: &std::collections::HashMap<MockMarkKey, Uuid>,
+        e: &MockEdge,
+    ) -> bool {
+        !marks.contains_key(&MockMarkKey::edge(e, MockMarkSide::Source))
+            && !marks.contains_key(&MockMarkKey::edge(e, MockMarkSide::Target))
+    }
+
+    /// Set (`Some`) or clear (`None`) one mock mark.
+    fn mock_set_mark(
+        marks: &mut std::collections::HashMap<MockMarkKey, Uuid>,
+        key: MockMarkKey,
+        mark: Option<Uuid>,
+    ) {
+        match mark {
+            Some(forget_id) => {
+                marks.insert(key, forget_id);
+            }
+            None => {
+                marks.remove(&key);
+            }
+        }
+    }
+
+    /// The weight-bearing properties of a CO_OCCURS edge, as the graph keeps
+    /// them on the relationship.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct MockCoOccurs {
+        pub tenant_id: Uuid,
+        pub row: crate::graph::CoOccursEdgeRow,
+    }
+
+    impl MockStorage {
+        /// Graph edge writes are `MERGE`s: writing an edge that exists leaves
+        /// one edge, not two.
+        async fn merge_edge(&self, edge: MockEdge) {
+            let mut edges = self.edges.lock().await;
+            if !edges.contains(&edge) {
+                edges.push(edge);
+            }
+        }
+    }
+
+    /// In-memory stand-in for the three learner pack tables (migration 077).
 
     #[derive(Default)]
     pub struct MockStorage {
@@ -2141,12 +2882,22 @@ pub mod mock {
         pub profiles: Mutex<Vec<crate::types::MemProfile>>,
         pub traces: Mutex<Vec<crate::types::RetrievalTrace>>,
         pub foresight: Mutex<Vec<crate::types::ForesightFact>>,
-        pub retractions: Mutex<Vec<RetractionRecord>>,
+        /// Board rows for `board_task_get`. The board search leg stays empty in
+        /// the mock (see `search_task_board`).
+        pub board_tasks: Mutex<Vec<crate::task_board_search::BoardTask>>,
+        pub proposals: Mutex<Vec<crate::types::EntityProposal>>,
+        /// `retraction` rows with the tenant they were written under, which
+        /// the CQL table partitions by.
+        pub retractions: Mutex<Vec<(Uuid, RetractionRecord)>>,
+        /// Retract marks (migration 78), by the row and side they are on.
+        pub retract_marks: Mutex<std::collections::HashMap<MockMarkKey, Uuid>>,
         pub forget_journal: Mutex<Vec<ForgetJournalEntry>>,
         pub temporal_events: Mutex<Vec<TemporalEvent>>,
         pub feedback: Mutex<Vec<FeedbackOutcome>>,
         pub intentions: Mutex<Vec<crate::intention::Intention>>,
         pub edges: Mutex<Vec<MockEdge>>,
+        /// Strength and timestamps of each CO_OCCURS edge in `edges`.
+        pub co_occurs: Mutex<Vec<MockCoOccurs>>,
         pub audit_entries: Mutex<Vec<AuditEntry>>,
         pub warmth_entries: Mutex<Vec<WarmthEntry>>,
         pub rules: Mutex<Vec<RuleEntry>>,
@@ -2174,10 +2925,15 @@ pub mod mock {
         pub import_batches: Mutex<Vec<ImportBatch>>,
         pub consolidation_requests: Mutex<Vec<ConsolidationRequest>>,
         pub consolidation_runs: Mutex<Vec<ConsolidationRun>>,
+        /// Learner pack apply store rows, keyed by tenant. One lock covers
+        /// all three tables, so the pointer CAS is atomic as an LWT is.
         pub edge_list_all_calls: AtomicUsize,
         pub edge_list_session_calls: AtomicUsize,
         pub edge_list_for_entity_calls: AtomicUsize,
         pub derived_cache_get_calls: AtomicUsize,
+        /// Calls to the tenant `edge_count`, the full-table scan `get_stats`
+        /// caches.
+        pub edge_count_calls: AtomicUsize,
         pub derived_cache_get_limited_calls: AtomicUsize,
         pub derived_cache_get_limited_last_limit: AtomicUsize,
         /// Test hook: when Some, `entity_find_phonetic` returns Err with
@@ -2186,6 +2942,21 @@ pub mod mock {
         /// to verify that read paths which shouldn't depend on the fuzzy
         /// scan don't route through it.
         pub force_phonetic_error: Mutex<Option<String>>,
+        /// Test hook: when true, `entity_find_content_fts` behaves like a
+        /// populated native content index (token match on the snippet).
+        /// When false it keeps the trait default: an index that exists and
+        /// matches nothing.
+        pub content_fts_indexed: std::sync::atomic::AtomicBool,
+        /// Test hook: when Some, `entity_find_content_fts` returns Err with
+        /// this message, as the CQL backend does when the native content
+        /// index is missing or the query fails.
+        pub force_content_fts_error: Mutex<Option<String>>,
+        /// When set, the tenant edge count fails with this message, as the
+        /// live count did when its full-table scan outran the driver timeout.
+        pub force_edge_count_error: Mutex<Option<String>>,
+        /// When set, every `edge_co_occurs` write fails with this message,
+        /// as graph writes do while the graph engine is unreachable.
+        pub force_edge_co_occurs_error: Mutex<Option<String>>,
         /// Test hook: when Some, `entity_find_by_exact_name` returns Err
         /// with this message. Parallel to `force_phonetic_error` so a
         /// test can target one lookup path without disabling the other.
@@ -2205,6 +2976,222 @@ pub mod mock {
         /// false positives where a client reports success even though the row
         /// is not visible after the write.
         pub silently_drop_entity_put_types: Mutex<Vec<String>>,
+        /// Test hook: fulltext legs that HANG, keyed by leg name
+        /// (`entity_content_fts`, `entity_phonetic`, `context_bm25`,
+        /// `document_bm25`). A hung leg blocks for the given duration and
+        /// then fails the way Ferrosa's coordinated fulltext search does when
+        /// a replica does not answer (`Bulk lane timeout`). Use with a paused
+        /// tokio clock so the hang costs virtual time only.
+        pub fulltext_hang: std::sync::Mutex<HashMap<&'static str, std::time::Duration>>,
+        /// How many fulltext queries each leg SENT to the (simulated) engine,
+        /// keyed as above. A query the guard skipped is not counted, so a
+        /// test can see a leg being skipped.
+        pub fulltext_calls: std::sync::Mutex<HashMap<&'static str, usize>>,
+        /// The deadline and breaker every fulltext leg runs under.
+        pub fulltext_guard: crate::fulltext_guard::FulltextGuard,
+        /// Test hook: storage calls that are SLOW but succeed, keyed by leg
+        /// (`entity_ann`, `context_ann`, `document_ann`,
+        /// `entity_session_counts`). Lets a test check that a search's timing
+        /// breakdown attributes the delay to the leg that caused it. Use with
+        /// a paused tokio clock so the delay costs virtual time only.
+        pub leg_delay: std::sync::Mutex<HashMap<&'static str, std::time::Duration>>,
+        /// Test hook: when Some, `entity_session_partitions` returns Err with
+        /// this message.
+        pub force_session_partitions_error: Mutex<Option<String>>,
+        /// Calls to `entity_list_all`, which reads every entity row.
+        pub entity_list_all_calls: AtomicUsize,
+        /// `tenant_registry`, keyed like the CQL table.
+        pub tenant_registry: Mutex<HashMap<Uuid, crate::tenant_registry::TenantRegistration>>,
+        /// `tenant_registry_adoption` marker rows.
+        pub tenant_registry_adoptions: Mutex<HashMap<String, MockAdoptionMarker>>,
+        /// Calls to `tenant_registry_insert_if_absent`.
+        pub tenant_registry_insert_calls: AtomicUsize,
+        /// Calls to the complete-registry materialization API.
+        pub tenant_registry_list_calls: AtomicUsize,
+        /// Test hook: when Some, every tenant-registry call fails with this
+        /// message, as the CQL backend does while the table is missing.
+        pub force_tenant_registry_error: Mutex<Option<String>>,
+        /// Test hook for adoption-marker write denial with registry reads intact.
+        pub force_tenant_registry_marker_error: Mutex<Option<String>>,
+        /// A typed storage denial, retained so callers can classify its cause.
+        pub force_tenant_registration_query_error:
+            Mutex<Option<scylla::transport::errors::QueryError>>,
+        /// Test hook: only a resumed page fails, as after a backend cursor expires.
+        pub force_tenant_registry_resume_error: Mutex<Option<String>>,
+        pub tenant_registry_last_page_started: std::sync::atomic::AtomicBool,
+        /// Test hook: a simulated crash on the forget path. While armed, each
+        /// forget-path write spends one of `forget_writes_before_crash`; the
+        /// write that finds none left fails without applying, and so does
+        /// every write after it, as a process that died writes nothing more.
+        pub forget_crash_armed: std::sync::atomic::AtomicBool,
+        pub forget_writes_before_crash: AtomicUsize,
+        /// Test hook: see [`MockStorage::pause_forget_before`].
+        pub forget_pause: std::sync::Mutex<Option<(usize, std::sync::Arc<MockForgetPause>)>>,
+        /// Test hook: when Some, `consolidation_request_upsert` fails with
+        /// this message, as the CQL backend does when its LWT cannot reach a
+        /// quorum.
+        pub force_consolidation_request_error: Mutex<Option<String>>,
+    }
+
+    impl MockStorage {
+        /// Crash the forget path before its `writes`-th write (0-based).
+        pub fn arm_forget_crash(&self, writes: usize) {
+            self.forget_writes_before_crash
+                .store(writes, std::sync::atomic::Ordering::SeqCst);
+            self.forget_crash_armed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Let forget-path writes through again (the process restarted).
+        pub fn disarm_forget_crash(&self) {
+            self.forget_crash_armed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Spend one forget-path write, or fail as the crash.
+        fn forget_crash_point(&self) -> anyhow::Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if !self.forget_crash_armed.load(SeqCst) {
+                return Ok(());
+            }
+            self.forget_writes_before_crash
+                .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                .map(|_| ())
+                .map_err(|_| anyhow::anyhow!("simulated crash on the forget path"))
+        }
+
+        /// Pause the forget path before its `writes`-th write (0-based): the
+        /// writer signals [`MockForgetPause::reached`] and waits on
+        /// [`MockForgetPause::resume`]. Writes made while it waits do not
+        /// count, so another operation can run in the gap. A test seam for
+        /// interleaving a live operation with another, in place of a sleep.
+        pub fn pause_forget_before(&self, writes: usize) -> std::sync::Arc<MockForgetPause> {
+            let pause = std::sync::Arc::new(MockForgetPause::default());
+            *self
+                .forget_pause
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((writes, pause.clone()));
+            pause
+        }
+
+        /// Wait at the armed pause point if this write is the one.
+        async fn forget_pause_point(&self) {
+            let fire = {
+                let mut armed = self
+                    .forget_pause
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match armed.as_mut() {
+                    Some((0, _)) => armed.take().map(|(_, pause)| pause),
+                    Some((left, _)) => {
+                        *left -= 1;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            if let Some(pause) = fire {
+                pause.fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                pause.reached.notify_one();
+                pause.resume.notified().await;
+            }
+        }
+
+        /// One forget-path write: the pause point, then the crash point.
+        async fn forget_write_point(&self) -> anyhow::Result<()> {
+            self.forget_pause_point().await;
+            self.forget_crash_point()
+        }
+    }
+
+    /// An armed pause on the forget path (see
+    /// [`MockStorage::pause_forget_before`]).
+    #[derive(Debug, Default)]
+    pub struct MockForgetPause {
+        /// Signalled when a writer stops at the pause point.
+        pub reached: tokio::sync::Notify,
+        /// Notify once to let the paused writer go on.
+        pub resume: tokio::sync::Notify,
+        /// Whether a writer stopped here at all.
+        pub fired: std::sync::atomic::AtomicBool,
+    }
+
+    /// One `tenant_registry_adoption` row in mock storage.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MockAdoptionMarker {
+        pub tenants_seen: usize,
+        pub completed_at: jiff::Timestamp,
+    }
+
+    impl MockStorage {
+        async fn tenant_registry_fault(&self) -> anyhow::Result<()> {
+            match self.force_tenant_registry_error.lock().await.as_ref() {
+                Some(message) => Err(anyhow::anyhow!("{message}")),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl MockStorage {
+        /// Record a fulltext leg call and run it through the production
+        /// [`crate::fulltext_guard::FulltextGuard`], as the CQL backend does
+        /// around its `fts_match` query. If the leg is set to hang, the
+        /// simulated engine query blocks for the hang and then fails like the
+        /// engine does.
+        async fn simulate_fulltext_leg(
+            &self,
+            leg: crate::fulltext_guard::FulltextLeg,
+        ) -> anyhow::Result<()> {
+            let name = leg.source_name();
+            self.fulltext_guard
+                .run(leg, async {
+                    let hang = {
+                        let mut calls = self
+                            .fulltext_calls
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("fulltext_calls lock poisoned"))?;
+                        *calls.entry(name).or_insert(0) += 1;
+                        self.fulltext_hang
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("fulltext_hang lock poisoned"))?
+                            .get(name)
+                            .copied()
+                    };
+                    if let Some(hang) = hang {
+                        tokio::time::sleep(hang).await;
+                        anyhow::bail!(
+                            "fts_match search failed: internal: fulltext search from node 1 via \
+                             127.0.0.1:17002: net: timeout: Bulk lane timeout ({name})"
+                        );
+                    }
+                    Ok(())
+                })
+                .await
+        }
+
+        /// Sleep for the delay `leg_delay` sets for `leg`, if any.
+        async fn simulate_leg_delay(&self, leg: &'static str) -> anyhow::Result<()> {
+            let delay = self
+                .leg_delay
+                .lock()
+                .map_err(|_| anyhow::anyhow!("leg_delay lock poisoned"))?
+                .get(leg)
+                .copied();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(())
+        }
+
+        /// Calls made so far to one fulltext leg.
+        pub fn fulltext_call_count(&self, leg: &str) -> usize {
+            self.fulltext_calls
+                .lock()
+                .expect("fulltext_calls lock poisoned")
+                .get(leg)
+                .copied()
+                .unwrap_or(0)
+        }
     }
 
     impl MockStorage {
@@ -2271,7 +3258,7 @@ pub mod mock {
                 source_path: draft.source_path,
                 source_root: None,
                 matched_alias: None,
-                recorded_at: chrono::Utc::now(),
+                recorded_at: jiff::Timestamp::now(),
             })
         }
 
@@ -2437,7 +3424,7 @@ pub mod mock {
                 .find(|s| s.remote_id == remote_id && s.stub_id == stub_id && s.state == old_state)
             {
                 stub.state = new_state;
-                stub.updated_at = chrono::Utc::now();
+                stub.updated_at = jiff::Timestamp::now();
             }
             Ok(())
         }
@@ -2499,7 +3486,7 @@ pub mod mock {
                 .find(|c| c.local_entity_id == local_entity_id && c.conflict_id == conflict_id)
             {
                 conflict.resolved = true;
-                conflict.resolved_at = Some(chrono::Utc::now());
+                conflict.resolved_at = Some(jiff::Timestamp::now());
             }
             Ok(())
         }
@@ -2574,7 +3561,7 @@ pub mod mock {
                 .find(|m| m.content_hash == content_hash && m.model_version == model_version)
             {
                 m.hit_count += 1;
-                m.last_hit_at = Some(chrono::Utc::now());
+                m.last_hit_at = Some(jiff::Timestamp::now());
             }
             Ok(())
         }
@@ -2623,7 +3610,7 @@ pub mod mock {
                     p.outcome_summary = Some(summary.to_string());
                 }
                 if p.status == PlanStatus::Complete || p.status == PlanStatus::Failed {
-                    p.completed_at = Some(chrono::Utc::now());
+                    p.completed_at = Some(jiff::Timestamp::now());
                 }
             }
             Ok(())
@@ -2825,7 +3812,10 @@ pub mod mock {
         // --- Fold operations ---
 
         async fn fold_put(&self, _ctx: &TenantContext, entry: &FoldEntry) -> anyhow::Result<()> {
-            self.folds.lock().await.push(entry.clone());
+            // An upsert on (session_id, fold_id), as the CQL table is keyed.
+            let mut folds = self.folds.lock().await;
+            folds.retain(|f| !(f.session_id == entry.session_id && f.fold_id == entry.fold_id));
+            folds.push(entry.clone());
             Ok(())
         }
 
@@ -2879,7 +3869,7 @@ pub mod mock {
                 f.fold_summary = Some(summary.to_string());
                 f.fold_embedding = Some(embedding);
                 f.compression_ratio = Some(compression_ratio);
-                f.folded_at = Some(chrono::Utc::now());
+                f.folded_at = Some(jiff::Timestamp::now());
             }
             Ok(())
         }
@@ -2950,12 +3940,46 @@ pub mod mock {
             Ok(())
         }
 
+        async fn entity_find_content_fts(
+            &self,
+            _ctx: &TenantContext,
+            session_id: Uuid,
+            query: &str,
+            k: usize,
+        ) -> anyhow::Result<Vec<EntityEntry>> {
+            self.simulate_fulltext_leg(crate::fulltext_guard::FulltextLeg::EntityContent)
+                .await?;
+            if let Some(msg) = self.force_content_fts_error.lock().await.as_ref() {
+                anyhow::bail!("{msg}");
+            }
+            if !self
+                .content_fts_indexed
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(Vec::new());
+            }
+            let tokens = lexical_query_tokens(query);
+            let entities = self.entities.lock().await;
+            Ok(entities
+                .iter()
+                .filter(|e| e.session_id == session_id && e.state.is_retrievable())
+                .filter(|e| {
+                    let snippet = e.context_snippet.to_lowercase();
+                    tokens.iter().any(|t| snippet.contains(t.as_str()))
+                })
+                .take(k)
+                .cloned()
+                .collect())
+        }
+
         async fn entity_find_phonetic(
             &self,
             _ctx: &TenantContext,
             session_id: Uuid,
             name: &str,
         ) -> anyhow::Result<Vec<EntityEntry>> {
+            self.simulate_fulltext_leg(crate::fulltext_guard::FulltextLeg::EntityName)
+                .await?;
             if let Some(msg) = self.force_phonetic_error.lock().await.as_ref() {
                 anyhow::bail!("{msg}");
             }
@@ -3038,6 +4062,7 @@ pub mod mock {
             _query_embedding: &[f32],
             k: usize,
         ) -> anyhow::Result<Vec<EntityEntry>> {
+            self.simulate_leg_delay("entity_ann").await?;
             let entities = self.entities.lock().await;
             Ok(entities
                 .iter()
@@ -3170,6 +4195,32 @@ pub mod mock {
             Ok(())
         }
 
+        async fn search_task_board(
+            &self,
+            _ctx: &TenantContext,
+            _query: &str,
+            _k: usize,
+        ) -> anyhow::Result<Vec<crate::task_board_search::TaskBoardHit>> {
+            // The mock has no board table. The leg is exercised against a real
+            // store by the live CQL tests, and against the pure scorer by
+            // `task_board_search`'s own unit tests.
+            Ok(Vec::new())
+        }
+
+        async fn board_task_get(
+            &self,
+            _ctx: &TenantContext,
+            task_id: &str,
+        ) -> anyhow::Result<Option<crate::task_board_search::BoardTask>> {
+            Ok(self
+                .board_tasks
+                .lock()
+                .await
+                .iter()
+                .find(|t| t.task_id == task_id)
+                .cloned())
+        }
+
         async fn trace_list_session(
             &self,
             ctx: &TenantContext,
@@ -3185,6 +4236,68 @@ pub mod mock {
             out.sort_by_key(|t| std::cmp::Reverse(t.created_at));
             out.truncate(limit);
             Ok(out)
+        }
+
+        async fn proposal_put(
+            &self,
+            ctx: &TenantContext,
+            proposal: &crate::types::EntityProposal,
+        ) -> anyhow::Result<()> {
+            let mut proposals = self.proposals.lock().await;
+            let incoming = crate::storage::preserve_decision(
+                proposal,
+                proposals.iter().find(|p| {
+                    p.tenant_id == ctx.tenant_id
+                        && p.session_id == proposal.session_id
+                        && p.proposal_id == proposal.proposal_id
+                }),
+            );
+            // Upsert by identity, matching the CQL primary key: re-running
+            // extraction lands on the same row rather than duplicating.
+            proposals.retain(|p| {
+                !(p.tenant_id == ctx.tenant_id
+                    && p.session_id == proposal.session_id
+                    && p.proposal_id == proposal.proposal_id)
+            });
+            proposals.push(incoming);
+            Ok(())
+        }
+
+        async fn proposal_get(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            proposal_id: Uuid,
+        ) -> anyhow::Result<Option<crate::types::EntityProposal>> {
+            let proposals = self.proposals.lock().await;
+            Ok(proposals
+                .iter()
+                .find(|p| {
+                    p.tenant_id == ctx.tenant_id
+                        && p.session_id == session_id
+                        && p.proposal_id == proposal_id
+                })
+                .cloned())
+        }
+
+        async fn proposal_list_session(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            status: Option<&str>,
+            limit: usize,
+        ) -> anyhow::Result<Vec<crate::types::EntityProposal>> {
+            let proposals = self.proposals.lock().await;
+            Ok(proposals
+                .iter()
+                .filter(|p| {
+                    p.tenant_id == ctx.tenant_id
+                        && p.session_id == session_id
+                        && status.is_none_or(|wanted| p.status == wanted)
+                })
+                .take(limit)
+                .cloned()
+                .collect())
         }
 
         async fn foresight_put(
@@ -3262,6 +4375,97 @@ pub mod mock {
             Ok(())
         }
 
+        async fn item_locate(
+            &self,
+            ctx: &TenantContext,
+            item_id: Uuid,
+        ) -> anyhow::Result<Vec<ItemLocation>> {
+            // The mock holds every row in memory, so the locator is derived from
+            // the rows themselves rather than maintained beside them.
+            let mut found: Vec<ItemLocation> = Vec::new();
+            found.extend(
+                self.entities
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|e| e.entity_id == item_id)
+                    .map(|e| ItemLocation {
+                        session_id: e.session_id,
+                        kind: crate::types::ItemKind::Entity,
+                    }),
+            );
+            found.extend(
+                self.document_chunks
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|c| c.tenant_id == ctx.tenant_id && c.chunk_id == item_id)
+                    .map(|c| ItemLocation {
+                        session_id: c.session_id,
+                        kind: crate::types::ItemKind::DocumentChunk,
+                    }),
+            );
+            found.extend(
+                self.context_segments
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|s| s.tenant_id == ctx.tenant_id && s.segment_id == item_id)
+                    .map(|s| ItemLocation {
+                        session_id: s.session_id,
+                        kind: crate::types::ItemKind::ContextSegment,
+                    }),
+            );
+            found.extend(
+                self.folds
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|f| f.tenant_id == ctx.tenant_id && f.fold_id == item_id)
+                    .map(|f| ItemLocation {
+                        session_id: f.session_id,
+                        kind: crate::types::ItemKind::Fold,
+                    }),
+            );
+            found.extend(
+                self.scenes
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|s| s.tenant_id == ctx.tenant_id && s.scene_id == item_id)
+                    .map(|s| ItemLocation {
+                        session_id: s.session_id,
+                        kind: crate::types::ItemKind::Scene,
+                    }),
+            );
+            found.extend(
+                self.foresight
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|f| f.tenant_id == ctx.tenant_id && f.fact_id == item_id)
+                    .map(|f| ItemLocation {
+                        session_id: f.session_id,
+                        kind: crate::types::ItemKind::Foresight,
+                    }),
+            );
+            found.extend(
+                self.profiles
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|p| {
+                        p.tenant_id == ctx.tenant_id
+                            && crate::item_locator::profile_item_id(p.session_id) == item_id
+                    })
+                    .map(|p| ItemLocation {
+                        session_id: p.session_id,
+                        kind: crate::types::ItemKind::Profile,
+                    }),
+            );
+            Ok(found)
+        }
+
         async fn document_chunk_get(
             &self,
             ctx: &TenantContext,
@@ -3286,6 +4490,8 @@ pub mod mock {
             query: &str,
             k: usize,
         ) -> anyhow::Result<Vec<DocumentChunk>> {
+            self.simulate_fulltext_leg(crate::fulltext_guard::FulltextLeg::DocumentBm25)
+                .await?;
             let terms: Vec<String> = query
                 .split(|c: char| !c.is_alphanumeric())
                 .filter_map(|part| {
@@ -3333,6 +4539,7 @@ pub mod mock {
             _query_embedding: &[f32],
             k: usize,
         ) -> anyhow::Result<Vec<DocumentChunk>> {
+            self.simulate_leg_delay("document_ann").await?;
             let chunks = self.document_chunks.lock().await;
             Ok(chunks
                 .iter()
@@ -3362,11 +4569,52 @@ pub mod mock {
         }
 
         async fn entity_list_all(&self, _ctx: &TenantContext) -> anyhow::Result<Vec<EntityEntry>> {
+            self.entity_list_all_calls.fetch_add(1, Ordering::Relaxed);
             if let Some(message) = self.force_entity_list_all_error.lock().await.clone() {
                 anyhow::bail!(message);
             }
             let entities = self.entities.lock().await;
             Ok(entities.clone())
+        }
+
+        /// One entry per (tenant, session) partition, as the CQL backend's
+        /// `SELECT DISTINCT` reads them, after any `leg_delay` set for
+        /// `entity_session_partitions`. Does not go through
+        /// `entity_list_all`, so `entity_list_all_calls` shows a caller that
+        /// still reads every row.
+        async fn entity_session_partitions(
+            &self,
+            ctx: &TenantContext,
+            budget: TextScanBudget,
+            progress_every: usize,
+            progress: &mut (dyn FnMut(&SessionPartitionScan) + Send),
+        ) -> anyhow::Result<SessionPartitionScan> {
+            anyhow::ensure!(progress_every > 0, "progress_every must be positive");
+            self.simulate_leg_delay("entity_session_partitions").await?;
+            if let Some(message) = self.force_session_partitions_error.lock().await.clone() {
+                anyhow::bail!(message);
+            }
+            let partitions: std::collections::BTreeSet<Uuid> = self
+                .entities
+                .lock()
+                .await
+                .iter()
+                .filter(|e| e.tenant_id == ctx.tenant_id)
+                .map(|e| e.session_id)
+                .collect();
+            let mut scan = SessionPartitionScan::default();
+            for session_id in partitions {
+                if scan.partitions_scanned >= budget.max_rows {
+                    scan.stopped = Some(TextScanStop::RowBudget);
+                    break;
+                }
+                scan.partitions_scanned += 1;
+                scan.sessions.insert(session_id);
+                if scan.partitions_scanned % progress_every == 0 {
+                    progress(&scan);
+                }
+            }
+            Ok(scan)
         }
 
         async fn fold_list_all(&self, _ctx: &TenantContext) -> anyhow::Result<Vec<FoldEntry>> {
@@ -3379,15 +4627,34 @@ pub mod mock {
             _ctx: &TenantContext,
         ) -> anyhow::Result<Vec<TemporalEvent>> {
             let events = self.temporal_events.lock().await;
-            Ok(events.clone())
+            let marks = self.retract_marks.lock().await;
+            Ok(events
+                .iter()
+                .filter(|e| !marks.contains_key(&MockMarkKey::Fact(e.event_id)))
+                .cloned()
+                .collect())
+        }
+
+        async fn entity_find_session(
+            &self,
+            _ctx: &TenantContext,
+            entity_id: Uuid,
+        ) -> anyhow::Result<Option<Uuid>> {
+            let entities = self.entities.lock().await;
+            Ok(entities
+                .iter()
+                .find(|e| e.entity_id == entity_id)
+                .map(|e| e.session_id))
         }
 
         async fn entity_update_state(
             &self,
             _ctx: &TenantContext,
+            _session_id: Uuid,
             entity_id: Uuid,
             state: MemoryState,
         ) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
             let mut entities = self.entities.lock().await;
             if let Some(e) = entities.iter_mut().find(|e| e.entity_id == entity_id) {
                 e.state = state;
@@ -3401,47 +4668,54 @@ pub mod mock {
 
         async fn retraction_put(
             &self,
-            _ctx: &TenantContext,
+            ctx: &TenantContext,
             rec: &RetractionRecord,
         ) -> anyhow::Result<()> {
-            self.retractions.lock().await.push(rec.clone());
+            self.forget_write_point().await?;
+            self.retractions
+                .lock()
+                .await
+                .push((ctx.tenant_id, rec.clone()));
             Ok(())
         }
 
         async fn retraction_get_latest(
             &self,
-            _ctx: &TenantContext,
+            ctx: &TenantContext,
             object_id: Uuid,
         ) -> anyhow::Result<Option<RetractionRecord>> {
             let retractions = self.retractions.lock().await;
             Ok(retractions
                 .iter()
-                .filter(|r| r.object_id == object_id)
+                .filter(|(t, r)| *t == ctx.tenant_id && r.object_id == object_id)
+                .map(|(_, r)| r)
                 .max_by_key(|r| r.retracted_at)
                 .cloned())
         }
 
         async fn retraction_list_purgeable(
             &self,
-            _ctx: &TenantContext,
-            now: chrono::DateTime<chrono::Utc>,
+            ctx: &TenantContext,
+            now: jiff::Timestamp,
         ) -> anyhow::Result<Vec<RetractionRecord>> {
             let retractions = self.retractions.lock().await;
             Ok(retractions
                 .iter()
-                .filter(|r| r.restorable_until < now)
-                .cloned()
+                .filter(|(t, r)| *t == ctx.tenant_id && r.restorable_until < now)
+                .map(|(_, r)| r.clone())
                 .collect())
         }
 
         async fn retraction_delete(
             &self,
-            _ctx: &TenantContext,
+            ctx: &TenantContext,
             object_id: Uuid,
-            retracted_at: chrono::DateTime<chrono::Utc>,
+            retracted_at: jiff::Timestamp,
         ) -> anyhow::Result<()> {
             let mut retractions = self.retractions.lock().await;
-            retractions.retain(|r| !(r.object_id == object_id && r.retracted_at == retracted_at));
+            retractions.retain(|(t, r)| {
+                !(*t == ctx.tenant_id && r.object_id == object_id && r.retracted_at == retracted_at)
+            });
             Ok(())
         }
 
@@ -3452,8 +4726,27 @@ pub mod mock {
             _ctx: &TenantContext,
             entry: &ForgetJournalEntry,
         ) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
             self.forget_journal.lock().await.push(entry.clone());
             Ok(())
+        }
+
+        async fn forget_journal_insert_if_absent(
+            &self,
+            ctx: &TenantContext,
+            entry: &ForgetJournalEntry,
+        ) -> anyhow::Result<bool> {
+            self.forget_write_point().await?;
+            let mut journal = self.forget_journal.lock().await;
+            let taken = journal.iter().any(|e| {
+                e.tenant_id == ctx.tenant_id
+                    && e.created_at == entry.created_at
+                    && e.forget_id == entry.forget_id
+            });
+            if !taken {
+                journal.push(entry.clone());
+            }
+            Ok(!taken)
         }
 
         async fn forget_journal_update_status(
@@ -3462,18 +4755,47 @@ pub mod mock {
             forget_id: Uuid,
             status: &str,
             step_states_json: &str,
-            updated_at: chrono::DateTime<chrono::Utc>,
+            updated_at: jiff::Timestamp,
         ) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
             let mut journal = self.forget_journal.lock().await;
-            if let Some(entry) = journal
+            // Missing is an error, as in the CQL backend.
+            let Some(entry) = journal
                 .iter_mut()
                 .find(|e| e.tenant_id == ctx.tenant_id && e.forget_id == forget_id)
-            {
-                entry.status = status.to_string();
-                entry.step_states = step_states_json.to_string();
-                entry.updated_at = updated_at;
-            }
+            else {
+                anyhow::bail!("forget_journal entry not found: {forget_id}");
+            };
+            entry.status = status.to_string();
+            entry.step_states = step_states_json.to_string();
+            entry.updated_at = updated_at;
             Ok(())
+        }
+
+        async fn forget_journal_claim(
+            &self,
+            ctx: &TenantContext,
+            created_at: jiff::Timestamp,
+            forget_id: Uuid,
+            observed: Option<i32>,
+            next_version: i32,
+            expires_at: jiff::Timestamp,
+        ) -> anyhow::Result<bool> {
+            self.forget_write_point().await?;
+            let mut journal = self.forget_journal.lock().await;
+            let Some(entry) = journal.iter_mut().find(|e| {
+                e.tenant_id == ctx.tenant_id
+                    && e.created_at == created_at
+                    && e.forget_id == forget_id
+            }) else {
+                return Ok(false);
+            };
+            if entry.lease_version != observed {
+                return Ok(false);
+            }
+            entry.lease_version = Some(next_version);
+            entry.lease_expires_at = Some(expires_at);
+            Ok(true)
         }
 
         async fn forget_journal_get(
@@ -3517,9 +4839,14 @@ pub mod mock {
             entity_id: Uuid,
         ) -> anyhow::Result<Option<TemporalEvent>> {
             let events = self.temporal_events.lock().await;
+            let marks = self.retract_marks.lock().await;
             Ok(events
                 .iter()
-                .rfind(|e| e.entity_id == entity_id && e.valid_until.is_none())
+                .rfind(|e| {
+                    e.entity_id == entity_id
+                        && e.valid_until.is_none()
+                        && !marks.contains_key(&MockMarkKey::Fact(e.event_id))
+                })
                 .cloned())
         }
 
@@ -3534,7 +4861,7 @@ pub mod mock {
                 .iter_mut()
                 .find(|e| e.entity_id == entity_id && e.event_id == event_id)
             {
-                e.valid_until = Some(chrono::Utc::now());
+                e.valid_until = Some(jiff::Timestamp::now());
             }
             Ok(())
         }
@@ -3618,12 +4945,14 @@ pub mod mock {
             target: Uuid,
             session: Uuid,
         ) -> anyhow::Result<()> {
-            self.edges.lock().await.push(MockEdge {
+            self.merge_edge(MockEdge {
                 source,
                 target,
                 edge_type: "FOLDED_INTO".into(),
                 session_id: session,
-            });
+                entity_id: None,
+            })
+            .await;
             Ok(())
         }
 
@@ -3634,46 +4963,103 @@ pub mod mock {
             fold: Uuid,
             session: Uuid,
         ) -> anyhow::Result<()> {
-            self.edges.lock().await.push(MockEdge {
+            self.merge_edge(MockEdge {
                 source: entity,
                 target: fold,
                 edge_type: "MENTIONED_IN".into(),
                 session_id: session,
-            });
+                entity_id: None,
+            })
+            .await;
             Ok(())
         }
 
         async fn edge_co_occurs(
             &self,
-            _ctx: &TenantContext,
+            ctx: &TenantContext,
             a: Uuid,
             b: Uuid,
             session: Uuid,
-            _strength: f32,
+            strength: f32,
         ) -> anyhow::Result<()> {
-            self.edges.lock().await.push(MockEdge {
+            if let Some(msg) = self.force_edge_co_occurs_error.lock().await.as_ref() {
+                anyhow::bail!("{msg}");
+            }
+            self.merge_edge(MockEdge {
                 source: a,
                 target: b,
                 edge_type: "CO_OCCURS".into(),
                 session_id: session,
-            });
+                entity_id: None,
+            })
+            .await;
+            // The graph's MERGE sets the strength and reinforcement time and
+            // leaves the decay time alone.
+            let now = jiff::Timestamp::now();
+            let mut weights = self.co_occurs.lock().await;
+            match weights
+                .iter_mut()
+                .find(|w| w.tenant_id == ctx.tenant_id && w.row.src_id == a && w.row.dst_id == b)
+            {
+                Some(existing) => {
+                    existing.row.strength = strength;
+                    existing.row.last_reinforced = Some(now);
+                }
+                None => weights.push(MockCoOccurs {
+                    tenant_id: ctx.tenant_id,
+                    row: crate::graph::CoOccursEdgeRow {
+                        src_id: a,
+                        dst_id: b,
+                        strength,
+                        last_reinforced: Some(now),
+                        last_decayed: None,
+                    },
+                }),
+            }
             Ok(())
         }
 
         async fn edge_prune_stale(
             &self,
-            _ctx: &TenantContext,
-            _cutoff: chrono::DateTime<chrono::Utc>,
+            ctx: &TenantContext,
+            cutoff: jiff::Timestamp,
         ) -> anyhow::Result<usize> {
-            Ok(0)
+            let mut weights = self.co_occurs.lock().await;
+            let (stale, kept): (Vec<_>, Vec<_>) = weights.drain(..).partition(|w| {
+                w.tenant_id == ctx.tenant_id && w.row.last_reinforced.is_none_or(|ts| ts < cutoff)
+            });
+            *weights = kept;
+            self.edges.lock().await.retain(|e| {
+                e.edge_type != "CO_OCCURS"
+                    || !stale
+                        .iter()
+                        .any(|w| w.row.src_id == e.source && w.row.dst_id == e.target)
+            });
+            Ok(stale.len())
         }
 
         async fn edge_decay_weights(
             &self,
-            _ctx: &TenantContext,
-            _factor: f64,
+            ctx: &TenantContext,
+            factor: f64,
+            period_secs: u64,
+            as_of: jiff::Timestamp,
         ) -> anyhow::Result<usize> {
-            Ok(0)
+            let mut weights = self.co_occurs.lock().await;
+            let mut decayed = 0;
+            for weight in weights.iter_mut().filter(|w| w.tenant_id == ctx.tenant_id) {
+                if let Some(strength) = crate::graph::decayed_co_occurs_strength(
+                    &weight.row,
+                    as_of,
+                    factor,
+                    period_secs,
+                )? {
+                    weight.row.strength = strength;
+                    decayed += 1;
+                }
+                weight.row.last_decayed = Some(as_of);
+            }
+            Ok(decayed)
         }
 
         async fn edge_supersedes(
@@ -3681,7 +5067,7 @@ pub mod mock {
             _ctx: &TenantContext,
             new_id: Uuid,
             old_id: Uuid,
-            _entity: Uuid,
+            entity: Uuid,
         ) -> anyhow::Result<()> {
             // Use new_event_id as source, old_event_id as target
             // (entity_id is context, not an edge endpoint for the viz graph)
@@ -3690,6 +5076,7 @@ pub mod mock {
                 target: old_id,
                 edge_type: "SUPERSEDES".into(),
                 session_id: Uuid::nil(), // supersedes edges aren't session-scoped
+                entity_id: Some(entity),
             });
             Ok(())
         }
@@ -3701,9 +5088,10 @@ pub mod mock {
         ) -> anyhow::Result<Vec<(Uuid, Uuid, String)>> {
             self.edge_list_session_calls.fetch_add(1, Ordering::Relaxed);
             let edges = self.edges.lock().await;
+            let marks = self.retract_marks.lock().await;
             Ok(edges
                 .iter()
-                .filter(|e| e.session_id == session_id)
+                .filter(|e| e.session_id == session_id && mock_edge_visible(&marks, e))
                 .map(|e| (e.source, e.target, e.edge_type.clone()))
                 .collect())
         }
@@ -3714,8 +5102,10 @@ pub mod mock {
         ) -> anyhow::Result<Vec<(Uuid, Uuid, String)>> {
             self.edge_list_all_calls.fetch_add(1, Ordering::Relaxed);
             let edges = self.edges.lock().await;
+            let marks = self.retract_marks.lock().await;
             Ok(edges
                 .iter()
+                .filter(|e| mock_edge_visible(&marks, e))
                 .map(|e| (e.source, e.target, e.edge_type.clone()))
                 .collect())
         }
@@ -3727,9 +5117,12 @@ pub mod mock {
         ) -> anyhow::Result<Vec<(Uuid, String)>> {
             self.edge_list_for_entity_calls
                 .fetch_add(1, Ordering::Relaxed);
+            // Typed rows, legacy rows, then marks: the mock's one lock order.
+            let typed_edges = self.typed_edges.lock().await;
             let edges = self.edges.lock().await;
+            let marks = self.retract_marks.lock().await;
             let mut neighbors = Vec::new();
-            for e in edges.iter() {
+            for e in edges.iter().filter(|e| mock_edge_visible(&marks, e)) {
                 if e.source == entity_id {
                     neighbors.push((e.target, e.edge_type.clone()));
                 } else if e.target == entity_id {
@@ -3738,8 +5131,7 @@ pub mod mock {
             }
             drop(edges);
 
-            let typed_edges = self.typed_edges.lock().await;
-            for e in typed_edges.iter() {
+            for e in typed_edges.iter().filter(|e| mock_typed_visible(&marks, e)) {
                 if e.src_id == entity_id {
                     neighbors.push((e.dst_id, e.edge_type.clone()));
                 } else if e.dst_id == entity_id {
@@ -3777,6 +5169,10 @@ pub mod mock {
         }
 
         async fn edge_count(&self, ctx: &TenantContext) -> anyhow::Result<usize> {
+            self.edge_count_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(msg) = self.force_edge_count_error.lock().await.as_ref() {
+                anyhow::bail!("{msg}");
+            }
             let bucket_counts = self.edge_counts_by_bucket(ctx).await?;
             Ok(bucket_counts.values().sum())
         }
@@ -3851,8 +5247,8 @@ pub mod mock {
             _repo: &str,
             id: Uuid,
             status: &str,
-            triggered_at: Option<chrono::DateTime<chrono::Utc>>,
-            completed_at: Option<chrono::DateTime<chrono::Utc>>,
+            triggered_at: Option<jiff::Timestamp>,
+            completed_at: Option<jiff::Timestamp>,
         ) -> anyhow::Result<()> {
             let mut intentions = self.intentions.lock().await;
             if let Some(i) = intentions.iter_mut().find(|i| i.id == id) {
@@ -3867,7 +5263,159 @@ pub mod mock {
         // --- Audit log operations ---
 
         async fn audit_put(&self, _ctx: &TenantContext, entry: &AuditEntry) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
             self.audit_entries.lock().await.push(entry.clone());
+            Ok(())
+        }
+
+        // --- Tenant registry ---
+
+        async fn tenant_registry_insert_if_absent(
+            &self,
+            entry: &crate::tenant_registry::TenantRegistration,
+        ) -> anyhow::Result<crate::tenant_registry::RegistryInsert> {
+            self.tenant_registry_insert_calls
+                .fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = self
+                .force_tenant_registration_query_error
+                .lock()
+                .await
+                .clone()
+            {
+                return Err(error.into());
+            }
+            self.tenant_registry_fault().await?;
+            let mut registry = self.tenant_registry.lock().await;
+            // IF NOT EXISTS: an existing row wins and is returned unchanged.
+            if let Some(existing) = registry.get(&entry.tenant_id) {
+                return Ok(crate::tenant_registry::RegistryInsert {
+                    applied: false,
+                    current: existing.clone(),
+                });
+            }
+            registry.insert(entry.tenant_id, entry.clone());
+            Ok(crate::tenant_registry::RegistryInsert {
+                applied: true,
+                current: entry.clone(),
+            })
+        }
+
+        async fn tenant_registry_get(
+            &self,
+            tenant_id: Uuid,
+        ) -> anyhow::Result<Option<crate::tenant_registry::TenantRegistration>> {
+            self.tenant_registry_fault().await?;
+            Ok(self.tenant_registry.lock().await.get(&tenant_id).cloned())
+        }
+
+        async fn tenant_registry_list(
+            &self,
+        ) -> anyhow::Result<Vec<crate::tenant_registry::TenantRegistration>> {
+            self.tenant_registry_list_calls
+                .fetch_add(1, Ordering::SeqCst);
+            self.tenant_registry_fault().await?;
+            Ok(self
+                .tenant_registry
+                .lock()
+                .await
+                .values()
+                .cloned()
+                .collect())
+        }
+
+        async fn tenant_registry_page(
+            &self,
+            cursor: Option<crate::tenant_registry::RegistryCursor>,
+            page_size: usize,
+        ) -> anyhow::Result<crate::tenant_registry::RegistryPage> {
+            use crate::tenant_registry::{MAX_REGISTRY_PAGE_SIZE, RegistryCursor, RegistryPage};
+            anyhow::ensure!(
+                (1..=MAX_REGISTRY_PAGE_SIZE).contains(&page_size),
+                "invalid registry page size"
+            );
+            self.tenant_registry_fault().await?;
+            let after = cursor
+                .map(|cursor| Uuid::from_slice(&cursor.0))
+                .transpose()?;
+            self.tenant_registry_last_page_started
+                .store(after.is_none(), Ordering::SeqCst);
+            if after.is_some()
+                && let Some(error) = self
+                    .force_tenant_registry_resume_error
+                    .lock()
+                    .await
+                    .as_ref()
+            {
+                anyhow::bail!("{error}");
+            }
+            let registry = self.tenant_registry.lock().await;
+            // Select only page_size+1 borrowed rows; do not build a complete
+            // sorted registry merely to emulate paging in this backend.
+            let mut selected = std::collections::BTreeMap::new();
+            for (id, row) in registry.iter() {
+                if after.is_some_and(|after| *id <= after) {
+                    continue;
+                }
+                selected.insert(*id, row);
+                if selected.len() > page_size + 1 {
+                    selected.pop_last();
+                }
+            }
+            let more = selected.len() > page_size;
+            if more {
+                selected.pop_last();
+            }
+            let next = if more {
+                selected
+                    .last_key_value()
+                    .map(|(id, _)| RegistryCursor(std::sync::Arc::from(id.as_bytes().as_slice())))
+            } else {
+                None
+            };
+            Ok(RegistryPage {
+                rows: selected.into_values().cloned().collect(),
+                next,
+            })
+        }
+
+        async fn tenant_registry_promote_legacy(
+            &self,
+            tenant_id: Uuid,
+            to: crate::tenant_registry::TenantKind,
+        ) -> anyhow::Result<bool> {
+            self.tenant_registry_fault().await?;
+            let mut registry = self.tenant_registry.lock().await;
+            match registry.get_mut(&tenant_id) {
+                Some(row) if row.kind == crate::tenant_registry::TenantKind::Legacy => {
+                    row.kind = to;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+
+        async fn tenant_registry_mark_adoption(
+            &self,
+            adoption: &str,
+            tenants_seen: usize,
+            now: jiff::Timestamp,
+        ) -> anyhow::Result<()> {
+            self.tenant_registry_fault().await?;
+            if let Some(error) = self
+                .force_tenant_registry_marker_error
+                .lock()
+                .await
+                .as_ref()
+            {
+                anyhow::bail!("{error}");
+            }
+            self.tenant_registry_adoptions.lock().await.insert(
+                adoption.to_string(),
+                MockAdoptionMarker {
+                    tenants_seen,
+                    completed_at: now,
+                },
+            );
             Ok(())
         }
 
@@ -3938,8 +5486,8 @@ pub mod mock {
             {
                 existing.warmth += amount;
                 existing.access_count += 1;
-                existing.last_accessed_at = chrono::Utc::now();
-                existing.updated_at = chrono::Utc::now();
+                existing.last_accessed_at = jiff::Timestamp::now();
+                existing.updated_at = jiff::Timestamp::now();
             } else {
                 entries.push(WarmthEntry {
                     tenant_id: ctx.tenant_id,
@@ -3948,10 +5496,11 @@ pub mod mock {
                     warmth: amount,
                     pagerank: 0.0,
                     reputation: 0.0,
-                    last_accessed_at: chrono::Utc::now(),
+                    last_accessed_at: jiff::Timestamp::now(),
                     access_count: 1,
                     decay_zone: DecayZone::Knowledge,
-                    updated_at: chrono::Utc::now(),
+                    updated_at: jiff::Timestamp::now(),
+                    decayed_at: None,
                 });
             }
             Ok(())
@@ -3980,12 +5529,13 @@ pub mod mock {
             &self,
             _ctx: &TenantContext,
             session_id: Uuid,
-            elapsed_hours: f64,
+            as_of: jiff::Timestamp,
         ) -> anyhow::Result<usize> {
             let mut entries = self.warmth_entries.lock().await;
             for entry in entries.iter_mut().filter(|e| e.session_id == session_id) {
-                entry.warmth *=
-                    (-elapsed_hours * entry.decay_zone.decay_multiplier() * 0.1_f64).exp();
+                entry.warmth = crate::warmth::decayed_warmth(entry, as_of);
+                entry.decayed_at = Some(as_of);
+                entry.updated_at = as_of;
             }
             let before = entries.len();
             entries.retain(|e| e.session_id != session_id || e.warmth >= 0.01);
@@ -4188,7 +5738,7 @@ pub mod mock {
                         confidence: fact.confidence,
                         rule_id: fact.rule_id.clone(),
                         cache_key: Some(cache_key.clone()),
-                        computed_at: chrono::Utc::now().to_string(),
+                        computed_at: jiff::Timestamp::now().to_string(),
                     });
                 }
             }
@@ -4381,6 +5931,18 @@ pub mod mock {
             edge: &TypedEdge,
         ) -> anyhow::Result<()> {
             let mut edges = self.typed_edges.lock().await;
+            // Upsert on the CQL primary key, ((tenant_id, session_id), src_id,
+            // edge_type, dst_id), so a repeat write is idempotent here exactly as it is
+            // in CQL. Pushing instead would let the mock report duplicates the real
+            // store cannot produce, and a test asserting idempotency would then be
+            // testing the mock's bug.
+            edges.retain(|existing| {
+                !(existing.tenant_id == edge.tenant_id
+                    && existing.session_id == edge.session_id
+                    && existing.src_id == edge.src_id
+                    && existing.edge_type == edge.edge_type
+                    && existing.dst_id == edge.dst_id)
+            });
             edges.push(edge.clone());
             Ok(())
         }
@@ -4391,18 +5953,24 @@ pub mod mock {
             session_id: Uuid,
         ) -> anyhow::Result<Vec<TypedEdge>> {
             let edges = self.typed_edges.lock().await;
+            let marks = self.retract_marks.lock().await;
             Ok(edges
                 .iter()
-                .filter(|e| e.tenant_id == ctx.tenant_id && e.session_id == session_id)
+                .filter(|e| {
+                    e.tenant_id == ctx.tenant_id
+                        && e.session_id == session_id
+                        && mock_typed_visible(&marks, e)
+                })
                 .cloned()
                 .collect())
         }
 
         async fn typed_edge_list_all(&self, ctx: &TenantContext) -> anyhow::Result<Vec<TypedEdge>> {
             let edges = self.typed_edges.lock().await;
+            let marks = self.retract_marks.lock().await;
             Ok(edges
                 .iter()
-                .filter(|e| e.tenant_id == ctx.tenant_id)
+                .filter(|e| e.tenant_id == ctx.tenant_id && mock_typed_visible(&marks, e))
                 .cloned()
                 .collect())
         }
@@ -4414,10 +5982,14 @@ pub mod mock {
             src_id: Uuid,
         ) -> anyhow::Result<Vec<TypedEdge>> {
             let edges = self.typed_edges.lock().await;
+            let marks = self.retract_marks.lock().await;
             Ok(edges
                 .iter()
                 .filter(|e| {
-                    e.tenant_id == ctx.tenant_id && e.session_id == session_id && e.src_id == src_id
+                    e.tenant_id == ctx.tenant_id
+                        && e.session_id == session_id
+                        && e.src_id == src_id
+                        && mock_typed_visible(&marks, e)
                 })
                 .cloned()
                 .collect())
@@ -4430,10 +6002,14 @@ pub mod mock {
             dst_id: Uuid,
         ) -> anyhow::Result<Vec<TypedEdge>> {
             let edges = self.typed_edges.lock().await;
+            let marks = self.retract_marks.lock().await;
             Ok(edges
                 .iter()
                 .filter(|e| {
-                    e.tenant_id == ctx.tenant_id && e.session_id == session_id && e.dst_id == dst_id
+                    e.tenant_id == ctx.tenant_id
+                        && e.session_id == session_id
+                        && e.dst_id == dst_id
+                        && mock_typed_visible(&marks, e)
                 })
                 .cloned()
                 .collect())
@@ -4447,16 +6023,179 @@ pub mod mock {
             edge_type: &str,
             dst_id: Uuid,
         ) -> anyhow::Result<bool> {
+            self.forget_write_point().await?;
             let mut edges = self.typed_edges.lock().await;
+            let mut marks = self.retract_marks.lock().await;
             let before = edges.len();
             edges.retain(|edge| {
-                !(edge.tenant_id == ctx.tenant_id
+                let gone = edge.tenant_id == ctx.tenant_id
                     && edge.session_id == session_id
                     && edge.src_id == src_id
                     && edge.edge_type == edge_type
-                    && edge.dst_id == dst_id)
+                    && edge.dst_id == dst_id;
+                if gone {
+                    marks.remove(&MockMarkKey::typed(edge, MockMarkSide::Source));
+                    marks.remove(&MockMarkKey::typed(edge, MockMarkSide::Target));
+                }
+                !gone
             });
             Ok(edges.len() != before)
+        }
+
+        /// Models the graph backend's `DETACH DELETE` of the `:Entity` node:
+        /// every typed edge in the node's session and every legacy edge on
+        /// the node (`MENTIONED_IN`, `CO_OCCURS`) goes with it. `SUPERSEDES`
+        /// links `:Fact` nodes, not the entity's node, so it stays.
+        async fn delete_entity_node(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            entity_id: Uuid,
+        ) -> anyhow::Result<()> {
+            // Rows before marks, the order every mock reader takes them in.
+            let mut typed = self.typed_edges.lock().await;
+            let mut edges = self.edges.lock().await;
+            let mut marks = self.retract_marks.lock().await;
+            typed.retain(|e| {
+                let gone = e.tenant_id == ctx.tenant_id
+                    && e.session_id == session_id
+                    && (e.src_id == entity_id || e.dst_id == entity_id);
+                if gone {
+                    marks.remove(&MockMarkKey::typed(e, MockMarkSide::Source));
+                    marks.remove(&MockMarkKey::typed(e, MockMarkSide::Target));
+                }
+                !gone
+            });
+            edges.retain(|e| {
+                let gone = matches!(e.edge_type.as_str(), "MENTIONED_IN" | "CO_OCCURS")
+                    && (e.source == entity_id || e.target == entity_id);
+                if gone {
+                    marks.remove(&MockMarkKey::edge(e, MockMarkSide::Source));
+                    marks.remove(&MockMarkKey::edge(e, MockMarkSide::Target));
+                }
+                !gone
+            });
+            // The co-occurrence weights live on the deleted relationships.
+            // Released first: `edge_prune_stale` takes the weights before the
+            // edges, so holding both here in the other order could deadlock.
+            drop((typed, edges, marks));
+            self.co_occurs.lock().await.retain(|w| {
+                !(w.tenant_id == ctx.tenant_id
+                    && (w.row.src_id == entity_id || w.row.dst_id == entity_id))
+            });
+            Ok(())
+        }
+
+        /// One forget write per family, as the graph backend issues one
+        /// statement per family.
+        async fn entity_edges_set_retracted(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            entity_id: Uuid,
+            mark: Option<Uuid>,
+        ) -> anyhow::Result<()> {
+            for side in [MockMarkSide::Source, MockMarkSide::Target] {
+                self.forget_write_point().await?;
+                let edges = self.typed_edges.lock().await;
+                let mut marks = self.retract_marks.lock().await;
+                for e in edges.iter().filter(|e| {
+                    e.tenant_id == ctx.tenant_id
+                        && e.session_id == session_id
+                        && match side {
+                            MockMarkSide::Source => e.src_id == entity_id,
+                            MockMarkSide::Target => e.dst_id == entity_id,
+                        }
+                }) {
+                    mock_set_mark(&mut marks, MockMarkKey::typed(e, side), mark);
+                }
+            }
+            for (edge_type, side) in [
+                ("MENTIONED_IN", MockMarkSide::Source),
+                ("CO_OCCURS", MockMarkSide::Source),
+                ("CO_OCCURS", MockMarkSide::Target),
+            ] {
+                self.forget_write_point().await?;
+                let edges = self.edges.lock().await;
+                let mut marks = self.retract_marks.lock().await;
+                for e in edges.iter().filter(|e| {
+                    e.edge_type == edge_type
+                        && match side {
+                            MockMarkSide::Source => e.source == entity_id,
+                            MockMarkSide::Target => e.target == entity_id,
+                        }
+                }) {
+                    mock_set_mark(&mut marks, MockMarkKey::edge(e, side), mark);
+                }
+            }
+            Ok(())
+        }
+
+        async fn supersedes_set_retracted(
+            &self,
+            _ctx: &TenantContext,
+            entity_id: Uuid,
+            mark: Option<Uuid>,
+        ) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
+            let edges = self.edges.lock().await;
+            let mut marks = self.retract_marks.lock().await;
+            for e in edges
+                .iter()
+                .filter(|e| e.edge_type == "SUPERSEDES" && e.entity_id == Some(entity_id))
+            {
+                mock_set_mark(&mut marks, MockMarkKey::edge(e, MockMarkSide::Source), mark);
+            }
+            Ok(())
+        }
+
+        async fn temporal_set_retracted(
+            &self,
+            _ctx: &TenantContext,
+            entity_id: Uuid,
+            mark: Option<Uuid>,
+        ) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
+            let events = self.temporal_events.lock().await;
+            let mut marks = self.retract_marks.lock().await;
+            for e in events.iter().filter(|e| e.entity_id == entity_id) {
+                mock_set_mark(&mut marks, MockMarkKey::Fact(e.event_id), mark);
+            }
+            Ok(())
+        }
+
+        async fn edge_supersedes_list_for_entity(
+            &self,
+            _ctx: &TenantContext,
+            entity_id: Uuid,
+        ) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+            let edges = self.edges.lock().await;
+            Ok(edges
+                .iter()
+                .filter(|e| e.edge_type == "SUPERSEDES" && e.entity_id == Some(entity_id))
+                .map(|e| (e.source, e.target))
+                .collect())
+        }
+
+        async fn edge_supersedes_delete(
+            &self,
+            _ctx: &TenantContext,
+            new_event_id: Uuid,
+            old_event_id: Uuid,
+        ) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
+            let mut edges = self.edges.lock().await;
+            let mut marks = self.retract_marks.lock().await;
+            edges.retain(|e| {
+                let gone = e.edge_type == "SUPERSEDES"
+                    && e.source == new_event_id
+                    && e.target == old_event_id;
+                if gone {
+                    marks.remove(&MockMarkKey::edge(e, MockMarkSide::Source));
+                }
+                !gone
+            });
+            Ok(())
         }
 
         async fn context_segment_put(
@@ -4518,6 +6257,8 @@ pub mod mock {
             query: &str,
             k: usize,
         ) -> anyhow::Result<Vec<ContextSegment>> {
+            self.simulate_fulltext_leg(crate::fulltext_guard::FulltextLeg::ContextBm25)
+                .await?;
             let q_terms: Vec<String> = query
                 .split_whitespace()
                 .map(|s| s.to_lowercase())
@@ -4550,6 +6291,7 @@ pub mod mock {
             query_embedding: &[f32],
             k: usize,
         ) -> anyhow::Result<Vec<ContextSegment>> {
+            self.simulate_leg_delay("context_ann").await?;
             let segments = self.context_segments.lock().await;
             let mut scored: Vec<(ordered_float::OrderedFloat<f64>, ContextSegment)> = segments
                 .iter()
@@ -4724,6 +6466,7 @@ pub mod mock {
             _ctx: &TenantContext,
             entity_id: Uuid,
         ) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
             let mut scores = self.confidence_scores.lock().await;
             scores.retain(|s| s.entity_id != entity_id);
             Ok(())
@@ -4734,9 +6477,17 @@ pub mod mock {
             ctx: &TenantContext,
             entity_id: Uuid,
         ) -> anyhow::Result<usize> {
+            self.forget_write_point().await?;
             let mut events = self.temporal_events.lock().await;
+            let mut marks = self.retract_marks.lock().await;
             let before = events.len();
-            events.retain(|e| !(e.tenant_id == ctx.tenant_id && e.entity_id == entity_id));
+            events.retain(|e| {
+                let gone = e.tenant_id == ctx.tenant_id && e.entity_id == entity_id;
+                if gone {
+                    marks.remove(&MockMarkKey::Fact(e.event_id));
+                }
+                !gone
+            });
             Ok(before - events.len())
         }
 
@@ -4745,6 +6496,7 @@ pub mod mock {
             _ctx: &TenantContext,
             entity_id: Uuid,
         ) -> anyhow::Result<usize> {
+            self.forget_write_point().await?;
             let target = entity_id.to_string();
             let mut cache = self.derived_cache.lock().await;
             let mut removed = 0usize;
@@ -4762,11 +6514,50 @@ pub mod mock {
             ctx: &TenantContext,
             session_id: Uuid,
         ) -> anyhow::Result<()> {
+            if let Some(message) = self.force_consolidation_request_error.lock().await.as_ref() {
+                anyhow::bail!("{message}");
+            }
             let mut requests = self.consolidation_requests.lock().await;
-            if requests
-                .iter()
-                .any(|r| r.tenant_id == ctx.tenant_id && r.session_id == session_id)
+            if let Some(request) = requests
+                .iter_mut()
+                .find(|r| r.tenant_id == ctx.tenant_id && r.session_id == session_id)
             {
+                // A terminal request must be REOPENED, not left closed: the row
+                // is created by a session's first write and a `Completed`/`Failed`
+                // state is otherwise permanent (`claim` refuses both). Without
+                // this, new content in an already-consolidated session is never
+                // consolidated again and a failed run is never retried — the
+                // request row becomes a tombstone.
+                //
+                // Every write bumps the generation, as one step. A `Pending`
+                // request keeps its `requested_at` (restamping it would keep
+                // resetting the row the worker is about to claim). A `Leased`
+                // one keeps its lease (a write must not steal a live lease);
+                // the bump is what makes its completion re-queue it.
+                request.generation = Some(
+                    request
+                        .generation
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "consolidation generation overflow for session {session_id}"
+                            )
+                        })?,
+                );
+                match request.state {
+                    ConsolidationRequestState::Pending | ConsolidationRequestState::Leased => {
+                        return Ok(());
+                    }
+                    ConsolidationRequestState::Completed | ConsolidationRequestState::Failed => {
+                        request.state = ConsolidationRequestState::Pending;
+                        request.requested_at = jiff::Timestamp::now();
+                        request.completed_at = None;
+                        request.last_error = None;
+                        request.lease_owner = None;
+                        request.lease_expires_at = None;
+                    }
+                }
                 return Ok(());
             }
 
@@ -4774,12 +6565,15 @@ pub mod mock {
                 tenant_id: ctx.tenant_id,
                 session_id,
                 state: ConsolidationRequestState::Pending,
-                requested_at: chrono::Utc::now(),
+                requested_at: jiff::Timestamp::now(),
                 lease_owner: None,
                 lease_expires_at: None,
                 attempt_count: 0,
                 last_error: None,
                 completed_at: None,
+                generation: Some(1),
+                claimed_generation: None,
+                lease_version: None,
             });
             Ok(())
         }
@@ -4789,9 +6583,9 @@ pub mod mock {
             ctx: &TenantContext,
             session_id: Uuid,
             lease_owner: &str,
-            lease_expires_at: chrono::DateTime<chrono::Utc>,
+            lease_expires_at: jiff::Timestamp,
         ) -> anyhow::Result<bool> {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let mut requests = self.consolidation_requests.lock().await;
             let Some(request) = requests
                 .iter_mut()
@@ -4802,9 +6596,9 @@ pub mod mock {
 
             let claimable = match request.state {
                 ConsolidationRequestState::Pending => true,
-                ConsolidationRequestState::Leased => request
-                    .lease_expires_at
-                    .is_some_and(|expires_at| expires_at <= now),
+                ConsolidationRequestState::Leased => {
+                    crate::types::consolidation_lease_takeover_due(request.lease_expires_at, now)
+                }
                 ConsolidationRequestState::Completed | ConsolidationRequestState::Failed => false,
             };
 
@@ -4816,6 +6610,8 @@ pub mod mock {
             request.lease_owner = Some(lease_owner.to_string());
             request.lease_expires_at = Some(lease_expires_at);
             request.attempt_count += 1;
+            request.claimed_generation = request.generation;
+            request.lease_version = Some(request.lease_version.unwrap_or(0).saturating_add(1));
             Ok(true)
         }
 
@@ -4824,7 +6620,7 @@ pub mod mock {
             ctx: &TenantContext,
             session_id: Uuid,
             lease_owner: &str,
-            lease_expires_at: chrono::DateTime<chrono::Utc>,
+            lease_expires_at: jiff::Timestamp,
         ) -> anyhow::Result<bool> {
             let mut requests = self.consolidation_requests.lock().await;
             let Some(request) = requests
@@ -4838,6 +6634,7 @@ pub mod mock {
                 && request.lease_owner.as_deref() == Some(lease_owner)
             {
                 request.lease_expires_at = Some(lease_expires_at);
+                request.lease_version = Some(request.lease_version.unwrap_or(0).saturating_add(1));
                 Ok(true)
             } else {
                 Ok(false)
@@ -4850,47 +6647,66 @@ pub mod mock {
             session_id: Uuid,
             lease_owner: &str,
             result: ConsolidationResult,
+            open_run: Option<crate::types::OpenRun>,
         ) -> anyhow::Result<()> {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let mut requests = self.consolidation_requests.lock().await;
             let Some(request) = requests
                 .iter_mut()
                 .find(|r| r.tenant_id == ctx.tenant_id && r.session_id == session_id)
             else {
-                return Ok(());
+                anyhow::bail!("consolidation request not found for session {session_id}");
             };
 
+            // As the CQL backend: only the holder completes. A run that lost
+            // its lease finished its work, but the request is not its to close.
             if request.state != ConsolidationRequestState::Leased
                 || request.lease_owner.as_deref() != Some(lease_owner)
             {
-                return Ok(());
+                anyhow::bail!(
+                    "consolidation lease for session {session_id} is not owned by {lease_owner}"
+                );
             }
 
             let status = result.status.clone();
-            request.state = if status == "success" {
-                ConsolidationRequestState::Completed
+            if request.rerun_requested() {
+                // A write landed mid-run: re-queue rather than close.
+                request.state = ConsolidationRequestState::Pending;
+                request.requested_at = now;
+                request.completed_at = None;
             } else {
-                ConsolidationRequestState::Failed
-            };
+                request.state = if status == "success" {
+                    ConsolidationRequestState::Completed
+                } else {
+                    ConsolidationRequestState::Failed
+                };
+                request.completed_at = Some(now);
+            }
             request.lease_owner = None;
             request.lease_expires_at = None;
-            request.completed_at = Some(now);
             request.last_error = result.error.clone();
 
             drop(requests);
-            self.consolidation_runs.lock().await.push(ConsolidationRun {
-                tenant_id: ctx.tenant_id,
-                session_id,
-                run_id: Uuid::new_v4(),
-                lease_owner: Some(lease_owner.to_string()),
-                started_at: now,
-                finished_at: Some(now),
-                status,
-                entities_processed: result.entities_processed,
-                connections_created: result.connections_created,
-                error: result.error,
-            });
-            Ok(())
+            let (run_id, started_at) = match open_run {
+                Some(open) => (open.run_id, open.started_at),
+                None => (Uuid::new_v4(), now),
+            };
+            self.consolidation_run_insert(
+                ctx,
+                &ConsolidationRun {
+                    tenant_id: ctx.tenant_id,
+                    session_id,
+                    run_id,
+                    lease_owner: Some(lease_owner.to_string()),
+                    started_at,
+                    finished_at: Some(now),
+                    status,
+                    entities_processed: result.entities_processed,
+                    connections_created: result.connections_created,
+                    error: result.error,
+                },
+            )
+            .await
         }
 
         async fn consolidation_request_get(
@@ -4912,7 +6728,7 @@ pub mod mock {
             ctx: TenantContext,
             tx: tokio::sync::mpsc::Sender<anyhow::Result<Uuid>>,
         ) {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let outstanding: Vec<Uuid> = self
                 .consolidation_requests
                 .lock()
@@ -4922,8 +6738,11 @@ pub mod mock {
                     r.tenant_id == ctx.tenant_id
                         && (r.state == ConsolidationRequestState::Pending
                             || (r.state == ConsolidationRequestState::Leased
-                                && r.lease_expires_at
-                                    .is_some_and(|expires_at| expires_at <= now)))
+                                && r.lease_expires_at.is_some()
+                                && crate::types::consolidation_lease_takeover_due(
+                                    r.lease_expires_at,
+                                    now,
+                                )))
                 })
                 .map(|r| r.session_id)
                 .collect();
@@ -4945,7 +6764,20 @@ pub mod mock {
             _ctx: &TenantContext,
             run: &ConsolidationRun,
         ) -> anyhow::Result<()> {
-            self.consolidation_runs.lock().await.push(run.clone());
+            // UPSERT, matching the real table. `consolidation_runs` is keyed
+            // ((tenant_id, session_id), run_id), so an INSERT reusing a run_id
+            // replaces that row rather than adding one. A mock that pushes
+            // unconditionally can never fail a test about duplicate run rows,
+            // which is exactly the class of bug this storage has.
+            let mut runs = self.consolidation_runs.lock().await;
+            match runs.iter_mut().find(|existing| {
+                existing.tenant_id == run.tenant_id
+                    && existing.session_id == run.session_id
+                    && existing.run_id == run.run_id
+            }) {
+                Some(existing) => *existing = run.clone(),
+                None => runs.push(run.clone()),
+            }
             Ok(())
         }
 
@@ -4987,7 +6819,7 @@ pub mod mock {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let expires_at = chrono::Utc::now() + chrono::Duration::minutes(5);
+            let expires_at = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
 
             storage
                 .consolidation_request_upsert(&ctx, session_id)
@@ -5016,8 +6848,8 @@ pub mod mock {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let first_expires = chrono::Utc::now() + chrono::Duration::minutes(5);
-            let second_expires = chrono::Utc::now() + chrono::Duration::minutes(10);
+            let first_expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
+            let second_expires = jiff::Timestamp::now() + jiff::SignedDuration::new((10) * 60, 0);
 
             storage
                 .consolidation_request_upsert(&ctx, session_id)
@@ -5051,8 +6883,8 @@ pub mod mock {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let expired_at = chrono::Utc::now() - chrono::Duration::minutes(1);
-            let renewed_until = chrono::Utc::now() + chrono::Duration::minutes(5);
+            let expired_at = jiff::Timestamp::now() - jiff::SignedDuration::new((1) * 60, 0);
+            let renewed_until = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
 
             storage
                 .consolidation_request_upsert(&ctx, session_id)
@@ -5081,13 +6913,158 @@ pub mod mock {
             assert_eq!(request.attempt_count, 2);
         }
 
+        /// GAP-23: a lease is taken over only once it is expired by more than
+        /// the clock-skew margin, as judged by the claimer.
+        #[tokio::test]
+        async fn a_lease_just_past_expiry_is_not_taken_over() {
+            // REGRESSION. Expiry was judged by the claimer's clock with no
+            // margin: a holder whose clock ran a few seconds behind the
+            // claimer's was overtaken while it still believed — correctly, by
+            // its own clock — that it held the lease.
+            let storage = MockStorage::new();
+            let ctx = test_ctx();
+            let session_id = Uuid::new_v4();
+            let just_lapsed = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+            assert!(
+                storage
+                    .consolidation_request_claim(&ctx, session_id, "replica-a", just_lapsed)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !storage
+                    .consolidation_request_claim(
+                        &ctx,
+                        session_id,
+                        "replica-b",
+                        jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
+                    )
+                    .await
+                    .unwrap(),
+                "a lease 5s past expiry is inside the skew margin and still the holder's"
+            );
+        }
+
+        /// GAP-25: a write that lands during a leased run is consolidated.
+        #[tokio::test]
+        async fn a_write_during_a_leased_run_requeues_the_request() {
+            // REGRESSION. The reopen only touched `completed`/`failed` rows, so
+            // a write that arrived while a run held the lease changed nothing:
+            // the run (which may already have read the session) completed the
+            // row, and the write was never consolidated unless another came.
+            let storage = MockStorage::new();
+            let ctx = test_ctx();
+            let session_id = Uuid::new_v4();
+            let expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+            assert!(
+                storage
+                    .consolidation_request_claim(&ctx, session_id, "replica-a", expires)
+                    .await
+                    .unwrap()
+            );
+
+            // A write arrives mid-run.
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+
+            storage
+                .consolidation_request_complete(
+                    &ctx,
+                    session_id,
+                    "replica-a",
+                    ConsolidationResult {
+                        status: "success".to_string(),
+                        entities_processed: 1,
+                        connections_created: 0,
+                        error: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let request = storage
+                .consolidation_request_get(&ctx, session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                request.state,
+                ConsolidationRequestState::Pending,
+                "the mid-run write must leave the request pending, not completed"
+            );
+            assert_eq!(request.lease_owner, None);
+            // And the next run claims it like any pending row.
+            assert!(
+                storage
+                    .consolidation_request_claim(&ctx, session_id, "replica-b", expires)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        /// GAP-25: without a mid-run write, completion still completes.
+        #[tokio::test]
+        async fn a_run_with_no_concurrent_write_completes() {
+            let storage = MockStorage::new();
+            let ctx = test_ctx();
+            let session_id = Uuid::new_v4();
+            let expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+            // A write BEFORE the claim is part of what the run reads.
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+            assert!(
+                storage
+                    .consolidation_request_claim(&ctx, session_id, "replica-a", expires)
+                    .await
+                    .unwrap()
+            );
+            storage
+                .consolidation_request_complete(
+                    &ctx,
+                    session_id,
+                    "replica-a",
+                    ConsolidationResult {
+                        status: "success".to_string(),
+                        entities_processed: 1,
+                        connections_created: 0,
+                        error: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let request = storage
+                .consolidation_request_get(&ctx, session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.state, ConsolidationRequestState::Completed);
+        }
+
         #[tokio::test]
         async fn consolidation_renew_extends_lease() {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let first_expires = chrono::Utc::now() + chrono::Duration::minutes(5);
-            let extended_expires = chrono::Utc::now() + chrono::Duration::minutes(20);
+            let first_expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
+            let extended_expires = jiff::Timestamp::now() + jiff::SignedDuration::new((20) * 60, 0);
 
             storage
                 .consolidation_request_upsert(&ctx, session_id)
@@ -5121,6 +7098,238 @@ pub mod mock {
         }
 
         #[tokio::test]
+        async fn consolidation_write_after_completion_reopens_the_request() {
+            // A session's consolidation request is TERMINAL once the worker
+            // completes it (or fails it), because `consolidation_request_upsert`
+            // is `IF NOT EXISTS`: the row is created by the FIRST write and never
+            // reopened. So new content in an already-consolidated session can
+            // never be consolidated again, and a failed run can never be
+            // retried — the request row is a permanent tombstone.
+            //
+            // This is the shape that failed on the live cluster: the readiness
+            // probes create the row, the worker consumes it, and the session's
+            // real write afterwards finds a terminal row and never becomes
+            // claimable.
+            let storage = MockStorage::new();
+            let ctx = test_ctx();
+            let session_id = Uuid::new_v4();
+
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+            storage
+                .consolidation_request_claim(
+                    &ctx,
+                    session_id,
+                    "replica-a",
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
+                )
+                .await
+                .unwrap();
+            storage
+                .consolidation_request_complete(
+                    &ctx,
+                    session_id,
+                    "replica-a",
+                    ConsolidationResult {
+                        status: "success".into(),
+                        entities_processed: 1,
+                        connections_created: 0,
+                        error: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                storage
+                    .consolidation_request_get(&ctx, session_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                ConsolidationRequestState::Completed
+            );
+
+            // New content arrives in the same session.
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+
+            let request = storage
+                .consolidation_request_get(&ctx, session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                request.state,
+                ConsolidationRequestState::Pending,
+                "a write after a completed consolidation must reopen the request, \
+                 otherwise new content is never consolidated again"
+            );
+            assert!(
+                request.completed_at.is_none(),
+                "reopening must clear the completion stamp: {request:?}"
+            );
+
+            // And it must be claimable again.
+            assert!(
+                storage
+                    .consolidation_request_claim(
+                        &ctx,
+                        session_id,
+                        "replica-b",
+                        jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
+                    )
+                    .await
+                    .unwrap(),
+                "the reopened request must be claimable"
+            );
+        }
+
+        #[tokio::test]
+        async fn consolidation_write_after_failure_reopens_the_request() {
+            // A failed consolidation must be retryable by the next write; a
+            // `Failed` row is currently terminal, so one transient failure makes
+            // the session permanently unconsolidatable.
+            let storage = MockStorage::new();
+            let ctx = test_ctx();
+            let session_id = Uuid::new_v4();
+
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+            storage
+                .consolidation_request_claim(
+                    &ctx,
+                    session_id,
+                    "replica-a",
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
+                )
+                .await
+                .unwrap();
+            storage
+                .consolidation_request_complete(
+                    &ctx,
+                    session_id,
+                    "replica-a",
+                    ConsolidationResult {
+                        status: "failed".into(),
+                        entities_processed: 0,
+                        connections_created: 0,
+                        error: Some("transient".into()),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                storage
+                    .consolidation_request_get(&ctx, session_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                ConsolidationRequestState::Failed
+            );
+
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+
+            let request = storage
+                .consolidation_request_get(&ctx, session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                request.state,
+                ConsolidationRequestState::Pending,
+                "a write after a failed consolidation must make it retryable"
+            );
+            assert!(
+                request.last_error.is_none(),
+                "reopening must clear the previous error: {request:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn consolidation_write_does_not_steal_a_live_lease() {
+            // Reopening must not disturb a run that is in flight: a write during
+            // consolidation may not hand the lease to another replica mid-run.
+            let storage = MockStorage::new();
+            let ctx = test_ctx();
+            let session_id = Uuid::new_v4();
+            let expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
+
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+            storage
+                .consolidation_request_claim(&ctx, session_id, "replica-a", expires)
+                .await
+                .unwrap();
+
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+
+            let request = storage
+                .consolidation_request_get(&ctx, session_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                request.state,
+                ConsolidationRequestState::Leased,
+                "a write must not release a live lease"
+            );
+            assert_eq!(request.lease_owner.as_deref(), Some("replica-a"));
+            assert_eq!(request.lease_expires_at, Some(expires));
+        }
+
+        #[tokio::test]
+        async fn consolidation_upsert_is_idempotent_while_pending() {
+            let storage = MockStorage::new();
+            let ctx = test_ctx();
+            let session_id = Uuid::new_v4();
+
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+            let first = storage
+                .consolidation_request_get(&ctx, session_id)
+                .await
+                .unwrap()
+                .unwrap();
+
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+            let second = storage
+                .consolidation_request_get(&ctx, session_id)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(second.state, ConsolidationRequestState::Pending);
+            assert_eq!(
+                first.requested_at, second.requested_at,
+                "a repeated write while a request is already pending must not \
+                 restamp it (it would starve a claimable request forever)"
+            );
+            assert_eq!(second.attempt_count, 0);
+        }
+
+        #[tokio::test]
         async fn consolidation_complete_releases_lease_and_writes_run() {
             let storage = MockStorage::new();
             let ctx = test_ctx();
@@ -5135,7 +7344,7 @@ pub mod mock {
                     &ctx,
                     session_id,
                     "replica-a",
-                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -5150,6 +7359,9 @@ pub mod mock {
                         connections_created: 3,
                         error: None,
                     },
+                    // This test never opens a run, so completion writes a
+                    // standalone terminal row.
+                    None,
                 )
                 .await
                 .unwrap();
@@ -5176,6 +7388,115 @@ pub mod mock {
             assert!(run.finished_at.is_some());
         }
 
+        /// One consolidation run must leave ONE row, and it must be terminal.
+        ///
+        /// The worker opens a run by inserting a row with `status: "running"`
+        /// and its own `run_id` (ferrosa-memory-mcp/src/main.rs), then calls
+        /// `consolidation_request_complete`. Completion mints a FRESH
+        /// `run_id` and inserts a second row, so the first is never closed and
+        /// stays "running" for the life of the table.
+        ///
+        /// Measured on the live cluster 2026-09-14: 3,759 rows, 1,921
+        /// "running" and 1,838 "success", and 646 of 657 sessions had exactly
+        /// equal counts of each — start and finish records of the same runs,
+        /// not stalled work. It reads as a worker hanging half the time. It
+        /// cost a wrong diagnosis on this very investigation before the
+        /// pairing was checked, which is the strongest argument that the
+        /// current shape is not merely untidy.
+        ///
+        /// Two consequences beyond the miscount: the table grows at twice the
+        /// rate it should, and no reader can correlate a start with its finish
+        /// because the two rows share no identifier.
+        #[tokio::test]
+        async fn a_completed_run_leaves_one_terminal_row_not_a_stranded_running_one() {
+            let storage = MockStorage::new();
+            let ctx = test_ctx();
+            let session_id = Uuid::new_v4();
+
+            storage
+                .consolidation_request_upsert(&ctx, session_id)
+                .await
+                .unwrap();
+            storage
+                .consolidation_request_claim(
+                    &ctx,
+                    session_id,
+                    "replica-a",
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
+                )
+                .await
+                .unwrap();
+
+            // What the worker does first: open the run so an operator can see
+            // it in flight.
+            let run_id = Uuid::now_v7();
+            let started_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(30);
+            storage
+                .consolidation_run_insert(
+                    &ctx,
+                    &ConsolidationRun {
+                        tenant_id: ctx.tenant_id,
+                        session_id,
+                        run_id,
+                        lease_owner: Some("replica-a".into()),
+                        started_at,
+                        finished_at: None,
+                        status: "running".into(),
+                        entities_processed: 0,
+                        connections_created: 0,
+                        error: None,
+                    },
+                )
+                .await
+                .unwrap();
+
+            storage
+                .consolidation_request_complete(
+                    &ctx,
+                    session_id,
+                    "replica-a",
+                    ConsolidationResult {
+                        status: "success".into(),
+                        entities_processed: 7,
+                        connections_created: 3,
+                        error: None,
+                    },
+                    Some(crate::types::OpenRun { run_id, started_at }),
+                )
+                .await
+                .unwrap();
+
+            let runs = storage.consolidation_runs.lock().await.clone();
+            let mine: Vec<_> = runs
+                .iter()
+                .filter(|r| r.tenant_id == ctx.tenant_id && r.session_id == session_id)
+                .collect();
+
+            assert_eq!(
+                mine.len(),
+                1,
+                "one run must leave one row; found {} — statuses {:?}",
+                mine.len(),
+                mine.iter().map(|r| r.status.as_str()).collect::<Vec<_>>()
+            );
+            let run = mine[0];
+            assert_eq!(run.status, "success");
+            assert!(
+                run.finished_at.is_some(),
+                "the surviving row must be terminal"
+            );
+            assert_eq!(
+                run.run_id, run_id,
+                "completion must close the run the worker opened, not mint a new id"
+            );
+            assert_eq!(
+                run.started_at, started_at,
+                "closing a run must keep when it STARTED — an upsert rewrites every \
+                 column, so a completion that supplies its own start silently turns \
+                 every duration into the wrong number"
+            );
+        }
+
         #[tokio::test]
         async fn consolidation_list_pending_returns_stale_leased_rows() {
             let storage = MockStorage::new();
@@ -5193,7 +7514,7 @@ pub mod mock {
                     &ctx,
                     stale_session,
                     "replica-a",
-                    chrono::Utc::now() - chrono::Duration::minutes(1),
+                    jiff::Timestamp::now() - jiff::SignedDuration::new((1) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -5207,7 +7528,7 @@ pub mod mock {
                     &ctx,
                     fresh_session,
                     "replica-a",
-                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -5305,7 +7626,7 @@ pub mod mock {
                     &ctx,
                     stale_session,
                     "replica-a",
-                    chrono::Utc::now() - chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() - jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -5319,7 +7640,7 @@ pub mod mock {
                     &ctx,
                     fresh_session,
                     "replica-a",
-                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -5431,11 +7752,17 @@ pub mod mock {
                 .unwrap();
 
             // Decay should reduce warmth but not prune
-            let pruned = storage.warmth_decay_all(&ctx, sid, 10.0).await.unwrap();
+            let pruned = storage
+                .warmth_decay_all(&ctx, sid, jiff::Timestamp::now() + jiff::SignedDuration::new((10) * 3600, 0))
+                .await
+                .unwrap();
             assert_eq!(pruned, 0); // 5.0 * exp(-0.1 * 10 * 1.0) ~ 1.84 > 0.01
 
             // Heavy decay should prune
-            let pruned = storage.warmth_decay_all(&ctx, sid, 100.0).await.unwrap();
+            let pruned = storage
+                .warmth_decay_all(&ctx, sid, jiff::Timestamp::now() + jiff::SignedDuration::new((110) * 3600, 0))
+                .await
+                .unwrap();
             assert_eq!(pruned, 1);
         }
 
@@ -5457,8 +7784,8 @@ pub mod mock {
                 rule_body: "related(X, Y) :- co_occurs(X, Y).".into(),
                 rule_weight: 1.0,
                 incremental: false,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
+                updated_at: jiff::Timestamp::now(),
             };
             storage.rule_put(&ctx, &rule).await.unwrap();
 
@@ -5586,7 +7913,7 @@ pub mod mock {
                 support_count: 2,
                 confidence: 0.85,
                 batch_id: "batch_001".into(),
-                materialized_at: chrono::Utc::now(),
+                materialized_at: jiff::Timestamp::now(),
             };
 
             // Initially empty
@@ -5679,7 +8006,7 @@ pub mod mock {
             // Upsert (update status)
             let updated = PromotedPredicate {
                 status: PromotionStatus::Promoted,
-                materialized_at: Some(chrono::Utc::now()),
+                materialized_at: Some(jiff::Timestamp::now()),
                 batch_id: Some("batch_001".into()),
                 ..entry.clone()
             };
@@ -5721,7 +8048,7 @@ pub mod mock {
                 entity_embedding: None,
                 confidence: 1.0,
                 state: crate::types::MemoryState::default(),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 description: None,
                 description_embedding: None,
                 tags: Vec::new(),

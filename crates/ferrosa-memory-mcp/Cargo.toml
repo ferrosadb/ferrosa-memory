@@ -3,6 +3,11 @@ name = "ferrosa-memory-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ferrosa-memory-mcp"
+path = "src/main.rs"
 
 [[bin]]
 name = "fix-edge-sessions"
@@ -25,17 +30,36 @@ long-running-operation-fixture = ["ferrosa-memory-core/long-running-operation-fi
 subscription-fixture = ["ferrosa-memory-core/subscription-fixture"]
 
 [dependencies]
+arc-swap = { workspace = true }
 ferrosa-memory-core = { path = "../ferrosa-memory-core" }
+# Capabilities local providers register at runtime, served beside memory's own
+# tools on the stdio endpoint (harness-plugins D3).
+# The fan-out mux reaches an enrolled console's gateway through the same
+# enrollment records, server registry and device signing as `fmem`
+# (fmem_cli::{servers, gateway_mcp}); one implementation, not two.
+fmem-cli = { path = "../fmem-cli" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# A registered remote's credential file.
+toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 anyhow = { workspace = true }
 scylla = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true }
 futures-util = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# MockStorage stands in for the shared cluster in the replica tests: two
+# TenantWorkers polling ONE registry is the HA property under test.
+ferrosa-memory-core = { path = "../ferrosa-memory-core", features = ["mock-storage"] }
+ed25519-dalek = { workspace = true }
+base64 = "0.23"
+# Device keys and the gateway-shaped signature verifier, for the fake gateway
+# the fan-out tests sign against.

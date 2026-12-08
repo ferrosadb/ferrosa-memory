@@ -106,7 +106,7 @@ fn baseline_path() -> std::path::PathBuf {
 fn positive_only_evaluation_matches_the_pre_negation_baseline() {
     let rules = builtin_rules();
     let facts = fixture_facts();
-    let (all, derived) = evaluate(&rules, &facts, 100, 100_000);
+    let (all, derived) = evaluate(&rules, &facts, 100, 100_000).expect("rule set stratifies");
     let actual = digest(&all, &derived);
 
     let path = baseline_path();
@@ -141,7 +141,7 @@ fn a_rule_with_no_negated_literal_keeps_its_pre_negation_rule_id_and_confidence(
     f.insert("p", vec![id(1), id(2)]);
     f.insert("r", vec![id(2), id(1)]);
 
-    let (_, derived) = evaluate(&rules, &f, 100, 1000);
+    let (_, derived) = evaluate(&rules, &f, 100, 1000).expect("rule set stratifies");
     let d = derived.iter().find(|d| d.pred == "q").expect("derived q");
 
     assert_eq!(d.rule_id, "q:-p,r", "rule id gains no negation segment");

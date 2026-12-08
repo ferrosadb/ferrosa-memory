@@ -126,7 +126,10 @@ async fn main() -> anyhow::Result<()> {
 
     // --- typed_edges: partition key includes (tenant_id, session_id), need DELETE+INSERT ---
     tracing::info!("--- Scanning typed_edges ---");
-    let query = "SELECT src_id, edge_type, dst_id, session_id, tenant_id, weight, metadata, created_at \
+    // The retract marks (migration 78) are carried to the re-inserted row: an
+    // edge a retract hid must stay hidden under its corrected session.
+    let query = "SELECT src_id, edge_type, dst_id, session_id, tenant_id, weight, metadata, created_at, \
+                 src_retracted_by, dst_retracted_by \
                  FROM agent_memory.typed_edges";
     #[allow(deprecated)]
     let mut iter = session.query_iter(query, ()).await?;
@@ -143,7 +146,9 @@ async fn main() -> anyhow::Result<()> {
         sid: uuid::Uuid,
         weight: f64,
         metadata: String,
-        created_at: chrono::DateTime<chrono::Utc>,
+        created_at: jiff::Timestamp,
+        src_retracted_by: Option<uuid::Uuid>,
+        dst_retracted_by: Option<uuid::Uuid>,
     }
 
     let mut te_rows: Vec<TypedEdgeRow> = Vec::new();
@@ -182,8 +187,20 @@ async fn main() -> anyhow::Result<()> {
                 sid,
                 weight,
                 metadata: cql_get::<String>(&row, &col_map, "metadata").unwrap_or_default(),
-                created_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+                created_at: cql_ts(&row, &col_map, "created_at")
                     .unwrap_or_default(),
+                // A mark that does not decode stops the repair: dropping it
+                // would unhide a retracted edge.
+                src_retracted_by: cql_get::<Option<uuid::Uuid>>(
+                    &row,
+                    &col_map,
+                    "src_retracted_by",
+                )?,
+                dst_retracted_by: cql_get::<Option<uuid::Uuid>>(
+                    &row,
+                    &col_map,
+                    "dst_retracted_by",
+                )?,
             });
         }
     }
@@ -218,17 +235,24 @@ async fn main() -> anyhow::Result<()> {
             let del = "DELETE FROM agent_memory.typed_edges \
                        WHERE tenant_id = ? AND session_id = ? AND src_id = ? AND edge_type = ? AND dst_id = ?";
             #[allow(deprecated)]
-            let _ = session
+            if let Err(e) = session
                 .query_unpaged(
                     del,
                     (edge.tid, edge.sid, edge.src, edge.etype.clone(), edge.dst),
                 )
-                .await;
+                .await
+            {
+                // Not re-inserted either: the old row is still there, and a
+                // copy beside it would double the edge.
+                tracing::warn!(src=%edge.src, dst=%edge.dst, error=%e, "delete failed; edge not moved");
+                continue;
+            }
 
             // Insert with correct session_id
             let ins = "INSERT INTO agent_memory.typed_edges \
-                       (tenant_id, session_id, src_id, edge_type, dst_id, weight, metadata, created_at) \
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+                       (tenant_id, session_id, src_id, edge_type, dst_id, weight, metadata, created_at, \
+                        src_retracted_by, dst_retracted_by) \
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
             #[allow(deprecated)]
             match session
                 .query_unpaged(
@@ -242,6 +266,8 @@ async fn main() -> anyhow::Result<()> {
                         edge.weight,
                         edge.metadata.clone(),
                         edge.created_at,
+                        edge.src_retracted_by,
+                        edge.dst_retracted_by,
                     ),
                 )
                 .await

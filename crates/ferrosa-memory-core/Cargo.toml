@@ -3,6 +3,7 @@ name = "ferrosa-memory-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [features]
 mock-storage = []
@@ -26,20 +27,21 @@ sentry = { workspace = true }
 sentry-tracing = { workspace = true }
 tracing-appender = { workspace = true }
 prometheus = { workspace = true }
+arc-swap = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
+hmac = { workspace = true }
 ed25519-dalek = { workspace = true }
 rand = { workspace = true }
 hex = { workspace = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 dirs = { workspace = true }
 scylla = { workspace = true }
 openssl = { workspace = true }
 tokio-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 ordered-float = { workspace = true }
@@ -47,6 +49,11 @@ tempfile = { workspace = true }
 nom = "8"
 nom-supreme = "0.8"
 base64 = "0.23"
+
+# `getuid` and `kill`: the process facts a port check needs, with errno rather
+# than a parsed `kill(1)` message, so EPERM can be reported as unactionable.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Integration tests under `tests/` compile against the public crate
 # surface, which means `mod mock` must be gated on a feature (not
@@ -56,6 +63,9 @@ base64 = "0.23"
 ferrosa-memory-core = { path = ".", features = ["mock-storage", "scylla-driver"] }
 tracing-subscriber = { workspace = true }
 serial_test = "4.0"
+# `test-util` gives the paused clock: the search-latency tests hang a fulltext
+# leg for the 19 s it hung on the live engine and measure virtual time.
+tokio = { workspace = true, features = ["test-util"] }
 # Property/fuzz testing of config parsing + validation (config-robustness
 # initiative). Matches the version used in ferrosa-memory-sync.
 proptest = "1"

@@ -1,6 +1,6 @@
 //! Expert-system rule loading contract tests.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use ferrosa_memory_core::config::DatalogConfig;
 use ferrosa_memory_core::datalog;
 use ferrosa_memory_core::dispatch::{SessionState, dispatch};
@@ -13,7 +13,10 @@ use ferrosa_memory_core::types::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// A request reaching a running server, which installed the single-approver
+/// default at startup before it served anything.
 fn test_ctx() -> TenantContext {
+    ferrosa_memory_core::enhanced_security::install_single_approver_for_tests();
     TenantContext {
         tenant_id: Uuid::new_v4(),
         session_origin: "test".into(),
@@ -45,22 +48,42 @@ fn active_rule(ctx: &TenantContext, rule_id: &str, family: &str, rule_body: &str
         rule_body: rule_body.to_string(),
         rule_weight: 1.0,
         incremental: false,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
+        updated_at: jiff::Timestamp::now(),
     }
 }
 
+/// Submit, then approve as a person on the control channel. The submission is
+/// recorded from `ctx` (an agent); the approval can only come from a
+/// `HumanApprover` (t_1e3244f0).
 async fn approve_rule(store: &MockStorage, ctx: &TenantContext, rule_id: &str) {
     expert_system::record_approval(
         store,
         ctx,
         ArtifactKind::Rule,
         rule_id,
-        ApprovalDecision::Approved,
-        Some("approved in test".to_string()),
+        ApprovalDecision::Proposed,
+        Some("submitted in test".to_string()),
         "test".to_string(),
         None,
         None,
+    )
+    .await
+    .unwrap();
+    let version = store
+        .rule_get(ctx, rule_id)
+        .await
+        .unwrap()
+        .expect("a rule is stored before it is approved")
+        .version;
+    let version = i64::from(version);
+    expert_system::record_human_approval(
+        store,
+        ctx,
+        &expert_system::HumanApprover::control_device(Uuid::new_v4()),
+        expert_system::ApprovalTarget::Rule { rule_id, version },
+        ApprovalDecision::Approved,
+        "approved in test",
     )
     .await
     .unwrap();
@@ -239,7 +262,7 @@ async fn query_predicate_uses_registered_active_rules() {
                 dst_id: b,
                 weight: 1.0,
                 metadata: None,
-                created_at: Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         )
         .await
@@ -255,7 +278,7 @@ async fn query_predicate_uses_registered_active_rules() {
                 dst_id: c,
                 weight: 1.0,
                 metadata: None,
-                created_at: Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         )
         .await
@@ -452,7 +475,7 @@ async fn put_edge(
                 dst_id: dst,
                 weight: 1.0,
                 metadata: None,
-                created_at: Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         )
         .await
@@ -543,22 +566,185 @@ async fn a_stored_rule_with_unsafe_negation_fails_the_load_and_names_the_variabl
         )
         .await
         .unwrap();
-    approve_rule(&store, &ctx, "custom-unsafe").await;
+    // Planted: the approval path now refuses a rule that does not parse, so
+    // this stands for one stored before that check.
+    plant_legacy_approval(&store, &ctx, "custom-unsafe").await;
 
-    let err = datalog::load_effective_rules(&store, &ctx, Some("unsafe_neg"))
+    // The load names it rather than evaluating without it…
+    let loaded = datalog::load_effective_rules(&store, &ctx, Some("unsafe_neg"))
         .await
-        .expect_err("unsafe negation must not load");
+        .unwrap();
+    assert!(loaded.rules.is_empty(), "an unsafe rule is never evaluated");
+    let rejected = &loaded.rejected[0];
+    assert_eq!(rejected.rule_id, "custom-unsafe");
+    assert!(
+        rejected.error.contains('Q') && rejected.error.contains('Z'),
+        "got: {}",
+        rejected.error
+    );
+
+    // …and a query for its predicate is an error naming it, not an empty set.
+    let err = datalog::query_predicate(
+        &store,
+        &ctx,
+        Uuid::new_v4(),
+        "unsafe_neg",
+        &DatalogConfig::default(),
+    )
+    .await
+    .expect_err("unsafe negation must not answer");
     let msg = err.to_string();
-    assert!(msg.contains('Q') && msg.contains('Z'), "got: {msg}");
+    assert!(
+        msg.contains("custom-unsafe") && msg.contains('Q') && msg.contains('Z'),
+        "got: {msg}"
+    );
 }
 
-/// Documents today's behaviour, which negation makes easier to reach: a
-/// stored rule set that cannot be stratified derives NOTHING and says so only
-/// in a log line. The caller cannot tell this from "no rules matched".
-///
-/// This test changes when `evaluate` learns to return a typed error.
+/// Rules stored before range restriction and Q-DLOG-05 were enforced at load
+/// can now fail to parse after an upgrade. One such rule must be named — in
+/// the log, the query error and the effective rule listing — must withhold
+/// exactly the predicates that depend on it, and must not stop any other rule
+/// from loading. Nothing stored is rewritten or dropped.
 #[tokio::test]
-async fn a_stored_rule_recursive_through_negation_currently_derives_nothing_silently() {
+async fn a_stored_rule_that_no_longer_loads_is_named_and_isolated() {
+    let store = MockStorage::new();
+    let ctx = test_ctx();
+    let session = SessionState::default();
+    let session_id = Uuid::new_v4();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    put_edge(&store, &ctx, session_id, a, "co_occurs", b).await;
+
+    let stored = [
+        // Valid, independent of the broken rule.
+        ("custom-good", "good", "good(X, Y) :- co_occurs(X, Y)."),
+        // Accepted by an older binary; refused now (unbound head variable Y).
+        (
+            "custom-legacy",
+            "legacy",
+            "legacy(X, Y) :- co_occurs(X, _).",
+        ),
+        // Valid on its own, but reads the broken predicate under negation:
+        // evaluated without `legacy` it would widen, so it is withheld too.
+        (
+            "custom-dependant",
+            "dependant",
+            "dependant(X, X) :- co_occurs(X, _), not legacy(X, _).",
+        ),
+    ];
+    for (rule_id, family, body) in stored {
+        store
+            .rule_put(&ctx, &active_rule(&ctx, rule_id, family, body))
+            .await
+            .unwrap();
+        plant_legacy_approval(&store, &ctx, rule_id).await;
+    }
+
+    let loaded = datalog::load_effective_rules(&store, &ctx, None)
+        .await
+        .expect("one broken rule must not fail the whole load");
+    assert_eq!(loaded.rejected.len(), 1);
+    assert_eq!(loaded.rejected[0].rule_id, "custom-legacy");
+    assert!(
+        loaded.rejected[0].error.contains('Y'),
+        "{:?}",
+        loaded.rejected
+    );
+    assert!(loaded.withheld.contains("legacy"));
+    assert!(loaded.withheld.contains("dependant"));
+    assert!(!loaded.withheld.contains("good"));
+    let heads: Vec<&str> = loaded
+        .rules
+        .iter()
+        .map(|r| r.head.predicate.as_str())
+        .collect();
+    assert!(heads.contains(&"good"));
+    assert!(heads.contains(&"reachable"), "built-ins still load");
+    assert!(!heads.contains(&"legacy") && !heads.contains(&"dependant"));
+
+    // The valid rule still answers.
+    let good =
+        datalog::query_predicate(&store, &ctx, session_id, "good", &DatalogConfig::default())
+            .await
+            .unwrap();
+    assert_eq!(good.len(), 1);
+
+    // A query that depends on the broken rule fails, naming it.
+    for predicate in ["legacy", "dependant"] {
+        let err = datalog::query_predicate(
+            &store,
+            &ctx,
+            session_id,
+            predicate,
+            &DatalogConfig::default(),
+        )
+        .await
+        .expect_err("a withheld predicate must not answer as empty");
+        assert!(
+            err.to_string().contains("custom-legacy"),
+            "{predicate}: {err}"
+        );
+    }
+
+    // Writing an unrelated rule is not blocked by the broken one.
+    datalog::check_rule_write_stratifies(
+        &store,
+        &ctx,
+        "custom-new",
+        &datalog::parse_rules("newer(X, Y) :- co_occurs(X, Y).").unwrap(),
+    )
+    .await
+    .expect("an unrelated write is not blocked by a stored rule that no longer loads");
+
+    // The effective rule listing shows the reason beside the rule.
+    let listed = unwrap_tool_result(
+        dispatch(
+            "tools/call",
+            json!({
+                "name": "manage_rules",
+                "arguments": { "action": "list", "source": "effective" }
+            }),
+            &store,
+            &ctx,
+            &session,
+        )
+        .await
+        .unwrap(),
+    );
+    let rows = listed["rules"].as_array().unwrap();
+    let legacy = rows
+        .iter()
+        .find(|r| r["rule_id"] == "custom-legacy")
+        .expect("a rule that no longer loads is still listed");
+    assert!(
+        legacy["load_error"]
+            .as_str()
+            .is_some_and(|e| e.contains('Y')),
+        "{legacy}"
+    );
+    let good_row = rows.iter().find(|r| r["rule_id"] == "custom-good").unwrap();
+    assert!(good_row["load_error"].is_null(), "{good_row}");
+    assert_eq!(listed["load_error_count"], 1);
+
+    // Nothing stored was rewritten or dropped.
+    let still = store
+        .rule_get(&ctx, "custom-legacy")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.rule_body, "legacy(X, Y) :- co_occurs(X, _).");
+    assert_eq!(still.state, RuleState::Active);
+}
+
+/// A stored rule set that cannot be stratified is an ERROR at query time, with
+/// the named reason — not an empty result (t_c16aac9a).
+///
+/// PR #240 pinned the opposite on purpose ("derives nothing silently") until
+/// `evaluate` could return a typed error. It can now, so this test moved to
+/// the new contract. Such a rule can no longer be written or approved (see
+/// `rule_evaluation_fails_closed_spec`); it is planted here the way one
+/// approved before that check would sit in storage.
+#[tokio::test]
+async fn a_stored_rule_recursive_through_negation_is_an_error_at_query_time() {
     let store = MockStorage::new();
     let ctx = test_ctx();
     let session_id = Uuid::new_v4();
@@ -577,18 +763,19 @@ async fn a_stored_rule_recursive_through_negation_currently_derives_nothing_sile
         )
         .await
         .unwrap();
-    approve_rule(&store, &ctx, "custom-paradox").await;
+    plant_legacy_approval(&store, &ctx, "custom-paradox").await;
 
     // It parses and loads — the rejection is the stratifier's job.
     let rules = datalog::load_effective_rules(&store, &ctx, Some("paradox"))
         .await
-        .expect("an unstratifiable rule still parses");
+        .expect("an unstratifiable rule still parses")
+        .rules;
     assert!(matches!(
         datalog::stratify(&rules),
         Err(ferrosa_memory_core::types::StratifyError::RecursionThroughNegation { .. })
     ));
 
-    let results = datalog::query_predicate(
+    let error = datalog::query_predicate(
         &store,
         &ctx,
         session_id,
@@ -596,10 +783,425 @@ async fn a_stored_rule_recursive_through_negation_currently_derives_nothing_sile
         &DatalogConfig::default(),
     )
     .await
-    .unwrap();
+    .expect_err("a refused rule set must not answer as an empty result");
     assert!(
-        results.is_empty(),
-        "known gap: rejection is indistinguishable from no match (see t_82f2fde7)"
+        error.to_string().contains("unstratifiable_rule_set"),
+        "the refusal must be named: {error}"
+    );
+}
+
+// ─── Budget truncation is an error, not an answer (t_85ee1860) ────
+
+/// Three subjects, each with an audit trail, and the audit rules stored and
+/// approved. The true answer to `no_trail` is the empty set.
+async fn audited_subjects(store: &MockStorage, ctx: &TenantContext, session_id: Uuid) {
+    for _ in 0..3 {
+        let (subject, record, trail) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        put_edge(store, ctx, session_id, subject, "subject_of", record).await;
+        put_edge(store, ctx, session_id, subject, "audited_by", trail).await;
+    }
+    for (rule_id, family, body) in [
+        (
+            "custom-has-trail",
+            "has_trail",
+            "has_trail(X, X) :- audited_by(X, _).",
+        ),
+        (
+            "custom-no-trail",
+            "no_trail",
+            "no_trail(X, X) :- subject_of(X, _), not has_trail(X, _).",
+        ),
+    ] {
+        store
+            .rule_put(ctx, &active_rule(ctx, rule_id, family, body))
+            .await
+            .unwrap();
+        approve_rule(store, ctx, rule_id).await;
+    }
+}
+
+/// A fact budget below what the rules derive. Evaluation stops part-way, and
+/// a part-way `has_trail` makes `not has_trail` hold for subjects that DO have
+/// a trail: the answer would name every audited subject as un-audited. It used
+/// to come back as an ordinary result; it must be refused.
+#[tokio::test]
+async fn a_budget_truncated_query_is_refused_rather_than_answered() {
+    let store = MockStorage::new();
+    let ctx = test_ctx();
+    let session_id = Uuid::new_v4();
+    audited_subjects(&store, &ctx, session_id).await;
+
+    let config = DatalogConfig {
+        max_facts: 2,
+        ..DatalogConfig::default()
+    };
+    let error = datalog::query_predicate(&store, &ctx, session_id, "no_trail", &config)
+        .await
+        .expect_err("a truncated evaluation must not be returned as an answer");
+    assert!(
+        error.to_string().contains("incomplete_evaluation"),
+        "the refusal must say the evaluation was incomplete: {error}"
+    );
+}
+
+/// A truncated evaluation must not reach the cache either: a later query
+/// with an adequate budget would otherwise be served the prefix.
+#[tokio::test]
+async fn a_budget_truncated_query_caches_nothing() {
+    let store = MockStorage::new();
+    let ctx = test_ctx();
+    let session_id = Uuid::new_v4();
+    audited_subjects(&store, &ctx, session_id).await;
+
+    let tight = DatalogConfig {
+        max_facts: 2,
+        ..DatalogConfig::default()
+    };
+    datalog::query_predicate(&store, &ctx, session_id, "has_trail", &tight)
+        .await
+        .expect_err("truncated");
+    assert!(
+        store.derived_cache.lock().await.is_empty(),
+        "a refused evaluation must write nothing to the derived cache"
+    );
+
+    let roomy = DatalogConfig::default();
+    let full = datalog::query_predicate(&store, &ctx, session_id, "has_trail", &roomy)
+        .await
+        .expect("settles inside the default budget");
+    assert_eq!(full.len(), 3, "every audited subject has a trail");
+}
+
+// ─── Dependency closure (t_f04fee14) ──────────────────────────────
+
+/// A rule whose body names a predicate another rule derives. Querying the
+/// head used to load only the head's own family, so `kvm_host` was never
+/// derived and `can_host_microvm` came back empty with no error.
+#[tokio::test]
+async fn a_query_loads_the_rules_its_rules_depend_on() {
+    let store = MockStorage::new();
+    let ctx = test_ctx();
+    let session_id = Uuid::new_v4();
+    let (host, flag, laptop) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    put_edge(&store, &ctx, session_id, host, "has_cpu_flag", flag).await;
+    put_edge(&store, &ctx, session_id, laptop, "owned_by", flag).await;
+
+    for (rule_id, family, body) in [
+        (
+            "custom-kvm-host",
+            "kvm_host",
+            "kvm_host(X, X) :- has_cpu_flag(X, _).",
+        ),
+        (
+            "custom-can-host",
+            "can_host_microvm",
+            "can_host_microvm(X, X) :- kvm_host(X, _).",
+        ),
+    ] {
+        store
+            .rule_put(&ctx, &active_rule(&ctx, rule_id, family, body))
+            .await
+            .unwrap();
+        approve_rule(&store, &ctx, rule_id).await;
+    }
+
+    let results = datalog::query_predicate(
+        &store,
+        &ctx,
+        session_id,
+        "can_host_microvm",
+        &DatalogConfig::default(),
+    )
+    .await
+    .unwrap();
+    let hosts: Vec<&str> = results.iter().map(|r| r.src_id.as_str()).collect();
+    assert_eq!(hosts, vec![host.to_string().as_str()]);
+}
+
+/// The closure follows negated and aggregate atoms too, and stops there: a
+/// rule nothing in the query reaches is not loaded.
+#[test]
+fn the_dependency_closure_follows_negation_and_aggregates_and_nothing_else() {
+    let rules: Vec<_> = [
+        "top(X, X) :- mid(X, _), not excluded(X, _).",
+        "mid(X, N) :- count(leaf(X, _), N), N > 0.",
+        "leaf(X, Y) :- base(X, Y).",
+        "excluded(X, X) :- banned(X, _).",
+        "unrelated(X, X) :- base(X, _).",
+    ]
+    .iter()
+    .map(|text| datalog::parse_rule(text).unwrap())
+    .collect();
+
+    let closure = datalog::dependency_closure(&rules, &["top"]);
+    let mut heads: Vec<&str> = closure.iter().map(|r| r.head.predicate.as_str()).collect();
+    heads.sort_unstable();
+    assert_eq!(heads, vec!["excluded", "leaf", "mid", "top"]);
+}
+
+// ─── The derived cache is never stale (t_c05e67f1) ────────────────
+
+async fn store_rule(store: &MockStorage, ctx: &TenantContext, rule_id: &str, body: &str) {
+    let family = body.split('(').next().unwrap().trim();
+    store
+        .rule_put(ctx, &active_rule(ctx, rule_id, family, body))
+        .await
+        .unwrap();
+    approve_rule(store, ctx, rule_id).await;
+}
+
+/// The cache used to be keyed by predicate and session alone and written
+/// append-only, so a query after new facts arrived was served the answer
+/// from before they arrived.
+#[tokio::test]
+async fn a_query_after_new_facts_sees_them() {
+    let store = MockStorage::new();
+    let ctx = test_ctx();
+    let session_id = Uuid::new_v4();
+    store_rule(
+        &store,
+        &ctx,
+        "custom-has-trail",
+        "has_trail(X, X) :- audited_by(X, _).",
+    )
+    .await;
+    let config = DatalogConfig::default();
+
+    put_edge(
+        &store,
+        &ctx,
+        session_id,
+        Uuid::new_v4(),
+        "audited_by",
+        Uuid::new_v4(),
+    )
+    .await;
+    let first = datalog::query_predicate(&store, &ctx, session_id, "has_trail", &config)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(
+        !store.derived_cache.lock().await.is_empty(),
+        "a settled, positive answer is still cached"
+    );
+    let again = datalog::query_predicate(&store, &ctx, session_id, "has_trail", &config)
+        .await
+        .unwrap();
+    assert_eq!(again.len(), 1, "unchanged facts are served the same answer");
+
+    put_edge(
+        &store,
+        &ctx,
+        session_id,
+        Uuid::new_v4(),
+        "audited_by",
+        Uuid::new_v4(),
+    )
+    .await;
+    let after = datalog::query_predicate(&store, &ctx, session_id, "has_trail", &config)
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 2, "the answer must include the new fact");
+}
+
+/// A rule reading the clock stops being true with no fact changing, so its
+/// answer, and the answer of every rule that depends on it, is evaluated
+/// live. `leased` does not read the clock itself; it reads `fresh`, which
+/// does, so its own provenance carries no clock marker to stop the cache.
+#[tokio::test]
+async fn a_clock_dependent_answer_is_never_cached() {
+    let store = MockStorage::new();
+    let ctx = test_ctx();
+    let session_id = Uuid::new_v4();
+    store_rule(
+        &store,
+        &ctx,
+        "custom-fresh",
+        r#"fresh(X, X) :- lease(X, _), now() > date("2000-01-01T00:00:00Z")."#,
+    )
+    .await;
+    store_rule(
+        &store,
+        &ctx,
+        "custom-leased",
+        "leased(X, X) :- fresh(X, _).",
+    )
+    .await;
+    put_edge(
+        &store,
+        &ctx,
+        session_id,
+        Uuid::new_v4(),
+        "lease",
+        Uuid::new_v4(),
+    )
+    .await;
+
+    for _ in 0..2 {
+        let results = datalog::query_predicate(
+            &store,
+            &ctx,
+            session_id,
+            "leased",
+            &DatalogConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.len(), 1);
+    }
+    assert!(
+        store.derived_cache.lock().await.is_empty(),
+        "nothing resting on the clock may be cached"
+    );
+    let hits = store
+        .heat_records
+        .lock()
+        .await
+        .iter()
+        .filter(|(_, hit, _)| *hit)
+        .count();
+    assert_eq!(hits, 0, "a clock-dependent query is never a cache hit");
+}
+
+/// The cache is all-or-nothing per answer. When part of an answer cannot be
+/// cached (here a negated derivation) none of it is, because a hit returns
+/// only what was stored and would silently drop the rest.
+#[tokio::test]
+async fn a_partly_uncacheable_answer_is_not_served_in_part() {
+    let store = MockStorage::new();
+    let ctx = test_ctx();
+    let session_id = Uuid::new_v4();
+    store_rule(
+        &store,
+        &ctx,
+        "custom-flagged-a",
+        "flagged(X, X) :- reported(X, _).",
+    )
+    .await;
+    store_rule(
+        &store,
+        &ctx,
+        "custom-flagged-b",
+        "flagged(X, X) :- subject_of(X, _), not cleared(X, _).",
+    )
+    .await;
+    put_edge(
+        &store,
+        &ctx,
+        session_id,
+        Uuid::new_v4(),
+        "reported",
+        Uuid::new_v4(),
+    )
+    .await;
+    put_edge(
+        &store,
+        &ctx,
+        session_id,
+        Uuid::new_v4(),
+        "subject_of",
+        Uuid::new_v4(),
+    )
+    .await;
+
+    for _ in 0..2 {
+        let results = datalog::query_predicate(
+            &store,
+            &ctx,
+            session_id,
+            "flagged",
+            &DatalogConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.len(), 2, "both derivations, every time");
+    }
+}
+
+/// An approval written straight to the log, as one recorded before the
+/// human-only and write-time checks existed would be.
+async fn plant_legacy_approval(store: &MockStorage, ctx: &TenantContext, rule_id: &str) {
+    store
+        .approval_append(
+            ctx,
+            &ferrosa_memory_core::types::ApprovalEntry {
+                tenant_id: ctx.tenant_id,
+                approval_id: Uuid::now_v7(),
+                artifact_kind: ArtifactKind::Rule,
+                artifact_ref: rule_id.to_string(),
+                decision: ApprovalDecision::Approved,
+                review_note: Some("approved before the checks existed".into()),
+                reviewer: "legacy".into(),
+                scope: "rule".into(),
+                workspace_scope: None,
+                session_scope: None,
+                mirror_entity_id: expert_system::approval_mirror_entity_id(
+                    ArtifactKind::Rule,
+                    rule_id,
+                ),
+                reviewed_version: None,
+                created_at: jiff::Timestamp::now(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// (a) Approval is what makes a rule effective, so it re-checks
+/// stratification against the rules approved since the rule was written.
+#[tokio::test]
+async fn approving_a_rule_that_would_make_the_set_unstratifiable_is_refused() {
+    let store = MockStorage::new();
+    let ctx = test_ctx();
+    // Written directly, as a rule stored before the write-time check would be.
+    store
+        .rule_put(
+            &ctx,
+            &active_rule(
+                &ctx,
+                "custom-cycle",
+                "cyc",
+                "cyc(X, X) :- co_occurs(X, _), not cyc(X, X).",
+            ),
+        )
+        .await
+        .unwrap();
+    expert_system::record_approval(
+        &store,
+        &ctx,
+        ArtifactKind::Rule,
+        "custom-cycle",
+        ApprovalDecision::Proposed,
+        None,
+        "rule".into(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let error = expert_system::record_human_approval(
+        &store,
+        &ctx,
+        &expert_system::HumanApprover::control_device(Uuid::new_v4()),
+        expert_system::ApprovalTarget::Rule {
+            rule_id: "custom-cycle",
+            version: 1,
+        },
+        ApprovalDecision::Approved,
+        "looks fine",
+    )
+    .await
+    .expect_err("an unstratifiable rule must not be approved into the runtime");
+    assert!(
+        error.to_string().contains("unstratifiable_rule_set"),
+        "{error}"
+    );
+    assert!(
+        datalog::load_effective_rule_entries(&store, &ctx, Some("cyc"))
+            .await
+            .unwrap()
+            .iter()
+            .all(|rule| rule.entry.rule_id != "custom-cycle")
     );
 }
 
@@ -910,7 +1512,8 @@ async fn a_stored_disjunctive_rule_expands_and_all_alternatives_evaluate() {
     // The loader expands it: one stored row, two rules.
     let rules = datalog::load_effective_rules(&store, &ctx, Some("touched"))
         .await
-        .unwrap();
+        .unwrap()
+        .rules;
     assert_eq!(
         rules
             .iter()

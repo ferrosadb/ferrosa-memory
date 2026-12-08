@@ -13,6 +13,9 @@
   <key>RunAtLoad</key>
   <true/>
 
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
   <key>StandardOutPath</key>
   <string>/tmp/ferrosa-memory-launchd.log</string>
 

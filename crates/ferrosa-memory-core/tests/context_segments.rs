@@ -1,4 +1,4 @@
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use ferrosa_memory_core::context_segment::{
     ContextMessage, ContextSegmentSearchParams, ContextWindowParams, IngestContextSegmentsParams,
     SegmentationConfig, get_context_window, ingest_context_segments, search_context_segments,
@@ -20,7 +20,7 @@ fn msg(turn_index: i32, role: &str, content: &str) -> ContextMessage {
         role: role.into(),
         content: content.into(),
         turn_index,
-        created_at: Some(Utc::now() + Duration::seconds(turn_index as i64)),
+        created_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(turn_index as i64)),
         metadata: serde_json::Value::Null,
     }
 }

@@ -6,6 +6,10 @@
 //! (`ingest_skill`, `retrieve_skills_for_context`, `invoke_skill`) live in
 //! `dispatch.rs` and delegate here.
 
+//!
+//! Last revised: 2026-10-20
+//! Last changed: Added persistent search review and reserved relevant skills.
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -147,7 +151,7 @@ pub fn next_version(today_yyyymmdd: &str, existing_versions: &[&str]) -> String 
 }
 
 fn today_yyyymmdd() -> String {
-    chrono::Utc::now().format("%Y%m%d").to_string()
+    jiff::Timestamp::now().format("%Y%m%d").to_string()
 }
 
 /// Ingest a skill into the global-scope partition.
@@ -229,7 +233,7 @@ pub async fn ingest_skill(
         .map_err(|e| anyhow::anyhow!("skill version scan failed: {e}"))?;
     let today_versions: Vec<&str> = all_skills
         .iter()
-        .filter(|e| e.entity_type == "skill")
+        .filter(|e| e.entity_type == "skill" && e.state.is_retrievable())
         .filter_map(|e| e.properties.get("version").and_then(|v| v.as_str()))
         .collect();
     let new_version = next_version(&today, &today_versions);
@@ -258,7 +262,13 @@ pub async fn ingest_skill(
 
     // Generate description embedding if the client is wired.
     let description_embedding = match embedding_client {
-        Some(c) => match c.embed(&params.description).await {
+        Some(c) => match c
+            .embed(
+                &params.description,
+                crate::embedding::EmbeddingTask::Document,
+            )
+            .await
+        {
             Ok(v) => Some(v),
             Err(e) => {
                 tracing::debug!(
@@ -277,7 +287,7 @@ pub async fn ingest_skill(
         .as_ref()
         .map(|e| e.entity_id)
         .unwrap_or_else(Uuid::new_v4);
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     let entry = EntityEntry {
         tenant_id: ctx.tenant_id,
@@ -509,6 +519,8 @@ pub struct SkillHit {
     pub skill_name: String,
     pub entity_id: Uuid,
     pub score: f64,
+    /// Bounded heuristic relevance, separate from the legacy additive score.
+    pub relevance: f64,
     pub description: String,
     pub category: String,
     pub version: String,
@@ -577,6 +589,7 @@ pub async fn retrieve_skills_for_context(
             let description = e.description.clone().unwrap_or_default();
             let used_in_session = used_entity_ids.contains(&e.entity_id);
             Some(SkillHit {
+                relevance: skill_relevance(&e.entity_name, context, score),
                 skill_name: e.entity_name.clone(),
                 entity_id: e.entity_id,
                 score,
@@ -589,12 +602,94 @@ pub async fn retrieve_skills_for_context(
         .collect();
 
     hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        b.relevance
+            .total_cmp(&a.relevance)
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| a.skill_name.cmp(&b.skill_name))
     });
     hits.truncate(limit);
     Ok(hits)
+}
+
+/// Reserve at most the configured number of qualifying skills, with descriptions.
+/// Candidates are deduplicated by entity ID; source-isolated/session-only callers
+/// are gated by dispatch before reaching this helper. The caller bounds the
+/// reservation by its result limit, and ordinary scores remain unchanged.
+pub async fn reserve_search_skills(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    session_id: Uuid,
+    query: &str,
+    embedding: Option<&[f32]>,
+    settings: &crate::config::SearchConfig,
+    results: &mut Vec<crate::hybrid_search::SearchResult>,
+) -> anyhow::Result<Vec<SkillHit>> {
+    if settings.skill_limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut skills = retrieve_skills_for_context(
+        storage,
+        ctx,
+        session_id,
+        query,
+        embedding,
+        20,
+        0.0,
+        &std::collections::HashSet::new(),
+    )
+    .await?;
+    skills.retain(|skill| skill.relevance > settings.skill_min_relevance);
+    skills.truncate(settings.skill_limit);
+    let ids = skills
+        .iter()
+        .map(|skill| skill.entity_id)
+        .collect::<std::collections::HashSet<_>>();
+    results.retain(|result| !ids.contains(&result.id));
+    let reserved = skills
+        .iter()
+        .map(|skill| crate::hybrid_search::SearchResult {
+            fetch_id: None,
+            id: skill.entity_id,
+            source: "skill_catalog".into(),
+            memory_kind: "procedural".into(),
+            content: format!(
+                "Skill: {}\n{}\nSkill relevance: {:.0}%",
+                skill.skill_name,
+                skill.description,
+                skill.relevance * 100.0
+            ),
+            score: skill.relevance,
+            result_type: "entity".into(),
+            document_id: None,
+            prev_chunk_id: None,
+            next_chunk_id: None,
+            hint: Some("Fetch the full skill with the skill tool when applying it.".into()),
+            expanded_context: Vec::new(),
+        });
+    *results = reserved.chain(std::mem::take(results)).collect();
+    Ok(skills)
+}
+
+/// Bounded relevance for skill reservation. An explicit, whole-name match is
+/// decisive; other matches retain the existing signal score, clamped to 0..1.
+/// This is not a calibrated probability and never normalizes against other hits.
+pub fn skill_relevance(name: &str, query: &str, score: f64) -> f64 {
+    let words = |text: &str| {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let name = words(name);
+    let query = words(query);
+    if !name.is_empty() && query.windows(name.len()).any(|window| window == name) {
+        1.0
+    } else if score.is_finite() {
+        score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Compute a relevance score in [0, 1+] for a skill entity against a query.
@@ -778,7 +873,7 @@ pub async fn ensure_parent_tag(
         ctx.tenant_id,
     );
     let global_session = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     let child_id =
         ensure_tag_entity(storage, ctx, global_session, &child_tag, ingested_by, now).await?;
@@ -1091,7 +1186,7 @@ async fn ensure_tag_entity(
     storage_session: Uuid,
     tag_name: &str,
     ingested_by: Option<Uuid>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<Uuid> {
     let entity_id = crate::scope::tenant_tag_entity_uuid(ctx.tenant_id, tag_name);
     let tag_entry = EntityEntry {
@@ -1440,7 +1535,7 @@ mod tests {
         let storage_a = MockStorage::new();
         let storage_b = MockStorage::new();
         let session_id = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         let id_a = ensure_tag_entity(&storage_a, &ctx, session_id, "architecture", None, now)
             .await

@@ -256,7 +256,7 @@ impl LiveReason {
 /// unmade. A rule that merely does not expire is not therefore safe to store.
 pub fn execution_mode(
     monotonic: bool,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<jiff::Timestamp>,
 ) -> ExecutionMode {
     let mut reasons = Vec::new();
     if expires_at.is_some() {
@@ -358,10 +358,10 @@ mod tests {
         );
     }
 
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
 
-    fn now() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_767_225_600, 0).expect("epoch")
+    fn now() -> jiff::Timestamp {
+        jiff::Timestamp::from_timestamp(1_767_225_600, 0).expect("epoch")
     }
 
     fn rule(root: &str, tier: Tier) -> RootRule {

@@ -17,7 +17,7 @@
 
 use uuid::Uuid;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::storage::Storage;
 use crate::types::{EntityEntry, MemoryState, RetractionRecord, TenantContext};
@@ -127,7 +127,7 @@ pub async fn upsert_entity_with_limit(
         entity_embedding: embedding,
         confidence,
         state: crate::types::MemoryState::default(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         ..Default::default()
     };
 
@@ -151,11 +151,179 @@ pub async fn upsert_entity_with_limit(
     })
 }
 
-/// Retrieve entities by the specified strategy.
+/// An entity `find` returned, with how well it matched.
+#[derive(Debug, Clone)]
+pub struct ScoredEntity {
+    pub entity: EntityEntry,
+    pub score: f64,
+    pub matched_by: &'static str,
+}
+
+/// Least cosine similarity at which an ANN neighbour counts as a `find` match.
 ///
-/// - `ann`: HNSW cosine similarity search
-/// - `phonetic`: Double Metaphone fuzzy name match
-/// - `both`: union-merge of both, deduplicated by entity_id
+/// ANN returns the k NEAREST rows, not the rows that match: in a store holding
+/// one entity, that entity is the nearest neighbour of every query. Without a
+/// floor `find` answered every miss with whatever was stored (DT-37). 0.6 sits
+/// above the 0.5 the scene leg treats as the least meaningful cosine, because
+/// `find` is a name lookup and a weak semantic neighbour is not an answer to it.
+pub const FIND_ANN_MIN_SIMILARITY: f64 = 0.6;
+
+/// Rank a candidate name against a lowercased query, or `None` if it does not
+/// match: 0 exact, 1 `::`-segment equal, 2 segment substring, 3 full-name
+/// substring.
+///
+/// The CQL backend's phonetic leg filters with this same function, so the
+/// rows it returns and the score `find` gives them cannot disagree.
+pub fn name_match_rank(query_lower: &str, entity_name: &str) -> Option<u8> {
+    let en = entity_name.to_lowercase();
+    if en == query_lower {
+        Some(0)
+    } else if en.split("::").any(|seg| seg == query_lower) {
+        Some(1)
+    } else if en.split("::").any(|seg| seg.contains(query_lower)) {
+        Some(2)
+    } else if en.contains(query_lower) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// The score a name match of `rank` reports: 1.0 only for an exact name.
+fn name_match_score(rank: u8) -> f64 {
+    match rank {
+        0 => 1.0,
+        1 => 0.9,
+        2 => 0.8,
+        _ => 0.7,
+    }
+}
+
+/// Score phonetic-leg hits by how their NAME matches the query.
+///
+/// A hit the storage returned but the name rule rejects is dropped and logged:
+/// storage and scorer disagreeing is a defect to see, not a match to report.
+fn score_name_hits(query: &str, hits: Vec<EntityEntry>) -> Vec<ScoredEntity> {
+    let lower = query.to_lowercase();
+    let mut out = Vec::with_capacity(hits.len());
+    for entity in hits {
+        match name_match_rank(&lower, &entity.entity_name) {
+            Some(rank) => out.push(ScoredEntity {
+                score: name_match_score(rank),
+                entity,
+                matched_by: "phonetic",
+            }),
+            None => tracing::warn!(
+                entity_id = %entity.entity_id,
+                entity_name = %entity.entity_name,
+                query,
+                "find: the name leg returned an entity whose name does not match the query; dropped"
+            ),
+        }
+    }
+    out
+}
+
+/// Score ANN-leg hits by cosine similarity and keep only real matches.
+///
+/// A neighbour below [`FIND_ANN_MIN_SIMILARITY`] is not a match. A neighbour
+/// with no stored embedding cannot be judged, so it is dropped too, and the
+/// count is logged so a store missing its vectors is visible.
+fn score_ann_hits(query_embedding: &[f32], hits: Vec<EntityEntry>) -> Vec<ScoredEntity> {
+    let mut unjudgeable = 0usize;
+    let mut out = Vec::with_capacity(hits.len());
+    for entity in hits {
+        let Some(stored) = entity.entity_embedding.as_deref() else {
+            unjudgeable += 1;
+            continue;
+        };
+        let similarity = crate::context_segment::cosine(query_embedding, stored);
+        if similarity >= FIND_ANN_MIN_SIMILARITY {
+            out.push(ScoredEntity {
+                score: similarity,
+                entity,
+                matched_by: "ann",
+            });
+        }
+    }
+    if unjudgeable > 0 {
+        tracing::warn!(
+            unjudgeable,
+            "find: ANN neighbours came back without an embedding, so their similarity \
+             could not be checked; dropped rather than reported as matches"
+        );
+    }
+    out
+}
+
+/// Retrieve entities by the specified strategy, each with a match score.
+///
+/// - `phonetic`: name match, scored 1.0 for an exact name down to 0.7 for a
+///   substring
+/// - `ann`: embedding neighbours at cosine ≥ [`FIND_ANN_MIN_SIMILARITY`],
+///   scored by that cosine
+/// - `both`: the union, best score per entity, best first
+///
+/// A query with no real match returns nothing, whatever is stored.
+pub async fn retrieve_entities_scored(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    session_id: Uuid,
+    query: &str,
+    embedding: Option<&[f32]>,
+    strategy: &str,
+    k: Option<usize>,
+) -> anyhow::Result<Vec<ScoredEntity>> {
+    let k = k.unwrap_or(10);
+    let (use_name, use_ann) = match strategy {
+        "phonetic" => (true, false),
+        "ann" => (false, true),
+        "both" => (true, true),
+        other => anyhow::bail!("unknown retrieval strategy: {other}"),
+    };
+    if strategy == "ann" && embedding.is_none() {
+        anyhow::bail!("embedding required for ann strategy");
+    }
+
+    let mut scored = Vec::new();
+    if use_name {
+        let hits = storage.entity_find_phonetic(ctx, session_id, query).await?;
+        scored.extend(score_name_hits(query, hits));
+    }
+    if use_ann && let Some(emb) = embedding {
+        let hits = storage.entity_search_ann(ctx, session_id, emb, k).await?;
+        scored.extend(score_ann_hits(emb, hits));
+    }
+    Ok(best_per_entity(scored, k))
+}
+
+/// Keep each entity's best-scoring hit, best first, at most `k`.
+///
+/// Ties break on the entity id so the order is stable across calls.
+pub fn best_per_entity(scored: Vec<ScoredEntity>, k: usize) -> Vec<ScoredEntity> {
+    let mut best: Vec<ScoredEntity> = Vec::with_capacity(scored.len());
+    for hit in scored {
+        match best
+            .iter_mut()
+            .find(|b| b.entity.entity_id == hit.entity.entity_id)
+        {
+            Some(existing) if hit.score > existing.score => *existing = hit,
+            Some(_) => {}
+            None => best.push(hit),
+        }
+    }
+    best.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.entity.entity_id.cmp(&b.entity.entity_id))
+    });
+    best.truncate(k);
+    best
+}
+
+/// Retrieve entities by the specified strategy, best match first.
+///
+/// See [`retrieve_entities_scored`]; this drops the scores.
 pub async fn retrieve_entities(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
@@ -165,40 +333,13 @@ pub async fn retrieve_entities(
     strategy: &str,
     k: Option<usize>,
 ) -> anyhow::Result<Vec<EntityEntry>> {
-    let k = k.unwrap_or(10);
-
-    match strategy {
-        "phonetic" => {
-            let mut results = storage.entity_find_phonetic(ctx, session_id, query).await?;
-            results.truncate(k);
-            Ok(results)
-        }
-        "ann" => {
-            let emb =
-                embedding.ok_or_else(|| anyhow::anyhow!("embedding required for ann strategy"))?;
-            storage.entity_search_ann(ctx, session_id, emb, k).await
-        }
-        "both" => {
-            let mut results = Vec::new();
-
-            // Phonetic first
-            let phonetic = storage.entity_find_phonetic(ctx, session_id, query).await?;
-            results.extend(phonetic);
-
-            // ANN if embedding provided
-            if let Some(emb) = embedding {
-                let ann_results = storage.entity_search_ann(ctx, session_id, emb, k).await?;
-                for e in ann_results {
-                    if !results.iter().any(|r| r.entity_id == e.entity_id) {
-                        results.push(e);
-                    }
-                }
-            }
-
-            Ok(results)
-        }
-        other => anyhow::bail!("unknown retrieval strategy: {other}"),
-    }
+    Ok(
+        retrieve_entities_scored(storage, ctx, session_id, query, embedding, strategy, k)
+            .await?
+            .into_iter()
+            .map(|hit| hit.entity)
+            .collect(),
+    )
 }
 
 /// Promote an entity's memory state one level up.
@@ -228,7 +369,7 @@ pub async fn promote_memory(
 
     if new_state != entity.state {
         storage
-            .entity_update_state(ctx, entity_id, new_state.clone())
+            .entity_update_state(ctx, session_id, entity_id, new_state.clone())
             .await?;
         tracing::info!(
             %entity_id,
@@ -268,7 +409,7 @@ pub async fn demote_memory(
 
     if new_state != entity.state {
         storage
-            .entity_update_state(ctx, entity_id, new_state.clone())
+            .entity_update_state(ctx, session_id, entity_id, new_state.clone())
             .await?;
         tracing::info!(
             %entity_id,
@@ -285,7 +426,7 @@ pub async fn demote_memory(
 /// [`RetractionRecord`] capturing its prior state, so the operation is audited
 /// and reversible via [`restore_entity`].
 ///
-/// `now` is passed in (rather than calling `Utc::now()`) so the retraction
+/// `now` is passed in (rather than calling `jiff::Timestamp::now()`) so the retraction
 /// timestamp is deterministic and testable; it becomes the record's clustering
 /// key. Returns the entity's prior state. Errors if the entity does not exist.
 #[allow(clippy::too_many_arguments)]
@@ -297,18 +438,14 @@ pub async fn retract_entity(
     reason: &str,
     actor: &str,
     forget_id: Uuid,
-    restorable_until: DateTime<Utc>,
-    now: DateTime<Utc>,
+    restorable_until: jiff::Timestamp,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<MemoryState> {
     let entity = storage
         .entity_get_by_id(ctx, session_id, entity_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("entity not found: {entity_id}"))?;
     let prior_state = entity.state.clone();
-
-    storage
-        .entity_update_state(ctx, entity_id, MemoryState::Unavailable)
-        .await?;
 
     let rec = RetractionRecord {
         object_id: entity_id,
@@ -321,17 +458,38 @@ pub async fn retract_entity(
         restorable_until,
         forget_id,
     };
-    storage.retraction_put(ctx, &rec).await?;
+    apply_retraction(storage, ctx, &rec).await?;
+    Ok(prior_state)
+}
 
+/// Apply a retraction whose prior state is already decided: move the entity
+/// to `Unavailable`, then write `rec`. Forget recovery calls this with the
+/// prior state its journal recorded, because after a crash between these
+/// two writes the row no longer holds it.
+pub(crate) async fn apply_retraction(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    rec: &RetractionRecord,
+) -> anyhow::Result<()> {
+    storage
+        .entity_update_state(ctx, rec.session_id, rec.object_id, MemoryState::Unavailable)
+        .await?;
+    storage.retraction_put(ctx, rec).await?;
     tracing::info!(
-        %entity_id,
-        prior_state = %prior_state,
-        %actor,
-        %forget_id,
+        entity_id = %rec.object_id,
+        prior_state = %rec.prior_state,
+        actor = %rec.actor,
+        forget_id = %rec.forget_id,
         "entity retracted"
     );
+    Ok(())
+}
 
-    Ok(prior_state)
+/// Parse a stored memory state (`active`, `dormant`, ...). An unknown value is
+/// an error naming it, never the default state.
+pub(crate) fn parse_memory_state(stored: &str) -> anyhow::Result<MemoryState> {
+    serde_json::from_value(serde_json::Value::String(stored.to_string()))
+        .map_err(|e| anyhow::anyhow!("unknown memory state {stored:?}: {e}"))
 }
 
 /// Restore a previously retracted entity to the state it held before
@@ -348,11 +506,17 @@ pub async fn restore_entity(
         return Ok(false);
     };
 
-    let prior_state: MemoryState =
-        serde_json::from_str(&format!("\"{}\"", rec.prior_state)).unwrap_or_default();
+    // A prior state that does not parse fails the restore and keeps the record:
+    // defaulting it would put back a state the item never held and delete the
+    // only record of the one it did.
+    let prior_state = parse_memory_state(&rec.prior_state).map_err(|e| {
+        anyhow::anyhow!("restore {entity_id}: retraction record is unreadable: {e}")
+    })?;
 
+    // The retraction record stores the partition the entity was retracted
+    // from, so restore puts it back in exactly that one.
     storage
-        .entity_update_state(ctx, entity_id, prior_state.clone())
+        .entity_update_state(ctx, rec.session_id, entity_id, prior_state.clone())
         .await?;
     storage
         .retraction_delete(ctx, entity_id, rec.retracted_at)
@@ -525,6 +689,127 @@ mod tests {
             .unwrap();
         // Should have exactly 1 (deduplicated)
         assert_eq!(results.len(), 1);
+    }
+
+    /// A unit vector along one axis, so two of them are either identical
+    /// (cosine 1) or orthogonal (cosine 0) and the test says which it means.
+    fn axis(i: usize) -> Vec<f32> {
+        let mut v = vec![0.0; 768];
+        v[i] = 1.0;
+        v
+    }
+
+    /// DT-37: `find` for a name nobody stored returned the one entity that
+    /// was stored, reported at 1.0. ANN always answers with its nearest
+    /// neighbours, however far away they are, and `find` appended them
+    /// unconditionally; the 1.0 the caller saw was the entity's stored
+    /// `confidence`, which says nothing about whether it matched the query.
+    #[tokio::test]
+    async fn find_for_an_absent_name_does_not_return_the_nearest_neighbour() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let sid = Uuid::new_v4();
+        upsert_entity(
+            &store,
+            &ctx,
+            sid,
+            "Lanternwick",
+            "place",
+            "Lanternwick is a harbour town",
+            Some(axis(0)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        for strategy in ["both", "ann"] {
+            let results = retrieve_entities(
+                &store,
+                &ctx,
+                sid,
+                "Quillmarrow",
+                Some(&axis(1)),
+                strategy,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                results.is_empty(),
+                "strategy={strategy}: nothing is named Quillmarrow and nothing is \
+                 semantically close to it, so find must return nothing; got {:?}",
+                results.iter().map(|e| &e.entity_name).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// The positive control for DT-37 (and DT-7): the stored name still comes
+    /// back, and the score describes the MATCH, not the stored confidence.
+    #[tokio::test]
+    async fn find_scores_describe_the_match_not_the_stored_confidence() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let sid = Uuid::new_v4();
+        upsert_entity(
+            &store,
+            &ctx,
+            sid,
+            "Lanternwick",
+            "place",
+            "Lanternwick is a harbour town",
+            Some(axis(0)),
+            None,
+            Some(1.0),
+        )
+        .await
+        .unwrap();
+
+        let exact = retrieve_entities_scored(
+            &store,
+            &ctx,
+            sid,
+            "Lanternwick",
+            Some(&axis(0)),
+            "both",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exact.len(), 1, "exact name must match exactly once");
+        assert_eq!(exact[0].entity.entity_name, "Lanternwick");
+        assert_eq!(exact[0].score, 1.0, "an exact name match scores 1.0");
+        assert_eq!(exact[0].matched_by, "phonetic");
+
+        let partial =
+            retrieve_entities_scored(&store, &ctx, sid, "lantern", None, "phonetic", None)
+                .await
+                .unwrap();
+        assert_eq!(partial.len(), 1);
+        assert!(
+            partial[0].score < 1.0 && partial[0].score > 0.0,
+            "a substring match is a match but not a perfect one: {}",
+            partial[0].score
+        );
+
+        let semantic = retrieve_entities_scored(
+            &store,
+            &ctx,
+            sid,
+            "harbour town",
+            Some(&axis(0)),
+            "ann",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            semantic.len(),
+            1,
+            "an identical embedding is a semantic match"
+        );
+        assert_eq!(semantic[0].matched_by, "ann");
+        assert!((semantic[0].score - 1.0).abs() < 1e-9);
     }
 
     #[tokio::test]
@@ -755,7 +1040,7 @@ mod tests {
             .unwrap();
         assert_eq!(before.len(), 1);
 
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let forget_id = Uuid::new_v4();
         let prior = retract_entity(
             &store,
@@ -765,7 +1050,7 @@ mod tests {
             "test forget",
             "tester",
             forget_id,
-            now + chrono::Duration::days(7),
+            now + jiff::SignedDuration::new((7) * 86400, 0),
             now,
         )
         .await
@@ -815,11 +1100,11 @@ mod tests {
 
         // Put it in a non-default prior state so restore must read the record.
         store
-            .entity_update_state(&ctx, entity_id, MemoryState::Dormant)
+            .entity_update_state(&ctx, sid, entity_id, MemoryState::Dormant)
             .await
             .unwrap();
 
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         retract_entity(
             &store,
             &ctx,
@@ -828,7 +1113,7 @@ mod tests {
             "test forget",
             "tester",
             Uuid::new_v4(),
-            now + chrono::Duration::days(7),
+            now + jiff::SignedDuration::new((7) * 86400, 0),
             now,
         )
         .await
@@ -866,11 +1151,71 @@ mod tests {
         assert!(!restored);
     }
 
+    // A record whose prior state does not parse must not be "restored" to the
+    // default state: that would put back a state the item never held and
+    // throw away the only record of the one it did.
+    #[tokio::test]
+    async fn restore_refuses_an_unparseable_prior_state_and_keeps_the_record() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let sid = Uuid::new_v4();
+        let created = upsert_entity(
+            &store, &ctx, sid, "Garbled", "person", "ctx", None, None, None,
+        )
+        .await
+        .unwrap();
+        let entity_id = created.entity_id;
+        store
+            .entity_update_state(&ctx, sid, entity_id, MemoryState::Unavailable)
+            .await
+            .unwrap();
+        let now = jiff::Timestamp::now();
+        store
+            .retraction_put(
+                &ctx,
+                &RetractionRecord {
+                    object_id: entity_id,
+                    object_type: "entity".to_string(),
+                    session_id: sid,
+                    retracted_at: now,
+                    reason: "r".to_string(),
+                    actor: "a".to_string(),
+                    prior_state: "dormnt".to_string(),
+                    restorable_until: now + jiff::SignedDuration::new((7) * 86400, 0),
+                    forget_id: Uuid::new_v4(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let err = restore_entity(&store, &ctx, entity_id)
+            .await
+            .expect_err("an unparseable prior state must fail the restore");
+        assert!(
+            err.to_string().contains("dormnt"),
+            "the error names the bad value: {err}"
+        );
+        let entity = store
+            .entity_get_by_id(&ctx, sid, entity_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entity.state, MemoryState::Unavailable);
+        assert!(
+            store
+                .retraction_get_latest(&ctx, entity_id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the record survives a refused restore"
+        );
+    }
+
     #[tokio::test]
     async fn retract_missing_entity_errors() {
         let store = MockStorage::new();
         let ctx = test_ctx();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let result = retract_entity(
             &store,
             &ctx,

@@ -4,7 +4,7 @@
 //! Last changed: Implemented Packet I skill teaching preview and candidate commit.
 
 use anyhow::{Context, bail};
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::future::Future;
@@ -51,7 +51,7 @@ pub struct SkillPullPreviewRequest {
     pub trust_class: RemoteTrustClass,
     pub policy: RemotePolicy,
     pub public_identity: InstancePublicIdentity,
-    pub preview_ttl: Duration,
+    pub preview_ttl: jiff::SignedDuration,
     pub local_skill_names: HashSet<String>,
     pub allow_local_overwrite: bool,
 }
@@ -69,7 +69,7 @@ impl SkillPullPreviewRequest {
                 public_key: Vec::new(),
                 public_key_fingerprint: PublicKeyFingerprint(String::new()),
             },
-            preview_ttl: Duration::minutes(15),
+            preview_ttl: jiff::SignedDuration::new(15 * 60, 0),
             local_skill_names: HashSet::new(),
             allow_local_overwrite: false,
         }
@@ -133,8 +133,8 @@ pub struct SkillPullPreviewPlan {
     pub query: String,
     pub packet: SignedEnvelope<SkillTeachingPacket>,
     pub items: Vec<SkillPreviewItem>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub expires_at: jiff::Timestamp,
     pub dry_run: bool,
 }
 
@@ -146,7 +146,7 @@ pub struct SkillImportProvenance {
     pub teacher_instance_id: crate::remote_identity::InstanceId,
     pub content_hash: ContentHash,
     pub signature_hash: ContentHash,
-    pub imported_at: chrono::DateTime<chrono::Utc>,
+    pub imported_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -190,7 +190,7 @@ where
     if signed
         .payload
         .expires_at
-        .is_some_and(|expires| expires <= Utc::now())
+        .is_some_and(|expires| expires <= jiff::Timestamp::now())
     {
         bail!("skill teaching packet expired");
     }
@@ -201,7 +201,7 @@ where
         .iter()
         .map(|skill| plan_skill_item(&request, skill))
         .collect::<Vec<_>>();
-    let created_at = Utc::now();
+    let created_at = jiff::Timestamp::now();
     Ok(SkillPullPreviewPlan {
         preview_id: Uuid::new_v4(),
         remote_id: request.remote_id,
@@ -216,7 +216,7 @@ where
 }
 
 pub fn skill_commit(request: SkillCommitRequest) -> anyhow::Result<SkillCommitReceipt> {
-    if request.preview.expires_at <= Utc::now() {
+    if request.preview.expires_at <= jiff::Timestamp::now() {
         bail!("preview is stale or expired; refresh skill_pull_preview before commit");
     }
     let signature_hash = ContentHash::sha256_bytes(&request.preview.packet.signature.0);
@@ -232,7 +232,7 @@ pub fn skill_commit(request: SkillCommitRequest) -> anyhow::Result<SkillCommitRe
                 teacher_instance_id: request.preview.packet.payload.teacher_instance_id,
                 content_hash: item.skill.content_hash.clone(),
                 signature_hash: signature_hash.clone(),
-                imported_at: Utc::now(),
+                imported_at: jiff::Timestamp::now(),
             },
             review_state: item.review_state,
             requires_explicit_overwrite_approval: item.requires_explicit_overwrite_approval,
@@ -395,7 +395,7 @@ mod tests {
     use super::*;
     use crate::remote_identity::{ContentHash, InstanceId, InstanceSigningIdentity};
     use crate::remotes::policy::{PolicyAction, PolicyFact, RemotePolicy};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use serde_json::json;
     use uuid::Uuid;
 
@@ -437,7 +437,7 @@ mod tests {
                 requires_human: false,
             },
             metadata: json!({}),
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 
@@ -449,8 +449,8 @@ mod tests {
             query: "teach skill".into(),
             source_namespace: "skills".into(),
             skills,
-            expires_at: Some(Utc::now() + Duration::hours(1)),
-            created_at: Utc::now(),
+            expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0)),
+            created_at: jiff::Timestamp::now(),
         }
     }
 

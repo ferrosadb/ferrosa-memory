@@ -8,52 +8,103 @@
 //!
 //! - [`propose`] is **read-only**: it runs a cross-session [`hybrid_search`],
 //!   computes each candidate's blast radius (edges / temporal chains / derived
-//!   refs / inbound references) and content hash, and returns a stateless,
-//!   keyed-hash-signed [`ForgetToken`]. It mutates nothing.
-//! - [`confirm`] decodes + verifies the token (TTL + keyed hash), re-fetches
-//!   each selected entity, and **skips** any whose content hash changed since
-//!   propose (TOCTOU guard, URS-FORGET-006). For the survivors it writes a
-//!   [`ForgetJournalEntry`] *before* mutating, then either retracts (default,
-//!   reversible) or hard-deletes the entity together with its edges and derived
-//!   rows, and finally marks the journal `completed` and writes an audit row.
+//!   refs / inbound references) and content hash, and returns an HMAC-signed
+//!   [`ForgetToken`]. It mutates nothing.
+//! - [`confirm`] decodes + verifies the token (format, HMAC, TTL), refuses it
+//!   for any tenant or actor but the one it was proposed to, re-fetches each
+//!   selected entity, and **skips** any whose content hash changed since
+//!   propose (TOCTOU guard, URS-FORGET-006). It then writes ONE
+//!   [`ForgetJournalEntry`] for every survivor, recording each one's prior
+//!   state, *before* mutating — conditionally, keyed by the token, which is
+//!   what spends the token. It then retracts (default, reversible) or
+//!   hard-deletes each entity with its edges and derived rows, marks the
+//!   journal `completed` and writes an audit row.
 //! - [`restore`] reverses a retraction via [`crate::entity::restore_entity`].
+//! - [`recover_unfinished_forgets`] rolls every journal left `in_progress` by a
+//!   crash forward to the end: the journal row is the commitment point
+//!   (Q-RET-04/05).
 //!
 //! ## Token scheme
 //!
-//! The token is `hex(json(payload)) + "." + hex(sha256(key || json))`. There is
-//! no `base64`/`hmac` crate in this crate, so we use hex for transport and a
-//! keyed SHA-256 (`hash(key || payload)`) for integrity. The token carries the
-//! candidate set (id, type, session, content hash), a scope hash, and a
-//! `created_at` epoch second for TTL enforcement. It is fully stateless — no
-//! server-side session storage.
+//! The token is `"v2." + hex(json(payload)) + "." + hex(hmac_sha256(key, json))`.
+//! Transport is hex; the tag is `Hmac<Sha256>` from the `hmac` crate, checked
+//! in constant time on the decoded bytes (an RFC 4231 test guards it, and a
+//! pinned token guards the format byte for byte). The payload
+//! carries the candidate set (id, type, session, content hash), a scope hash,
+//! the tenant and actor it is bound to, a single-use nonce, and a `created_at`
+//! epoch second for TTL enforcement (Q-RET-06/07).
 //!
-//! ## v1 limitations (documented, not hidden)
+//! **Single-use.** The nonce is the `forget_id` of the confirm that redeems
+//! the token, and the journal row is inserted `IF NOT EXISTS` at a key derived
+//! from the token, so a replay — even after a restore — is refused. A token
+//! without the `v2.` prefix comes from an earlier release, has no binding and
+//! no nonce, and is refused with a message to re-propose.
 //!
-//! - **Edges are removed, never soft-marked.** There is no per-edge "retracted"
-//!   state in the storage model, so on a *retract*-mode forget the candidate's
-//!   edges are *deleted* (same as hard mode) even though the entity itself is
-//!   only soft-retracted. On [`restore`] the entity returns to its prior state
-//!   but its edges are **NOT** recreated. This is a known v1 gap; see the spec
-//!   note on referential integrity.
-//! - **Retract-mode edge teardown is typed-only.** The *retract* path tears
-//!   down edges via the `typed_edge_*` Storage primitives
-//!   (`teardown_typed_edges`); legacy bidirectional edges
-//!   (`CO_OCCURS`/`MENTIONED_IN`/`SUPERSEDES`) are *counted* in the blast radius
-//!   via `edge_list_for_entity` but not individually removed on retract (the
-//!   entity is only soft-retracted, so its node — and thus its legacy edges —
-//!   stays). **Hard-delete is complete:** `hard_delete_entity` issues a graph
-//!   `DETACH DELETE` ([`crate::storage::Storage::delete_entity_node`]) that
-//!   removes the `:Entity` node and ALL incident edges (typed + legacy, both
-//!   directions) in one atomic engine op. The blast radius reports legacy edges
-//!   either way so the user sees the true reference count.
+//! ## Edges and facts (soft retract, Q-RET-01)
+//!
+//! A retract deletes nothing an item hangs off. It marks it (migration 78):
+//! the item's side of every edge on its node (typed edges in both directions,
+//! `MENTIONED_IN`, `CO_OCCURS_WITH` on either side), the `SUPERSEDES` edges
+//! between its facts, and the facts themselves. Graph edges are marked through
+//! the graph API, facts in their app-owned table, and every read path skips a
+//! marked row.
+//!
+//! - **Restore clears the marks**, so every edge and fact comes back exactly
+//!   as it was, timestamps, weights and strengths included
+//!   (`restore ∘ retract = id`, MEM-04).
+//! - **One mark per endpoint.** Retracting two neighbours writes different
+//!   columns of the edge between them, so restoring one cannot reveal an edge
+//!   the other still hides.
+//! - **Derived stores are cleared** in the same unit as the item (Q-RET-02):
+//!   the derived cache and confidence scores are recomputed from the source
+//!   data, not restored.
+//! - **Hard deletes everything.** `hard_delete_entity` issues a graph
+//!   `DETACH DELETE` ([`crate::storage::Storage::delete_entity_node`]) for the
+//!   node and every incident edge, marked or not, then deletes the facts and
+//!   the `SUPERSEDES` edges between them.
+//!
+//! A release from before migration 78 neither writes nor reads the marks, so
+//! during a mixed-version deploy an old replica still shows what a new one
+//! retracted, until it is upgraded.
+//!
+//! ## One actor per journal (the lease)
+//!
+//! A confirm, a [`restore`] of one of its items, and recovery can all work the
+//! same journal, and a forget's writes span several tables, so no single
+//! conditional write can order them. The journal row instead carries a lease
+//! (migration 78): an `int` fencing token, `lease_version`, and an expiry.
+//! Whoever works the journal claims or renews it before each target by setting
+//! the token to one more than the value it read, conditionally on that value
+//! (`IF lease_version = ?`), and pushing the expiry out by
+//! [`FORGET_LEASE_SECS`]. The token is an `int` because Ferrosa never matches
+//! an LWT condition on a `timestamp` (ferrosa t_07632c59).
+//!
+//! - **A live forget keeps it.** Until the expiry plus
+//!   [`FORGET_LEASE_SKEW_MARGIN_SECS`] has passed on the caller's clock, a
+//!   restore of one of its items is refused with a message to retry, and
+//!   recovery leaves the journal alone. Without this a restore that landed
+//!   mid-confirm was retracted again by that confirm.
+//! - **An abandoned one is taken over.** After that, a restore or recovery
+//!   claims the row and rolls the forget forward. Of two claimants one wins.
+//! - **An overtaken confirm stops.** A confirm that stalled past its lease
+//!   finds the token changed at its next renewal and fails before its next
+//!   target.
+//!
+//! Residual: the renewal is per target, so a confirm stalled past the lease
+//! *inside* one target's writes finishes those writes after a takeover, and
+//! can retract again the item it was on. A row written by a release before
+//! the lease has no token or expiry: its lease is judged from `updated_at`
+//! (the insert, while its confirm still runs), and a claim from the null
+//! token matches it. Such a confirm renews nothing, so it is not fenced.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::hybrid_search::{FusionConfig, SearchFilter, SearchScope, hybrid_search};
 use crate::storage::Storage;
-use crate::types::{EntityEntry, ForgetJournalEntry, TenantContext};
+use crate::types::{EntityEntry, ForgetJournalEntry, MemoryState, RetractionRecord, TenantContext};
 
 /// A single candidate the user may choose to forget, as captured in the token.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -65,8 +116,8 @@ pub struct CandidateRef {
     pub content_hash: String,
 }
 
-/// The stateless, signed forget token. Encodes everything `confirm` needs to
-/// validate a selection without server-side storage.
+/// The signed forget token. Carries everything `confirm` needs to validate a
+/// selection; the only server-side state is the record that it was redeemed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ForgetToken {
     pub candidates: Vec<CandidateRef>,
@@ -75,6 +126,14 @@ pub struct ForgetToken {
     pub scope_hash: String,
     /// Epoch seconds at propose time; TTL is enforced against this.
     pub created_at: i64,
+    /// The tenant it was proposed to. Confirm refuses any other.
+    pub tenant_id: Uuid,
+    /// The authenticated origin that proposed it
+    /// ([`TenantContext::session_origin`]). Confirm refuses any other.
+    pub actor: String,
+    /// Single-use id. The confirm that redeems the token uses it as its
+    /// `forget_id`, so a second confirm finds it taken.
+    pub nonce: Uuid,
 }
 
 /// Disposition mode for a confirmed forget.
@@ -84,6 +143,16 @@ pub enum ForgetMode {
     Retract,
     /// Permanent: entity + edges + derived rows deleted. Irreversible.
     Hard,
+}
+
+impl ForgetMode {
+    /// The name stored in the journal's `mode` column and the audit operation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Retract => "retract",
+            Self::Hard => "hard",
+        }
+    }
 }
 
 /// The blast radius of a candidate — how much references it, in each dimension.
@@ -111,7 +180,7 @@ pub struct ProposedCandidate {
     pub snippet: String,
     pub match_score: f64,
     pub state: String,
-    pub last_accessed: DateTime<Utc>,
+    pub last_accessed: jiff::Timestamp,
     pub content_hash: String,
     pub blast_radius: BlastRadius,
     pub high_impact: bool,
@@ -154,7 +223,7 @@ pub struct SkippedItem {
 pub struct ConfirmResult {
     pub forgotten: Vec<ForgottenItem>,
     pub skipped: Vec<SkippedItem>,
-    pub restorable_until: Option<DateTime<Utc>>,
+    pub restorable_until: Option<jiff::Timestamp>,
     pub forget_id: Uuid,
 }
 
@@ -185,50 +254,64 @@ pub fn entity_content_hash(entity: &EntityEntry) -> String {
 
 // ─── Token encode/decode ──────────────────────────────────────────
 
-/// Keyed SHA-256 over `key || payload`. No HMAC crate is available; this keyed
-/// construction is sufficient for a short-lived, server-issued integrity tag.
-fn keyed_hash(key: &[u8], payload: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(key);
-    hasher.update(payload);
-    hex::encode(hasher.finalize())
+/// The current token format's prefix. A token without it was minted by an
+/// earlier release, carries no tenant/actor binding and no nonce, and is
+/// refused. A release before this one fails to hex-decode a prefixed token,
+/// so neither side accepts the other's tokens mid-deploy.
+const TOKEN_FORMAT: &str = "v2.";
+
+/// An HMAC-SHA256 (RFC 2104) keyed with `key`, fed `payload`.
+fn token_mac(key: &[u8], payload: &[u8]) -> anyhow::Result<Hmac<Sha256>> {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
+        .map_err(|e| anyhow::anyhow!("forget token key rejected: {e}"))?;
+    mac.update(payload);
+    Ok(mac)
 }
 
-/// Encode a token as `hex(json) + "." + hex(sha256(key || json))`.
+/// HMAC-SHA256 of `payload` under `key`, hex-encoded: the token's tag.
+fn hmac_sha256(key: &[u8], payload: &[u8]) -> anyhow::Result<String> {
+    Ok(hex::encode(
+        token_mac(key, payload)?.finalize().into_bytes(),
+    ))
+}
+
+/// Encode a token as `v2.` + `hex(json)` + `.` + `hex(hmac_sha256(key, json))`.
 pub fn encode(token: &ForgetToken, key: &[u8]) -> anyhow::Result<String> {
     let json = serde_json::to_vec(token)?;
-    let tag = keyed_hash(key, &json);
-    Ok(format!("{}.{}", hex::encode(&json), tag))
+    let tag = hmac_sha256(key, &json)?;
+    Ok(format!("{TOKEN_FORMAT}{}.{}", hex::encode(&json), tag))
 }
 
-/// Decode + verify a token: checks the keyed hash and the TTL.
+/// Decode + verify a token: checks the format, the HMAC and the TTL.
 ///
 /// Returns an error (never a silent default) when the token is malformed, the
 /// signature does not verify, or it has expired — so `confirm` rejects loudly
-/// and the caller must re-propose.
+/// and the caller must re-propose. It does not check the binding or whether
+/// the token was spent; [`confirm`] does.
 pub fn decode(
     s: &str,
     key: &[u8],
     ttl_seconds: u64,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<ForgetToken> {
-    let (body_hex, tag) = s
+    let body = s.strip_prefix(TOKEN_FORMAT).ok_or_else(|| {
+        anyhow::anyhow!(
+            "token expired/invalid: not a current-format forget token (an earlier \
+             release may have issued it); re-propose"
+        )
+    })?;
+    let (body_hex, tag) = body
         .split_once('.')
         .ok_or_else(|| anyhow::anyhow!("token expired/invalid: malformed"))?;
     let json = hex::decode(body_hex)
         .map_err(|_| anyhow::anyhow!("token expired/invalid: bad encoding"))?;
 
-    let expected = keyed_hash(key, &json);
-    // Constant-time-ish compare on equal-length hex tags.
-    if expected.len() != tag.len()
-        || expected
-            .bytes()
-            .zip(tag.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            != 0
-    {
-        anyhow::bail!("token expired/invalid: signature mismatch");
-    }
+    // Constant-time comparison of the decoded tag bytes.
+    let tag = hex::decode(tag)
+        .map_err(|_| anyhow::anyhow!("token expired/invalid: bad signature encoding"))?;
+    token_mac(key, &json)?
+        .verify_slice(&tag)
+        .map_err(|_| anyhow::anyhow!("token expired/invalid: signature mismatch"))?;
 
     let token: ForgetToken = serde_json::from_slice(&json)
         .map_err(|_| anyhow::anyhow!("token expired/invalid: bad payload"))?;
@@ -328,7 +411,7 @@ pub async fn propose(
     candidate_max: usize,
     high_impact_edge_threshold: usize,
     key: &[u8],
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<ProposeResult> {
     anyhow::ensure!(!query.is_empty(), "forget propose: query must not be empty");
 
@@ -355,18 +438,31 @@ pub async fn propose(
     let mut candidates = Vec::new();
     let mut warnings = Vec::new();
     let mut high_impact_count = 0usize;
+    let mut truncated = false;
 
     for r in results.iter().filter(|r| r.result_type == "entity") {
         if candidates.len() >= effective_limit {
+            truncated = true;
             break;
         }
         // Re-fetch the entity to compute a stable content hash and read its
-        // current state. We don't know the entity's session a priori, so use
-        // the caller's session; cross-session entities are retrieved by id.
-        let Some(entity) = storage.entity_get_by_id(ctx, session_id, r.id).await? else {
-            // The search hit may be a cross-session/global entity not visible
-            // via this session's by-id read. Skip with a warning rather than
-            // fabricate a candidate we can't safely hash.
+        // current state.
+        //
+        // Search does not say which session a hit came from, so try the
+        // caller's session first and then ask where the entity actually
+        // lives. Skipping on the first miss is what made an unscoped forget
+        // useless: the caller has no session to name, the default resolves to
+        // one nothing is stored under, and every hit was dropped — leaving a
+        // signed token proposing nothing.
+        let resolved = match storage.entity_get_by_id(ctx, session_id, r.id).await? {
+            Some(entity) => Some(entity),
+            None => match storage.entity_find_session(ctx, r.id).await? {
+                Some(owner) => storage.entity_get_by_id(ctx, owner, r.id).await?,
+                None => None,
+            },
+        };
+        let Some(entity) = resolved else {
+            // Genuinely gone between the search and this read.
             warnings.push(format!("candidate {} not resolvable in session", r.id));
             continue;
         };
@@ -392,8 +488,27 @@ pub async fn propose(
         });
     }
 
-    if results.len() > candidates.len() {
+    // Only the limit counts as truncation. `results` also holds non-entity
+    // hits and any candidate skipped above, and folding those into one warning
+    // reported "truncated to limit" for a proposal that had hit no limit.
+    if truncated {
         warnings.push("candidate set truncated to limit".to_string());
+    }
+
+    // An empty proposal still mints a valid, signed token. Say so: without a
+    // warning the caller gets a well-formed token, `candidate_count: 0` and no
+    // indication anything went wrong, which reads as "nothing matched" whether
+    // the query genuinely matched nothing or every hit failed to resolve.
+    if candidates.is_empty() {
+        warnings.push(if results.is_empty() {
+            format!("no memories matched {query:?}; nothing to forget")
+        } else {
+            format!(
+                "{} search hit(s) for {query:?}, but none resolved to a \
+                 forgettable entity; nothing to forget",
+                results.len()
+            )
+        });
     }
 
     let token = ForgetToken {
@@ -408,6 +523,9 @@ pub async fn propose(
             .collect(),
         scope_hash: scope_hash(query, scope_filters),
         created_at: now.timestamp(),
+        tenant_id: ctx.tenant_id,
+        actor: ctx.session_origin.clone(),
+        nonce: Uuid::new_v4(),
     };
     let forget_token = encode(&token, key)?;
 
@@ -426,8 +544,18 @@ pub async fn propose(
 
 // ─── Confirm ──────────────────────────────────────────────────────
 
-/// Confirm a forget: decode + verify the token, apply the TOCTOU guard, and
-/// disposition each surviving selection as one journaled unit.
+/// Confirm a forget: verify the token and its binding, apply the TOCTOU and
+/// high-impact guards, redeem the token, and disposition every surviving
+/// selection as one journaled unit.
+///
+/// **Single-use (F-04, Q-RET-06/07).** Redeeming the token *is* writing the
+/// unit's journal row, conditional on no row existing under the token's
+/// nonce: one write spends the token and commits the forget (Q-RET-04/05: the
+/// journal row is the commitment point, and recovery rolls it forward). A
+/// second confirm with the same token finds the row and is refused, including
+/// after a restore. A confirm refused for its tenant, actor or selection does
+/// not spend the token; one that gets past those spends it even when every
+/// selection is then skipped, and the caller re-proposes.
 #[allow(clippy::too_many_arguments)]
 pub async fn confirm(
     storage: &(impl Storage + ?Sized),
@@ -442,10 +570,10 @@ pub async fn confirm(
     ttl_seconds: u64,
     purge_days: u32,
     high_impact_edge_threshold: usize,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<ConfirmResult> {
     let token = decode(token_str, key, ttl_seconds, now)?;
-    let forget_id = Uuid::new_v4();
+    check_binding(&token, ctx)?;
 
     // Selected must be a subset of the token's candidates.
     let by_id: std::collections::HashMap<Uuid, &CandidateRef> =
@@ -457,125 +585,277 @@ pub async fn confirm(
         );
     }
 
-    let restorable_until = now + chrono::Duration::days(purge_days as i64);
-    let mut forgotten = Vec::new();
+    let mut targets = Vec::new();
     let mut skipped = Vec::new();
-
     for id in selected_ids {
-        let candidate = by_id[id];
-
-        // Re-fetch and re-hash: skip on material change (TOCTOU guard).
-        let Some(entity) = storage
-            .entity_get_by_id(ctx, candidate.session_id, *id)
-            .await?
-        else {
-            skipped.push(SkippedItem {
-                id: *id,
-                reason: "changed since proposed".to_string(),
-            });
-            continue;
-        };
-        if entity_content_hash(&entity) != candidate.content_hash {
-            skipped.push(SkippedItem {
-                id: *id,
-                reason: "changed since proposed".to_string(),
-            });
-            continue;
+        let screened = screen_candidate(
+            storage,
+            ctx,
+            by_id[id],
+            ack_high_impact,
+            high_impact_edge_threshold,
+        )
+        .await?;
+        match screened {
+            Ok(target) => targets.push(target),
+            Err(reason) => skipped.push(SkippedItem { id: *id, reason }),
         }
-
-        // High-impact gate.
-        let radius = blast_radius(storage, ctx, entity.session_id, *id).await?;
-        if radius.edges >= high_impact_edge_threshold && !ack_high_impact {
-            skipped.push(SkippedItem {
-                id: *id,
-                reason: "high-impact requires acknowledgement".to_string(),
-            });
-            continue;
-        }
-
-        // Journal the unit BEFORE mutating (atomicity backstop).
-        let target_ids = serde_json::to_string(&serde_json::json!([{
-            "object_type": "entity",
-            "object_id": id.to_string(),
-            "session_id": entity.session_id.to_string(),
-        }]))
-        .unwrap_or_else(|_| "[]".to_string());
-        let mode_str = match mode {
-            ForgetMode::Retract => "retract",
-            ForgetMode::Hard => "hard",
-        };
-        let journal = ForgetJournalEntry {
-            tenant_id: ctx.tenant_id,
-            forget_id,
-            target_ids,
-            mode: mode_str.to_string(),
-            step_states: r#"{"entity":"pending","edges":"pending","derived":"pending"}"#
-                .to_string(),
-            status: "in_progress".to_string(),
-            reason: reason.to_string(),
-            actor: actor.to_string(),
-            created_at: now,
-            updated_at: now,
-        };
-        storage.forget_journal_put(ctx, &journal).await?;
-
-        // Tear down typed edges (both directions). NOTE: there is no soft-edge
-        // state, so edges are *deleted* even in retract mode and are NOT
-        // recreated on restore (documented v1 limitation).
-        teardown_typed_edges(storage, ctx, entity.session_id, *id).await?;
-
-        let (outcome, new_state) = match mode {
-            ForgetMode::Retract => {
-                crate::entity::retract_entity(
-                    storage,
-                    ctx,
-                    entity.session_id,
-                    *id,
-                    reason,
-                    actor,
-                    forget_id,
-                    restorable_until,
-                    now,
-                )
-                .await?;
-                // Invalidate derived data so retracted facts aren't re-surfaced.
-                invalidate_derived(storage, ctx, *id).await?;
-                ("retracted".to_string(), "unavailable".to_string())
-            }
-            ForgetMode::Hard => {
-                hard_delete_entity(storage, ctx, entity.session_id, *id).await?;
-                ("deleted".to_string(), "deleted".to_string())
-            }
-        };
-
-        storage
-            .forget_journal_update_status(
-                ctx,
-                forget_id,
-                "completed",
-                r#"{"entity":"done","edges":"done","derived":"done"}"#,
-                now,
-            )
-            .await?;
-
-        forgotten.push(ForgottenItem {
-            id: *id,
-            outcome,
-            new_state,
-        });
     }
 
-    // Audit the forget (URS-FORGET-005).
+    let journal = journal_entry(ctx, &token, &targets, mode, reason, actor, now)?;
+    redeem(storage, ctx, &journal).await?;
+
+    let restorable_until = now + jiff::SignedDuration::new((purge_days as i64) * 86400, 0);
+    let mut lease = JournalLease::of(&journal);
+    let mut forgotten = Vec::with_capacity(targets.len());
+    for target in &targets {
+        // A restore or recovery that took the journal over owns the rest;
+        // going on would retract an item it has already put back.
+        lease.renew(storage, ctx, jiff::Timestamp::now()).await?;
+        forgotten.push(dispose(storage, ctx, mode, target, &journal, restorable_until, now).await?);
+    }
+    storage
+        .forget_journal_update_status(
+            ctx,
+            journal.forget_id,
+            "completed",
+            r#"{"entity":"done","edges":"done","derived":"done"}"#,
+            now,
+        )
+        .await?;
+    audit_forget(storage, ctx, mode, &forgotten, now).await?;
+
+    let restorable = matches!(mode, ForgetMode::Retract) && !forgotten.is_empty();
+    Ok(ConfirmResult {
+        forgotten,
+        skipped,
+        restorable_until: restorable.then_some(restorable_until),
+        forget_id: journal.forget_id,
+    })
+}
+
+/// How long a journal's lease lasts without renewal, in seconds. Whoever works
+/// a journal (the confirm that wrote it, a restore, recovery) renews it before
+/// each target, so a live owner refreshes it far more often than this. A
+/// journal not renewed for this long is taken to be abandoned by a crash.
+pub const FORGET_LEASE_SECS: i64 = 120;
+
+/// How far past a lease's recorded expiry a claimer waits before taking the
+/// journal over. The expiry is written from the holder's clock and judged
+/// against the claimer's, so two actors can overlap only if their clocks
+/// differ by more than this: a broken-NTP condition, not routine drift. Same
+/// margin and reasoning as the consolidation lease.
+pub const FORGET_LEASE_SKEW_MARGIN_SECS: i64 = 30;
+
+fn forget_lease() -> jiff::SignedDuration {
+    jiff::SignedDuration::from_secs(FORGET_LEASE_SECS)
+}
+
+/// When `entry`'s lease runs out. A row from before the lease (migration 78)
+/// records no expiry; its confirm renewed nothing, so its lease is taken to
+/// run from the row's last write, which is the insert for a confirm still
+/// running. That keeps a confirm from an older release safe from a restore
+/// during a mixed-version deploy for as long as a new one would be.
+fn lease_expiry(entry: &ForgetJournalEntry) -> jiff::Timestamp {
+    entry
+        .lease_expires_at
+        .unwrap_or(entry.updated_at + forget_lease())
+}
+
+/// Whether `entry`'s holder may still be working it at `now`, judged on the
+/// claimer's clock with [`FORGET_LEASE_SKEW_MARGIN_SECS`] of slack. The claim's
+/// conditional update is what decides a race; this only decides whether to
+/// attempt one.
+fn lease_is_live(entry: &ForgetJournalEntry, now: jiff::Timestamp) -> bool {
+    now < lease_expiry(entry) + jiff::SignedDuration::from_secs(FORGET_LEASE_SKEW_MARGIN_SECS)
+}
+
+/// This actor's hold on one journal row's lease: the fencing token it last
+/// wrote there.
+struct JournalLease {
+    created_at: jiff::Timestamp,
+    forget_id: Uuid,
+    version: Option<i32>,
+}
+
+impl JournalLease {
+    /// The lease as `entry` shows it. Not yet held: [`Self::renew`] takes it.
+    fn of(entry: &ForgetJournalEntry) -> Self {
+        Self {
+            created_at: entry.created_at,
+            forget_id: entry.forget_id,
+            version: entry.lease_version,
+        }
+    }
+
+    /// Take or renew the lease: bump the fencing token from the one this
+    /// actor holds and push the expiry to `at` plus the lease, conditionally on
+    /// the token. Fails if anyone else claimed the row since, which means
+    /// another actor has taken the journal over.
+    async fn renew(
+        &mut self,
+        storage: &(impl Storage + ?Sized),
+        ctx: &TenantContext,
+        at: jiff::Timestamp,
+    ) -> anyhow::Result<()> {
+        let next = self.version.unwrap_or(0).checked_add(1).ok_or_else(|| {
+            anyhow::anyhow!("forget {}: lease version overflowed", self.forget_id)
+        })?;
+        let won = storage
+            .forget_journal_claim(
+                ctx,
+                self.created_at,
+                self.forget_id,
+                self.version,
+                next,
+                at + forget_lease(),
+            )
+            .await?;
+        anyhow::ensure!(
+            won,
+            "forget {}: another actor (a restore or recovery) holds its journal now",
+            self.forget_id
+        );
+        self.version = Some(next);
+        Ok(())
+    }
+}
+
+/// Refuse a token proposed to another tenant or another actor. Checked before
+/// redemption, so a refused confirm does not spend its owner's token.
+fn check_binding(token: &ForgetToken, ctx: &TenantContext) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        token.tenant_id == ctx.tenant_id,
+        "token expired/invalid: issued to another tenant; re-propose"
+    );
+    anyhow::ensure!(
+        token.actor == ctx.session_origin,
+        "token expired/invalid: issued to another actor; re-propose"
+    );
+    Ok(())
+}
+
+/// Re-fetch a selected candidate and apply the guards: skip on a material
+/// change since propose (TOCTOU, URS-FORGET-006) or on an unacknowledged
+/// high-impact item. `Ok(Err(reason))` is a skip.
+async fn screen_candidate(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    candidate: &CandidateRef,
+    ack_high_impact: bool,
+    high_impact_edge_threshold: usize,
+) -> anyhow::Result<Result<ParsedTarget, String>> {
+    let changed = || Err("changed since proposed".to_string());
+    let Some(entity) = storage
+        .entity_get_by_id(ctx, candidate.session_id, candidate.object_id)
+        .await?
+    else {
+        return Ok(changed());
+    };
+    if entity_content_hash(&entity) != candidate.content_hash {
+        return Ok(changed());
+    }
+    let radius = blast_radius(storage, ctx, entity.session_id, entity.entity_id).await?;
+    if radius.edges >= high_impact_edge_threshold && !ack_high_impact {
+        return Ok(Err("high-impact requires acknowledgement".to_string()));
+    }
+    Ok(Ok(ParsedTarget {
+        object_id: entity.entity_id,
+        session_id: entity.session_id,
+        prior_state: Some(entity.state),
+    }))
+}
+
+/// The unit's journal row, keyed by the token: `forget_id` is the token's
+/// nonce and `created_at` its propose second, so every confirm of one token
+/// addresses the same row. Each target carries its prior state: after a crash
+/// between the retract's two writes the entity row says `Unavailable`, and
+/// recovery must not record that as the state to restore.
+fn journal_entry(
+    ctx: &TenantContext,
+    token: &ForgetToken,
+    targets: &[ParsedTarget],
+    mode: ForgetMode,
+    reason: &str,
+    actor: &str,
+    now: jiff::Timestamp,
+) -> anyhow::Result<ForgetJournalEntry> {
+    let created_at = jiff::Timestamp::from_timestamp(token.created_at, 0)
+        .ok_or_else(|| anyhow::anyhow!("token expired/invalid: bad created_at"))?;
+    let journaled: Vec<JournalTarget> = targets.iter().map(JournalTarget::from).collect();
+    Ok(ForgetJournalEntry {
+        tenant_id: ctx.tenant_id,
+        forget_id: token.nonce,
+        target_ids: serde_json::to_string(&journaled)?,
+        mode: mode.as_str().to_string(),
+        step_states: r#"{"entity":"pending","edges":"pending","derived":"pending"}"#.to_string(),
+        status: "in_progress".to_string(),
+        reason: reason.to_string(),
+        actor: actor.to_string(),
+        created_at,
+        updated_at: now,
+        lease_version: Some(1),
+        lease_expires_at: Some(now + forget_lease()),
+    })
+}
+
+/// Spend the token by writing its journal row if none exists. A row already
+/// there means the token was redeemed before.
+async fn redeem(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    journal: &ForgetJournalEntry,
+) -> anyhow::Result<()> {
+    let applied = storage
+        .forget_journal_insert_if_absent(ctx, journal)
+        .await?;
+    anyhow::ensure!(
+        applied,
+        "token expired/invalid: already used (forget {} was confirmed with it); re-propose",
+        journal.forget_id
+    );
+    Ok(())
+}
+
+/// Disposition one target of a redeemed token.
+async fn dispose(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    mode: ForgetMode,
+    target: &ParsedTarget,
+    journal: &ForgetJournalEntry,
+    restorable_until: jiff::Timestamp,
+    now: jiff::Timestamp,
+) -> anyhow::Result<ForgottenItem> {
+    let (outcome, new_state) = match mode {
+        ForgetMode::Retract => {
+            roll_retract_forward(storage, ctx, target, journal, restorable_until, now).await?;
+            ("retracted", "unavailable")
+        }
+        ForgetMode::Hard => {
+            hard_delete_entity(storage, ctx, target.session_id, target.object_id).await?;
+            ("deleted", "deleted")
+        }
+    };
+    Ok(ForgottenItem {
+        id: target.object_id,
+        outcome: outcome.to_string(),
+        new_state: new_state.to_string(),
+    })
+}
+
+/// Audit the forget (URS-FORGET-005).
+async fn audit_forget(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    mode: ForgetMode,
+    forgotten: &[ForgottenItem],
+    now: jiff::Timestamp,
+) -> anyhow::Result<()> {
     let audit = crate::types::AuditEntry {
         tenant_id: ctx.tenant_id,
         audit_id: Uuid::new_v4(),
-        operation: format!(
-            "forget:{}",
-            match mode {
-                ForgetMode::Retract => "retract",
-                ForgetMode::Hard => "hard",
-            }
-        ),
+        operation: format!("forget:{}", mode.as_str()),
         target_table: "entity".to_string(),
         target_id: forgotten
             .iter()
@@ -584,47 +864,44 @@ pub async fn confirm(
             .join(","),
         session_id: Uuid::nil(),
         created_at: now,
+        actor: None,
     };
-    storage.audit_put(ctx, &audit).await?;
-
-    let restorable_until = if matches!(mode, ForgetMode::Retract) && !forgotten.is_empty() {
-        Some(restorable_until)
-    } else {
-        None
-    };
-
-    Ok(ConfirmResult {
-        forgotten,
-        skipped,
-        restorable_until,
-        forget_id,
-    })
+    storage.audit_put(ctx, &audit).await
 }
 
-/// Delete every typed edge touching `entity_id`, in both directions, so no
-/// surviving edge references a forgotten fact (URS-FORGET-009, typed subset).
-async fn teardown_typed_edges(
+/// Mark (`Some(forget_id)`) or unmark (`None`) everything a retract hides of
+/// `entity_id` besides its own row: its side of every edge on its node, the
+/// `SUPERSEDES` edges between its facts, and the facts. Every step is a mark,
+/// idempotent, so a re-run after a crash converges; nothing is deleted, so
+/// unmarking gives back exactly what was there.
+async fn set_retracted(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     session_id: Uuid,
     entity_id: Uuid,
+    mark: Option<Uuid>,
 ) -> anyhow::Result<()> {
-    let out = storage
-        .typed_edge_list_from(ctx, session_id, entity_id)
+    storage
+        .entity_edges_set_retracted(ctx, session_id, entity_id, mark)
         .await?;
-    for e in out {
-        storage
-            .typed_edge_delete(ctx, session_id, e.src_id, &e.edge_type, e.dst_id)
-            .await?;
-    }
-    let inbound = storage
-        .typed_edge_list_to(ctx, session_id, entity_id)
+    storage
+        .supersedes_set_retracted(ctx, entity_id, mark)
         .await?;
-    for e in inbound {
-        storage
-            .typed_edge_delete(ctx, session_id, e.src_id, &e.edge_type, e.dst_id)
-            .await?;
-    }
+    storage.temporal_set_retracted(ctx, entity_id, mark).await
+}
+
+/// Clear the derived stores that name `entity_id` (Q-RET-02): they are
+/// recomputed from the source data, so a retract clears them in the same unit
+/// as the item and a restore leaves them to be derived again.
+async fn clear_derived(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    entity_id: Uuid,
+) -> anyhow::Result<()> {
+    storage.confidence_delete_by_entity(ctx, entity_id).await?;
+    storage
+        .derived_cache_delete_by_entity(ctx, entity_id)
+        .await?;
     Ok(())
 }
 
@@ -633,19 +910,19 @@ async fn teardown_typed_edges(
 /// Teardown of the **graph node and all its incident edges** is a single atomic
 /// engine op: [`Storage::delete_entity_node`] issues a Cypher `DETACH DELETE`
 /// against the `:Entity` node, removing it together with every relationship that
-/// touches it — typed edges *and* legacy bidirectional edges
-/// (`CO_OCCURS_WITH`/`MENTIONED_IN`/`SUPERSEDES`), in both directions. This
-/// supersedes the prior best-effort per-edge teardown, which left the node and
-/// legacy edges orphaned. The CQL-side rows (entity_store row, confidence,
-/// temporal, derived cache) live in separate stores from the graph node and are
-/// still deleted explicitly below.
+/// touches it — typed edges *and* the legacy `CO_OCCURS_WITH`/`MENTIONED_IN`
+/// edges, in both directions, marked by an earlier retract or not.
+/// `SUPERSEDES` links the entity's `:Fact` nodes, not its own, and goes with
+/// them in [`delete_facts_and_derived`]. The CQL-side rows (entity_store row,
+/// confidence, temporal, derived cache) live in separate stores from the graph
+/// node and are deleted explicitly below.
 ///
 /// This is the single HARD-delete primitive, shared by [`confirm`] (hard mode)
 /// and [`purge_expired_retractions`] (I9). It is idempotent: re-running it on an
 /// already-deleted entity is a no-op (`DETACH DELETE` on a missing node matches
 /// nothing, and `entity_delete` on a missing row is a no-op in the storage
-/// model). On non-graph backends (`CqlStorage`/`MockStorage`),
-/// `delete_entity_node` is the default no-op and only the CQL rows are removed.
+/// model). A `CqlStorage` without a graph client (`with_graph_client`) fails
+/// at `delete_entity_node` instead of leaving the edges.
 pub(crate) async fn hard_delete_entity(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
@@ -658,108 +935,274 @@ pub(crate) async fn hard_delete_entity(
         .delete_entity_node(ctx, session_id, entity_id)
         .await?;
 
-    // The entity row, then all derived rows keyed by the entity id.
+    // The entity row, then its facts and every derived row keyed by it.
     storage.entity_delete(ctx, session_id, entity_id).await?;
-    storage.confidence_delete_by_entity(ctx, entity_id).await?;
-    storage.temporal_delete_by_entity(ctx, entity_id).await?;
-    storage
-        .derived_cache_delete_by_entity(ctx, entity_id)
-        .await?;
-    Ok(())
+    delete_facts_and_derived(storage, ctx, entity_id).await
 }
 
-/// Invalidate derived/materialized data referencing the entity, so a forgotten
-/// fact can't be re-surfaced through a stale derivation.
-async fn invalidate_derived(
+/// Delete the entity's facts and the derived data naming it, so a forgotten
+/// fact cannot resurface through a stale derivation. The `SUPERSEDES` edges
+/// between the facts go first rather than be left pointing at facts that are
+/// gone; a retract's marks on any of them go with the rows.
+async fn delete_facts_and_derived(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     entity_id: Uuid,
 ) -> anyhow::Result<()> {
-    storage.confidence_delete_by_entity(ctx, entity_id).await?;
+    for (new_event_id, old_event_id) in storage
+        .edge_supersedes_list_for_entity(ctx, entity_id)
+        .await?
+    {
+        storage
+            .edge_supersedes_delete(ctx, new_event_id, old_event_id)
+            .await?;
+    }
     storage.temporal_delete_by_entity(ctx, entity_id).await?;
-    storage
-        .derived_cache_delete_by_entity(ctx, entity_id)
-        .await?;
-    Ok(())
+    clear_derived(storage, ctx, entity_id).await
 }
 
 // ─── Restore ──────────────────────────────────────────────────────
 
-/// Restore a retracted entity to its prior state. Delegates to
-/// [`crate::entity::restore_entity`]. Returns whether a retraction record was
-/// found (and therefore whether anything was restored).
+/// Restore a retracted entity to its prior state, with everything the retract
+/// hid. Returns whether a retraction record was found (and therefore whether
+/// anything was restored).
 ///
-/// **v1 limitation:** the entity's edges were hard-removed at forget time (no
-/// soft-edge state), so they are NOT recreated here — only the entity's
-/// memory state is restored.
+/// The retract's marks are cleared first (edges, `SUPERSEDES`, facts), so
+/// each comes back exactly as it was, timestamps and strengths included
+/// (`restore ∘ retract = id`, MEM-04). Then [`crate::entity::restore_entity`]
+/// puts the state back and drops the retraction record, last, so a restore
+/// that crashes part way is retried from the start. The derived stores the
+/// retract cleared are derived again from the source data, not restored.
+///
+/// **Ordered after the forget.** A forget whose journal is still pending is
+/// rolled forward and marked `completed` first, so recovery has nothing left
+/// to redo and cannot undo the restore (Q-RET-04/05 make the journal row the
+/// commitment point; without this the user's later restore silently lost to
+/// the earlier forget). If that forget is still running (its lease is live,
+/// see the module docs), or its journal cannot be finished, or a pending
+/// journal cannot be read and so might name this item, the restore is refused
+/// with a message to retry, rather than accepted and then lost.
 pub async fn restore(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     entity_id: Uuid,
+    purge_days: u32,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<bool> {
+    complete_pending_forgets_of(storage, ctx, entity_id, purge_days, now).await?;
+    let Some(rec) = storage.retraction_get_latest(ctx, entity_id).await? else {
+        return Ok(false);
+    };
+    set_retracted(storage, ctx, rec.session_id, entity_id, None).await?;
     crate::entity::restore_entity(storage, ctx, entity_id).await
+}
+
+/// Roll forward every unfinished forget journal that names `entity_id`.
+async fn complete_pending_forgets_of(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    entity_id: Uuid,
+    purge_days: u32,
+    now: jiff::Timestamp,
+) -> anyhow::Result<()> {
+    for entry in storage.forget_journal_list_unfinished(ctx).await? {
+        let targets = decode_targets(&entry.target_ids).map_err(|e| {
+            anyhow::anyhow!(
+                "restore {entity_id} refused: forget journal {} is pending and unreadable \
+                 ({e}), so a forget of this item may still be completing; retry after recovery",
+                entry.forget_id
+            )
+        })?;
+        if targets.iter().any(|t| t.object_id == entity_id) {
+            // A confirm still running would retract the item again after
+            // this restore put it back (t_634f3a50), so its forget must
+            // finish first.
+            anyhow::ensure!(
+                !lease_is_live(&entry, now),
+                "restore {entity_id} refused: forget {} of this item is in progress \
+                 (its journal was renewed at {}); retry once it finishes",
+                entry.forget_id,
+                entry.updated_at
+            );
+            let mut lease = JournalLease::of(&entry);
+            lease.renew(storage, ctx, now).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "restore {entity_id} refused: forget {} of this item is in progress \
+                     ({e}); retry once it finishes",
+                    entry.forget_id
+                )
+            })?;
+            recover_journal(storage, ctx, &entry, &mut lease, purge_days, now)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "restore {entity_id} refused: forget {} is still completing and \
+                         could not be finished ({e}); retry",
+                        entry.forget_id
+                    )
+                })?;
+        }
+    }
+    Ok(())
 }
 
 // ─── Journal crash-recovery (T-FORGET-012) ────────────────────────
 
-/// One target parsed from a `forget_journal` entry's `target_ids` JSON.
-#[derive(serde::Deserialize)]
+/// One target in a `forget_journal` entry's `target_ids` JSON.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct JournalTarget {
     object_type: String,
     object_id: String,
     session_id: String,
+    /// The item's state before the forget. Absent in journals written before
+    /// it was recorded.
+    #[serde(default)]
+    prior_state: Option<String>,
+}
+
+impl From<&ParsedTarget> for JournalTarget {
+    fn from(t: &ParsedTarget) -> Self {
+        Self {
+            object_type: "entity".to_string(),
+            object_id: t.object_id.to_string(),
+            session_id: t.session_id.to_string(),
+            prior_state: t.prior_state.as_ref().map(ToString::to_string),
+        }
+    }
 }
 
 /// Replay forget operations left `in_progress` by a crash mid-forget so the
 /// system converges — the durability guarantee that justifies the journal
 /// (Accord being unusable for atomic multi-row writes).
 ///
-/// **Idempotent.** A target already disposed (retraction record present, or the
-/// entity already gone) is skipped, so recovery never writes a duplicate
-/// retraction and never errors on a half-applied forget. Safe to run on every
-/// startup and from the maintenance job. Returns the number of journal entries
-/// recovered (marked `completed`).
+/// **Rolls forward, idempotently.** Every step of every target runs again
+/// (see `roll_retract_forward`); an existing retraction record is kept, so
+/// recovery never writes a duplicate, and a target already gone is a no-op for
+/// its row but still has its edges and derived rows cleared. Safe to run on every
+/// startup and from the maintenance job. A journal whose lease is live
+/// belongs to a forget still running and is left alone (logged, not an
+/// error); an abandoned one is claimed first (see the module docs). Returns
+/// the number of journal entries recovered (marked `completed`).
+///
+/// **Fails loud.** A journal that cannot be decoded or rolled forward is left
+/// `in_progress` for the next run, logged, and counted; the others are still
+/// recovered, and the call then returns an error naming how many were left.
+/// An undecodable journal is never read as an empty one.
 pub async fn recover_unfinished_forgets(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<usize> {
     let unfinished = storage.forget_journal_list_unfinished(ctx).await?;
+    let mut abandoned = 0usize;
     let mut recovered = 0usize;
     for entry in unfinished {
-        let mode = if entry.mode == "hard" {
-            ForgetMode::Hard
-        } else {
-            ForgetMode::Retract
-        };
-        let targets: Vec<JournalTarget> =
-            serde_json::from_str(&entry.target_ids).unwrap_or_default();
-        for t in targets {
-            if t.object_type != "entity" {
-                continue; // only entities are forgettable in v1
-            }
-            let Ok(object_id) = Uuid::parse_str(&t.object_id) else {
-                continue;
-            };
-            let session_id = Uuid::parse_str(&t.session_id).unwrap_or_else(|_| Uuid::nil());
-            recover_entity_target(
-                storage, ctx, mode, session_id, object_id, &entry, purge_days, now,
-            )
-            .await?;
+        if lease_is_live(&entry, now) {
+            tracing::info!(
+                forget_id = %entry.forget_id,
+                renewed_at = %entry.updated_at,
+                "forget recovery: journal is held by a live forget, not recovered"
+            );
+            continue;
         }
-        storage
-            .forget_journal_update_status(
-                ctx,
-                entry.forget_id,
-                "completed",
-                r#"{"recovered":"done"}"#,
-                now,
-            )
-            .await?;
-        recovered += 1;
+        abandoned += 1;
+        match take_over_and_recover(storage, ctx, &entry, purge_days, now).await {
+            Ok(()) => recovered += 1,
+            Err(e) => tracing::error!(
+                forget_id = %entry.forget_id,
+                error = %e,
+                "forget recovery: journal left in_progress for retry"
+            ),
+        }
     }
+    let left = abandoned - recovered;
+    anyhow::ensure!(
+        left == 0,
+        "forget recovery: {left} of {abandoned} abandoned journal(s) could not be rolled \
+         forward and remain in_progress ({recovered} recovered); see logs"
+    );
     Ok(recovered)
+}
+
+/// Take an abandoned journal's lease, then roll it forward. Losing the lease
+/// means another actor took it first; that is an error here, so the journal
+/// is reported as not recovered by this run rather than counted.
+async fn take_over_and_recover(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    entry: &ForgetJournalEntry,
+    purge_days: u32,
+    now: jiff::Timestamp,
+) -> anyhow::Result<()> {
+    let mut lease = JournalLease::of(entry);
+    lease.renew(storage, ctx, now).await?;
+    recover_journal(storage, ctx, entry, &mut lease, purge_days, now).await
+}
+
+/// Roll one journal forward under a held lease and mark it `completed`.
+async fn recover_journal(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    entry: &ForgetJournalEntry,
+    lease: &mut JournalLease,
+    purge_days: u32,
+    now: jiff::Timestamp,
+) -> anyhow::Result<()> {
+    let mode = match entry.mode.as_str() {
+        "hard" => ForgetMode::Hard,
+        "retract" => ForgetMode::Retract,
+        other => anyhow::bail!("unknown forget mode {other:?}"),
+    };
+    for t in decode_targets(&entry.target_ids)? {
+        lease.renew(storage, ctx, jiff::Timestamp::now()).await?;
+        recover_entity_target(storage, ctx, mode, &t, entry, purge_days, now).await?;
+    }
+    storage
+        .forget_journal_update_status(
+            ctx,
+            entry.forget_id,
+            "completed",
+            r#"{"recovered":"done"}"#,
+            now,
+        )
+        .await
+}
+
+/// A journal target with its ids parsed.
+struct ParsedTarget {
+    object_id: Uuid,
+    session_id: Uuid,
+    prior_state: Option<MemoryState>,
+}
+
+/// Decode a journal's `target_ids`. Any malformed part is an error: only
+/// entities are journaled in v1, so another object type means the row is not
+/// one this code wrote.
+fn decode_targets(target_ids: &str) -> anyhow::Result<Vec<ParsedTarget>> {
+    let targets: Vec<JournalTarget> = serde_json::from_str(target_ids)
+        .map_err(|e| anyhow::anyhow!("undecodable target_ids: {e}"))?;
+    targets
+        .into_iter()
+        .map(|t| {
+            anyhow::ensure!(
+                t.object_type == "entity",
+                "unsupported object type {:?}",
+                t.object_type
+            );
+            Ok(ParsedTarget {
+                object_id: Uuid::parse_str(&t.object_id)
+                    .map_err(|e| anyhow::anyhow!("bad object_id {:?}: {e}", t.object_id))?,
+                session_id: Uuid::parse_str(&t.session_id)
+                    .map_err(|e| anyhow::anyhow!("bad session_id {:?}: {e}", t.session_id))?,
+                prior_state: t
+                    .prior_state
+                    .as_deref()
+                    .map(crate::entity::parse_memory_state)
+                    .transpose()?,
+            })
+        })
+        .collect()
 }
 
 /// Idempotently finish the disposition of a single entity target.
@@ -768,45 +1211,16 @@ async fn recover_entity_target(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     mode: ForgetMode,
-    session_id: Uuid,
-    object_id: Uuid,
+    target: &ParsedTarget,
     entry: &ForgetJournalEntry,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<()> {
+    let (session_id, object_id) = (target.session_id, target.object_id);
     match mode {
         ForgetMode::Retract => {
-            // Already retracted (crash after disposition) → don't duplicate.
-            if storage
-                .retraction_get_latest(ctx, object_id)
-                .await?
-                .is_some()
-            {
-                return Ok(());
-            }
-            // Entity already gone entirely → nothing to retract.
-            if storage
-                .entity_get_by_id(ctx, session_id, object_id)
-                .await?
-                .is_none()
-            {
-                return Ok(());
-            }
-            teardown_typed_edges(storage, ctx, session_id, object_id).await?;
-            let restorable_until = now + chrono::Duration::days(purge_days as i64);
-            crate::entity::retract_entity(
-                storage,
-                ctx,
-                session_id,
-                object_id,
-                &entry.reason,
-                &entry.actor,
-                entry.forget_id,
-                restorable_until,
-                now,
-            )
-            .await?;
-            invalidate_derived(storage, ctx, object_id).await?;
+            let restorable_until = now + jiff::SignedDuration::new((purge_days as i64) * 86400, 0);
+            roll_retract_forward(storage, ctx, target, entry, restorable_until, now).await?;
         }
         ForgetMode::Hard => {
             // Already gone → idempotent no-op.
@@ -821,6 +1235,81 @@ async fn recover_entity_target(
         }
     }
     Ok(())
+}
+
+/// Run a retract unit to its end from wherever a crash left it: mark the
+/// item's edges, `SUPERSEDES` links and facts, clear its derived rows, then
+/// retract the item itself (Q-RET-04/05: the journal rolls forward).
+///
+/// Every step is idempotent and every step runs. A retraction record that
+/// already exists is kept, never duplicated, but the steps after it still
+/// run: skipping the target because its record exists is what left derived
+/// rows naming a retracted item live for good (Lean: the defect is
+/// `prefix_guarded_recovery_leaves_derived_live`, this fix is
+/// `fixed_recovery_rolls_forward`). An entity row that is gone has
+/// nothing to retract, but its edges and facts are still marked and its
+/// derived rows cleared.
+async fn roll_retract_forward(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    target: &ParsedTarget,
+    entry: &ForgetJournalEntry,
+    restorable_until: jiff::Timestamp,
+    now: jiff::Timestamp,
+) -> anyhow::Result<()> {
+    let (session_id, object_id) = (target.session_id, target.object_id);
+    set_retracted(storage, ctx, session_id, object_id, Some(entry.forget_id)).await?;
+    clear_derived(storage, ctx, object_id).await?;
+    if let Some(entity) = storage.entity_get_by_id(ctx, session_id, object_id).await? {
+        if storage
+            .retraction_get_latest(ctx, object_id)
+            .await?
+            .is_none()
+        {
+            let rec = RetractionRecord {
+                object_id,
+                object_type: "entity".to_string(),
+                session_id,
+                retracted_at: now,
+                reason: entry.reason.clone(),
+                actor: entry.actor.clone(),
+                prior_state: recovery_prior_state(target, &entity)?.to_string(),
+                restorable_until,
+                forget_id: entry.forget_id,
+            };
+            crate::entity::apply_retraction(storage, ctx, &rec).await?;
+        } else if entity.state != MemoryState::Unavailable {
+            storage
+                .entity_update_state(ctx, session_id, object_id, MemoryState::Unavailable)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The state recovery records as the item's prior state: the journal's.
+///
+/// A journal written before the prior state was journaled falls back to the
+/// row, which holds it until the retract's first write. If the row is already
+/// `Unavailable` with no retraction record, the crash fell between the two
+/// writes and the prior state is lost; recording `Unavailable` would make the
+/// forget irreversible in silence, so this refuses and the journal stays
+/// pending for an operator.
+fn recovery_prior_state(
+    target: &ParsedTarget,
+    entity: &EntityEntry,
+) -> anyhow::Result<MemoryState> {
+    if let Some(prior) = &target.prior_state {
+        return Ok(prior.clone());
+    }
+    anyhow::ensure!(
+        entity.state != MemoryState::Unavailable,
+        "entity {}: the journal predates recorded prior states and the item is already \
+         Unavailable with no retraction record; its prior state is unknown, refusing to \
+         record Unavailable",
+        entity.entity_id
+    );
+    Ok(entity.state.clone())
 }
 
 // ─── Purge sweep (I9) ─────────────────────────────────────────────
@@ -838,19 +1327,17 @@ async fn recover_entity_target(
 ///   type is retractable through the forget tool yet). The retraction record is
 ///   still deleted so the sweep is eventually consistent.
 ///
-/// **Fail-soft, surfaced.** A failure on one record (bad delete, transient
-/// storage error) is logged and the sweep continues to the next record so a
-/// single poisoned row can't stall purging. The count of failures is returned
-/// through the error channel only if *every* record failed in a way that left
-/// nothing purged; otherwise the per-record errors are logged and the function
-/// returns the number successfully purged. Callers that need the failure count
-/// should scan logs for `purge: record failed`.
+/// **Continues, then fails loud.** A failure on one record (bad delete,
+/// transient storage error) is logged and the sweep continues to the next
+/// record so a single poisoned row can't stall purging. If any record failed,
+/// the call then returns an error naming how many, so a partial purge is never
+/// reported as a clean one; the failed records stay for the next run.
 ///
-/// Returns the number of records successfully purged.
+/// Returns the number of records purged when every one was.
 pub async fn purge_expired_retractions(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<usize> {
     let purgeable = storage.retraction_list_purgeable(ctx, now).await?;
     let total = purgeable.len();
@@ -872,12 +1359,11 @@ pub async fn purge_expired_retractions(
         }
     }
 
-    // Surface a hard failure only when nothing could be purged but work existed
-    // — that signals a systemic problem (e.g. storage down), not a single bad
-    // row. Otherwise we made progress; the failures are logged above.
-    if purged == 0 && failures > 0 {
-        anyhow::bail!("purge: all {total} purgeable record(s) failed; see logs");
-    }
+    anyhow::ensure!(
+        failures == 0,
+        "purge: {failures} of {total} purgeable record(s) failed and remain \
+         ({purged} purged); see logs"
+    );
     Ok(purged)
 }
 
@@ -905,6 +1391,100 @@ async fn purge_one(
         .retraction_delete(ctx, rec.object_id, rec.retracted_at)
         .await?;
     Ok(())
+}
+
+// ─── Retention sweep across tenants ───────────────────────────────
+
+/// What a retention sweep did for one tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantSweepOutcome {
+    pub tenant_id: Uuid,
+    /// Expired retractions hard-purged.
+    pub purged: usize,
+    /// Unfinished forget journals rolled forward.
+    pub recovered: usize,
+}
+
+/// The outcome of [`sweep_registered_tenants`]: every tenant swept, and every
+/// tenant whose sweep failed with why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetentionSweepReport {
+    pub swept: Vec<TenantSweepOutcome>,
+    pub failed: Vec<(Uuid, String)>,
+}
+
+/// Run the retention sweep (purge expired retractions, then roll forward
+/// unfinished forgets) for every tenant in the tenant registry.
+///
+/// Every registered tenant is swept, archived ones included: an archived
+/// tenant's data still has to leave on time. A tenant whose sweep fails is
+/// logged at ERROR and listed in [`RetentionSweepReport::failed`], and the
+/// sweep goes on to the next; the caller decides how to fail. A registry
+/// that cannot be read is an error, never an empty sweep.
+pub async fn sweep_registered_tenants(
+    storage: &(impl Storage + ?Sized),
+    origin: &str,
+    purge_days: u32,
+    now: jiff::Timestamp,
+) -> anyhow::Result<RetentionSweepReport> {
+    let tenants = storage
+        .tenant_registry_list()
+        .await
+        .map_err(|e| anyhow::anyhow!("retention sweep: listing the tenant registry: {e}"))?;
+    if tenants.is_empty() {
+        tracing::warn!("retention sweep: the tenant registry lists no tenants; nothing to sweep");
+    }
+    let mut report = RetentionSweepReport::default();
+    for registration in tenants {
+        let ctx = TenantContext {
+            tenant_id: registration.tenant_id,
+            session_origin: origin.to_string(),
+        };
+        match sweep_tenant(storage, &ctx, purge_days, now).await {
+            Ok(outcome) => {
+                tracing::info!(
+                    tenant_id = %outcome.tenant_id,
+                    status = registration.status.as_str(),
+                    purged = outcome.purged,
+                    recovered = outcome.recovered,
+                    "retention sweep: tenant swept"
+                );
+                report.swept.push(outcome);
+            }
+            Err(e) => {
+                tracing::error!(
+                    tenant_id = %ctx.tenant_id,
+                    error = %e,
+                    "retention sweep: tenant failed"
+                );
+                report.failed.push((ctx.tenant_id, format!("{e:#}")));
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Sweep one tenant. Recovery runs even when the purge failed, so one stuck
+/// retraction does not also leave every pending forget pending; both
+/// failures are reported.
+async fn sweep_tenant(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    purge_days: u32,
+    now: jiff::Timestamp,
+) -> anyhow::Result<TenantSweepOutcome> {
+    let purged = purge_expired_retractions(storage, ctx, now).await;
+    let recovered = recover_unfinished_forgets(storage, ctx, purge_days, now).await;
+    match (purged, recovered) {
+        (Ok(purged), Ok(recovered)) => Ok(TenantSweepOutcome {
+            tenant_id: ctx.tenant_id,
+            purged,
+            recovered,
+        }),
+        (Err(p), Ok(_)) => Err(p),
+        (Ok(_), Err(r)) => Err(r),
+        (Err(p), Err(r)) => Err(anyhow::anyhow!("{p:#}; and {r:#}")),
+    }
 }
 
 // ─── Integrity sweep (I8) ─────────────────────────────────────────
@@ -985,7 +1565,7 @@ async fn endpoint_retrievable(
 mod tests {
     use super::*;
     use crate::storage::mock::MockStorage;
-    use crate::types::{MemoryState, RetractionRecord, TypedEdge};
+    use crate::types::{MemoryState, RetractionRecord, TemporalEvent, TypedEdge};
 
     const KEY: &[u8] = b"forget-test-key-0000000000000000";
 
@@ -1015,7 +1595,7 @@ mod tests {
             entity_embedding: None,
             confidence: 1.0,
             state: MemoryState::Active,
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
             description: None,
             description_embedding: None,
             tags: Vec::new(),
@@ -1045,7 +1625,7 @@ mod tests {
             dst_id: dst,
             weight: 1.0,
             metadata: None,
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
         });
     }
 
@@ -1059,10 +1639,13 @@ mod tests {
                 content_hash: "abc".into(),
             }],
             scope_hash: "scope".into(),
-            created_at: Utc::now().timestamp(),
+            created_at: jiff::Timestamp::now().timestamp(),
+            tenant_id: Uuid::new_v4(),
+            actor: "test".into(),
+            nonce: Uuid::new_v4(),
         };
         let encoded = encode(&token, KEY).unwrap();
-        let decoded = decode(&encoded, KEY, 600, Utc::now()).unwrap();
+        let decoded = decode(&encoded, KEY, 600, jiff::Timestamp::now()).unwrap();
         assert_eq!(decoded, token);
 
         // Wrong key fails.
@@ -1071,14 +1654,54 @@ mod tests {
                 &encoded,
                 b"different-key-aaaaaaaaaaaaaaaaaaa",
                 600,
-                Utc::now()
+                jiff::Timestamp::now()
             )
             .is_err()
         );
 
         // Expired fails.
-        let later = Utc::now() + chrono::Duration::seconds(601);
+        let later = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(601);
         assert!(decode(&encoded, KEY, 600, later).is_err());
+    }
+
+    // RFC 4231 test cases 2 and 6 (a short key; a key longer than a block).
+    #[test]
+    fn hmac_sha256_matches_rfc_4231() {
+        assert_eq!(
+            hmac_sha256(b"Jefe", b"what do ya want for nothing?").unwrap(),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            hmac_sha256(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )
+            .unwrap(),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    // A v2 token minted by any build must verify on any other: the encoding
+    // of a fixed token is pinned byte for byte, and the pinned string decodes.
+    #[test]
+    fn v2_token_encoding_is_pinned() {
+        let token = ForgetToken {
+            candidates: vec![CandidateRef {
+                object_id: Uuid::from_u128(1),
+                object_type: "entity".into(),
+                session_id: Uuid::from_u128(2),
+                content_hash: "abc".into(),
+            }],
+            scope_hash: "scope".into(),
+            created_at: 1_793_000_000,
+            tenant_id: Uuid::from_u128(3),
+            actor: "test".into(),
+            nonce: Uuid::from_u128(4),
+        };
+        const PINNED: &str = "v2.7b2263616e64696461746573223a5b7b226f626a6563745f6964223a2230303030303030302d303030302d303030302d303030302d303030303030303030303031222c226f626a6563745f74797065223a22656e74697479222c2273657373696f6e5f6964223a2230303030303030302d303030302d303030302d303030302d303030303030303030303032222c22636f6e74656e745f68617368223a22616263227d5d2c2273636f70655f68617368223a2273636f7065222c22637265617465645f6174223a313739333030303030302c2274656e616e745f6964223a2230303030303030302d303030302d303030302d303030302d303030303030303030303033222c226163746f72223a2274657374222c226e6f6e6365223a2230303030303030302d303030302d303030302d303030302d303030303030303030303034227d.5a5708c1c5e5c65788fadbc1b9c80198bea2ed38ee545978da4bfbbe1ac955fa";
+        assert_eq!(encode(&token, KEY).unwrap(), PINNED);
+        let at = jiff::Timestamp::from_timestamp(1_793_000_000, 0).unwrap();
+        assert_eq!(decode(PINNED, KEY, 600, at).unwrap(), token);
     }
 
     #[tokio::test]
@@ -1109,7 +1732,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1117,7 +1740,7 @@ mod tests {
         assert!(!res.candidates.is_empty(), "should find candidates");
         assert!(res.candidates.iter().any(|c| c.name.contains("outbound")));
         // Token decodes.
-        assert!(decode(&res.forget_token, KEY, 600, Utc::now()).is_ok());
+        assert!(decode(&res.forget_token, KEY, 600, jiff::Timestamp::now()).is_ok());
         // Nothing mutated.
         assert_eq!(store.entities.lock().await.len(), before_entities);
         assert_eq!(store.retractions.lock().await.len(), before_retractions);
@@ -1141,11 +1764,11 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let confirmed = confirm(
             &store,
             &ctx,
@@ -1225,7 +1848,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1242,7 +1865,7 @@ mod tests {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1298,7 +1921,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1323,7 +1946,7 @@ mod tests {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1347,12 +1970,12 @@ mod tests {
         let sid = Uuid::new_v4();
         let id = put_entity(&store, &ctx, sid, "Old", "stale").await;
 
-        let propose_time = Utc::now();
+        let propose_time = jiff::Timestamp::now();
         let res = propose(&store, &ctx, sid, "Old", &[], 10, 50, 25, KEY, propose_time)
             .await
             .unwrap();
 
-        let later = propose_time + chrono::Duration::seconds(601);
+        let later = propose_time + jiff::SignedDuration::from_secs(601);
         let err = confirm(
             &store,
             &ctx,
@@ -1388,7 +2011,7 @@ mod tests {
             add_typed_edge(&store, &ctx, sid, id, "RELATES_TO", Uuid::new_v4()).await;
         }
 
-        let res = propose(&store, &ctx, sid, "Hub", &[], 10, 50, 2, KEY, Utc::now())
+        let res = propose(&store, &ctx, sid, "Hub", &[], 10, 50, 2, KEY, jiff::Timestamp::now())
             .await
             .unwrap();
         assert!(res.candidates.iter().any(|c| c.high_impact));
@@ -1406,7 +2029,7 @@ mod tests {
             600,
             7,
             2,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1427,7 +2050,7 @@ mod tests {
         let id = put_entity(&store, &ctx, sid, "Comeback", "restore me").await;
         // Put it in Dormant so restore must read the prior state.
         store
-            .entity_update_state(&ctx, id, MemoryState::Dormant)
+            .entity_update_state(&ctx, sid, id, MemoryState::Dormant)
             .await
             .unwrap();
 
@@ -1441,7 +2064,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1458,7 +2081,7 @@ mod tests {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1474,7 +2097,7 @@ mod tests {
             MemoryState::Unavailable
         );
 
-        let restored = restore(&store, &ctx, id).await.unwrap();
+        let restored = restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await.unwrap();
         assert!(restored);
         assert_eq!(
             store
@@ -1487,7 +2110,7 @@ mod tests {
         );
 
         // Restoring again finds no record.
-        assert!(!restore(&store, &ctx, id).await.unwrap());
+        assert!(!restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await.unwrap());
     }
 
     async fn put_retraction(
@@ -1495,8 +2118,8 @@ mod tests {
         ctx: &TenantContext,
         session_id: Uuid,
         object_id: Uuid,
-        retracted_at: DateTime<Utc>,
-        restorable_until: DateTime<Utc>,
+        retracted_at: jiff::Timestamp,
+        restorable_until: jiff::Timestamp,
     ) {
         store
             .retraction_put(
@@ -1522,7 +2145,7 @@ mod tests {
         let store = MockStorage::new();
         let ctx = ctx();
         let sid = Uuid::new_v4();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
 
         // Expired (past restore window) -> should be purged.
         let expired_id = put_entity(&store, &ctx, sid, "Expired", "gone soon").await;
@@ -1531,8 +2154,8 @@ mod tests {
             &ctx,
             sid,
             expired_id,
-            now - chrono::Duration::days(10),
-            now - chrono::Duration::days(1),
+            now - jiff::SignedDuration::new((10) * 86400, 0),
+            now - jiff::SignedDuration::new((1) * 86400, 0),
         )
         .await;
 
@@ -1543,8 +2166,8 @@ mod tests {
             &ctx,
             sid,
             future_id,
-            now - chrono::Duration::days(1),
-            now + chrono::Duration::days(5),
+            now - jiff::SignedDuration::new((1) * 86400, 0),
+            now + jiff::SignedDuration::new((5) * 86400, 0),
         )
         .await;
 
@@ -1606,7 +2229,7 @@ mod tests {
 
         // Retract Beta (Unavailable -> not retrievable). The edge now dangles.
         store
-            .entity_update_state(&ctx, b, MemoryState::Unavailable)
+            .entity_update_state(&ctx, sid, b, MemoryState::Unavailable)
             .await
             .unwrap();
 
@@ -1638,7 +2261,7 @@ mod tests {
         targets: &[(Uuid, Uuid)], // (object_id, session_id)
         mode: &str,
         status: &str,
-        created_at: DateTime<Utc>,
+        created_at: jiff::Timestamp,
     ) {
         let arr: Vec<_> = targets
             .iter()
@@ -1664,10 +2287,21 @@ mod tests {
                     actor: "tester".to_string(),
                     created_at,
                     updated_at: created_at,
+                    // Left by a forget that crashed: its lease ran out.
+                    lease_version: Some(1),
+                    lease_expires_at: Some(
+                        created_at - jiff::SignedDuration::from_secs(FORGET_LEASE_SKEW_MARGIN_SECS + 1),
+                    ),
                 },
             )
             .await
             .unwrap();
+    }
+
+    /// A time after the lease of any forget started by now has run out, as
+    /// on a restart after a crash.
+    fn after_lease() -> jiff::Timestamp {
+        jiff::Timestamp::now() + forget_lease() + jiff::SignedDuration::from_secs(FORGET_LEASE_SKEW_MARGIN_SECS + 1)
     }
 
     // T1 (starter): no unfinished journals → no-op, returns 0.
@@ -1675,7 +2309,7 @@ mod tests {
     async fn recover_no_unfinished_journals_is_noop() {
         let store = MockStorage::new();
         let ctx = ctx();
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 0);
@@ -1696,11 +2330,11 @@ mod tests {
             &[(id, sid)],
             "retract",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 1);
@@ -1740,11 +2374,11 @@ mod tests {
             &[(id, sid)],
             "hard",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 1);
@@ -1765,14 +2399,14 @@ mod tests {
         let ctx = ctx();
         let sid = Uuid::new_v4();
         let id = put_entity(&store, &ctx, sid, "already gone", "snip").await;
-        let original_ts = Utc::now();
+        let original_ts = jiff::Timestamp::now();
         put_retraction(
             &store,
             &ctx,
             sid,
             id,
             original_ts,
-            original_ts + chrono::Duration::days(7),
+            original_ts + jiff::SignedDuration::new((7) * 86400, 0),
         )
         .await;
         put_journal(
@@ -1788,7 +2422,7 @@ mod tests {
 
         // Recover with a LATER clock; if it wrongly re-retracted, the latest
         // record's timestamp would advance.
-        let later = original_ts + chrono::Duration::hours(1);
+        let later = original_ts + jiff::SignedDuration::new((1) * 3600, 0);
         let n = recover_unfinished_forgets(&store, &ctx, 7, later)
             .await
             .unwrap();
@@ -1818,11 +2452,11 @@ mod tests {
             &[(id, sid)],
             "retract",
             "completed",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 0);
@@ -1833,6 +2467,818 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    // ─── Single-use, bound tokens (MEM-03, Q-RET-06/07) ───────────────
+
+    #[allow(clippy::too_many_arguments)]
+    async fn confirm_retract(
+        store: &MockStorage,
+        ctx: &TenantContext,
+        token: &str,
+        id: Uuid,
+    ) -> anyhow::Result<ConfirmResult> {
+        confirm(
+            store,
+            ctx,
+            token,
+            &[id],
+            ForgetMode::Retract,
+            false,
+            "r",
+            "tester",
+            KEY,
+            600,
+            7,
+            25,
+            jiff::Timestamp::now(),
+        )
+        .await
+    }
+
+    // F-04: a confirmed token is spent. Replaying it after the user restored
+    // the item must not forget the item again (Lean: the defect is
+    // `prefix_stateless_token_replays`, this fix is `fixed_replay_refused`).
+    #[tokio::test]
+    async fn a_replayed_token_is_refused_and_the_restored_item_stays_restored() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let id = put_entity(&store, &ctx, sid, "Replayable", "forget me once").await;
+        let res = propose(
+            &store,
+            &ctx,
+            sid,
+            "Replayable",
+            &[],
+            10,
+            50,
+            25,
+            KEY,
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
+
+        confirm_retract(&store, &ctx, &res.forget_token, id)
+            .await
+            .unwrap();
+        assert!(restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await.unwrap());
+
+        let err = confirm_retract(&store, &ctx, &res.forget_token, id)
+            .await
+            .expect_err("a replayed token must be refused");
+        assert!(err.to_string().contains("already used"), "{err}");
+        let entity = store
+            .entity_get_by_id(&ctx, sid, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entity.state, MemoryState::Active, "the restore stands");
+    }
+
+    // The token is bound to the tenant and actor it was proposed to.
+    #[tokio::test]
+    async fn a_token_is_refused_for_another_tenant_or_actor() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let id = put_entity(&store, &ctx, sid, "Bound", "mine").await;
+        let res = propose(&store, &ctx, sid, "Bound", &[], 10, 50, 25, KEY, jiff::Timestamp::now())
+            .await
+            .unwrap();
+
+        let other_tenant = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: ctx.session_origin.clone(),
+        };
+        let other_actor = TenantContext {
+            tenant_id: ctx.tenant_id,
+            session_origin: "http:mallory".into(),
+        };
+        let err = confirm_retract(&store, &other_tenant, &res.forget_token, id)
+            .await
+            .expect_err("another tenant's confirm must be refused");
+        assert!(err.to_string().contains("tenant"), "{err}");
+        let err = confirm_retract(&store, &other_actor, &res.forget_token, id)
+            .await
+            .expect_err("another actor's confirm must be refused");
+        assert!(err.to_string().contains("actor"), "{err}");
+
+        let entity = store
+            .entity_get_by_id(&ctx, sid, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            entity.state,
+            MemoryState::Active,
+            "a refused confirm changes nothing"
+        );
+        // The refusals did not spend it: its owner can still confirm.
+        confirm_retract(&store, &ctx, &res.forget_token, id)
+            .await
+            .unwrap();
+    }
+
+    // Mid-deploy, a token minted by the previous release carries no binding
+    // and no nonce. It is refused with a message saying to re-propose, not
+    // accepted unbound.
+    #[tokio::test]
+    async fn a_token_from_the_previous_format_is_refused_with_re_propose() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let id = put_entity(&store, &ctx, sid, "Legacy", "old token").await;
+        let entity = store
+            .entity_get_by_id(&ctx, sid, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let json = serde_json::to_vec(&serde_json::json!({
+            "candidates": [{
+                "object_id": id,
+                "object_type": "entity",
+                "session_id": sid,
+                "content_hash": entity_content_hash(&entity),
+            }],
+            "scope_hash": scope_hash("Legacy", &[]),
+            "created_at": jiff::Timestamp::now().timestamp(),
+        }))
+        .unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(KEY);
+        hasher.update(&json);
+        let old = format!("{}.{}", hex::encode(&json), hex::encode(hasher.finalize()));
+
+        let err = confirm_retract(&store, &ctx, &old, id)
+            .await
+            .expect_err("a previous-format token must be refused");
+        assert!(err.to_string().contains("re-propose"), "{err}");
+        let entity = store
+            .entity_get_by_id(&ctx, sid, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entity.state, MemoryState::Active);
+    }
+
+    // ─── Crash at every write of a confirm, then recovery (MEM-02) ───
+
+    /// The state a crash sweep leaves behind.
+    struct CrashRun {
+        store: MockStorage,
+        ctx: TenantContext,
+        sid: Uuid,
+        id: Uuid,
+        /// Whether the confirm ran to the end (the crash point was past it).
+        confirm_completed: bool,
+    }
+
+    /// [`crash_confirm`], then the restart's recovery.
+    async fn crash_confirm_then_recover(k: usize) -> CrashRun {
+        let run = crash_confirm(k).await;
+        recover_unfinished_forgets(&run.store, &run.ctx, 7, after_lease())
+            .await
+            .unwrap();
+        run
+    }
+
+    /// A Dormant entity with a typed edge and a derived fact naming it, and a
+    /// retract-mode confirm that crashes before its `k`-th write. No recovery.
+    async fn crash_confirm(k: usize) -> CrashRun {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let id = put_entity(&store, &ctx, sid, "Crashable fact", "crash me").await;
+        store
+            .entity_update_state(&ctx, sid, id, MemoryState::Dormant)
+            .await
+            .unwrap();
+        add_typed_edge(&store, &ctx, sid, id, "RELATES_TO", Uuid::new_v4()).await;
+        store.derived_cache.lock().await.insert(
+            "q".to_string(),
+            vec![crate::types::DerivedFact {
+                src_id: id.to_string(),
+                pred: "relates".to_string(),
+                dst_id: Uuid::new_v4().to_string(),
+                confidence: 1.0,
+                rule_id: "r".to_string(),
+                support_count: 1,
+                provenance: Vec::new(),
+            }],
+        );
+        let now = jiff::Timestamp::now();
+        let res = propose(
+            &store,
+            &ctx,
+            sid,
+            "Crashable fact",
+            &[],
+            10,
+            50,
+            25,
+            KEY,
+            now,
+        )
+        .await
+        .unwrap();
+
+        store.arm_forget_crash(k);
+        let confirmed = confirm(
+            &store,
+            &ctx,
+            &res.forget_token,
+            &[id],
+            ForgetMode::Retract,
+            false,
+            "r",
+            "tester",
+            KEY,
+            600,
+            7,
+            25,
+            now,
+        )
+        .await;
+        store.disarm_forget_crash();
+        CrashRun {
+            store,
+            ctx,
+            sid,
+            id,
+            confirm_completed: confirmed.is_ok(),
+        }
+    }
+
+    async fn state_of(run: &CrashRun) -> MemoryState {
+        run.store
+            .entity_get_by_id(&run.ctx, run.sid, run.id)
+            .await
+            .unwrap()
+            .expect("a retract never deletes the row")
+            .state
+    }
+
+    // Retraction is reversible from every crash point: after recovery the item
+    // is either untouched or retracted, and a retracted item restores to the
+    // state it held before the forget (`restore ∘ retract = id`).
+    #[tokio::test]
+    async fn crash_at_every_write_then_recover_then_restore_returns_the_prior_state() {
+        let mut k = 0;
+        loop {
+            assert!(k < 64, "confirm never ran to completion");
+            let run = crash_confirm_then_recover(k).await;
+            if state_of(&run).await == MemoryState::Unavailable {
+                assert!(
+                    restore(&run.store, &run.ctx, run.id, 7, jiff::Timestamp::now())
+                        .await
+                        .unwrap(),
+                    "crash before write {k}: retracted with no retraction record"
+                );
+                assert_eq!(
+                    state_of(&run).await,
+                    MemoryState::Dormant,
+                    "crash before write {k}: restore must return the prior state"
+                );
+            } else {
+                assert_eq!(state_of(&run).await, MemoryState::Dormant, "write {k}");
+            }
+            assert_eq!(
+                run.store
+                    .typed_edge_list_from(&run.ctx, run.sid, run.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "crash before write {k}: the item's edge did not survive retract + restore"
+            );
+            if run.confirm_completed {
+                break;
+            }
+            k += 1;
+        }
+    }
+
+    // A restore asked for while the forget's journal is still pending must not
+    // be lost to the later roll-forward: it is ordered after the forget, so
+    // whatever recovery does next, the item stays at its prior state (Lean:
+    // `prefix_restore_while_pending_is_rolled_forward` is the lost update;
+    // `fixed_restore_while_pending_survives` is this fix).
+    #[tokio::test]
+    async fn a_restore_while_the_forget_is_pending_survives_recovery() {
+        let mut k = 0;
+        loop {
+            assert!(k < 64, "confirm never ran to completion");
+            let run = crash_confirm(k).await;
+            restore(&run.store, &run.ctx, run.id, 7, after_lease())
+                .await
+                .unwrap();
+            recover_unfinished_forgets(&run.store, &run.ctx, 7, after_lease())
+                .await
+                .unwrap();
+            assert_eq!(
+                state_of(&run).await,
+                MemoryState::Dormant,
+                "crash before write {k}: the restore was undone by recovery"
+            );
+            assert!(
+                run.store
+                    .retraction_get_latest(&run.ctx, run.id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "crash before write {k}: a retraction record survived the restore"
+            );
+            if run.confirm_completed {
+                break;
+            }
+            k += 1;
+        }
+    }
+
+    // t_634f3a50: a restore that lands while a confirm is still running (not
+    // crashed) must not be retracted again by that confirm. The confirm is
+    // paused before each of its writes in turn, a restore runs in the gap,
+    // then the confirm goes on. A restore that reported success must stand;
+    // one that was refused must succeed once the confirm is done. Either way
+    // the item ends at its prior state with its edges.
+    #[tokio::test]
+    async fn a_restore_during_a_live_confirm_is_never_overridden_by_it() {
+        let mut k = 1;
+        loop {
+            assert!(k < 128, "confirm never ran to completion");
+            let store = MockStorage::new();
+            let ctx = ctx();
+            let sid = Uuid::new_v4();
+            let id = entity_with_edges(&store, &ctx, sid).await;
+            let edges_before = visible_of(&store, &ctx, sid, id).await;
+            let res = propose(
+                &store,
+                &ctx,
+                sid,
+                "Connected fact",
+                &[],
+                10,
+                50,
+                25,
+                KEY,
+                jiff::Timestamp::now(),
+            )
+            .await
+            .unwrap();
+
+            let pause = store.pause_forget_before(k);
+            let confirming = async {
+                let confirmed = confirm(
+                    &store,
+                    &ctx,
+                    &res.forget_token,
+                    &[id],
+                    ForgetMode::Retract,
+                    true,
+                    "r",
+                    "tester",
+                    KEY,
+                    600,
+                    7,
+                    25,
+                    jiff::Timestamp::now(),
+                )
+                .await;
+                pause.reached.notify_one();
+                confirmed
+            };
+            let restoring = async {
+                pause.reached.notified().await;
+                let fired = pause.fired.load(std::sync::atomic::Ordering::SeqCst);
+                let restored = if fired {
+                    Some(restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await)
+                } else {
+                    None
+                };
+                pause.resume.notify_one();
+                restored
+            };
+            let (confirmed, restored) = tokio::join!(confirming, restoring);
+            confirmed.unwrap();
+            let Some(restored) = restored else {
+                break; // the confirm made fewer than k writes
+            };
+
+            let state = store
+                .entity_get_by_id(&ctx, sid, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state;
+            if matches!(restored, Ok(true)) {
+                assert_eq!(
+                    state,
+                    MemoryState::Dormant,
+                    "paused before write {k}: the restore reported success and the \
+                     confirm that began earlier retracted the item again"
+                );
+            } else {
+                assert!(
+                    restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await.unwrap(),
+                    "paused before write {k}: a restore after the confirm finished \
+                     found nothing to restore (first attempt: {restored:?})"
+                );
+            }
+            let state = store
+                .entity_get_by_id(&ctx, sid, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state;
+            assert_eq!(state, MemoryState::Dormant, "paused before write {k}");
+            assert_eq!(
+                visible_of(&store, &ctx, sid, id).await,
+                edges_before,
+                "paused before write {k}: the item's edges"
+            );
+            k += 1;
+        }
+    }
+
+    // Recovery leaves a journal whose lease is live to the forget working it,
+    // and takes it over once the lease has run out.
+    #[tokio::test]
+    async fn recovery_leaves_a_live_forget_alone_until_its_lease_runs_out() {
+        let mut k = 0;
+        let run = loop {
+            assert!(k < 64, "no crash point left a pending journal");
+            let run = crash_confirm(k).await;
+            let pending = run
+                .store
+                .forget_journal_list_unfinished(&run.ctx)
+                .await
+                .unwrap();
+            if !pending.is_empty() {
+                break run;
+            }
+            k += 1;
+        };
+        let now = recover_unfinished_forgets(&run.store, &run.ctx, 7, jiff::Timestamp::now())
+            .await
+            .unwrap();
+        assert_eq!(now, 0, "a journal inside its lease was taken over");
+        assert_eq!(
+            run.store
+                .forget_journal_list_unfinished(&run.ctx)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let later = recover_unfinished_forgets(&run.store, &run.ctx, 7, after_lease())
+            .await
+            .unwrap();
+        assert_eq!(later, 1, "an abandoned journal was not recovered");
+        assert_eq!(state_of(&run).await, MemoryState::Unavailable);
+    }
+
+    // A journal written by a release before the lease has no fencing token
+    // and no expiry. Its lease runs from its last write, and once that has
+    // passed it is claimed from the null token and rolled forward.
+    #[tokio::test]
+    async fn a_journal_from_before_the_lease_is_judged_from_its_last_write() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let id = put_entity(&store, &ctx, sid, "Old forget", "pre-lease").await;
+        let now = jiff::Timestamp::now();
+        let mut entry = ForgetJournalEntry {
+            tenant_id: ctx.tenant_id,
+            forget_id: Uuid::new_v4(),
+            target_ids: serde_json::json!([{
+                "object_type": "entity",
+                "object_id": id.to_string(),
+                "session_id": sid.to_string(),
+            }])
+            .to_string(),
+            mode: "retract".into(),
+            step_states: "{}".into(),
+            status: "in_progress".into(),
+            reason: "old".into(),
+            actor: "tester".into(),
+            created_at: jiff::Timestamp::from_timestamp(now.timestamp(), 0).unwrap(),
+            updated_at: now,
+            lease_version: None,
+            lease_expires_at: None,
+        };
+        store.forget_journal_put(&ctx, &entry).await.unwrap();
+
+        let err = restore(&store, &ctx, id, 7, now).await.unwrap_err();
+        assert!(err.to_string().contains("in progress"), "{err}");
+        assert_eq!(
+            recover_unfinished_forgets(&store, &ctx, 7, now)
+                .await
+                .unwrap(),
+            0,
+            "a pre-lease confirm inside its lease was taken over"
+        );
+
+        let later = after_lease();
+        assert_eq!(
+            recover_unfinished_forgets(&store, &ctx, 7, later)
+                .await
+                .unwrap(),
+            1
+        );
+        entry = store
+            .forget_journal_get(&ctx, entry.forget_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.status, "completed");
+        assert!(
+            entry.lease_version.is_some(),
+            "recovery claimed the row from its null token"
+        );
+        assert!(restore(&store, &ctx, id, 7, later).await.unwrap());
+    }
+
+    // A confirm that stalls past its lease is taken over by a restore of its
+    // second target. When it wakes it must stop at its next renewal rather
+    // than go on to retract that item again. A stall inside the writes of the
+    // target it is already on is the residual case the module docs describe,
+    // which is why the restore here names the second target: a fenced confirm
+    // never reaches it again.
+    #[tokio::test]
+    async fn a_confirm_overtaken_after_its_lease_stops_at_its_next_target() {
+        let mut fenced = 0;
+        let mut k = 1;
+        loop {
+            assert!(k < 128, "confirm never ran to completion");
+            let store = MockStorage::new();
+            let ctx = ctx();
+            let sid = Uuid::new_v4();
+            let first = put_entity(&store, &ctx, sid, "Stalled fact one", "a").await;
+            let second = put_entity(&store, &ctx, sid, "Stalled fact two", "b").await;
+            for id in [first, second] {
+                store
+                    .entity_update_state(&ctx, sid, id, MemoryState::Dormant)
+                    .await
+                    .unwrap();
+            }
+            let res = propose(
+                &store,
+                &ctx,
+                sid,
+                "Stalled fact",
+                &[],
+                10,
+                50,
+                25,
+                KEY,
+                jiff::Timestamp::now(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.candidates.len(), 2, "{:?}", res.candidates);
+
+            let pause = store.pause_forget_before(k);
+            let confirming = async {
+                let confirmed = confirm(
+                    &store,
+                    &ctx,
+                    &res.forget_token,
+                    &[first, second],
+                    ForgetMode::Retract,
+                    true,
+                    "r",
+                    "tester",
+                    KEY,
+                    600,
+                    7,
+                    25,
+                    jiff::Timestamp::now(),
+                )
+                .await;
+                pause.reached.notify_one();
+                confirmed
+            };
+            let restoring = async {
+                pause.reached.notified().await;
+                let fired = pause.fired.load(std::sync::atomic::Ordering::SeqCst);
+                // The stall outlasted the lease: the restore sees it expired.
+                let restored = if fired {
+                    Some(restore(&store, &ctx, second, 7, after_lease()).await)
+                } else {
+                    None
+                };
+                pause.resume.notify_one();
+                restored
+            };
+            let (confirmed, restored) = tokio::join!(confirming, restoring);
+            let Some(restored) = restored else {
+                confirmed.unwrap();
+                break;
+            };
+            if let Err(e) = confirmed {
+                assert!(
+                    e.to_string().contains("another actor"),
+                    "paused before write {k}: {e}"
+                );
+                assert!(restored.unwrap(), "paused before write {k}");
+                let state = store
+                    .entity_get_by_id(&ctx, sid, second)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state;
+                assert_eq!(
+                    state,
+                    MemoryState::Dormant,
+                    "paused before write {k}: the overtaken confirm undid the restore"
+                );
+                fenced += 1;
+            }
+            k += 1;
+        }
+        assert!(fenced > 0, "no pause point exercised the takeover");
+    }
+
+    // A pending journal that cannot be read might name the item. The restore
+    // is refused with a retry, not accepted and then lost.
+    #[tokio::test]
+    async fn a_restore_is_refused_while_an_unreadable_journal_is_pending() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let id = put_entity(&store, &ctx, sid, "maybe pending", "snip").await;
+        put_retraction(
+            &store,
+            &ctx,
+            sid,
+            id,
+            jiff::Timestamp::now(),
+            jiff::Timestamp::now() + jiff::SignedDuration::new((7) * 86400, 0),
+        )
+        .await;
+        let garbled = Uuid::new_v4();
+        put_journal(
+            &store,
+            &ctx,
+            garbled,
+            &[],
+            "retract",
+            "in_progress",
+            jiff::Timestamp::now(),
+        )
+        .await;
+        store
+            .forget_journal
+            .lock()
+            .await
+            .iter_mut()
+            .find(|e| e.forget_id == garbled)
+            .unwrap()
+            .target_ids = "{not json".to_string();
+
+        let err = restore(&store, &ctx, id, 7, jiff::Timestamp::now())
+            .await
+            .expect_err("an unreadable pending journal must refuse the restore");
+        assert!(err.to_string().contains("retry"), "{err}");
+        assert!(
+            store
+                .retraction_get_latest(&ctx, id)
+                .await
+                .unwrap()
+                .is_some(),
+            "a refused restore changes nothing"
+        );
+    }
+
+    // Recovery rolls the whole unit forward: no crash point leaves a live
+    // derived row naming an item that ended up retracted.
+    #[tokio::test]
+    async fn crash_at_every_write_then_recover_leaves_no_derived_row_for_a_retracted_item() {
+        let mut k = 0;
+        loop {
+            assert!(k < 64, "confirm never ran to completion");
+            let run = crash_confirm_then_recover(k).await;
+            if state_of(&run).await == MemoryState::Unavailable {
+                let target = run.id.to_string();
+                let cache = run.store.derived_cache.lock().await;
+                assert!(
+                    cache
+                        .values()
+                        .flatten()
+                        .all(|f| f.src_id != target && f.dst_id != target),
+                    "crash before write {k}: a derived row still names the retracted item"
+                );
+            }
+            if run.confirm_completed {
+                break;
+            }
+            k += 1;
+        }
+    }
+
+    // A journal from before prior states were journaled, left after a crash
+    // between the retract's two writes: the prior state is gone. Recovery
+    // must not record `Unavailable` as it; it refuses and keeps the journal.
+    #[tokio::test]
+    async fn recover_refuses_a_legacy_journal_whose_prior_state_is_lost() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let id = put_entity(&store, &ctx, sid, "half retracted", "snip").await;
+        put_journal(
+            &store,
+            &ctx,
+            Uuid::new_v4(),
+            &[(id, sid)],
+            "retract",
+            "in_progress",
+            jiff::Timestamp::now(),
+        )
+        .await;
+        store
+            .entity_update_state(&ctx, sid, id, MemoryState::Unavailable)
+            .await
+            .unwrap();
+
+        let err = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
+            .await
+            .expect_err("a lost prior state must not be recorded as Unavailable");
+        assert!(err.to_string().contains("1 of 1"), "{err}");
+        assert!(
+            store
+                .retraction_get_latest(&ctx, id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .forget_journal_list_unfinished(&ctx)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // An undecodable journal is not an empty one. Recovery must leave it
+    // in_progress for a retry and say so, and must still roll a readable
+    // journal beside it forward.
+    #[tokio::test]
+    async fn recover_leaves_an_undecodable_journal_pending_and_fails_loud() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let id = put_entity(&store, &ctx, sid, "readable", "snip").await;
+        put_journal(
+            &store,
+            &ctx,
+            Uuid::new_v4(),
+            &[(id, sid)],
+            "retract",
+            "in_progress",
+            jiff::Timestamp::now(),
+        )
+        .await;
+        let garbled = Uuid::new_v4();
+        put_journal(
+            &store,
+            &ctx,
+            garbled,
+            &[],
+            "retract",
+            "in_progress",
+            jiff::Timestamp::now(),
+        )
+        .await;
+        store
+            .forget_journal
+            .lock()
+            .await
+            .iter_mut()
+            .find(|e| e.forget_id == garbled)
+            .unwrap()
+            .target_ids = "{not json".to_string();
+
+        let err = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
+            .await
+            .expect_err("an undecodable journal must fail recovery");
+        assert!(err.to_string().contains("1 of 2"), "names the count: {err}");
+        let pending = store.forget_journal_list_unfinished(&ctx).await.unwrap();
+        assert_eq!(pending.len(), 1, "only the undecodable journal is left");
+        assert_eq!(pending[0].forget_id, garbled);
+        let e = store
+            .entity_get_by_id(&ctx, sid, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            e.state,
+            MemoryState::Unavailable,
+            "the readable one rolled forward"
         );
     }
 
@@ -1850,11 +3296,11 @@ mod tests {
             &[(gone, sid)],
             "hard",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 1);
@@ -1865,5 +3311,419 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    // ─── Edges and facts of a forgotten item (GAP-01, Q-RET-01) ───────
+
+    /// Every stored row a retract may hide for `id`, verbatim: typed edges and
+    /// legacy edges touching it (including `SUPERSEDES` it owns) and its
+    /// facts, with every property and timestamp. Marks are kept beside the
+    /// rows, so a retract must leave this unchanged.
+    async fn stored_rows_of(store: &MockStorage, id: Uuid) -> Vec<String> {
+        let mut rows: Vec<String> = Vec::new();
+        for e in store.typed_edges.lock().await.iter() {
+            if e.src_id == id || e.dst_id == id {
+                rows.push(format!("{e:?}"));
+            }
+        }
+        for e in store.edges.lock().await.iter() {
+            if e.source == id || e.target == id || e.entity_id == Some(id) {
+                rows.push(format!("{e:?}"));
+            }
+        }
+        for f in store.temporal_events.lock().await.iter() {
+            if f.entity_id == id {
+                rows.push(format!("{f:?}"));
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// What the readers show of `id`: its typed edges both ways, its
+    /// neighbours over the legacy edges, every fact and the current one.
+    async fn visible_of(
+        store: &MockStorage,
+        ctx: &TenantContext,
+        sid: Uuid,
+        id: Uuid,
+    ) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        for e in store.typed_edge_list_from(ctx, sid, id).await.unwrap() {
+            seen.push(format!("from {e:?}"));
+        }
+        for e in store.typed_edge_list_to(ctx, sid, id).await.unwrap() {
+            seen.push(format!("to {e:?}"));
+        }
+        for (n, kind) in store.edge_list_for_entity(ctx, id).await.unwrap() {
+            seen.push(format!("legacy {kind} {n}"));
+        }
+        for (a, b, kind) in store.edge_list_session(ctx, sid).await.unwrap() {
+            if a == id || b == id {
+                seen.push(format!("session {kind} {a}->{b}"));
+            }
+        }
+        for f in store.temporal_list_all(ctx).await.unwrap() {
+            if f.entity_id == id {
+                seen.push(format!("fact {f:?}"));
+            }
+        }
+        if let Some(f) = store.temporal_get_current(ctx, id).await.unwrap() {
+            seen.push(format!("current {f:?}"));
+        }
+        seen.sort();
+        seen
+    }
+
+    /// An entity in `sid` with typed edges in both directions, a mention,
+    /// co-occurrences on both sides, and two facts, the newer superseding the
+    /// older.
+    async fn entity_with_edges(store: &MockStorage, ctx: &TenantContext, sid: Uuid) -> Uuid {
+        let id = put_entity(store, ctx, sid, "Connected fact", "has edges").await;
+        store
+            .entity_update_state(ctx, sid, id, MemoryState::Dormant)
+            .await
+            .unwrap();
+        let (a, b, c, d, fold) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let created = jiff::Timestamp::now() - jiff::SignedDuration::new((3) * 86400, 0);
+        for (src, edge_type, dst, weight, metadata) in [
+            (id, "RELATES_TO", a, 0.7, Some(r#"{"k":1}"#.to_string())),
+            (b, "CAUSES", id, 0.3, None),
+        ] {
+            store
+                .typed_edge_put(
+                    ctx,
+                    &TypedEdge {
+                        tenant_id: ctx.tenant_id,
+                        session_id: sid,
+                        src_id: src,
+                        edge_type: edge_type.to_string(),
+                        dst_id: dst,
+                        weight,
+                        metadata,
+                        created_at: created,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        store.edge_mentioned_in(ctx, id, fold, sid).await.unwrap();
+        store.edge_co_occurs(ctx, id, c, sid, 0.6).await.unwrap();
+        store.edge_co_occurs(ctx, d, id, sid, 0.4).await.unwrap();
+        let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+        for (event_id, text, supersedes_id, valid_until, age) in [
+            (
+                old,
+                "was true",
+                None,
+                Some(created + jiff::SignedDuration::new((1) * 86400, 0)),
+                3,
+            ),
+            (new, "is true", Some(old), None, 2),
+        ] {
+            store
+                .temporal_put(
+                    ctx,
+                    &TemporalEvent {
+                        tenant_id: ctx.tenant_id,
+                        entity_id: id,
+                        event_time: jiff::Timestamp::now() - jiff::SignedDuration::new((age) * 86400, 0),
+                        event_id,
+                        fact_text: text.to_string(),
+                        supersedes_id,
+                        valid_until,
+                        source_session: sid,
+                        confidence: 0.8,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        store.edge_supersedes(ctx, new, old, id).await.unwrap();
+        id
+    }
+
+    async fn confirm_mode(
+        store: &MockStorage,
+        ctx: &TenantContext,
+        sid: Uuid,
+        query: &str,
+        id: Uuid,
+        mode: ForgetMode,
+    ) -> ConfirmResult {
+        let res = propose(store, ctx, sid, query, &[], 10, 50, 25, KEY, jiff::Timestamp::now())
+            .await
+            .unwrap();
+        confirm(
+            store,
+            ctx,
+            &res.forget_token,
+            &[id],
+            mode,
+            true,
+            "r",
+            "tester",
+            KEY,
+            600,
+            7,
+            25,
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap()
+    }
+
+    // restore ∘ retract = id (Q-RET-01, MEM-04): while retracted no reader
+    // shows any edge or fact of the item, yet every row stays stored as it was,
+    // so restore gives back exactly what the readers showed before, every
+    // weight, strength, metadata, timestamp and fact included. The defect
+    // deleted the typed edges and facts for good and left the legacy edges
+    // visible.
+    #[tokio::test]
+    async fn restore_after_retract_gives_back_exactly_what_was_there() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let id = entity_with_edges(&store, &ctx, sid).await;
+        let stored_before = stored_rows_of(&store, id).await;
+        let visible_before = visible_of(&store, &ctx, sid, id).await;
+        // 2 typed, mention, 2 co-occurs, supersedes, 2 facts.
+        assert_eq!(stored_before.len(), 8, "{stored_before:#?}");
+        assert!(
+            visible_before.iter().any(|v| v.starts_with("current ")),
+            "{visible_before:#?}"
+        );
+
+        let confirmed =
+            confirm_mode(&store, &ctx, sid, "Connected fact", id, ForgetMode::Retract).await;
+        assert_eq!(confirmed.forgotten.len(), 1, "{:?}", confirmed.skipped);
+        assert_eq!(
+            visible_of(&store, &ctx, sid, id).await,
+            Vec::<String>::new(),
+            "a retracted item shows no edge and no fact"
+        );
+        assert_eq!(
+            stored_rows_of(&store, id).await,
+            stored_before,
+            "a retract only marks rows"
+        );
+
+        assert!(restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await.unwrap());
+        assert_eq!(stored_rows_of(&store, id).await, stored_before);
+        assert_eq!(visible_of(&store, &ctx, sid, id).await, visible_before);
+        assert!(store.retract_marks.lock().await.is_empty());
+        let entity = store
+            .entity_get_by_id(&ctx, sid, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entity.state, MemoryState::Dormant);
+    }
+
+    // Two neighbours retracted by two forgets mark different sides of their
+    // shared edge, so restoring one does not bring back an edge to the other,
+    // which is still retracted.
+    #[tokio::test]
+    async fn an_edge_between_two_retracted_items_returns_only_when_both_do() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let a = put_entity(&store, &ctx, sid, "Alpha item", "first").await;
+        let b = put_entity(&store, &ctx, sid, "Beta item", "second").await;
+        store.edge_co_occurs(&ctx, a, b, sid, 0.5).await.unwrap();
+
+        confirm_mode(&store, &ctx, sid, "Alpha item", a, ForgetMode::Retract).await;
+        confirm_mode(&store, &ctx, sid, "Beta item", b, ForgetMode::Retract).await;
+        assert!(restore(&store, &ctx, a, 7, jiff::Timestamp::now()).await.unwrap());
+        assert_eq!(
+            store.edge_list_for_entity(&ctx, a).await.unwrap(),
+            Vec::new(),
+            "b is still retracted, so the edge stays hidden"
+        );
+
+        assert!(restore(&store, &ctx, b, 7, jiff::Timestamp::now()).await.unwrap());
+        assert_eq!(
+            store.edge_list_for_entity(&ctx, a).await.unwrap(),
+            vec![(b, "CO_OCCURS".to_string())]
+        );
+    }
+
+    // The purge of an expired retraction is a hard delete: the marked rows go
+    // with the item, and so do their marks.
+    #[tokio::test]
+    async fn the_purge_of_a_retraction_deletes_the_rows_it_marked() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let id = entity_with_edges(&store, &ctx, sid).await;
+        confirm_mode(&store, &ctx, sid, "Connected fact", id, ForgetMode::Retract).await;
+        assert!(!store.retract_marks.lock().await.is_empty());
+
+        let after_window = jiff::Timestamp::now() + jiff::SignedDuration::new((8) * 86400, 0);
+        assert_eq!(
+            purge_expired_retractions(&store, &ctx, after_window)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(stored_rows_of(&store, id).await, Vec::<String>::new());
+        assert!(store.retract_marks.lock().await.is_empty());
+    }
+
+    // A hard forget leaves no edge of any kind and no fact: typed, legacy, or
+    // the SUPERSEDES links between the item's facts.
+    #[tokio::test]
+    async fn a_hard_forget_leaves_no_edge_of_any_kind() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let id = entity_with_edges(&store, &ctx, sid).await;
+
+        confirm_mode(&store, &ctx, sid, "Connected fact", id, ForgetMode::Hard).await;
+
+        assert_eq!(stored_rows_of(&store, id).await, Vec::<String>::new());
+        assert!(store.retract_marks.lock().await.is_empty());
+    }
+
+    // ─── Retention sweep across registered tenants ───────────────────
+
+    async fn register(store: &MockStorage, ctx: &TenantContext, now: jiff::Timestamp) {
+        store
+            .tenant_registry_insert_if_absent(&crate::tenant_registry::TenantRegistration::adopted(
+                ctx.tenant_id,
+                now,
+            ))
+            .await
+            .unwrap();
+    }
+
+    // The batch sweep ran under a fresh random tenant, so it never reached a
+    // real tenant's rows and logged `purged=0 recovered=0` as success. It must
+    // reach an expired retraction and a pending forget of a registered tenant.
+    #[tokio::test]
+    async fn the_retention_sweep_reaches_items_of_a_registered_tenant() {
+        let store = MockStorage::new();
+        let tenant = ctx();
+        let now = jiff::Timestamp::now();
+        register(&store, &tenant, now).await;
+        let sid = Uuid::new_v4();
+        let expired = put_entity(&store, &tenant, sid, "expired", "purge me").await;
+        put_retraction(
+            &store,
+            &tenant,
+            sid,
+            expired,
+            now - jiff::SignedDuration::new((10) * 86400, 0),
+            now - jiff::SignedDuration::new((1) * 86400, 0),
+        )
+        .await;
+        let pending = put_entity(&store, &tenant, sid, "pending", "finish me").await;
+        let forget_id = Uuid::new_v4();
+        put_journal(
+            &store,
+            &tenant,
+            forget_id,
+            &[(pending, sid)],
+            "retract",
+            "in_progress",
+            now,
+        )
+        .await;
+
+        let report = sweep_registered_tenants(&store, "test-sweep", 7, now)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            report,
+            RetentionSweepReport {
+                swept: vec![TenantSweepOutcome {
+                    tenant_id: tenant.tenant_id,
+                    purged: 1,
+                    recovered: 1,
+                }],
+                failed: Vec::new(),
+            }
+        );
+        assert!(
+            store
+                .entity_get_by_id(&tenant, sid, expired)
+                .await
+                .unwrap()
+                .is_none(),
+            "the expired item was purged"
+        );
+        let journal = store
+            .forget_journal_get(&tenant, forget_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal.status, "completed", "the pending forget finished");
+    }
+
+    // One tenant's failure is reported against that tenant and does not stop
+    // the sweep reaching the others.
+    #[tokio::test]
+    async fn a_failed_tenant_sweep_is_reported_and_the_others_still_run() {
+        let store = MockStorage::new();
+        let now = jiff::Timestamp::now();
+        let (broken, healthy) = (ctx(), ctx());
+        register(&store, &broken, now).await;
+        register(&store, &healthy, now).await;
+        put_journal(
+            &store,
+            &broken,
+            Uuid::new_v4(),
+            &[],
+            "no-such-mode",
+            "in_progress",
+            now,
+        )
+        .await;
+        let sid = Uuid::new_v4();
+        let pending = put_entity(&store, &healthy, sid, "pending", "finish me").await;
+        put_journal(
+            &store,
+            &healthy,
+            Uuid::new_v4(),
+            &[(pending, sid)],
+            "retract",
+            "in_progress",
+            now,
+        )
+        .await;
+
+        let report = sweep_registered_tenants(&store, "test-sweep", 7, now)
+            .await
+            .unwrap();
+
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(report.failed[0].0, broken.tenant_id);
+        assert!(report.failed[0].1.contains("1 of 1"), "{report:?}");
+        assert_eq!(
+            report.swept,
+            vec![TenantSweepOutcome {
+                tenant_id: healthy.tenant_id,
+                purged: 0,
+                recovered: 1,
+            }]
+        );
+    }
+
+    // An unreadable registry is an error, never an empty sweep.
+    #[tokio::test]
+    async fn the_retention_sweep_fails_when_the_registry_is_unreadable() {
+        let store = MockStorage::new();
+        *store.force_tenant_registry_error.lock().await = Some("no table".into());
+        let err = sweep_registered_tenants(&store, "test-sweep", 7, jiff::Timestamp::now())
+            .await
+            .expect_err("an unreadable registry must fail the sweep");
+        assert!(err.to_string().contains("tenant registry"), "{err}");
     }
 }

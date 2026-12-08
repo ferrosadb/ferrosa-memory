@@ -16,6 +16,11 @@ const POLICY_RULES: &[&str] = &[
     "should_consult(Remote, Query) :- local_coverage(Query, low), query_namespace(Query, Namespace), fallback_enabled(Remote, Namespace), trusted_for(Remote, Namespace).",
 ];
 
+/// Evaluation budget for one policy question. Past either, the question is
+/// DENIED with `policy_evaluation_refused`, never answered from a prefix.
+const POLICY_MAX_ITERATIONS: usize = 16;
+const POLICY_MAX_FACTS: usize = 1024;
+
 /// Policy action being evaluated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PolicyAction {
@@ -348,7 +353,10 @@ impl RemotePolicy {
             return self.decision(false, PolicyAction::Read, reasons);
         }
 
-        let allowed = self.derived_contains("can_query", &args, &[]);
+        let allowed = match self.derived_contains("can_query", &args, &[]) {
+            Ok(allowed) => allowed,
+            Err(reason) => return self.decision(false, PolicyAction::Read, vec![reason]),
+        };
         if allowed {
             reasons.push(self.reason_for_fact(
                 "grant",
@@ -384,7 +392,13 @@ impl RemotePolicy {
             return self.decision(false, PolicyAction::DetailFetch, reasons);
         }
 
-        let allowed = self.derived_contains("can_fetch_detail", &[remote, &item.item_id], &[item]);
+        let allowed =
+            match self.derived_contains("can_fetch_detail", &[remote, &item.item_id], &[item]) {
+                Ok(allowed) => allowed,
+                Err(reason) => {
+                    return self.decision(false, PolicyAction::DetailFetch, vec![reason]);
+                }
+            };
         if allowed {
             reasons.push(self.reason_for_fact(
                 "grant",
@@ -451,7 +465,13 @@ impl RemotePolicy {
             return self.decision(false, PolicyAction::Autocommit, reasons);
         }
 
-        let allowed = self.derived_contains("can_autocommit", &[remote, &item.item_id], &[item]);
+        let allowed =
+            match self.derived_contains("can_autocommit", &[remote, &item.item_id], &[item]) {
+                Ok(allowed) => allowed,
+                Err(reason) => {
+                    return self.decision(false, PolicyAction::Autocommit, vec![reason]);
+                }
+            };
         if allowed {
             reasons.extend([
                 self.reason_for_fact(
@@ -587,7 +607,12 @@ impl RemotePolicy {
     }
 
     pub fn should_consult(&self, remote: &str, query: &str) -> PolicyDecision {
-        let allowed = self.derived_contains("should_consult", &[remote, query], &[]);
+        let allowed = match self.derived_contains("should_consult", &[remote, query], &[]) {
+            Ok(allowed) => allowed,
+            Err(reason) => {
+                return self.decision(false, PolicyAction::ShouldConsult, vec![reason]);
+            }
+        };
         let mut reasons = Vec::new();
         if allowed {
             if self.has_policy_fact("explicit_remote", &[query, remote]) {
@@ -627,24 +652,54 @@ impl RemotePolicy {
         self.decision(allowed, PolicyAction::ShouldConsult, reasons)
     }
 
-    fn derived_contains(&self, predicate: &str, args: &[&str], items: &[&PolicyItem]) -> bool {
+    /// Whether the policy derives `predicate(args)`.
+    ///
+    /// `Err` is a DENY with its reason (t_c16aac9a): the policy rules did not
+    /// parse, were refused as unstratifiable, or the fixpoint was cut short by
+    /// the budget. Each used to read as a plain `false` — or, for a truncated
+    /// fixpoint, as whatever prefix had been derived — with no reason given.
+    fn derived_contains(
+        &self,
+        predicate: &str,
+        args: &[&str],
+        items: &[&PolicyItem],
+    ) -> Result<bool, PolicyReason> {
         let mut fact_set = self.fact_set();
         for item in items {
             insert_item_facts(&mut fact_set, item);
         }
-        let Ok(rules) = POLICY_RULES
+        let rules = POLICY_RULES
             .iter()
             .map(|rule| datalog::parse_rule(rule))
             .collect::<anyhow::Result<Vec<_>>>()
-        else {
-            return false;
-        };
-        let (facts, _) = datalog::evaluate(&rules, &fact_set, 16, 1024);
+            .map_err(|error| {
+                tracing::error!(%error, predicate, "remote policy rules did not parse; denying");
+                PolicyReason::new(
+                    "policy_rules_invalid",
+                    format!("{predicate}({})", args.join(", ")),
+                    format!("policy rules did not parse, so nothing is allowed: {error}"),
+                )
+            })?;
+        let (facts, _) = datalog::evaluate_for_decision(
+            "remote policy",
+            &rules,
+            &fact_set,
+            POLICY_MAX_ITERATIONS,
+            POLICY_MAX_FACTS,
+            jiff::Timestamp::now(),
+        )
+        .map_err(|refused| {
+            PolicyReason::new(
+                "policy_evaluation_refused",
+                format!("{predicate}({})", args.join(", ")),
+                format!("policy could not be fully evaluated, so it denies: {refused}"),
+            )
+        })?;
         let terms: Vec<Term> = args
             .iter()
             .map(|arg| Term::ConstStr((*arg).into()))
             .collect();
-        facts.contains(predicate, &terms)
+        Ok(facts.contains(predicate, &terms))
     }
 
     fn fact_set(&self) -> FactSet {

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ferrosa-memory",
+  "version": "0.59.2",
+  "description": "Durable, typed agent memory on Ferrosa: the ferrosa-memory MCP server, lifecycle hooks that record each turn through fmem hook, and the memory skills.",
+  "author": {
+    "name": "Ferrosa",
+    "url": "https://www.ferrosa.ai"
+  },
+  "homepage": "https://www.ferrosa.ai",
+  "repository": "https://github.com/ferrosadb/ferrosa-memory",
+  "license": "Apache-2.0",
+  "keywords": ["memory", "mcp", "knowledge-graph", "ferrosa", "agent-memory"],
+  "extensions": {
+    "com.openai": {
+      "hooks": "./hooks/codex-hooks.json",
+      "onboardingSkill": "./skills/setup/SKILL.md",
+      "interface": {
+        "displayName": "Ferrosa Memory",
+        "shortDescription": "Durable, typed agent memory on Ferrosa",
+        "developerName": "Ferrosa",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"]
+      }
+    }
+  }
+}

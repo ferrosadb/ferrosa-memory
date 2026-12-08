@@ -1,0 +1,35 @@
+-- Keyspace-scope grants for the RUNTIME role of an auth-enabled cluster.
+-- Applied by `migration::apply_runtime_grants` as the ADMIN role, after every
+-- table migration has run (a per-table GRANT against a table that does not
+-- exist yet is an error, not a no-op, so ordering is load-bearing).
+--
+-- Why keyspace scope rather than one GRANT per table:
+--   * Ferrosa checks CREATE TABLE against `CREATE` on the KEYSPACE, so a
+--     table-scope CREATE grant cannot express "may create its own tables".
+--   * A `MODIFY` grant on the keyspace covers every table that exists now AND
+--     every table a later migration creates, so a new migration cannot ship a
+--     table the runtime role is denied on and only find out on first write
+--     (which is how `unauthorized: ferrosa_user lacks SELECT on
+--     agent_memory.consolidation_requests` shipped: the keyspace was created
+--     after the node seeded its own grants).
+--   * `MODIFY` is Ferrosa's single write permission; INSERT, UPDATE and DELETE
+--     all check it. There is no separate INSERT/UPDATE/DELETE permission to
+--     grant — issuing one is rejected with "unknown permission".
+--
+-- Deliberate consequence: `MODIFY` at keyspace scope also covers the
+-- graph-owned tables (typed_edges, folded_into, mentioned_in,
+-- co_occurs_with, supersedes, derived_edges_by_pred, derived_edges_by_src),
+-- which ddl/100_roles.cql deliberately withholds from the runtime role. The
+-- runtime never writes those tables through CQL — they are written by the
+-- graph engine — so the grant is not used, but it is no longer *denied*.
+-- Keeping it denied would require per-table grants, which cannot cover tables
+-- that do not exist yet.
+--
+-- `{keyspace}` and `{role}` are substituted by `migration::runtime_grant_statements`;
+-- the file is kept as data so the statement text is reviewable and diffable.
+USE {keyspace};
+
+GRANT CREATE ON KEYSPACE {keyspace} TO {role};
+GRANT ALTER ON KEYSPACE {keyspace} TO {role};
+GRANT SELECT ON KEYSPACE {keyspace} TO {role};
+GRANT MODIFY ON KEYSPACE {keyspace} TO {role};

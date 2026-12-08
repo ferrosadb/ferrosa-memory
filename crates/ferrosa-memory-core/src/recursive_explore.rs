@@ -105,12 +105,20 @@ pub async fn explore(
     let mut passes: usize = 0;
     let mut converged = false;
     let mut derived_facts_count: usize = 0;
+    let mut datalog_incomplete: Option<String> = None;
     let fusion_config = FusionConfig::default();
 
-    // Get warmth scores for fusion
-    let warmth_scores = warmth::get_warmth_scores(storage, ctx, session_id, rmh_config)
-        .await
-        .ok();
+    // Warmth only re-ranks, so exploring without it is a designed degradation
+    // — but a logged one, not a silent `.ok()`.
+    let warmth_scores = match warmth::get_warmth_scores(storage, ctx, session_id, rmh_config).await
+    {
+        Ok(scores) => Some(scores),
+        Err(error) => {
+            tracing::warn!(%session_id, error = %format!("{error:#}"),
+                "recursive_explore: warmth scores unavailable; fusing without warmth");
+            None
+        }
+    };
     let warmth_ref = warmth_scores.as_ref();
 
     // Pass 1: Search each sub-query
@@ -145,14 +153,43 @@ pub async fn explore(
 
         // Load session facts and evaluate Datalog rules
         let facts = datalog::load_session_facts(storage, ctx, session_id).await?;
-        let rules = datalog::load_effective_rules(storage, ctx, None).await?;
-        let (all_facts, derived) = datalog::evaluate(
+        let loaded = datalog::load_effective_rules(storage, ctx, None).await?;
+        // Discovery reads `related` and `reachable`. If a stored rule they
+        // depend on no longer loads, say so rather than report convergence.
+        if let Err(withheld) = loaded.refuse_if_withheld(&["related", "reachable"]) {
+            tracing::warn!(%session_id, %withheld,
+                "recursive_explore: Datalog discovery withheld; returning search results only");
+            datalog_incomplete = Some(withheld.to_string());
+            break;
+        }
+        let rules = loaded.rules;
+        // Checked, and the answer is surfaced (t_c16aac9a). A refused rule set
+        // or a truncated fixpoint used to be read as "no new entities", which
+        // this loop then reported as convergence.
+        let (all_facts, derived, completeness) = match datalog::evaluate_checked(
             &rules,
             &facts,
             datalog_config.max_iterations,
             datalog_config.max_facts,
-        );
+            jiff::Timestamp::now(),
+        ) {
+            Ok(evaluated) => evaluated,
+            Err(refused) => {
+                tracing::warn!(%session_id, %refused,
+                    "recursive_explore: Datalog discovery refused; returning search results only");
+                datalog_incomplete = Some(refused.to_string());
+                break;
+            }
+        };
         derived_facts_count = derived.len();
+        if let datalog::Completeness::Truncated { exhausted, stratum } = completeness {
+            let reason = format!(
+                "incomplete_evaluation: {exhausted:?} budget exhausted at stratum {stratum}"
+            );
+            tracing::warn!(%session_id, %reason,
+                "recursive_explore: Datalog discovery truncated; discoveries are a prefix");
+            datalog_incomplete = Some(reason);
+        }
 
         // Find entities related to our seed set via derived facts
         let mut new_entity_ids: HashSet<Uuid> = HashSet::new();
@@ -180,7 +217,8 @@ pub async fn explore(
         };
 
         if new_entity_ids.is_empty() || novelty < rmh_config.convergence_threshold {
-            converged = true;
+            // A prefix finding nothing new is not convergence.
+            converged = completeness.is_settled();
             break;
         }
 
@@ -193,6 +231,7 @@ pub async fn explore(
                 all_results.insert(
                     *new_id,
                     SearchResult {
+                        fetch_id: None,
                         id: *new_id,
                         source: "datalog_discovery".to_string(),
                         memory_kind: classify_memory_kind("entity", "datalog_discovery", None)
@@ -214,9 +253,13 @@ pub async fn explore(
         passes += 1;
     }
 
-    // Boost warmth for all returned entities
+    // Boost warmth for all returned entities. Best-effort, so a failure does
+    // not fail the exploration, but it is counted and logged once rather than
+    // discarded.
+    let mut boost_failures = 0usize;
+    let mut last_boost_error = None;
     for eid in all_results.keys() {
-        let _ = warmth::boost_on_access(
+        if let Err(error) = warmth::boost_on_access(
             storage,
             ctx,
             *eid,
@@ -224,7 +267,15 @@ pub async fn explore(
             &DecayZone::Knowledge,
             rmh_config,
         )
-        .await;
+        .await
+        {
+            boost_failures += 1;
+            last_boost_error = Some(format!("{error:#}"));
+        }
+    }
+    if let Some(error) = last_boost_error {
+        tracing::warn!(%session_id, boost_failures, total = all_results.len(), %error,
+            "recursive_explore: warmth boost failed for some returned entities");
     }
 
     // Sort results by score descending
@@ -241,6 +292,7 @@ pub async fn explore(
         passes,
         converged,
         derived_facts_count,
+        datalog_incomplete,
     })
 }
 
@@ -370,7 +422,7 @@ mod tests {
                     entity_embedding: None,
                     confidence: 0.9,
                     state: MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -391,6 +443,139 @@ mod tests {
             .unwrap();
         // Should have at least 1 pass
         assert!(result.passes >= 1);
+    }
+
+    /// A session with one entity and one edge, which the builtin rules derive
+    /// from.
+    async fn one_edge_session(storage: &MockStorage, ctx: &TenantContext, sid: Uuid) {
+        let e1 = Uuid::new_v4();
+        storage
+            .entity_put(
+                ctx,
+                &EntityEntry {
+                    tenant_id: ctx.tenant_id,
+                    entity_id: e1,
+                    session_id: sid,
+                    entity_name: "auth module".into(),
+                    entity_type: "concept".into(),
+                    context_snippet: "authentication module".into(),
+                    confidence: 0.9,
+                    state: MemoryState::Active,
+                    created_at: jiff::Timestamp::now(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .edge_co_occurs(ctx, e1, Uuid::new_v4(), sid, 1.0)
+            .await
+            .unwrap();
+    }
+
+    /// (t_c16aac9a) A truncated discovery pass is surfaced, and is never
+    /// reported as convergence.
+    #[tokio::test]
+    async fn a_truncated_discovery_pass_is_surfaced_not_dropped() {
+        let storage = MockStorage::new();
+        let ctx = test_ctx();
+        let sid = Uuid::new_v4();
+        one_edge_session(&storage, &ctx, sid).await;
+        let dl = DatalogConfig {
+            max_facts: 1,
+            ..Default::default()
+        };
+
+        let result = explore(
+            &storage,
+            &ctx,
+            sid,
+            "auth",
+            None,
+            &RmhConfig::default(),
+            &dl,
+        )
+        .await
+        .unwrap();
+        let reason = result
+            .datalog_incomplete
+            .as_deref()
+            .expect("a truncated pass must be reported");
+        assert!(reason.starts_with("incomplete_evaluation"), "{reason}");
+        assert!(!result.converged, "a prefix is not convergence");
+    }
+
+    /// (t_c16aac9a) A refused rule set is surfaced with its named reason.
+    #[tokio::test]
+    async fn a_refused_rule_set_is_surfaced_not_read_as_no_discoveries() {
+        // A serving process installed its approval mode at startup; loading
+        // the effective rule set reads it.
+        crate::enhanced_security::install_single_approver_for_tests();
+        let storage = MockStorage::new();
+        let ctx = test_ctx();
+        let sid = Uuid::new_v4();
+        one_edge_session(&storage, &ctx, sid).await;
+        let now = jiff::Timestamp::now();
+        storage
+            .rule_put(
+                &ctx,
+                &RuleEntry {
+                    tenant_id: ctx.tenant_id,
+                    rule_id: "legacy-paradox".into(),
+                    version: 1,
+                    name: "legacy-paradox".into(),
+                    family: "paradox".into(),
+                    state: RuleState::Active,
+                    rule_body: "paradox(X, X) :- co_occurs(X, _), not paradox(X, X).".into(),
+                    rule_weight: 1.0,
+                    incremental: false,
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+            .await
+            .unwrap();
+        // Approved straight into the log, as a rule approved before the
+        // write-time check existed would be.
+        storage
+            .approval_append(
+                &ctx,
+                &ApprovalEntry {
+                    tenant_id: ctx.tenant_id,
+                    approval_id: Uuid::now_v7(),
+                    artifact_kind: ArtifactKind::Rule,
+                    artifact_ref: "legacy-paradox".into(),
+                    decision: ApprovalDecision::Approved,
+                    review_note: None,
+                    reviewer: "legacy".into(),
+                    scope: "rule".into(),
+                    workspace_scope: None,
+                    session_scope: None,
+                    mirror_entity_id: Uuid::new_v4(),
+                    reviewed_version: Some(1),
+                    created_at: now,
+                },
+            )
+            .await
+            .unwrap();
+
+        let result = explore(
+            &storage,
+            &ctx,
+            sid,
+            "auth",
+            None,
+            &RmhConfig::default(),
+            &DatalogConfig::default(),
+        )
+        .await
+        .unwrap();
+        let reason = result
+            .datalog_incomplete
+            .as_deref()
+            .expect("a refused rule set must be reported");
+        assert!(reason.contains("unstratifiable_rule_set"), "{reason}");
+        assert!(!result.converged);
     }
 
     #[tokio::test]

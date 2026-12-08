@@ -10,9 +10,6 @@
           "minimum": 1,
           "type": "integer"
         },
-        "session_id": {
-          "type": "string"
-        },
         "threshold": {
           "description": "Minimum confidence threshold (default: 0.3)",
           "maximum": 1.0,
@@ -84,9 +81,6 @@
           },
           "minItems": 1,
           "type": "array"
-        },
-        "session_id": {
-          "type": "string"
         }
       },
       "required": [
@@ -156,10 +150,6 @@
         },
         "query": {
           "description": "Search query to explore recursively",
-          "type": "string"
-        },
-        "session_id": {
-          "description": "Session UUID",
           "type": "string"
         }
       },

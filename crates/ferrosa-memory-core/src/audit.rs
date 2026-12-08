@@ -30,7 +30,8 @@ pub async fn log_write(
         target_table: target_table.to_string(),
         target_id: target_id.to_string(),
         session_id,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
+        actor: None,
     };
     tracing::debug!(operation, target_table, target_id, "audit log entry");
     storage.audit_put(ctx, &entry).await?;
@@ -118,6 +119,7 @@ mod tests {
             anomaly_sigma_threshold: 3.0,
             audit_log_enabled: true,
             anomaly_alerts_enabled: true,
+            enhanced_security_mode: false,
         };
         assert!(!check_anomaly(5, 3.0, 1.0, &config, None));
     }
@@ -129,6 +131,7 @@ mod tests {
             anomaly_sigma_threshold: 3.0,
             audit_log_enabled: true,
             anomaly_alerts_enabled: true,
+            enhanced_security_mode: false,
         };
         assert!(check_anomaly(10, 3.0, 1.0, &config, None));
     }
@@ -140,6 +143,7 @@ mod tests {
             anomaly_sigma_threshold: 3.0,
             audit_log_enabled: true,
             anomaly_alerts_enabled: true,
+            enhanced_security_mode: false,
         };
         assert!(!check_anomaly(100, 3.0, 1.0, &config, None));
     }

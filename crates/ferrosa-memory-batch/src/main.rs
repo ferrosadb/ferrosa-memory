@@ -18,6 +18,7 @@
 
 use ferrosa_memory_core::batch;
 use ferrosa_memory_core::cql_storage::CqlStorage;
+use ferrosa_memory_core::embedding::EmbeddingTask;
 use ferrosa_memory_core::storage::Storage;
 use ferrosa_memory_core::types::TenantContext;
 use ferrosa_memory_core::warmth;
@@ -35,6 +36,34 @@ fn batch_cql_config(
         cql.password = admin_password;
     }
     cql
+}
+
+/// The graph API the batch's forget writes go through, from `[graph]`. The
+/// keyspace is the CQL one, as the server's is.
+fn batch_graph_config(
+    config: &ferrosa_memory_core::config::Config,
+) -> ferrosa_memory_core::graph::GraphConfig {
+    ferrosa_memory_core::graph::GraphConfig {
+        http_url: config.graph.http_url.clone(),
+        username: config.graph.username.clone(),
+        password: config.graph.password.clone(),
+        keyspace: config.ferrosa.keyspace.clone(),
+    }
+}
+
+/// CQL storage that can also make a forget's graph writes. A retention sweep
+/// purges expired retractions (`DETACH DELETE`) and rolls unfinished forgets
+/// forward (retract marks), all through the graph API; without a client every
+/// such tenant fails. A graph config that does not build is an error here,
+/// not a sweep that runs and fails tenant by tenant.
+fn batch_forget_storage(
+    storage: CqlStorage,
+    config: &ferrosa_memory_core::config::Config,
+) -> anyhow::Result<CqlStorage> {
+    let graph =
+        ferrosa_memory_core::graph::GraphClient::from_config(&batch_graph_config(config))
+            .map_err(|e| anyhow::anyhow!("[graph] config does not build a graph client: {e}"))?;
+    Ok(storage.with_graph_client(std::sync::Arc::new(graph)))
 }
 
 #[tokio::main]
@@ -312,48 +341,79 @@ async fn rename_entities(config: &ferrosa_memory_core::config::Config) -> anyhow
     Ok(())
 }
 
-/// Run automated decay pass + threshold-based forgetting.
+/// Run the forget retention sweep for every registered tenant, then the
+/// warmth decay pass for the configured tenant and session.
+///
+/// The sweep (purge expired retractions, roll forward unfinished forgets)
+/// used to run under a fresh random tenant, so it reached no real rows and
+/// logged `purged=0 recovered=0` as success. It now runs once per tenant in
+/// the tenant registry, and the job exits nonzero when any tenant failed.
 async fn run_decay_and_forget(config: &ferrosa_memory_core::config::Config) -> anyhow::Result<()> {
-    let storage = CqlStorage::connect(&batch_cql_config(config)).await?;
+    let storage = batch_forget_storage(
+        CqlStorage::connect(&batch_cql_config(config)).await?,
+        config,
+    )?;
+
+    let report = ferrosa_memory_core::forget::sweep_registered_tenants(
+        &storage,
+        "batch-decay-forget",
+        config.forget.retract_purge_days,
+        jiff::Timestamp::now(),
+    )
+    .await?;
+    let swept = report.swept.len();
+    let failed = report.failed.len();
+    tracing::info!(swept, failed, "retention sweep finished");
+
+    let decay = run_configured_decay(&storage, config).await;
+
+    anyhow::ensure!(
+        report.failed.is_empty(),
+        "retention sweep failed for {failed} of {} tenant(s): {}",
+        swept + failed,
+        report
+            .failed
+            .iter()
+            .map(|(tenant, error)| format!("{tenant}: {error}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    decay
+}
+
+/// Warmth decay and pruning are per session, so they run only for the tenant
+/// and session named in `[server]`. With either missing they are skipped and
+/// the skip is logged; a malformed id is an error. There is no random-id
+/// fallback: one reaches no rows and reports that as success.
+async fn run_configured_decay(
+    storage: &CqlStorage,
+    config: &ferrosa_memory_core::config::Config,
+) -> anyhow::Result<()> {
+    let (Some(tenant), Some(session)) = (
+        config.server.tenant_id.as_deref(),
+        config.server.session_id.as_deref(),
+    ) else {
+        tracing::warn!(
+            "warmth decay skipped: [server] tenant_id and session_id must both be set \
+             to name the partition to decay"
+        );
+        return Ok(());
+    };
     let ctx = TenantContext {
-        tenant_id: Uuid::new_v4(),
+        tenant_id: Uuid::parse_str(tenant)
+            .map_err(|e| anyhow::anyhow!("[server] tenant_id {tenant:?} is not a uuid: {e}"))?,
         session_origin: "batch-decay-forget".into(),
     };
+    let session_id = Uuid::parse_str(session)
+        .map_err(|e| anyhow::anyhow!("[server] session_id {session:?} is not a uuid: {e}"))?;
     let rmh = &config.rmh;
-    let session_id = config
-        .server
-        .session_id
-        .as_ref()
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .unwrap_or_else(Uuid::new_v4);
 
-    let decayed = warmth::run_decay_pass(&storage, &ctx, session_id, rmh).await?;
+    let decayed = warmth::run_decay_pass(storage, &ctx, session_id, rmh).await?;
     tracing::info!(decayed, "warmth decay applied");
 
     let pruned =
-        warmth::prune_forgotten(&storage, &ctx, session_id, rmh.forget_threshold, rmh).await?;
+        warmth::prune_forgotten(storage, &ctx, session_id, rmh.forget_threshold, rmh).await?;
     tracing::info!(pruned, "entities forgotten");
-
-    // Forget maintenance: hard-purge retractions whose restore window has
-    // elapsed. Runs on this job's cadence and only after a successful CQL
-    // connect above, so it is gated on being connected. Fail-soft inside the
-    // sweep (per-record), but a systemic failure (nothing purged) propagates.
-    let purged =
-        ferrosa_memory_core::forget::purge_expired_retractions(&storage, &ctx, chrono::Utc::now())
-            .await?;
-    tracing::info!(purged, "expired retractions purged");
-
-    // Replay any forget operations left in_progress by a crash mid-forget so
-    // the system converges (idempotent — completed journals are skipped).
-    let recovered = ferrosa_memory_core::forget::recover_unfinished_forgets(
-        &storage,
-        &ctx,
-        config.forget.retract_purge_days,
-        chrono::Utc::now(),
-    )
-    .await?;
-    tracing::info!(recovered, "unfinished forgets recovered");
-
     Ok(())
 }
 
@@ -510,17 +570,16 @@ async fn backfill_rich_entities(
     if phases.contains(&0) {
         let entity_batches = entities.len().div_ceil(concurrency);
         for (batch_index, chunk) in entities.chunks(concurrency).enumerate() {
-            let results = join_all(
-                chunk
-                    .iter()
-                    .map(|entity| embed_client.embed(&entity.entity_name)),
-            )
-            .await;
+            let results =
+                join_all(chunk.iter().map(|entity| {
+                    embed_client.embed(&entity.entity_name, EmbeddingTask::Document)
+                }))
+                .await;
             for (entity, result) in chunk.iter().zip(results) {
                 match result {
                     Ok(embedding) => {
                         if !dry_run {
-                            let now = chrono::Utc::now();
+                            let now = jiff::Timestamp::now();
                             if let Err(e) = storage
                                 .entity_update_embedding(
                                     &ctx,
@@ -575,7 +634,10 @@ async fn backfill_rich_entities(
                 if summary.trim().is_empty() {
                     return Ok(None);
                 }
-                embed_client.embed(summary).await.map(Some)
+                embed_client
+                    .embed(summary, EmbeddingTask::Document)
+                    .await
+                    .map(Some)
             }))
             .await;
             for (fold, result) in chunk.iter().zip(results) {
@@ -627,7 +689,12 @@ async fn backfill_rich_entities(
 
         let memo_batches = memos.len().max(1).div_ceil(concurrency);
         for (batch_index, chunk) in memos.chunks(concurrency).enumerate() {
-            let results = join_all(chunk.iter().map(|memo| embed_client.embed(&memo.result))).await;
+            let results = join_all(
+                chunk
+                    .iter()
+                    .map(|memo| embed_client.embed(&memo.result, EmbeddingTask::Document)),
+            )
+            .await;
             for (memo, result) in chunk.iter().zip(results) {
                 match result {
                     Ok(embedding) => {
@@ -699,7 +766,7 @@ async fn backfill_rich_entities(
         {
             working.description = Some(desc);
             working.context_snippet = orig;
-            working.updated_at = Some(chrono::Utc::now());
+            working.updated_at = Some(jiff::Timestamp::now());
             changed = true;
             p1_migrated += 1;
         }
@@ -709,10 +776,10 @@ async fn backfill_rich_entities(
             && let Some(ref desc) = working.description
             && (working.description_embedding.is_none() || force)
         {
-            match embed_client.embed(desc).await {
+            match embed_client.embed(desc, EmbeddingTask::Document).await {
                 Ok(v) => {
                     working.description_embedding = Some(v);
-                    working.updated_at = Some(chrono::Utc::now());
+                    working.updated_at = Some(jiff::Timestamp::now());
                     changed = true;
                     p2_embedded += 1;
                 }
@@ -796,6 +863,22 @@ fn next_guideline_version(current: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The retention sweep's graph writes reach the graph API of the
+    // configured cluster and keyspace, as the server's do.
+    #[test]
+    fn the_sweep_storage_takes_its_graph_api_from_the_config() {
+        let config = ferrosa_memory_core::config::parse_config(
+            "[ferrosa]\ncontact_points = [\"localhost:9042\"]\nkeyspace = \"tenant_ks\"\n\
+             [graph]\nhttp_url = \"http://graph.example:7474\"\nusername = \"g\"\npassword = \"p\"\n",
+        )
+        .unwrap();
+        let graph = batch_graph_config(&config);
+        assert_eq!(graph.http_url, "http://graph.example:7474");
+        assert_eq!(graph.username, "g");
+        assert_eq!(graph.password, "p");
+        assert_eq!(graph.keyspace, "tenant_ks");
+    }
 
     #[test]
     fn version_increment() {

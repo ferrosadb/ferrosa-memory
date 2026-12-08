@@ -3,13 +3,15 @@
 //! Provides an HTTP server that accepts MCP JSON-RPC requests via POST
 //! and streams responses. Supports HTTP Basic auth for tenant identification.
 //!
-//! Last revised: 2026-07-17
-//! Last changed: Added Streamable HTTP task subscriptions for session and workspace resources.
+//! Last revised: 2026-10-20
+//! Last changed: Added persistent search review and reserved relevant skills.
 //!
 //! ## Endpoints
 //!
 //! - `POST /mcp` — JSON-RPC request/response and Streamable HTTP subscription streams
 //! - `GET /metrics` — Prometheus metrics scrape
+//! - `GET /version` — `{"version": "<semver>", "git_sha": "<sha>" | null}` (no auth)
+//! - `GET /health` — plain-text `ok` (no auth)
 //! - `GET /healthz/live` — Liveness check
 //! - `GET /healthz/ready` — Readiness check
 //! - `GET /viz` — Memory graph visualizer HTML (served on viz port)
@@ -91,13 +93,22 @@ fn origin_for_host(scheme: &str, host: &str, port: u16) -> String {
     format!("{scheme}://{host}:{port}")
 }
 
+/// Optional sanitized readiness snapshot provider.
+pub type ReadinessReporter = dyn Fn() -> crate::readiness::ReadinessReport + Send + Sync;
+
 /// Credential validator: takes (username, password), returns tenant_id if valid.
 pub type CredentialValidator = dyn Fn(&str, &str) -> Option<uuid::Uuid> + Send + Sync;
 
+/// Answers `/healthz/ready`: `Ok(())` when ready, otherwise the unmet
+/// condition. The 503 body names it, so "not ready" for hours is diagnosable
+/// without the daemon's log (t_8056ef46).
+pub type ReadinessChecker = dyn Fn() -> Result<(), String> + Send + Sync;
+
 struct ConnectionContext<'a> {
+    readiness_reporter: Option<&'a ReadinessReporter>,
     metrics: &'a MemoryMetrics,
     credential_validator: &'a CredentialValidator,
-    readiness_checker: &'a (dyn Fn() -> bool + Send + Sync),
+    readiness_checker: &'a ReadinessChecker,
     shell_routes: &'a ShellRouteConfig,
     session: &'a dispatch::SessionState,
     request_budget: std::time::Duration,
@@ -268,6 +279,7 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> anyhow::Result<tokio_ru
     use std::fs::File;
     use std::io::BufReader;
     use tokio_rustls::rustls;
+    use tokio_rustls::rustls::pki_types::pem::{self, PemObject};
 
     // reqwest and tokio-rustls can pull rustls into the same test/runtime
     // graph with multiple crypto-provider features enabled. Pick one
@@ -278,7 +290,7 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> anyhow::Result<tokio_ru
         .map_err(|e| anyhow::anyhow!("failed to open cert file {cert_path}: {e}"))?;
     let mut cert_reader = BufReader::new(cert_file);
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_reader)
+        rustls::pki_types::CertificateDer::pem_reader_iter(&mut cert_reader)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| anyhow::anyhow!("failed to parse certificates: {e}"))?;
 
@@ -289,9 +301,13 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> anyhow::Result<tokio_ru
     let key_file = File::open(key_path)
         .map_err(|e| anyhow::anyhow!("failed to open key file {key_path}: {e}"))?;
     let mut key_reader = BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| anyhow::anyhow!("failed to parse private key: {e}"))?
-        .ok_or_else(|| anyhow::anyhow!("no private key found in {key_path}"))?;
+    let key =
+        rustls::pki_types::PrivateKeyDer::from_pem_reader(&mut key_reader).map_err(
+            |e| match e {
+                pem::Error::NoItemsFound => anyhow::anyhow!("no private key found in {key_path}"),
+                e => anyhow::anyhow!("failed to parse private key: {e}"),
+            },
+        )?;
 
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -309,7 +325,7 @@ pub struct HttpConfig {
     pub require_tls: bool,
     pub cert_path: Option<String>,
     pub key_path: Option<String>,
-    pub readiness_checker: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub readiness_checker: Arc<ReadinessChecker>,
     pub shell_routes: ShellRouteConfig,
     pub session: Arc<dispatch::SessionState>,
     /// Connections allowed per minute per client IP before HTTP 429. `None`
@@ -356,6 +372,18 @@ pub async fn serve_http<S: Storage + OperatorQuerySurface + 'static>(
     storage: Arc<S>,
     metrics: Arc<MemoryMetrics>,
     credential_validator: Arc<CredentialValidator>,
+) -> anyhow::Result<()> {
+    serve_http_with_readiness_report(config, storage, metrics, credential_validator, None).await
+}
+
+/// Serve HTTP with an optional structured readiness snapshot. Existing callers
+/// retain the readiness callback and text responses through `serve_http`.
+pub async fn serve_http_with_readiness_report<S: Storage + OperatorQuerySurface + 'static>(
+    config: HttpConfig,
+    storage: Arc<S>,
+    metrics: Arc<MemoryMetrics>,
+    credential_validator: Arc<CredentialValidator>,
+    readiness_reporter: Option<Arc<ReadinessReporter>>,
 ) -> anyhow::Result<()> {
     let tls_acceptor = if config.require_tls {
         let cert = config.cert_path.as_deref().ok_or_else(|| {
@@ -445,6 +473,7 @@ pub async fn serve_http<S: Storage + OperatorQuerySurface + 'static>(
         let metrics = Arc::clone(&metrics);
         let validator = Arc::clone(&credential_validator);
         let readiness = readiness.clone();
+        let readiness_reporter = readiness_reporter.clone();
         let acceptor = tls_acceptor.clone();
         let shell_routes = shell_routes.clone();
         let session = Arc::clone(&session);
@@ -464,6 +493,7 @@ pub async fn serve_http<S: Storage + OperatorQuerySurface + 'static>(
                                 metrics: &metrics,
                                 credential_validator: validator.as_ref(),
                                 readiness_checker: readiness.as_ref(),
+                                readiness_reporter: readiness_reporter.as_deref(),
                                 shell_routes: &shell_routes,
                                 session: session.as_ref(),
                                 request_budget,
@@ -485,6 +515,7 @@ pub async fn serve_http<S: Storage + OperatorQuerySurface + 'static>(
                             metrics: &metrics,
                             credential_validator: validator.as_ref(),
                             readiness_checker: readiness.as_ref(),
+                            readiness_reporter: readiness_reporter.as_deref(),
                             shell_routes: &shell_routes,
                             session: session.as_ref(),
                             request_budget,
@@ -554,7 +585,7 @@ async fn serve_one_connection<S, T>(
     storage: &S,
     metrics: &MemoryMetrics,
     credential_validator: &CredentialValidator,
-    readiness_checker: &(dyn Fn() -> bool + Send + Sync),
+    readiness_checker: &ReadinessChecker,
     shell_routes: &ShellRouteConfig,
 ) -> anyhow::Result<()>
 where
@@ -569,6 +600,7 @@ where
             metrics,
             credential_validator,
             readiness_checker,
+            readiness_reporter: None,
             shell_routes,
             session: &session,
             request_budget: DEFAULT_REQUEST_BUDGET,
@@ -666,6 +698,21 @@ async fn handle_connection_rw<
     .await?
     {
         return Ok(keep_alive);
+    }
+
+    if method == "GET"
+        && path == "/healthz/ready"
+        && let Some(reporter) = connection.readiness_reporter
+    {
+        let report = reporter();
+        let status = if report.ready {
+            "200 OK"
+        } else {
+            "503 Service Unavailable"
+        };
+        let response = json_response(status, &serde_json::to_string(&report)?);
+        stream.write_all(response.as_bytes()).await?;
+        return Ok(!close_requested);
     }
 
     let response = match tokio::time::timeout(
@@ -1117,7 +1164,7 @@ async fn handle_http_request<S: Storage + OperatorQuerySurface>(
     storage: &S,
     metrics: &MemoryMetrics,
     credential_validator: &CredentialValidator,
-    readiness_checker: &(dyn Fn() -> bool + Send + Sync),
+    readiness_checker: &ReadinessChecker,
     shell_routes: &ShellRouteConfig,
 ) -> anyhow::Result<String> {
     let session = dispatch::SessionState::default();
@@ -1145,7 +1192,7 @@ async fn handle_http_request_with_session<S: Storage + OperatorQuerySurface>(
     storage: &S,
     metrics: &MemoryMetrics,
     credential_validator: &CredentialValidator,
-    readiness_checker: &(dyn Fn() -> bool + Send + Sync),
+    readiness_checker: &ReadinessChecker,
     shell_routes: &ShellRouteConfig,
     session: &dispatch::SessionState,
 ) -> anyhow::Result<String> {
@@ -1196,11 +1243,21 @@ async fn handle_http_request_with_session<S: Storage + OperatorQuerySurface>(
 
     match (method, path) {
         ("GET", "/health") | ("GET", "/healthz/live") => Ok(text_response("200 OK", "ok")),
+        // Unauthenticated, like /health: build-time values only, and an
+        // unknown commit is `null`, never a placeholder.
+        ("GET", "/version") => Ok(json_response(
+            "200 OK",
+            &crate::telemetry::version_json().to_string(),
+        )),
         ("GET", "/healthz/ready") => {
-            if readiness_checker() {
-                Ok(text_response("200 OK", "ready"))
-            } else {
-                Ok(text_response("503 Service Unavailable", "not ready"))
+            match readiness_checker() {
+                Ok(()) => Ok(text_response("200 OK", "ready")),
+                // "not ready" stays the prefix: installers and healthchecks
+                // match on it.
+                Err(reason) => Ok(text_response(
+                    "503 Service Unavailable",
+                    &format!("not ready: {reason}"),
+                )),
             }
         }
         ("GET", "/metrics") => {
@@ -1234,10 +1291,17 @@ async fn handle_http_request_with_session<S: Storage + OperatorQuerySurface>(
                 &serde_json::json!({ "emitted": uri }).to_string(),
             ))
         }
+        ("POST", "/admin/tenants") => {
+            Ok(handle_register_tenant(headers, body, storage, session).await)
+        }
         ("POST", "/mcp") => {
-            let ctx = match authenticate_from_headers(headers, credential_validator) {
+            // The public server serves local principals only: Basic auth
+            // names the tenant. The gateway-principal path (signed
+            // assertions, grant re-checks) is coordinator territory and is
+            // not part of this tree.
+            let ctx = match authenticate_tenant(headers, credential_validator) {
                 Ok(ctx) => ctx,
-                Err(_) => return Ok(unauthorized_response()),
+                Err(response) => return Ok(response),
             };
 
             let rpc_request: serde_json::Value =
@@ -1325,7 +1389,7 @@ async fn handle_http_request_with_session<S: Storage + OperatorQuerySurface>(
         // reachability + cluster_info (best-effort). No secrets are included.
         ("GET", "/introspect") => {
             let info = &session.system_info;
-            let reachable = readiness_checker();
+            let reachable = readiness_checker().is_ok();
             let ferrosa = if reachable {
                 match storage.cluster_info(&info.keyspace).await {
                     Ok(ci) => serde_json::json!({
@@ -2280,6 +2344,7 @@ async fn handle_config_tunables_put(
     body: &str,
 ) -> anyhow::Result<String> {
     let payload = parse_json_body(body)?;
+    let _edit = session.config_edits.lock().await;
 
     if let Some(judge_payload) = payload.get("judge").filter(|v| !v.is_null()) {
         let mut judge = session.judge_config.lock().await;
@@ -2295,35 +2360,7 @@ async fn handle_config_tunables_put(
             .store(limit, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(s) = payload.get("search").filter(|v| !v.is_null()) {
-        let mut search = session.search.lock().await;
-        search.rerank_min_candidates = opt_u64_in_range(
-            s,
-            "rerank_min_candidates",
-            search.rerank_min_candidates as u64,
-            1,
-            50,
-        )? as usize;
-        search.rerank_max_candidates = opt_u64_in_range(
-            s,
-            "rerank_max_candidates",
-            search.rerank_max_candidates as u64,
-            search.rerank_min_candidates as u64,
-            50,
-        )? as usize;
-        search.rerank_batch_size = opt_u64_in_range(
-            s,
-            "rerank_batch_size",
-            search.rerank_batch_size as u64,
-            1,
-            50,
-        )? as usize;
-        search.rerank_min_score_coverage = opt_u64_in_range(
-            s,
-            "rerank_min_score_coverage",
-            search.rerank_min_score_coverage as u64,
-            1,
-            50,
-        )? as usize;
+        crate::search_tuning::update_locked(session, s, false).await?;
     }
     if let Some(f) = payload.get("forget").filter(|v| !v.is_null()) {
         let mut forget = session.forget.lock().await;
@@ -2701,7 +2738,7 @@ async fn handle_operator_request<S: Storage + OperatorQuerySurface>(
                         "rule_body": rule["rule_body"].clone(),
                         "rule_weight": rule.get("rule_weight").cloned().unwrap_or(Value::Null),
                         "state": rule["state"].clone(),
-                        "updated_at": chrono::Utc::now(),
+                        "updated_at": jiff::Timestamp::now(),
                         "enabled": rule["state"].as_str().unwrap_or("active") == "active",
                     })
                 })
@@ -2753,7 +2790,7 @@ async fn handle_operator_request<S: Storage + OperatorQuerySurface>(
                         "rule_body": rule["rule_body"].clone(),
                         "rule_weight": rule.get("rule_weight").cloned().unwrap_or(Value::Null),
                         "state": rule["state"].clone(),
-                        "updated_at": chrono::Utc::now(),
+                        "updated_at": jiff::Timestamp::now(),
                         "enabled": rule["state"].as_str().unwrap_or("active") == "active",
                     })
                 })
@@ -5111,6 +5148,14 @@ fn authenticate_from_headers(
     headers: &[(String, String)],
     validator: &CredentialValidator,
 ) -> anyhow::Result<TenantContext> {
+    let (username, password) = credentials_from_headers(headers)?;
+    auth::authenticate_http(&username, &password, |u, p| validator(u, p))
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// The `(username, password)` an `Authorization` header carries: Basic,
+/// `Bearer user:pass`, or `Bearer base64(user:pass)`.
+fn credentials_from_headers(headers: &[(String, String)]) -> anyhow::Result<(String, String)> {
     let auth_header = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
@@ -5136,9 +5181,53 @@ fn authenticate_from_headers(
     let (username, password) = decoded
         .split_once(':')
         .ok_or_else(|| anyhow::anyhow!("invalid auth credential format"))?;
+    Ok((username.to_string(), password.to_string()))
+}
 
-    auth::authenticate_http(username, password, |u, p| validator(u, p))
-        .map_err(|e| anyhow::anyhow!("{e}"))
+/// Authenticate the local tenant principal for `/mcp`.
+///
+/// The public server serves the local machine: Basic auth names the tenant.
+/// A signed gateway assertion is coordinator territory and is refused here —
+/// a caller that sends one is told so rather than having it ignored.
+fn authenticate_tenant(
+    headers: &[(String, String)],
+    validator: &CredentialValidator,
+) -> Result<TenantContext, String> {
+    if header_value(headers, "Fmem-Assertion").is_some() {
+        tracing::warn!("refused Fmem-Assertion: this server serves local principals only");
+        return Err(json_response(
+            "401 Unauthorized",
+            &serde_json::json!({
+                "error": {"code": "gateway_assertion_unsupported",
+                        "message": "Fmem-Assertion is a coordinator credential; this server serves local principals."}
+            }).to_string(),
+        ));
+    }
+    authenticate_from_headers(headers, validator).map_err(|_| unauthorized_response())
+}
+
+#[derive(serde::Deserialize)]
+struct RegisterTenantBody {
+    tenant_id: Uuid,
+    kind: String,
+}
+
+/// `POST /admin/tenants` — tenant registration is the coordinator's
+/// registrar's job. This server serves the local machine and does not accept
+/// registrations over HTTP; the refusal names where the credential lives.
+async fn handle_register_tenant<S: crate::storage::Storage>(
+    _headers: &[(String, String)],
+    _body: &str,
+    _storage: &S,
+    _session: &dispatch::SessionState,
+) -> String {
+    json_response(
+        "401 Unauthorized",
+        &serde_json::json!({
+            "error": {"code": "registration_not_served",
+                    "message": "Tenant registration is coordinator work; this server serves local principals only."}
+        }).to_string(),
+    )
 }
 
 /// Minimal base64 decode (standard alphabet, no padding required).
@@ -5290,6 +5379,8 @@ fn parse_http_request(raw: &str) -> anyhow::Result<ParsedRequest<'_>> {
     Ok((method, path, headers, body))
 }
 
+#[cfg(test)]
+#[path = "http_gateway_tests.rs"]
 #[cfg(test)]
 mod tests {
     /// An unauthenticated viz request is refused by the gate in FRONT of the
@@ -6057,7 +6148,7 @@ mod tests {
         };
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         for (entity_id, entity_name) in [(a, "alpha"), (b, "beta")] {
             storage
@@ -6137,7 +6228,7 @@ mod tests {
     }
 
     fn make_typed_edges(count: usize) -> Vec<crate::types::TypedEdge> {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         (0..count)
             .map(|i| crate::types::TypedEdge {
                 tenant_id: Uuid::from_u128(1),
@@ -6428,7 +6519,7 @@ mod tests {
         };
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         for (entity_id, name) in [(a, "alpha"), (b, "beta")] {
             storage
                 .entity_put(
@@ -6742,7 +6833,7 @@ mod tests {
             key_path: None,
             rate_limit_per_minute: Some(50),
             rate_limit_overrides: std::collections::HashMap::new(),
-            readiness_checker: Arc::new(|| true),
+            readiness_checker: Arc::new(|| Ok(())),
             shell_routes: ShellRouteConfig::default(),
             session: Arc::new(dispatch::SessionState::default()),
         };
@@ -6759,7 +6850,7 @@ mod tests {
             key_path: Some("/etc/ssl/key.pem".into()),
             rate_limit_per_minute: Some(50),
             rate_limit_overrides: std::collections::HashMap::new(),
-            readiness_checker: Arc::new(|| true),
+            readiness_checker: Arc::new(|| Ok(())),
             shell_routes: ShellRouteConfig::default(),
             session: Arc::new(dispatch::SessionState::default()),
         };
@@ -6780,13 +6871,20 @@ mod tests {
             &storage,
             &metrics,
             &|_, _| None,
-            &|| false,
+            &|| Err("schema migrations incomplete (last failure: migration 75)".into()),
             &ShellRouteConfig::default(),
         )
         .await
         .unwrap();
         assert!(response.starts_with("HTTP/1.1 503 Service Unavailable"));
+        // The "not ready" prefix stays: callers match on it.
         assert!(response.contains("not ready"));
+        // t_8056ef46: the body names the unmet condition.
+        assert!(
+            response
+                .ends_with("not ready: schema migrations incomplete (last failure: migration 75)"),
+            "{response}"
+        );
     }
 
     #[tokio::test]
@@ -6801,7 +6899,7 @@ mod tests {
             &storage,
             &metrics,
             &|_, _| None,
-            &|| false,
+            &|| Err("no CQL session".into()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -6826,7 +6924,7 @@ mod tests {
             &storage,
             &metrics,
             &|_, _| None,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -6871,7 +6969,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -6920,7 +7018,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -6971,7 +7069,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -7134,7 +7232,8 @@ mod tests {
                 ConnectionContext {
                     metrics: &metrics,
                     credential_validator: &valid_credentials,
-                    readiness_checker: &|| true,
+                    readiness_checker: &|| Ok(()),
+                    readiness_reporter: None,
                     shell_routes: &ShellRouteConfig::default(),
                     session: session_for_server.as_ref(),
                     request_budget: DEFAULT_REQUEST_BUDGET,
@@ -7202,7 +7301,7 @@ mod tests {
             &MockStorage::new(),
             &MemoryMetrics::new().unwrap(),
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
             session.as_ref(),
         )
@@ -7282,7 +7381,7 @@ mod tests {
                 &storage,
                 &metrics,
                 &valid_credentials,
-                &|| true,
+                &|| Ok(()),
                 &ShellRouteConfig::default(),
                 session.as_ref(),
             )
@@ -7315,7 +7414,8 @@ mod tests {
                 ConnectionContext {
                     metrics: &MemoryMetrics::new().unwrap(),
                     credential_validator: &valid_credentials,
-                    readiness_checker: &|| true,
+                    readiness_checker: &|| Ok(()),
+                    readiness_reporter: None,
                     shell_routes: &ShellRouteConfig::default(),
                     session: session_for_server.as_ref(),
                     request_budget: DEFAULT_REQUEST_BUDGET,
@@ -7368,7 +7468,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
             session.as_ref(),
         )
@@ -7448,7 +7548,8 @@ mod tests {
                 ConnectionContext {
                     metrics: &metrics,
                     credential_validator: &valid_credentials,
-                    readiness_checker: &|| true,
+                    readiness_checker: &|| Ok(()),
+                    readiness_reporter: None,
                     shell_routes: &ShellRouteConfig::default(),
                     session: session_for_server.as_ref(),
                     request_budget: DEFAULT_REQUEST_BUDGET,
@@ -7554,7 +7655,8 @@ mod tests {
                 ConnectionContext {
                     metrics: &metrics,
                     credential_validator: &valid_credentials,
-                    readiness_checker: &|| true,
+                    readiness_checker: &|| Ok(()),
+                    readiness_reporter: None,
                     shell_routes: &ShellRouteConfig::default(),
                     session: session_for_server.as_ref(),
                     request_budget: DEFAULT_REQUEST_BUDGET,
@@ -7665,7 +7767,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -7712,7 +7814,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -7753,7 +7855,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -7805,7 +7907,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -7852,7 +7954,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -7893,7 +7995,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -7918,7 +8020,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -7939,7 +8041,7 @@ mod tests {
                 &storage,
                 &metrics,
                 &valid_credentials,
-                &|| true,
+                &|| Ok(()),
                 &ShellRouteConfig::default(),
             )
             .await
@@ -7961,7 +8063,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -7985,7 +8087,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8012,7 +8114,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8034,7 +8136,7 @@ mod tests {
             &storage,
             &metrics,
             &valid_credentials,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8057,7 +8159,7 @@ mod tests {
             &storage,
             &metrics,
             &|_, _| None,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8088,7 +8190,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8119,7 +8221,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8147,7 +8249,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8192,7 +8294,7 @@ mod tests {
                 &storage,
                 &metrics,
                 &|_, _| None,
-                &|| true,
+                &|| Ok(()),
                 &ShellRouteConfig::default(),
             )
             .await
@@ -8224,7 +8326,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8256,7 +8358,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8287,7 +8389,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8321,7 +8423,7 @@ mod tests {
             &storage,
             &metrics,
             &validator,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
             &session,
         )
@@ -8340,7 +8442,7 @@ mod tests {
             &storage,
             &metrics,
             &validator,
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
             &session,
         )
@@ -8379,7 +8481,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8414,7 +8516,7 @@ mod tests {
                 dst_id: b,
                 weight: 1.0,
                 metadata: None,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
             TypedEdge {
                 tenant_id: ctx.tenant_id,
@@ -8424,7 +8526,7 @@ mod tests {
                 dst_id: c,
                 weight: 1.0,
                 metadata: None,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         ] {
             storage.typed_edge_put(&ctx, &edge).await.unwrap();
@@ -8443,7 +8545,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8478,8 +8580,8 @@ mod tests {
             fixed_arguments: serde_json::json!({}),
             args_templates: serde_json::json!({}),
             status: crate::types::ClaimStatus::Approved,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
         };
         storage.alias_put(&ctx, &seeded).await.unwrap();
         storage
@@ -8504,7 +8606,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8526,7 +8628,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8558,8 +8660,8 @@ mod tests {
             rule_body: r#"related(X, Z) :- edge(X, "shortcut", Z)."#.into(),
             rule_weight: 1.0,
             incremental: false,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
         };
         storage.rule_put(&ctx, &rule).await.unwrap();
 
@@ -8577,7 +8679,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8600,13 +8702,29 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
         .unwrap();
-        assert!(approve_response.starts_with("HTTP/1.1 200 OK"));
-        assert!(approve_response.contains("\"decision\":\"approved\""));
+        // The workbench authenticates with the same HTTP Basic credentials an
+        // agent uses, so it is not a person's channel and cannot approve
+        // (t_1e3244f0). The refusal is by name, never a 200.
+        assert!(
+            !approve_response.starts_with("HTTP/1.1 200 OK"),
+            "{approve_response}"
+        );
+        assert!(
+            approve_response.contains("human_approval_required"),
+            "{approve_response}"
+        );
+        assert!(
+            storage
+                .approval_latest(&ctx, "rule", "rule-http-test")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let deprecate_response = handle_http_request(
             "POST",
@@ -8622,7 +8740,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8658,8 +8776,8 @@ mod tests {
                         rule_body: format!("{family}(X, Y) :- edge(X, \"{family}\", Y)."),
                         rule_weight: 1.0,
                         incremental: false,
-                        created_at: chrono::Utc::now(),
-                        updated_at: chrono::Utc::now(),
+                        created_at: jiff::Timestamp::now(),
+                        updated_at: jiff::Timestamp::now(),
                     },
                 )
                 .await
@@ -8680,7 +8798,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8692,6 +8810,9 @@ mod tests {
 
     #[tokio::test]
     async fn workbench_summary_reports_ready_when_storage_queries_succeed() {
+        // A serving process installed its approval mode at startup; the
+        // summary's rule count reads it.
+        crate::enhanced_security::install_single_approver_for_tests();
         let metrics = MemoryMetrics::new().unwrap();
         let storage = MockStorage::new();
         let headers = vec![(
@@ -8717,7 +8838,7 @@ mod tests {
                     context_snippet: "summary".into(),
                     entity_embedding: None,
                     confidence: 1.0,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     state: crate::types::MemoryState::Active,
                     description: None,
                     description_embedding: None,
@@ -8744,8 +8865,8 @@ mod tests {
                     rule_body: r#"related(X, Y) :- edge(X, "related", Y)."#.into(),
                     rule_weight: 1.0,
                     incremental: false,
-                    created_at: chrono::Utc::now(),
-                    updated_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
+                    updated_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -8778,7 +8899,7 @@ mod tests {
                     context_snippet: "approval".into(),
                     entity_embedding: None,
                     confidence: 1.0,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     state: crate::types::MemoryState::Active,
                     description: None,
                     description_embedding: None,
@@ -8809,7 +8930,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8839,7 +8960,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -8921,7 +9042,7 @@ mod tests {
                         None
                     }
                 },
-                &|| true,
+                &|| Ok(()),
                 &ShellRouteConfig::default(),
             )
             .await
@@ -8963,7 +9084,7 @@ mod tests {
                 dst_id: b,
                 weight: 1.0,
                 metadata: None,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
             TypedEdge {
                 tenant_id: ctx.tenant_id,
@@ -8973,7 +9094,7 @@ mod tests {
                 dst_id: c,
                 weight: 1.0,
                 metadata: None,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         ] {
             storage.typed_edge_put(&ctx, &edge).await.unwrap();
@@ -8994,7 +9115,7 @@ mod tests {
                     None
                 }
             },
-            &|| true,
+            &|| Ok(()),
             &ShellRouteConfig::default(),
         )
         .await
@@ -9025,7 +9146,7 @@ mod tests {
                         None
                     }
                 },
-                &|| true,
+                &|| Ok(()),
                 &ShellRouteConfig::default(),
             )
             .await
@@ -9120,7 +9241,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }
     }
@@ -9140,7 +9261,7 @@ mod tests {
             dst_id: dst,
             weight: 1.0,
             metadata: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 
@@ -9197,10 +9318,10 @@ mod tests {
                 src_id: e1,
                 edge_type: "next_turn".into(),
                 dst_id: e2,
-                relation_time: chrono::Utc::now(),
+                relation_time: jiff::Timestamp::now(),
                 ordinal: 0,
                 metadata: format!("session_id={sid}"),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             });
 
         let snap = build_snapshot(&storage, &ctx, sid, VizSnapshotScope::SessionOnly).await;
@@ -9338,6 +9459,7 @@ mod tests {
             target: e2,
             edge_type: "CO_OCCURS".to_string(),
             session_id: nil,
+            entity_id: None,
         });
 
         let snap = build_snapshot(&storage, &ctx, nil, VizSnapshotScope::SessionOnly).await;
