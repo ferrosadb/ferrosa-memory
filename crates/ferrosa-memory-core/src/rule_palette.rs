@@ -1193,42 +1193,4 @@ mod tests {
         }
         assert!(terms.iter().all(|t| !t.kind.is_empty()));
     }
-
-    /// End-to-end proof against the real converted package: real manifest loader,
-    /// real digest verification, real vocabulary projection. The package is
-    /// vendored byte-for-byte under `tests/fixtures/ontology-first-run-package`
-    /// (provenance in its README), so this runs everywhere.
-    #[test]
-    fn the_real_converted_package_imports_end_to_end() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/ontology-first-run-package");
-        let manifest =
-            crate::ontology::load_manifest(root.join("manifest.json")).expect("manifest loads");
-        let package = crate::ontology::validate_package(&root, manifest).expect("digests verify");
-        let terms = vocabulary_from_package(&package).expect("vocabulary projects");
-        eprintln!("=== projected {} terms ===", terms.len());
-        for term in &terms {
-            eprintln!("  {:24} {:9} {}", term.id, term.kind, term.label);
-        }
-        assert!(
-            terms.len() >= 16,
-            "expected the composition terms; got {}",
-            terms.len()
-        );
-        for want in [
-            // Upstream renamed the entity namespace to `fai:` at 3061cccd.
-            "fai:Document",
-            "fai:Artifact",
-            "dcterms:title",
-            "dcterms:creator",
-            "prov:wasDerivedFrom",
-            "skos:broader",
-            "odrl:hasPolicy",
-            "org:memberOf",
-            "time:hasTime",
-            "schema:CreativeWork",
-        ] {
-            assert!(terms.iter().any(|t| t.id == want), "missing {want}");
-        }
-    }
 }

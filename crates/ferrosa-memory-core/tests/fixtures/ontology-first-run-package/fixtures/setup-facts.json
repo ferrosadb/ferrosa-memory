@@ -1,8 +1,0 @@
-{
-  "facts": [
-    ["component", "memory"],
-    ["configured", "memory", "true"],
-    ["health", "memory", "healthy"]
-  ],
-  "expected": ["first_run", "memory", "ready"]
-}

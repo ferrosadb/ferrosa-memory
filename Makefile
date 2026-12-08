@@ -117,13 +117,3 @@ test-all: test-unit test-contracts test-integration test-system test-property te
 test-coverage-gap:
 	$(PYTHON) scripts/coverage_gap.py specs/test-specification.md crates/ferrosa-memory-core/tests tests
 
-# The open-source stack in a Lima VM, built from source (vm/oss/README.md).
-# FERROSA_SRC is the Ferrosa checkout to build; default ../ferrosa.
-.PHONY: vm-oss-up vm-oss-smoke vm-oss-evals
-FERROSA_SRC ?= ../ferrosa
-vm-oss-up:
-	vm/oss/up.sh --ferrosa-src "$(FERROSA_SRC)"
-vm-oss-smoke:
-	vm/oss/smoke.sh
-vm-oss-evals:
-	vm/oss/run-evals.sh
