@@ -9,7 +9,6 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::{enrollment, servers, system};
-use ferrosa_memory_p2p::peer_cli;
 
 /// What the operator named on the command line: `--console` and `--system`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -99,7 +98,7 @@ pub fn select_enrollment(
             system.port
         );
     }
-    let identity = peer_cli::load_identity(&key_path)
+    let identity = ferrosa_memory_core::device_key::load_identity(&key_path)
         .with_context(|| format!("reading {}", key_path.display()))?;
     let fingerprint = identity.public_identity().public_key_fingerprint.0;
     let located = enrollment::load_all(root, &system, Some(&fingerprint))?;

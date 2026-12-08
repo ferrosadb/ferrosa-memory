@@ -14,6 +14,54 @@
 //! reads, a file the mux would refuse is refused here too, and no output path
 //! carries the password.
 
+/// This process's effective uid, and the private-directory check the credential
+/// store needs. Inlined from the broker's socket module (private) so the public
+/// CLI does not depend on it for two small filesystem facts.
+mod owner {
+    use std::io;
+    use std::path::Path;
+
+    /// SAFETY: geteuid has no preconditions and cannot fail.
+    #[must_use]
+    pub fn effective_uid() -> u32 {
+        unsafe { libc::geteuid() }
+    }
+
+    /// Refuse `dir` unless it is a real directory, owned by `uid`, mode 0700 or tighter.
+    #[cfg(unix)]
+    pub fn check_private_dir(dir: &Path, uid: u32) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a directory", dir.display()),
+            ));
+        }
+        if meta.uid() != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is owned by uid {}, not {uid}",
+                    dir.display(),
+                    meta.uid()
+                ),
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} has mode {:o}; it must be 0700",
+                    dir.display(),
+                    meta.mode() & 0o777
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -82,7 +130,7 @@ pub fn read(root: &Path, remote_id: &str) -> Result<(RemoteCredential, PathBuf),
         }
         Err(error) => return Err(format!("reading {shown}: {error}")),
     };
-    let uid = ferrosa_memory_broker::socket::effective_uid();
+    let uid = owner::effective_uid();
     if !meta.is_file() || meta.uid() != uid {
         return Err(format!("{shown} is not a regular file owned by uid {uid}"));
     }
@@ -161,11 +209,7 @@ pub fn write(
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("setting {} to 0700: {e}", dir.display()))?;
     }
-    ferrosa_memory_broker::socket::check_private_dir(
-        dir,
-        ferrosa_memory_broker::socket::effective_uid(),
-    )
-    .map_err(|e| {
+    owner::check_private_dir(dir, owner::effective_uid()).map_err(|e| {
         format!(
             "{} must be this user's directory, mode 0700: {e}",
             dir.display()

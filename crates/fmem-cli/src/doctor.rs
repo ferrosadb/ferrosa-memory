@@ -502,8 +502,8 @@ impl Host for LocalHost {
     }
 
     fn fingerprint(&mut self, key: &Path) -> Result<String, String> {
-        let identity =
-            ferrosa_memory_p2p::peer_cli::load_identity(key).map_err(|error| error.to_string())?;
+        let identity = ferrosa_memory_core::device_key::load_identity(key)
+            .map_err(|error| error.to_string())?;
         Ok(identity.public_identity().public_key_fingerprint.0)
     }
 
@@ -714,7 +714,7 @@ fn pid_in_print(text: &str) -> Option<u32> {
 /// `GET /v1/devices`, the same roster `fmem devices` and the menu bar's
 /// approval check read.
 async fn gateway_standing(probe: &GatewayProbe) -> DeviceStanding {
-    let identity = match ferrosa_memory_p2p::peer_cli::load_identity(&probe.key) {
+    let identity = match ferrosa_memory_core::device_key::load_identity(&probe.key) {
         Ok(identity) => identity,
         Err(error) => {
             return DeviceStanding::Unknown(format!(
@@ -731,7 +731,7 @@ async fn gateway_standing(probe: &GatewayProbe) -> DeviceStanding {
         return DeviceStanding::Unknown("the system clock is out of range".to_owned());
     };
     let nonce = uuid::Uuid::new_v4().to_string();
-    let signed = ferrosa_memory_p2p::device_request::sign_request(
+    let signed = ferrosa_memory_core::device_request::sign_request(
         &identity, "GET", path, b"", timestamp, &nonce,
     );
     let client = match crate::http_client().timeout(Duration::from_secs(5)).build() {

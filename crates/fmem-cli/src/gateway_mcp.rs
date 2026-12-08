@@ -166,7 +166,7 @@ impl EnrolledGateway {
         let timestamp = i64::try_from(now)
             .map_err(|_| transport("the system clock is out of range".to_string()))?;
         let nonce = uuid::Uuid::new_v4().to_string();
-        let signed = ferrosa_memory_p2p::device_request::sign_request(
+        let signed = ferrosa_memory_core::device_request::sign_request(
             &self.identity,
             "POST",
             &self.mcp_path,
@@ -351,7 +351,7 @@ fn gateway_for(
             key_path.display()
         )));
     }
-    let identity = ferrosa_memory_p2p::peer_cli::load_identity(&key_path)
+    let identity = ferrosa_memory_core::device_key::load_identity(&key_path)
         .map_err(|e| unusable(format!("reading {}: {e}", key_path.display())))?;
     let fingerprint = identity.public_identity().public_key_fingerprint.0;
     enrollment::verify(path, &record.enrollment, &fingerprint)
