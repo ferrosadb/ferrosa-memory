@@ -13,7 +13,7 @@ use std::{
 
 pub(super) const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 pub(super) const DEFAULT_MAX_FILES: usize = 5;
-const DEFAULT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const DEFAULT_MAX_AGE: jiff::SignedDuration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Retention for one diagnostic stream, including its active file.
 #[derive(Debug, Clone, Copy)]
@@ -23,7 +23,7 @@ pub struct Retention {
     /// Maximum segment count including active (default: five).
     pub max_files: usize,
     /// Maximum age pruned on open and rollover (default: seven days).
-    pub max_age: Duration,
+    pub max_age: jiff::SignedDuration,
 }
 
 impl Default for Retention {
@@ -59,7 +59,7 @@ impl Retention {
                 defaults.max_files as u64,
             )?)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "log file count overflow"))?,
-            max_age: Duration::from_secs(value(
+            max_age: jiff::SignedDuration::from_secs(value(
                 "FERROSA_DIAGNOSTIC_LOG_MAX_AGE_SECS",
                 defaults.max_age.as_secs(),
             )?),
@@ -710,7 +710,7 @@ mod tests {
                 ..policy()
             },
             Retention {
-                max_age: Duration::ZERO,
+                max_age: jiff::SignedDuration::ZERO,
                 ..policy()
             },
         ] {

@@ -26,7 +26,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use super::consent::{self, Capture};
 use super::cursor::{self, CursorFault, CursorFile, FileIdentity, Start};
@@ -238,7 +238,7 @@ pub fn run(options: &Options, stdin: &str, sink: &mut dyn Sink) -> Result<Report
                 backfilled: false,
             },
             reply_text_present: payload.last_assistant_message().is_some(),
-            now: Utc::now(),
+            now: jiff::Timestamp::now(),
         };
         return commit_and_notify(invocation, options, sink, &mut report, None);
     };
@@ -278,7 +278,7 @@ pub fn run(options: &Options, stdin: &str, sink: &mut dyn Sink) -> Result<Report
                 cursor_fault: Some(CursorFault::Missing),
                 start,
                 reply_text_present: payload.last_assistant_message().is_some(),
-                now: Utc::now(),
+                now: jiff::Timestamp::now(),
             };
             return commit_and_notify(invocation, options, sink, &mut report, None);
         }
@@ -325,7 +325,7 @@ pub fn run(options: &Options, stdin: &str, sink: &mut dyn Sink) -> Result<Report
         cursor_fault: fault,
         start,
         reply_text_present: payload.last_assistant_message().is_some(),
-        now: Utc::now(),
+        now: jiff::Timestamp::now(),
     };
     let advance = CommitTarget {
         file,
@@ -453,7 +453,7 @@ fn skip_to_end(options: &Options, native_session_id: &str, transcript: &Path, re
         transcript,
         identity,
         identity.len,
-        Utc::now(),
+        jiff::Timestamp::now(),
     );
     if let Err(error) = file.write(&next) {
         report.warnings.push(format!(
@@ -516,7 +516,7 @@ fn commit_and_notify(
                             &target.transcript,
                             target.identity,
                             end.max(target.end),
-                            Utc::now(),
+                            jiff::Timestamp::now(),
                         );
                         if let Err(error) = target.file.write(&next) {
                             // A read position is the one thing here that may be

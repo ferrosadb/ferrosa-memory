@@ -20,7 +20,7 @@
 
 use std::collections::HashSet;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use ferrosa_memory_core::context_segment::{
     ContextMessage, IngestContextSegmentsParams, SegmentationConfig, TemporalEdge,
     ingest_context_segments,
@@ -319,7 +319,7 @@ fn assert_turns(body: &Value, ids: &[Uuid], source: &[Value], conversation: &str
 }
 
 async fn link(f: &Fixture, src: Uuid, kind: &str, dst: Uuid) {
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     f.storage
         .temporal_edge_put(
             &f.ctx,
@@ -604,7 +604,7 @@ async fn conversation_context_document_chunks_preserve_legacy_content_and_proven
         "Middle document café.",
         "After document.  ",
     ];
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     for (i, id) in ids.iter().enumerate() {
         f.storage
             .document_chunk_put(

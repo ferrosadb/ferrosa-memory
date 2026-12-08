@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::bright_pro::BrightProScore;
@@ -52,7 +52,7 @@ pub struct ToolUsageScore {
     pub total_calls: usize,
     pub unnecessary_calls: usize,
     pub total_tokens: u64,
-    pub total_latency: Duration,
+    pub total_latency: jiff::SignedDuration,
     /// Normalized efficiency score (0.0-1.0).
     pub efficiency: f64,
 }
@@ -138,7 +138,7 @@ pub struct ScenarioResult {
     #[serde(default)]
     pub bright_pro: Option<BrightProScore>,
     pub passed: bool,
-    pub duration: Duration,
+    pub duration: jiff::SignedDuration,
 }
 
 // ---------------------------------------------------------------------------
@@ -148,9 +148,9 @@ pub struct ScenarioResult {
 /// Top-level report covering all scenarios in a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReport {
-    pub run_timestamp: DateTime<Utc>,
+    pub run_timestamp: jiff::Timestamp,
     pub results: Vec<ScenarioResult>,
-    pub total_duration: Duration,
+    pub total_duration: jiff::SignedDuration,
     /// Configurable level weights for composite (L1, L2, L3).
     pub level_weights: [f64; 3],
 }
@@ -158,9 +158,9 @@ pub struct EvalReport {
 impl EvalReport {
     /// Create a new report with default equal weights.
     pub fn new(
-        run_timestamp: DateTime<Utc>,
+        run_timestamp: jiff::Timestamp,
         results: Vec<ScenarioResult>,
-        total_duration: Duration,
+        total_duration: jiff::SignedDuration,
     ) -> Self {
         Self {
             run_timestamp,
@@ -172,9 +172,9 @@ impl EvalReport {
 
     /// Create a report with custom level weights.
     pub fn with_weights(
-        run_timestamp: DateTime<Utc>,
+        run_timestamp: jiff::Timestamp,
         results: Vec<ScenarioResult>,
-        total_duration: Duration,
+        total_duration: jiff::SignedDuration,
         weights: [f64; 3],
     ) -> Self {
         Self {
@@ -526,7 +526,7 @@ impl EvalReport {
 
         // Totals across all scenarios
         let total_tokens: u64 = self.results.iter().map(|r| r.tool_usage.total_tokens).sum();
-        let total_latency: Duration = self
+        let total_latency: jiff::SignedDuration = self
             .results
             .iter()
             .map(|r| r.tool_usage.total_latency)
@@ -599,7 +599,7 @@ fn format_tokens(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::tz::TimeZone;
     use std::time::Duration;
 
     // -- Fixtures --
@@ -634,7 +634,7 @@ mod tests {
                 total_calls: 5,
                 unnecessary_calls: 0,
                 total_tokens: 2500,
-                total_latency: Duration::from_millis(800),
+                total_latency: jiff::SignedDuration::from_millis(800),
                 efficiency: 0.95,
             },
             dikw: None,
@@ -642,7 +642,7 @@ mod tests {
             memory_quality: None,
             bright_pro: None,
             passed: true,
-            duration: Duration::from_secs(3),
+            duration: jiff::SignedDuration::from_secs(3),
         }
     }
 
@@ -673,7 +673,7 @@ mod tests {
                 total_calls: 8,
                 unnecessary_calls: 3,
                 total_tokens: 3500,
-                total_latency: Duration::from_millis(1200),
+                total_latency: jiff::SignedDuration::from_millis(1200),
                 efficiency: 0.62,
             },
             dikw: None,
@@ -681,7 +681,7 @@ mod tests {
             memory_quality: None,
             bright_pro: None,
             passed: false,
-            duration: Duration::from_secs(5),
+            duration: jiff::SignedDuration::from_secs(5),
         }
     }
 
@@ -708,7 +708,7 @@ mod tests {
                 total_calls: 6,
                 unnecessary_calls: 0,
                 total_tokens: 3200,
-                total_latency: Duration::from_millis(900),
+                total_latency: jiff::SignedDuration::from_millis(900),
                 efficiency: 0.90,
             },
             dikw: Some(DIKWScore {
@@ -744,7 +744,7 @@ mod tests {
             memory_quality: None,
             bright_pro: None,
             passed: true,
-            duration: Duration::from_secs(8),
+            duration: jiff::SignedDuration::from_secs(8),
         }
     }
 
@@ -771,7 +771,7 @@ mod tests {
                 total_calls: 10,
                 unnecessary_calls: 1,
                 total_tokens: 3647,
-                total_latency: Duration::from_millis(1100),
+                total_latency: jiff::SignedDuration::from_millis(1100),
                 efficiency: 0.88,
             },
             dikw: None,
@@ -786,11 +786,11 @@ mod tests {
             memory_quality: None,
             bright_pro: None,
             passed: true,
-            duration: Duration::from_secs(10),
+            duration: jiff::SignedDuration::from_secs(10),
         }
     }
 
-    fn test_timestamp() -> DateTime<Utc> {
+    fn test_timestamp() -> jiff::Timestamp {
         Utc.with_ymd_and_hms(2026, 4, 5, 14, 32, 0).unwrap()
     }
 

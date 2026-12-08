@@ -14,22 +14,22 @@ pub(super) enum ProbeDecision {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Transition {
-    OutageStarted { retry_after: Duration },
-    OutageContinues { retry_after: Duration },
+    OutageStarted { retry_after: jiff::SignedDuration },
+    OutageContinues { retry_after: jiff::SignedDuration },
     Healthy,
     Recovered,
 }
 
 pub(super) struct GraphOutageBackoff {
-    base: Duration,
-    max: Duration,
+    base: jiff::SignedDuration,
+    max: jiff::SignedDuration,
     failures: u32,
     retry_at: Option<Instant>,
     next_probe_at: Option<Instant>,
 }
 
 impl GraphOutageBackoff {
-    pub(super) fn new(base: Duration, max: Duration) -> Self {
+    pub(super) fn new(base: jiff::SignedDuration, max: jiff::SignedDuration) -> Self {
         Self {
             base,
             max: max.max(base),
@@ -106,7 +106,7 @@ mod tests {
         assert_eq!(
             circuit.probe_failed(start + base),
             Transition::OutageContinues {
-                retry_after: Duration::from_secs(20)
+                retry_after: jiff::SignedDuration::from_secs(20)
             }
         );
         assert_eq!(

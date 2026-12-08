@@ -151,7 +151,7 @@ pub fn next_version(today_yyyymmdd: &str, existing_versions: &[&str]) -> String 
 }
 
 fn today_yyyymmdd() -> String {
-    chrono::Utc::now().format("%Y%m%d").to_string()
+    jiff::Timestamp::now().format("%Y%m%d").to_string()
 }
 
 /// Ingest a skill into the global-scope partition.
@@ -287,7 +287,7 @@ pub async fn ingest_skill(
         .as_ref()
         .map(|e| e.entity_id)
         .unwrap_or_else(Uuid::new_v4);
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     let entry = EntityEntry {
         tenant_id: ctx.tenant_id,
@@ -873,7 +873,7 @@ pub async fn ensure_parent_tag(
         ctx.tenant_id,
     );
     let global_session = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     let child_id =
         ensure_tag_entity(storage, ctx, global_session, &child_tag, ingested_by, now).await?;
@@ -1186,7 +1186,7 @@ async fn ensure_tag_entity(
     storage_session: Uuid,
     tag_name: &str,
     ingested_by: Option<Uuid>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<Uuid> {
     let entity_id = crate::scope::tenant_tag_entity_uuid(ctx.tenant_id, tag_name);
     let tag_entry = EntityEntry {
@@ -1535,7 +1535,7 @@ mod tests {
         let storage_a = MockStorage::new();
         let storage_b = MockStorage::new();
         let session_id = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         let id_a = ensure_tag_entity(&storage_a, &ctx, session_id, "architecture", None, now)
             .await

@@ -48,7 +48,7 @@ const MAX_QUERY_CHARS: usize = 200;
 const MAX_INTENTION_CONTEXT_CHARS: usize = 2000;
 
 /// The ceiling on [`RecallSettings::deadline`], so a typo cannot hang a prompt.
-pub const MAX_DEADLINE: Duration = Duration::from_secs(20);
+pub const MAX_DEADLINE: jiff::SignedDuration = Duration::from_secs(20);
 
 /// What recall searches for and how much of it it keeps.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,7 +74,7 @@ pub struct RecallSettings {
     /// `FERROSA_MEMORY_HOOK_MAX_CONTEXT_CHARS` (4000): the injected context's body.
     pub max_context_chars: usize,
     /// `FERROSA_MEMORY_HOOK_RECALL_DEADLINE_MS` (3000, at most [`MAX_DEADLINE`]).
-    pub deadline: Duration,
+    pub deadline: jiff::SignedDuration,
 }
 
 impl Default for RecallSettings {
@@ -89,7 +89,7 @@ impl Default for RecallSettings {
             allowed_kinds: MEMORY_KINDS.iter().map(|k| (*k).to_owned()).collect(),
             allow_cross_session_semantic: false,
             max_context_chars: 4000,
-            deadline: Duration::from_millis(3000),
+            deadline: jiff::SignedDuration::from_millis(3000),
         }
     }
 }
@@ -805,7 +805,7 @@ mod tests {
     struct Scripted {
         answers: Mutex<Vec<(String, Result<Value, String>)>>,
         calls: Mutex<Vec<(String, Value)>>,
-        delay: Duration,
+        delay: jiff::SignedDuration,
     }
 
     impl Scripted {
@@ -818,7 +818,7 @@ mod tests {
                         .collect(),
                 ),
                 calls: Mutex::new(Vec::new()),
-                delay: Duration::ZERO,
+                delay: jiff::SignedDuration::ZERO,
             }
         }
 
@@ -1064,7 +1064,7 @@ mod tests {
         let mut server = Scripted::new(vec![]);
         server.delay = Duration::from_secs(5);
         let settings = RecallSettings {
-            deadline: Duration::from_millis(50),
+            deadline: jiff::SignedDuration::from_millis(50),
             ..RecallSettings::default()
         };
         let started = std::time::Instant::now();

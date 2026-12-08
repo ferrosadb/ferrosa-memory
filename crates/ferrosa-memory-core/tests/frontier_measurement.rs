@@ -69,7 +69,7 @@ async fn seed_corpus(
             entity_embedding: None,
             confidence: 1.0,
             state: MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         storage.entity_put(&ctx, &entity).await.expect("entity_put");
@@ -97,7 +97,7 @@ async fn seed_corpus(
                     })
                     .to_string(),
                 ),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             };
             storage.typed_edge_put(&ctx, &edge).await.expect("edge_put");
         }

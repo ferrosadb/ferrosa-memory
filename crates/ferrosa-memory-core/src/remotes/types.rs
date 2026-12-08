@@ -88,8 +88,8 @@ pub struct MemoryRemote {
     pub trust_class: RemoteTrustClass,
     pub public_key_fingerprint: PublicKeyFingerprint,
     pub enabled: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 /// Namespaced policy grant.
@@ -112,8 +112,8 @@ pub struct RemotePolicyFact {
     pub fact_id: Uuid,
     pub remote_id: Uuid,
     pub kind: RemotePolicyKind,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: jiff::Timestamp,
+    pub expires_at: Option<jiff::Timestamp>,
 }
 
 /// Policy fact payload.
@@ -132,7 +132,7 @@ pub struct TeachingRequest {
     pub query: String,
     pub namespaces: Vec<String>,
     pub max_items: i32,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Signed envelope payload returned by a teacher for normal memory transfer.
@@ -144,8 +144,8 @@ pub struct TeachingPacket {
     pub source_namespace: String,
     pub query: String,
     pub items: Vec<TeachingItem>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: Option<jiff::Timestamp>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Signed envelope payload returned by a teacher for skill transfer.
@@ -160,8 +160,8 @@ pub struct SkillTeachingPacket {
     pub source_namespace: String,
     pub query: String,
     pub skills: Vec<SkillTeachingItem>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: Option<jiff::Timestamp>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// One procedural skill proposed by a remote teacher.
@@ -180,7 +180,7 @@ pub struct SkillTeachingItem {
     pub safety: SafetyClassification,
     #[serde(default)]
     pub metadata: serde_json::Value,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// One ordered procedural step in a remote skill proposal.
@@ -205,7 +205,7 @@ pub struct TeachingItem {
     pub detail_ref: Option<DetailRef>,
     #[serde(default)]
     pub metadata: serde_json::Value,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Applicability scope used to prevent Linux/GPU facts from silently activating on macOS, etc.
@@ -238,7 +238,7 @@ pub struct DetailRef {
     pub token: String,
     pub detail_hash: ContentHash,
     pub more_available: bool,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: jiff::Timestamp,
 }
 
 /// Learner-side stub for a remote item whose details are deferred or gated.
@@ -253,8 +253,8 @@ pub struct RemoteStub {
     pub summary: String,
     pub state: ImportState,
     pub detail_ref: Option<DetailRef>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 /// Provenance row tying local memory to a signed remote item.
@@ -267,7 +267,7 @@ pub struct MemoryProvenance {
     pub item_id: Uuid,
     pub content_hash: ContentHash,
     pub signature_hash: ContentHash,
-    pub imported_at: chrono::DateTime<chrono::Utc>,
+    pub imported_at: jiff::Timestamp,
 }
 
 /// Conflict detected between remote content and local memory.
@@ -279,8 +279,8 @@ pub struct MemoryConflict {
     pub item_id: Uuid,
     pub reason: String,
     pub resolved: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: jiff::Timestamp,
+    pub resolved_at: Option<jiff::Timestamp>,
 }
 
 /// User/agent feedback about a remote memory import.
@@ -291,7 +291,7 @@ pub struct MemoryFeedback {
     pub target_id: Uuid,
     pub feedback_type: FeedbackType,
     pub note: Option<String>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Learner-side import batch summary.
@@ -305,8 +305,8 @@ pub struct ImportBatch {
     pub rejected_count: i32,
     pub conflict_count: i32,
     pub explanation: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: jiff::Timestamp,
+    pub completed_at: Option<jiff::Timestamp>,
 }
 
 #[cfg(test)]
@@ -358,13 +358,13 @@ mod tests {
                     token: "opaque-token".into(),
                     detail_hash: ContentHash("def456".into()),
                     more_available: true,
-                    expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+                    expires_at: jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                 }),
                 metadata: json!({"source": "test"}),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             }],
             expires_at: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         };
 
         let encoded = serde_json::to_string(&packet).unwrap();
@@ -397,7 +397,7 @@ mod tests {
                 namespace: "gpu_builds".into(),
                 grant: "autocommit".into(),
             }),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             expires_at: None,
         };
         let value = serde_json::to_value(&grant).unwrap();
@@ -442,10 +442,10 @@ mod tests {
                     requires_human: false,
                 },
                 metadata: json!({"format": "SKILL.md"}),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             }],
             expires_at: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         };
 
         let encoded = serde_json::to_string(&packet).unwrap();

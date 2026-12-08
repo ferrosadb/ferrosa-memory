@@ -31,7 +31,7 @@ pub const CONTRACT: &str = "ferrosa-memory.system.describe.v1";
 
 /// Hard per-dependency probe timeout. A backend that does not answer within
 /// this window is reported as degraded rather than allowed to hang the call.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_TIMEOUT: jiff::SignedDuration = Duration::from_secs(3);
 
 /// All descriptor sections, used for `include` filtering. `server` and
 /// `warnings` are always present and not represented here.

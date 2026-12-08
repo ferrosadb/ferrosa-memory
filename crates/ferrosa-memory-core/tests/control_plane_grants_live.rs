@@ -264,8 +264,8 @@ mod needs_auth_node {
         for n in 1..=37 {
             let id = Uuid::from_u128(n);
             expected.insert(id);
-            typed_admin.query_unpaged(format!("INSERT INTO {keyspace}.tenant_registry (tenant_id, kind, status, registered_at, registered_by) VALUES (?, ?, ?, ?, ?)"),
-                (id, "org", "active", chrono::DateTime::<chrono::Utc>::from_timestamp_millis(0).unwrap(), "gateway:fixture"))
+            typed_admin.query_unpaged(format!("INSERT INTO {keyspace}.tenant_registry (tenant_id, kind, status, cql_ts_value(registered_at), registered_by) VALUES (?, ?, ?, ?, ?)"),
+                (id, "org", "active", jiff::Timestamp::from_timestamp_millis(0).unwrap(), "gateway:fixture"))
                 .await.unwrap();
         }
         exec(
@@ -618,7 +618,7 @@ mod needs_auth_node {
         admin: &LegacySession,
         ids: &fx::Ids,
         case: &Value,
-        shift: chrono::Duration,
+        shift: jiff::SignedDuration,
     ) -> (Uuid, Uuid) {
         let tenant = ids.uuid("tenant");
         let account = ids.uuid(case["standing"]["account"].as_str().expect("account"));
@@ -745,7 +745,7 @@ mod needs_auth_node {
         for case in fixture["cases"].as_array().expect("cases") {
             let name = case["name"].as_str().expect("name");
             let ids = fx::Ids::fresh(&fixture);
-            let shift = chrono::Utc::now() - fx::now(&fixture);
+            let shift = jiff::Timestamp::now() - fx::now(&fixture);
             let (account, tenant) = write_case(&admin, &ids, case, shift).await;
             let answer = reader
                 .account_access(account, &[tenant])
@@ -795,7 +795,7 @@ mod needs_auth_node {
         let rows = admin
         .query_unpaged(
             "SELECT event_type, actor, payload FROM audit.memory_access_events WHERE tenant_id = ? AND year_month = ?",
-            (event.tenant_id, chrono::Utc::now().format("%Y-%m").to_string()),
+            (event.tenant_id, jiff::Timestamp::now().format("%Y-%m").to_string()),
         )
         .await
         .expect("read back")
@@ -913,7 +913,7 @@ mod needs_auth_node {
                     "account",
                     account.to_string(),
                     "write",
-                    None::<chrono::DateTime<chrono::Utc>>,
+                    None::<jiff::Timestamp>,
                     1_i64,
                 ),
             )

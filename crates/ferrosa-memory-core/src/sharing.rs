@@ -141,7 +141,7 @@ impl ShareGrant {
             &facts,
             rules.len() * 2 + 8,
             max_facts,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         )
         .map_err(|reason| ShareError::Refused {
             reason: reason.to_string(),
@@ -548,7 +548,7 @@ pub async fn preview_share(
         &facts,
         rules.len() * 2 + 64,
         evaluation_budget(facts.len()),
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .map_err(|reason| anyhow::anyhow!("share refused: {reason}"))?;
 
@@ -626,7 +626,7 @@ mod preview_tests {
     use super::*;
     use crate::tier_store::{InMemoryTierStore, SourceDraft, TierStore, seed_tier_rules};
     use crate::types::TenantContext;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     fn tenant() -> TenantContext {
         TenantContext {
@@ -795,7 +795,7 @@ mod preview_tests {
                     tier: Tier::Wisdom,
                     actor: "ben".to_owned(),
                     reason: "curated".to_owned(),
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await

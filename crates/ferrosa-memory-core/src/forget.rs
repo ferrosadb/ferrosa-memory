@@ -97,7 +97,7 @@
 //! (the insert, while its confirm still runs), and a claim from the null
 //! token matches it. Such a confirm renews nothing, so it is not fenced.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -180,7 +180,7 @@ pub struct ProposedCandidate {
     pub snippet: String,
     pub match_score: f64,
     pub state: String,
-    pub last_accessed: DateTime<Utc>,
+    pub last_accessed: jiff::Timestamp,
     pub content_hash: String,
     pub blast_radius: BlastRadius,
     pub high_impact: bool,
@@ -223,7 +223,7 @@ pub struct SkippedItem {
 pub struct ConfirmResult {
     pub forgotten: Vec<ForgottenItem>,
     pub skipped: Vec<SkippedItem>,
-    pub restorable_until: Option<DateTime<Utc>>,
+    pub restorable_until: Option<jiff::Timestamp>,
     pub forget_id: Uuid,
 }
 
@@ -292,7 +292,7 @@ pub fn decode(
     s: &str,
     key: &[u8],
     ttl_seconds: u64,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<ForgetToken> {
     let body = s.strip_prefix(TOKEN_FORMAT).ok_or_else(|| {
         anyhow::anyhow!(
@@ -411,7 +411,7 @@ pub async fn propose(
     candidate_max: usize,
     high_impact_edge_threshold: usize,
     key: &[u8],
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<ProposeResult> {
     anyhow::ensure!(!query.is_empty(), "forget propose: query must not be empty");
 
@@ -570,7 +570,7 @@ pub async fn confirm(
     ttl_seconds: u64,
     purge_days: u32,
     high_impact_edge_threshold: usize,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<ConfirmResult> {
     let token = decode(token_str, key, ttl_seconds, now)?;
     check_binding(&token, ctx)?;
@@ -605,13 +605,13 @@ pub async fn confirm(
     let journal = journal_entry(ctx, &token, &targets, mode, reason, actor, now)?;
     redeem(storage, ctx, &journal).await?;
 
-    let restorable_until = now + chrono::Duration::days(purge_days as i64);
+    let restorable_until = now + jiff::SignedDuration::new((purge_days as i64) * 86400, 0);
     let mut lease = JournalLease::of(&journal);
     let mut forgotten = Vec::with_capacity(targets.len());
     for target in &targets {
         // A restore or recovery that took the journal over owns the rest;
         // going on would retract an item it has already put back.
-        lease.renew(storage, ctx, Utc::now()).await?;
+        lease.renew(storage, ctx, jiff::Timestamp::now()).await?;
         forgotten.push(dispose(storage, ctx, mode, target, &journal, restorable_until, now).await?);
     }
     storage
@@ -647,8 +647,8 @@ pub const FORGET_LEASE_SECS: i64 = 120;
 /// margin and reasoning as the consolidation lease.
 pub const FORGET_LEASE_SKEW_MARGIN_SECS: i64 = 30;
 
-fn forget_lease() -> chrono::Duration {
-    chrono::Duration::seconds(FORGET_LEASE_SECS)
+fn forget_lease() -> jiff::SignedDuration {
+    jiff::SignedDuration::from_secs(FORGET_LEASE_SECS)
 }
 
 /// When `entry`'s lease runs out. A row from before the lease (migration 78)
@@ -656,7 +656,7 @@ fn forget_lease() -> chrono::Duration {
 /// run from the row's last write, which is the insert for a confirm still
 /// running. That keeps a confirm from an older release safe from a restore
 /// during a mixed-version deploy for as long as a new one would be.
-fn lease_expiry(entry: &ForgetJournalEntry) -> DateTime<Utc> {
+fn lease_expiry(entry: &ForgetJournalEntry) -> jiff::Timestamp {
     entry
         .lease_expires_at
         .unwrap_or(entry.updated_at + forget_lease())
@@ -666,14 +666,14 @@ fn lease_expiry(entry: &ForgetJournalEntry) -> DateTime<Utc> {
 /// claimer's clock with [`FORGET_LEASE_SKEW_MARGIN_SECS`] of slack. The claim's
 /// conditional update is what decides a race; this only decides whether to
 /// attempt one.
-fn lease_is_live(entry: &ForgetJournalEntry, now: DateTime<Utc>) -> bool {
-    now < lease_expiry(entry) + chrono::Duration::seconds(FORGET_LEASE_SKEW_MARGIN_SECS)
+fn lease_is_live(entry: &ForgetJournalEntry, now: jiff::Timestamp) -> bool {
+    now < lease_expiry(entry) + jiff::SignedDuration::from_secs(FORGET_LEASE_SKEW_MARGIN_SECS)
 }
 
 /// This actor's hold on one journal row's lease: the fencing token it last
 /// wrote there.
 struct JournalLease {
-    created_at: DateTime<Utc>,
+    created_at: jiff::Timestamp,
     forget_id: Uuid,
     version: Option<i32>,
 }
@@ -696,7 +696,7 @@ impl JournalLease {
         &mut self,
         storage: &(impl Storage + ?Sized),
         ctx: &TenantContext,
-        at: DateTime<Utc>,
+        at: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         let next = self.version.unwrap_or(0).checked_add(1).ok_or_else(|| {
             anyhow::anyhow!("forget {}: lease version overflowed", self.forget_id)
@@ -778,9 +778,9 @@ fn journal_entry(
     mode: ForgetMode,
     reason: &str,
     actor: &str,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<ForgetJournalEntry> {
-    let created_at = DateTime::from_timestamp(token.created_at, 0)
+    let created_at = jiff::Timestamp::from_timestamp(token.created_at, 0)
         .ok_or_else(|| anyhow::anyhow!("token expired/invalid: bad created_at"))?;
     let journaled: Vec<JournalTarget> = targets.iter().map(JournalTarget::from).collect();
     Ok(ForgetJournalEntry {
@@ -824,8 +824,8 @@ async fn dispose(
     mode: ForgetMode,
     target: &ParsedTarget,
     journal: &ForgetJournalEntry,
-    restorable_until: DateTime<Utc>,
-    now: DateTime<Utc>,
+    restorable_until: jiff::Timestamp,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<ForgottenItem> {
     let (outcome, new_state) = match mode {
         ForgetMode::Retract => {
@@ -850,7 +850,7 @@ async fn audit_forget(
     ctx: &TenantContext,
     mode: ForgetMode,
     forgotten: &[ForgottenItem],
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<()> {
     let audit = crate::types::AuditEntry {
         tenant_id: ctx.tenant_id,
@@ -987,7 +987,7 @@ pub async fn restore(
     ctx: &TenantContext,
     entity_id: Uuid,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<bool> {
     complete_pending_forgets_of(storage, ctx, entity_id, purge_days, now).await?;
     let Some(rec) = storage.retraction_get_latest(ctx, entity_id).await? else {
@@ -1003,7 +1003,7 @@ async fn complete_pending_forgets_of(
     ctx: &TenantContext,
     entity_id: Uuid,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<()> {
     for entry in storage.forget_journal_list_unfinished(ctx).await? {
         let targets = decode_targets(&entry.target_ids).map_err(|e| {
@@ -1092,7 +1092,7 @@ pub async fn recover_unfinished_forgets(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<usize> {
     let unfinished = storage.forget_journal_list_unfinished(ctx).await?;
     let mut abandoned = 0usize;
@@ -1133,7 +1133,7 @@ async fn take_over_and_recover(
     ctx: &TenantContext,
     entry: &ForgetJournalEntry,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<()> {
     let mut lease = JournalLease::of(entry);
     lease.renew(storage, ctx, now).await?;
@@ -1147,7 +1147,7 @@ async fn recover_journal(
     entry: &ForgetJournalEntry,
     lease: &mut JournalLease,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<()> {
     let mode = match entry.mode.as_str() {
         "hard" => ForgetMode::Hard,
@@ -1155,7 +1155,7 @@ async fn recover_journal(
         other => anyhow::bail!("unknown forget mode {other:?}"),
     };
     for t in decode_targets(&entry.target_ids)? {
-        lease.renew(storage, ctx, Utc::now()).await?;
+        lease.renew(storage, ctx, jiff::Timestamp::now()).await?;
         recover_entity_target(storage, ctx, mode, &t, entry, purge_days, now).await?;
     }
     storage
@@ -1214,12 +1214,12 @@ async fn recover_entity_target(
     target: &ParsedTarget,
     entry: &ForgetJournalEntry,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<()> {
     let (session_id, object_id) = (target.session_id, target.object_id);
     match mode {
         ForgetMode::Retract => {
-            let restorable_until = now + chrono::Duration::days(purge_days as i64);
+            let restorable_until = now + jiff::SignedDuration::new((purge_days as i64) * 86400, 0);
             roll_retract_forward(storage, ctx, target, entry, restorable_until, now).await?;
         }
         ForgetMode::Hard => {
@@ -1254,8 +1254,8 @@ async fn roll_retract_forward(
     ctx: &TenantContext,
     target: &ParsedTarget,
     entry: &ForgetJournalEntry,
-    restorable_until: DateTime<Utc>,
-    now: DateTime<Utc>,
+    restorable_until: jiff::Timestamp,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<()> {
     let (session_id, object_id) = (target.session_id, target.object_id);
     set_retracted(storage, ctx, session_id, object_id, Some(entry.forget_id)).await?;
@@ -1337,7 +1337,7 @@ fn recovery_prior_state(
 pub async fn purge_expired_retractions(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<usize> {
     let purgeable = storage.retraction_list_purgeable(ctx, now).await?;
     let total = purgeable.len();
@@ -1425,7 +1425,7 @@ pub async fn sweep_registered_tenants(
     storage: &(impl Storage + ?Sized),
     origin: &str,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<RetentionSweepReport> {
     let tenants = storage
         .tenant_registry_list()
@@ -1471,7 +1471,7 @@ async fn sweep_tenant(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     purge_days: u32,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<TenantSweepOutcome> {
     let purged = purge_expired_retractions(storage, ctx, now).await;
     let recovered = recover_unfinished_forgets(storage, ctx, purge_days, now).await;
@@ -1595,7 +1595,7 @@ mod tests {
             entity_embedding: None,
             confidence: 1.0,
             state: MemoryState::Active,
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
             description: None,
             description_embedding: None,
             tags: Vec::new(),
@@ -1625,7 +1625,7 @@ mod tests {
             dst_id: dst,
             weight: 1.0,
             metadata: None,
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
         });
     }
 
@@ -1639,13 +1639,13 @@ mod tests {
                 content_hash: "abc".into(),
             }],
             scope_hash: "scope".into(),
-            created_at: Utc::now().timestamp(),
+            created_at: jiff::Timestamp::now().timestamp(),
             tenant_id: Uuid::new_v4(),
             actor: "test".into(),
             nonce: Uuid::new_v4(),
         };
         let encoded = encode(&token, KEY).unwrap();
-        let decoded = decode(&encoded, KEY, 600, Utc::now()).unwrap();
+        let decoded = decode(&encoded, KEY, 600, jiff::Timestamp::now()).unwrap();
         assert_eq!(decoded, token);
 
         // Wrong key fails.
@@ -1654,13 +1654,13 @@ mod tests {
                 &encoded,
                 b"different-key-aaaaaaaaaaaaaaaaaaa",
                 600,
-                Utc::now()
+                jiff::Timestamp::now()
             )
             .is_err()
         );
 
         // Expired fails.
-        let later = Utc::now() + chrono::Duration::seconds(601);
+        let later = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(601);
         assert!(decode(&encoded, KEY, 600, later).is_err());
     }
 
@@ -1700,7 +1700,7 @@ mod tests {
         };
         const PINNED: &str = "v2.7b2263616e64696461746573223a5b7b226f626a6563745f6964223a2230303030303030302d303030302d303030302d303030302d303030303030303030303031222c226f626a6563745f74797065223a22656e74697479222c2273657373696f6e5f6964223a2230303030303030302d303030302d303030302d303030302d303030303030303030303032222c22636f6e74656e745f68617368223a22616263227d5d2c2273636f70655f68617368223a2273636f7065222c22637265617465645f6174223a313739333030303030302c2274656e616e745f6964223a2230303030303030302d303030302d303030302d303030302d303030303030303030303033222c226163746f72223a2274657374222c226e6f6e6365223a2230303030303030302d303030302d303030302d303030302d303030303030303030303034227d.5a5708c1c5e5c65788fadbc1b9c80198bea2ed38ee545978da4bfbbe1ac955fa";
         assert_eq!(encode(&token, KEY).unwrap(), PINNED);
-        let at = DateTime::from_timestamp(1_793_000_000, 0).unwrap();
+        let at = jiff::Timestamp::from_timestamp(1_793_000_000, 0).unwrap();
         assert_eq!(decode(PINNED, KEY, 600, at).unwrap(), token);
     }
 
@@ -1732,7 +1732,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1740,7 +1740,7 @@ mod tests {
         assert!(!res.candidates.is_empty(), "should find candidates");
         assert!(res.candidates.iter().any(|c| c.name.contains("outbound")));
         // Token decodes.
-        assert!(decode(&res.forget_token, KEY, 600, Utc::now()).is_ok());
+        assert!(decode(&res.forget_token, KEY, 600, jiff::Timestamp::now()).is_ok());
         // Nothing mutated.
         assert_eq!(store.entities.lock().await.len(), before_entities);
         assert_eq!(store.retractions.lock().await.len(), before_retractions);
@@ -1764,11 +1764,11 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let confirmed = confirm(
             &store,
             &ctx,
@@ -1848,7 +1848,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1865,7 +1865,7 @@ mod tests {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1921,7 +1921,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1946,7 +1946,7 @@ mod tests {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1970,12 +1970,12 @@ mod tests {
         let sid = Uuid::new_v4();
         let id = put_entity(&store, &ctx, sid, "Old", "stale").await;
 
-        let propose_time = Utc::now();
+        let propose_time = jiff::Timestamp::now();
         let res = propose(&store, &ctx, sid, "Old", &[], 10, 50, 25, KEY, propose_time)
             .await
             .unwrap();
 
-        let later = propose_time + chrono::Duration::seconds(601);
+        let later = propose_time + jiff::SignedDuration::from_secs(601);
         let err = confirm(
             &store,
             &ctx,
@@ -2011,7 +2011,7 @@ mod tests {
             add_typed_edge(&store, &ctx, sid, id, "RELATES_TO", Uuid::new_v4()).await;
         }
 
-        let res = propose(&store, &ctx, sid, "Hub", &[], 10, 50, 2, KEY, Utc::now())
+        let res = propose(&store, &ctx, sid, "Hub", &[], 10, 50, 2, KEY, jiff::Timestamp::now())
             .await
             .unwrap();
         assert!(res.candidates.iter().any(|c| c.high_impact));
@@ -2029,7 +2029,7 @@ mod tests {
             600,
             7,
             2,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -2064,7 +2064,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -2081,7 +2081,7 @@ mod tests {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -2097,7 +2097,7 @@ mod tests {
             MemoryState::Unavailable
         );
 
-        let restored = restore(&store, &ctx, id, 7, Utc::now()).await.unwrap();
+        let restored = restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await.unwrap();
         assert!(restored);
         assert_eq!(
             store
@@ -2110,7 +2110,7 @@ mod tests {
         );
 
         // Restoring again finds no record.
-        assert!(!restore(&store, &ctx, id, 7, Utc::now()).await.unwrap());
+        assert!(!restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await.unwrap());
     }
 
     async fn put_retraction(
@@ -2118,8 +2118,8 @@ mod tests {
         ctx: &TenantContext,
         session_id: Uuid,
         object_id: Uuid,
-        retracted_at: DateTime<Utc>,
-        restorable_until: DateTime<Utc>,
+        retracted_at: jiff::Timestamp,
+        restorable_until: jiff::Timestamp,
     ) {
         store
             .retraction_put(
@@ -2145,7 +2145,7 @@ mod tests {
         let store = MockStorage::new();
         let ctx = ctx();
         let sid = Uuid::new_v4();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
 
         // Expired (past restore window) -> should be purged.
         let expired_id = put_entity(&store, &ctx, sid, "Expired", "gone soon").await;
@@ -2154,8 +2154,8 @@ mod tests {
             &ctx,
             sid,
             expired_id,
-            now - chrono::Duration::days(10),
-            now - chrono::Duration::days(1),
+            now - jiff::SignedDuration::new((10) * 86400, 0),
+            now - jiff::SignedDuration::new((1) * 86400, 0),
         )
         .await;
 
@@ -2166,8 +2166,8 @@ mod tests {
             &ctx,
             sid,
             future_id,
-            now - chrono::Duration::days(1),
-            now + chrono::Duration::days(5),
+            now - jiff::SignedDuration::new((1) * 86400, 0),
+            now + jiff::SignedDuration::new((5) * 86400, 0),
         )
         .await;
 
@@ -2261,7 +2261,7 @@ mod tests {
         targets: &[(Uuid, Uuid)], // (object_id, session_id)
         mode: &str,
         status: &str,
-        created_at: DateTime<Utc>,
+        created_at: jiff::Timestamp,
     ) {
         let arr: Vec<_> = targets
             .iter()
@@ -2290,7 +2290,7 @@ mod tests {
                     // Left by a forget that crashed: its lease ran out.
                     lease_version: Some(1),
                     lease_expires_at: Some(
-                        created_at - chrono::Duration::seconds(FORGET_LEASE_SKEW_MARGIN_SECS + 1),
+                        created_at - jiff::SignedDuration::from_secs(FORGET_LEASE_SKEW_MARGIN_SECS + 1),
                     ),
                 },
             )
@@ -2300,8 +2300,8 @@ mod tests {
 
     /// A time after the lease of any forget started by now has run out, as
     /// on a restart after a crash.
-    fn after_lease() -> DateTime<Utc> {
-        Utc::now() + forget_lease() + chrono::Duration::seconds(FORGET_LEASE_SKEW_MARGIN_SECS + 1)
+    fn after_lease() -> jiff::Timestamp {
+        jiff::Timestamp::now() + forget_lease() + jiff::SignedDuration::from_secs(FORGET_LEASE_SKEW_MARGIN_SECS + 1)
     }
 
     // T1 (starter): no unfinished journals → no-op, returns 0.
@@ -2309,7 +2309,7 @@ mod tests {
     async fn recover_no_unfinished_journals_is_noop() {
         let store = MockStorage::new();
         let ctx = ctx();
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 0);
@@ -2330,11 +2330,11 @@ mod tests {
             &[(id, sid)],
             "retract",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 1);
@@ -2374,11 +2374,11 @@ mod tests {
             &[(id, sid)],
             "hard",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 1);
@@ -2399,14 +2399,14 @@ mod tests {
         let ctx = ctx();
         let sid = Uuid::new_v4();
         let id = put_entity(&store, &ctx, sid, "already gone", "snip").await;
-        let original_ts = Utc::now();
+        let original_ts = jiff::Timestamp::now();
         put_retraction(
             &store,
             &ctx,
             sid,
             id,
             original_ts,
-            original_ts + chrono::Duration::days(7),
+            original_ts + jiff::SignedDuration::new((7) * 86400, 0),
         )
         .await;
         put_journal(
@@ -2422,7 +2422,7 @@ mod tests {
 
         // Recover with a LATER clock; if it wrongly re-retracted, the latest
         // record's timestamp would advance.
-        let later = original_ts + chrono::Duration::hours(1);
+        let later = original_ts + jiff::SignedDuration::new((1) * 3600, 0);
         let n = recover_unfinished_forgets(&store, &ctx, 7, later)
             .await
             .unwrap();
@@ -2452,11 +2452,11 @@ mod tests {
             &[(id, sid)],
             "retract",
             "completed",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 0);
@@ -2492,7 +2492,7 @@ mod tests {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
     }
@@ -2516,7 +2516,7 @@ mod tests {
             50,
             25,
             KEY,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -2524,7 +2524,7 @@ mod tests {
         confirm_retract(&store, &ctx, &res.forget_token, id)
             .await
             .unwrap();
-        assert!(restore(&store, &ctx, id, 7, Utc::now()).await.unwrap());
+        assert!(restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await.unwrap());
 
         let err = confirm_retract(&store, &ctx, &res.forget_token, id)
             .await
@@ -2545,7 +2545,7 @@ mod tests {
         let ctx = ctx();
         let sid = Uuid::new_v4();
         let id = put_entity(&store, &ctx, sid, "Bound", "mine").await;
-        let res = propose(&store, &ctx, sid, "Bound", &[], 10, 50, 25, KEY, Utc::now())
+        let res = propose(&store, &ctx, sid, "Bound", &[], 10, 50, 25, KEY, jiff::Timestamp::now())
             .await
             .unwrap();
 
@@ -2604,7 +2604,7 @@ mod tests {
                 "content_hash": entity_content_hash(&entity),
             }],
             "scope_hash": scope_hash("Legacy", &[]),
-            "created_at": Utc::now().timestamp(),
+            "created_at": jiff::Timestamp::now().timestamp(),
         }))
         .unwrap();
         let mut hasher = Sha256::new();
@@ -2669,7 +2669,7 @@ mod tests {
                 provenance: Vec::new(),
             }],
         );
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let res = propose(
             &store,
             &ctx,
@@ -2732,7 +2732,7 @@ mod tests {
             let run = crash_confirm_then_recover(k).await;
             if state_of(&run).await == MemoryState::Unavailable {
                 assert!(
-                    restore(&run.store, &run.ctx, run.id, 7, Utc::now())
+                    restore(&run.store, &run.ctx, run.id, 7, jiff::Timestamp::now())
                         .await
                         .unwrap(),
                     "crash before write {k}: retracted with no retraction record"
@@ -2824,7 +2824,7 @@ mod tests {
                 50,
                 25,
                 KEY,
-                Utc::now(),
+                jiff::Timestamp::now(),
             )
             .await
             .unwrap();
@@ -2844,7 +2844,7 @@ mod tests {
                     600,
                     7,
                     25,
-                    Utc::now(),
+                    jiff::Timestamp::now(),
                 )
                 .await;
                 pause.reached.notify_one();
@@ -2854,7 +2854,7 @@ mod tests {
                 pause.reached.notified().await;
                 let fired = pause.fired.load(std::sync::atomic::Ordering::SeqCst);
                 let restored = if fired {
-                    Some(restore(&store, &ctx, id, 7, Utc::now()).await)
+                    Some(restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await)
                 } else {
                     None
                 };
@@ -2882,7 +2882,7 @@ mod tests {
                 );
             } else {
                 assert!(
-                    restore(&store, &ctx, id, 7, Utc::now()).await.unwrap(),
+                    restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await.unwrap(),
                     "paused before write {k}: a restore after the confirm finished \
                      found nothing to restore (first attempt: {restored:?})"
                 );
@@ -2921,7 +2921,7 @@ mod tests {
             }
             k += 1;
         };
-        let now = recover_unfinished_forgets(&run.store, &run.ctx, 7, Utc::now())
+        let now = recover_unfinished_forgets(&run.store, &run.ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(now, 0, "a journal inside its lease was taken over");
@@ -2949,7 +2949,7 @@ mod tests {
         let ctx = ctx();
         let sid = Uuid::new_v4();
         let id = put_entity(&store, &ctx, sid, "Old forget", "pre-lease").await;
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let mut entry = ForgetJournalEntry {
             tenant_id: ctx.tenant_id,
             forget_id: Uuid::new_v4(),
@@ -2964,7 +2964,7 @@ mod tests {
             status: "in_progress".into(),
             reason: "old".into(),
             actor: "tester".into(),
-            created_at: DateTime::from_timestamp(now.timestamp(), 0).unwrap(),
+            created_at: jiff::Timestamp::from_timestamp(now.timestamp(), 0).unwrap(),
             updated_at: now,
             lease_version: None,
             lease_expires_at: None,
@@ -3034,7 +3034,7 @@ mod tests {
                 50,
                 25,
                 KEY,
-                Utc::now(),
+                jiff::Timestamp::now(),
             )
             .await
             .unwrap();
@@ -3055,7 +3055,7 @@ mod tests {
                     600,
                     7,
                     25,
-                    Utc::now(),
+                    jiff::Timestamp::now(),
                 )
                 .await;
                 pause.reached.notify_one();
@@ -3115,8 +3115,8 @@ mod tests {
             &ctx,
             sid,
             id,
-            Utc::now(),
-            Utc::now() + chrono::Duration::days(7),
+            jiff::Timestamp::now(),
+            jiff::Timestamp::now() + jiff::SignedDuration::new((7) * 86400, 0),
         )
         .await;
         let garbled = Uuid::new_v4();
@@ -3127,7 +3127,7 @@ mod tests {
             &[],
             "retract",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
         store
@@ -3139,7 +3139,7 @@ mod tests {
             .unwrap()
             .target_ids = "{not json".to_string();
 
-        let err = restore(&store, &ctx, id, 7, Utc::now())
+        let err = restore(&store, &ctx, id, 7, jiff::Timestamp::now())
             .await
             .expect_err("an unreadable pending journal must refuse the restore");
         assert!(err.to_string().contains("retry"), "{err}");
@@ -3195,7 +3195,7 @@ mod tests {
             &[(id, sid)],
             "retract",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
         store
@@ -3203,7 +3203,7 @@ mod tests {
             .await
             .unwrap();
 
-        let err = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let err = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .expect_err("a lost prior state must not be recorded as Unavailable");
         assert!(err.to_string().contains("1 of 1"), "{err}");
@@ -3240,7 +3240,7 @@ mod tests {
             &[(id, sid)],
             "retract",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
         let garbled = Uuid::new_v4();
@@ -3251,7 +3251,7 @@ mod tests {
             &[],
             "retract",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
         store
@@ -3263,7 +3263,7 @@ mod tests {
             .unwrap()
             .target_ids = "{not json".to_string();
 
-        let err = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let err = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .expect_err("an undecodable journal must fail recovery");
         assert!(err.to_string().contains("1 of 2"), "names the count: {err}");
@@ -3296,11 +3296,11 @@ mod tests {
             &[(gone, sid)],
             "hard",
             "in_progress",
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await;
 
-        let n = recover_unfinished_forgets(&store, &ctx, 7, Utc::now())
+        let n = recover_unfinished_forgets(&store, &ctx, 7, jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(n, 1);
@@ -3391,7 +3391,7 @@ mod tests {
             Uuid::new_v4(),
             Uuid::new_v4(),
         );
-        let created = Utc::now() - chrono::Duration::days(3);
+        let created = jiff::Timestamp::now() - jiff::SignedDuration::new((3) * 86400, 0);
         for (src, edge_type, dst, weight, metadata) in [
             (id, "RELATES_TO", a, 0.7, Some(r#"{"k":1}"#.to_string())),
             (b, "CAUSES", id, 0.3, None),
@@ -3422,7 +3422,7 @@ mod tests {
                 old,
                 "was true",
                 None,
-                Some(created + chrono::Duration::days(1)),
+                Some(created + jiff::SignedDuration::new((1) * 86400, 0)),
                 3,
             ),
             (new, "is true", Some(old), None, 2),
@@ -3433,7 +3433,7 @@ mod tests {
                     &TemporalEvent {
                         tenant_id: ctx.tenant_id,
                         entity_id: id,
-                        event_time: Utc::now() - chrono::Duration::days(age),
+                        event_time: jiff::Timestamp::now() - jiff::SignedDuration::new((age) * 86400, 0),
                         event_id,
                         fact_text: text.to_string(),
                         supersedes_id,
@@ -3457,7 +3457,7 @@ mod tests {
         id: Uuid,
         mode: ForgetMode,
     ) -> ConfirmResult {
-        let res = propose(store, ctx, sid, query, &[], 10, 50, 25, KEY, Utc::now())
+        let res = propose(store, ctx, sid, query, &[], 10, 50, 25, KEY, jiff::Timestamp::now())
             .await
             .unwrap();
         confirm(
@@ -3473,7 +3473,7 @@ mod tests {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap()
@@ -3514,7 +3514,7 @@ mod tests {
             "a retract only marks rows"
         );
 
-        assert!(restore(&store, &ctx, id, 7, Utc::now()).await.unwrap());
+        assert!(restore(&store, &ctx, id, 7, jiff::Timestamp::now()).await.unwrap());
         assert_eq!(stored_rows_of(&store, id).await, stored_before);
         assert_eq!(visible_of(&store, &ctx, sid, id).await, visible_before);
         assert!(store.retract_marks.lock().await.is_empty());
@@ -3540,14 +3540,14 @@ mod tests {
 
         confirm_mode(&store, &ctx, sid, "Alpha item", a, ForgetMode::Retract).await;
         confirm_mode(&store, &ctx, sid, "Beta item", b, ForgetMode::Retract).await;
-        assert!(restore(&store, &ctx, a, 7, Utc::now()).await.unwrap());
+        assert!(restore(&store, &ctx, a, 7, jiff::Timestamp::now()).await.unwrap());
         assert_eq!(
             store.edge_list_for_entity(&ctx, a).await.unwrap(),
             Vec::new(),
             "b is still retracted, so the edge stays hidden"
         );
 
-        assert!(restore(&store, &ctx, b, 7, Utc::now()).await.unwrap());
+        assert!(restore(&store, &ctx, b, 7, jiff::Timestamp::now()).await.unwrap());
         assert_eq!(
             store.edge_list_for_entity(&ctx, a).await.unwrap(),
             vec![(b, "CO_OCCURS".to_string())]
@@ -3565,7 +3565,7 @@ mod tests {
         confirm_mode(&store, &ctx, sid, "Connected fact", id, ForgetMode::Retract).await;
         assert!(!store.retract_marks.lock().await.is_empty());
 
-        let after_window = Utc::now() + chrono::Duration::days(8);
+        let after_window = jiff::Timestamp::now() + jiff::SignedDuration::new((8) * 86400, 0);
         assert_eq!(
             purge_expired_retractions(&store, &ctx, after_window)
                 .await
@@ -3593,7 +3593,7 @@ mod tests {
 
     // ─── Retention sweep across registered tenants ───────────────────
 
-    async fn register(store: &MockStorage, ctx: &TenantContext, now: DateTime<Utc>) {
+    async fn register(store: &MockStorage, ctx: &TenantContext, now: jiff::Timestamp) {
         store
             .tenant_registry_insert_if_absent(&crate::tenant_registry::TenantRegistration::adopted(
                 ctx.tenant_id,
@@ -3610,7 +3610,7 @@ mod tests {
     async fn the_retention_sweep_reaches_items_of_a_registered_tenant() {
         let store = MockStorage::new();
         let tenant = ctx();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         register(&store, &tenant, now).await;
         let sid = Uuid::new_v4();
         let expired = put_entity(&store, &tenant, sid, "expired", "purge me").await;
@@ -3619,8 +3619,8 @@ mod tests {
             &tenant,
             sid,
             expired,
-            now - chrono::Duration::days(10),
-            now - chrono::Duration::days(1),
+            now - jiff::SignedDuration::new((10) * 86400, 0),
+            now - jiff::SignedDuration::new((1) * 86400, 0),
         )
         .await;
         let pending = put_entity(&store, &tenant, sid, "pending", "finish me").await;
@@ -3672,7 +3672,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_tenant_sweep_is_reported_and_the_others_still_run() {
         let store = MockStorage::new();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let (broken, healthy) = (ctx(), ctx());
         register(&store, &broken, now).await;
         register(&store, &healthy, now).await;
@@ -3721,7 +3721,7 @@ mod tests {
     async fn the_retention_sweep_fails_when_the_registry_is_unreadable() {
         let store = MockStorage::new();
         *store.force_tenant_registry_error.lock().await = Some("no table".into());
-        let err = sweep_registered_tenants(&store, "test-sweep", 7, Utc::now())
+        let err = sweep_registered_tenants(&store, "test-sweep", 7, jiff::Timestamp::now())
             .await
             .expect_err("an unreadable registry must fail the sweep");
         assert!(err.to_string().contains("tenant registry"), "{err}");

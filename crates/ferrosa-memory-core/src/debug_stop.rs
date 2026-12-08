@@ -243,7 +243,7 @@ impl HealthMonitor {
     }
 
     /// Probe forever at `interval`; spawn on the runtime at startup.
-    pub async fn run(self, interval: Duration) {
+    pub async fn run(self, interval: jiff::SignedDuration) {
         loop {
             self.probe_once().await;
             tokio::time::sleep(interval).await;

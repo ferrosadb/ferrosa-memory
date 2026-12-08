@@ -201,8 +201,8 @@ fn an_operator_supplied_expiry_is_used() {
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let parsed: chrono::DateTime<chrono::Utc> = expires.parse().expect("RFC 3339");
-    let days = (parsed - chrono::Utc::now()).num_days();
+    let parsed: jiff::Timestamp = expires.parse().expect("RFC 3339");
+    let days = (parsed - jiff::Timestamp::now()).num_days();
     assert!(
         (28..=30).contains(&days),
         "expected about 30 days, got {days}: {expires}"
@@ -215,7 +215,7 @@ fn expiry_accepts_days_hours_and_an_explicit_timestamp() {
         assert!(parse_expiry(spec).is_ok(), "{spec} should parse");
     }
     let explicit = parse_expiry("2030-01-01T00:00:00Z").expect("an RFC 3339 timestamp");
-    assert!(explicit > chrono::Utc::now());
+    assert!(explicit > jiff::Timestamp::now());
 }
 
 #[test]

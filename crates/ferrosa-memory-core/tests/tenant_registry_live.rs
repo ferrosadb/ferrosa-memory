@@ -65,7 +65,7 @@ mod needs_cluster {
             kind,
             status: TenantStatus::Active,
             // Whole milliseconds: CQL timestamps carry no finer precision.
-            registered_at: chrono::DateTime::from_timestamp_millis(1_760_000_000_000).unwrap(),
+            registered_at: jiff::Timestamp::from_millisecond(1_760_000_000_000).unwrap(),
             registered_by: by.into(),
         }
     }
@@ -108,7 +108,7 @@ mod needs_cluster {
         assert_eq!(registry.list().await.unwrap(), vec![first.current]);
 
         registry
-            .mark_adoption("auth-file-v1", 1, chrono::Utc::now())
+            .mark_adoption("auth-file-v1", 1, jiff::Timestamp::now())
             .await
             .unwrap();
     }
@@ -168,7 +168,7 @@ mod needs_cluster {
                  (tenant_id, created_at, audit_id, operation, target_table, target_id, session_id) \
                  VALUES (?, ?, ?, 'upsert', 'entity_store', 'x', ?)"
                 ),
-                (tenant, chrono::Utc::now(), Uuid::new_v4(), Uuid::nil()),
+                (tenant, jiff::Timestamp::now(), Uuid::new_v4(), Uuid::nil()),
             )
             .await
             .expect("an old-shape audit row");
@@ -193,7 +193,7 @@ mod needs_cluster {
                     "mcp_request".to_string(),
                     Uuid::new_v4().to_string(),
                     Uuid::nil(),
-                    chrono::Utc::now(),
+                    jiff::Timestamp::now(),
                     format!("account:{}", Uuid::new_v4()),
                     Some("dev-1".to_string()),
                     "user".to_string(),
@@ -279,7 +279,7 @@ mod needs_cluster {
                  (tenant_id, kind, status, registered_at, registered_by) \
                  VALUES (?, 'team', 'active', ?, 'future-build')"
                 ),
-                (tenant, chrono::Utc::now()),
+                (tenant, jiff::Timestamp::now()),
             )
             .await
             .unwrap();

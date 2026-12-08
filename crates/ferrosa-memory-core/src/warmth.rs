@@ -27,7 +27,7 @@ pub async fn boost_on_access(
     decay_zone: &DecayZone,
     config: &RmhConfig,
 ) -> anyhow::Result<()> {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     let entry = match storage.warmth_get(ctx, entity_id).await? {
         Some(existing) => WarmthEntry {
@@ -90,7 +90,7 @@ pub async fn compute_warmth_score(
         None => return Ok(0.0),
     };
 
-    let elapsed_hours = chrono::Utc::now()
+    let elapsed_hours = jiff::Timestamp::now()
         .signed_duration_since(decay_anchor(&entry))
         .num_milliseconds() as f64
         / 3_600_000.0;
@@ -107,7 +107,7 @@ pub async fn compute_warmth_score(
 /// Decay owed is measured from here. Measured from the access alone, a pass
 /// re-applied the whole idle period every time it ran, so two consolidation
 /// runs of one session decayed it twice (GAP-22, MEM-18).
-pub fn decay_anchor(entry: &WarmthEntry) -> chrono::DateTime<chrono::Utc> {
+pub fn decay_anchor(entry: &WarmthEntry) -> jiff::Timestamp {
     entry.decayed_at.map_or(entry.last_accessed_at, |decayed| {
         decayed.max(entry.last_accessed_at)
     })
@@ -123,7 +123,7 @@ const DECAY_PASS_LAMBDA: f64 = 0.1;
 /// decaying to `t2` — and a pass computed from a row another pass has
 /// already decayed, or from the row as it was before, writes the same value.
 /// That is what lets two consolidation runs of a session overlap (MEM-18).
-pub fn decayed_warmth(entry: &WarmthEntry, as_of: chrono::DateTime<chrono::Utc>) -> f64 {
+pub fn decayed_warmth(entry: &WarmthEntry, as_of: jiff::Timestamp) -> f64 {
     let hours = as_of
         .signed_duration_since(decay_anchor(entry))
         .num_milliseconds()
@@ -146,7 +146,7 @@ pub async fn run_decay_pass(
     session_id: Uuid,
     config: &RmhConfig,
 ) -> anyhow::Result<usize> {
-    run_decay_pass_at(storage, ctx, session_id, config, chrono::Utc::now()).await
+    run_decay_pass_at(storage, ctx, session_id, config, jiff::Timestamp::now()).await
 }
 
 /// [`run_decay_pass`] measured at `as_of`, so one consolidation run decays
@@ -156,7 +156,7 @@ pub async fn run_decay_pass_at(
     ctx: &TenantContext,
     session_id: Uuid,
     config: &RmhConfig,
-    as_of: chrono::DateTime<chrono::Utc>,
+    as_of: jiff::Timestamp,
 ) -> anyhow::Result<usize> {
     let _ = config; // config passed through for future threshold tuning
     storage.warmth_decay_all(ctx, session_id, as_of).await
@@ -196,7 +196,7 @@ pub async fn get_warmth_scores(
     config: &RmhConfig,
 ) -> anyhow::Result<HashMap<Uuid, f64>> {
     let entries = storage.warmth_list_session(ctx, session_id).await?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     let scores = entries
         .iter()
@@ -232,7 +232,7 @@ pub async fn apply_outcome_boost(
     succeeded: bool,
     latency_ms: i32,
 ) -> anyhow::Result<()> {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let entry = match storage.warmth_get(ctx, entity_id).await? {
         Some(mut existing) => {
             let delta = if succeeded {
@@ -277,7 +277,7 @@ pub async fn warmth_penalty(
         .ok();
     // If entity exists, subtract additional `amount` from warmth
     if let Some(mut existing) = storage.warmth_get(ctx, entity_id).await? {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         existing.warmth = (existing.warmth - amount).max(0.0);
         existing.last_accessed_at = now;
         existing.updated_at = now;

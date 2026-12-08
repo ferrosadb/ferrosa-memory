@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use ferrosa_memory_core::control_plane_grants::TenantRight;
 use ferrosa_memory_core::grant_contract::{
     AccessBasis, ActorStanding, ContractGrantRow, ContractTenantRow, GRANT_CONTRACT_NAME, OrgRole,
@@ -73,11 +73,11 @@ impl Ids {
     }
 }
 
-pub fn instant(value: &Value) -> Option<DateTime<Utc>> {
+pub fn instant(value: &Value) -> Option<jiff::Timestamp> {
     value.as_str().map(|text| {
-        DateTime::parse_from_rfc3339(text)
+        jiff::Timestamp::parse_from_rfc3339(text)
             .expect("rfc3339")
-            .with_timezone(&Utc)
+            
     })
 }
 
@@ -87,7 +87,7 @@ pub fn load() -> Value {
     fixture
 }
 
-pub fn now(fixture: &Value) -> DateTime<Utc> {
+pub fn now(fixture: &Value) -> jiff::Timestamp {
     instant(&fixture["now"]).expect("now")
 }
 

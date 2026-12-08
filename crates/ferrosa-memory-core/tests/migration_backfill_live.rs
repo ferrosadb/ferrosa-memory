@@ -107,7 +107,7 @@ mod needs_cluster {
                         dst,
                         0.9f64,
                         "isa:-instance_of",
-                        chrono::Utc::now(),
+                        jiff::Timestamp::now(),
                     ),
                 )
                 .await

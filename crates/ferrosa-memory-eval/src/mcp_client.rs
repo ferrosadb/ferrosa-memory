@@ -80,7 +80,7 @@ pub struct ToolCallResult {
     /// The JSON-RPC result value from the server.
     pub response: Value,
     /// Wall-clock latency for this call.
-    pub latency: Duration,
+    pub latency: jiff::SignedDuration,
     /// The JSON-RPC request ID used.
     pub request_id: u64,
 }
@@ -704,7 +704,7 @@ mod tests {
     fn tool_call_result_stores_latency() {
         let result = ToolCallResult {
             response: serde_json::json!({"ok": true}),
-            latency: Duration::from_millis(42),
+            latency: jiff::SignedDuration::from_millis(42),
             request_id: 7,
         };
         assert_eq!(result.latency, Duration::from_millis(42));
@@ -1468,7 +1468,7 @@ for line in sys.stdin:
         client: &mut McpClient,
         tool: &str,
         args: &serde_json::Value,
-        timeout: Duration,
+        timeout: jiff::SignedDuration,
     ) -> Result<(), McpClientError> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -1812,7 +1812,7 @@ for line in sys.stdin:
                     &ctx,
                     dead_session,
                     &dead_owner,
-                    chrono::Utc::now() - chrono::Duration::seconds(60),
+                    jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60),
                 )
                 .await
                 .expect("seed: lease the request as the dead holder");
@@ -1951,7 +1951,7 @@ for line in sys.stdin:
                     &ctx,
                     session_id,
                     "upsert-absent-row-test@1",
-                    chrono::Utc::now() + chrono::Duration::seconds(30),
+                    jiff::Timestamp::now() + jiff::SignedDuration::from_secs(30),
                 )
                 .await
                 .expect("claim the created request");
@@ -2046,7 +2046,7 @@ edge_decay_factor = 1.0
             ctx: &ferrosa_memory_core::types::TenantContext,
             session_id: uuid::Uuid,
             dead_owner: &str,
-            timeout: Duration,
+            timeout: jiff::SignedDuration,
         ) -> Option<String> {
             let deadline = Instant::now() + timeout;
             while Instant::now() < deadline {

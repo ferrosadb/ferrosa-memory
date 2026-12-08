@@ -63,9 +63,9 @@ pub fn idle_ceiling_seconds(poll_seconds: u64, lease_seconds: u64, configured_ma
 /// How long to wait before polling again, given what the last passes found.
 #[derive(Debug, Clone)]
 pub struct IdleBackoff {
-    base: Duration,
-    max: Duration,
-    current: Duration,
+    base: jiff::SignedDuration,
+    max: jiff::SignedDuration,
+    current: jiff::SignedDuration,
     idle_passes: u32,
     /// Whether any pass has run yet.
     ///
@@ -86,7 +86,7 @@ impl IdleBackoff {
     /// allows — worse than the cost this exists to remove. A max below the
     /// base is taken to mean "do not back off" rather than "poll faster than
     /// asked".
-    pub fn new(base: Duration, max: Duration) -> Self {
+    pub fn new(base: jiff::SignedDuration, max: jiff::SignedDuration) -> Self {
         let base = base.max(Duration::from_secs(1));
         Self {
             base,
@@ -166,8 +166,8 @@ impl IdleBackoff {
 mod tests {
     use super::*;
 
-    const BASE: Duration = Duration::from_secs(20);
-    const MAX: Duration = Duration::from_secs(300);
+    const BASE: jiff::SignedDuration = Duration::from_secs(20);
+    const MAX: jiff::SignedDuration = Duration::from_secs(300);
 
     fn backoff() -> IdleBackoff {
         IdleBackoff::new(BASE, MAX)

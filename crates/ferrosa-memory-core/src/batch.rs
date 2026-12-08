@@ -101,7 +101,7 @@ mod tests {
             succeeded,
             latency_ms: latency,
             token_cost: 0,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 

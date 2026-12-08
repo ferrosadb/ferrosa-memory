@@ -187,7 +187,7 @@ mod needs_cluster {
                 "concept".to_string(),
                 "test context".to_string(),
                 1.0_f32,
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             ),
         )
         .await
@@ -440,7 +440,7 @@ mod needs_cluster {
         let tenant_id = Uuid::new_v4();
         let session_id = Uuid::new_v4();
         let entity_id = Uuid::new_v4();
-        let created_at = chrono::Utc::now().timestamp_millis();
+        let created_at = jiff::Timestamp::now().timestamp_millis();
         #[allow(deprecated)]
     s.query_unpaged(
         local_quorum_query(format!(
@@ -530,7 +530,7 @@ mod needs_cluster {
         };
 
         // Corpus deliberately contains "reports" and "emitted" but NOT "were".
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let chunk = DocumentChunk {
             tenant_id,
             session_id,
@@ -618,7 +618,7 @@ mod needs_cluster {
         // Insert a valid entity
         let valid_id = Uuid::new_v4();
         let session = storage.session();
-        let inserted_at = chrono::Utc::now();
+        let inserted_at = jiff::Timestamp::now();
         #[allow(deprecated)]
         session
             .query_unpaged(

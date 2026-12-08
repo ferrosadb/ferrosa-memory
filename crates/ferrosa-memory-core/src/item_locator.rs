@@ -8,6 +8,7 @@
 //! partitions the id is stored in, so every by-id read here is one locator
 //! partition read followed by one primary-key read.
 
+use crate::cql_storage::cql_ts_value;
 use uuid::Uuid;
 
 use crate::storage::Storage;
@@ -167,7 +168,7 @@ pub async fn backfill(
                     "INSERT INTO {keyspace}.item_locator_backfill_status \
                      (source_table, rows_located, completed_at) VALUES (?, ?, ?)"
                 ),
-                (source.table, located as i64, chrono::Utc::now()),
+                (source.table, located as i64, cql_ts_value(jiff::Timestamp::now())),
             )
             .await
             .map_err(|e| {
@@ -228,7 +229,7 @@ async fn backfill_table(
     let insert = session.prepare(insert_cql(keyspace)).await?;
     let mut rows = session.execute_iter(select, ()).await?;
     let col_map = build_col_map(rows.get_column_specs());
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     let mut in_flight = futures_util::stream::FuturesUnordered::new();
     let mut located = 0u64;
@@ -245,7 +246,7 @@ async fn backfill_table(
             session
                 .execute_unpaged(
                     insert,
-                    (tenant_id, item_id, session_id, source.kind.as_str(), now),
+                    (tenant_id, item_id, session_id, source.kind.as_str(), cql_ts_value(now)),
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("locating {} {item_id}: {e}", source.kind.as_str()))

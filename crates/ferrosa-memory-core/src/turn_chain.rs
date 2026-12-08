@@ -66,7 +66,7 @@
 //! root node per thread — that can be added later without touching this
 //! module.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::context_segment::TemporalEdge;
@@ -138,7 +138,7 @@ pub async fn link_turn_to_predecessor<S: Storage + ?Sized>(
         return Ok(false);
     };
 
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
 
     // next_turn: prev → new  (ordinal = 0, single edge per src+type pair)
     let next_edge = TemporalEdge {
@@ -234,7 +234,7 @@ mod tests {
     /// deterministic without sleeping.
     fn turn_entity(ctx: &TenantContext, session_id: Uuid, created_offset_secs: i64) -> EntityEntry {
         let id = Uuid::new_v4();
-        let ts = chrono::DateTime::from_timestamp(created_offset_secs, 0).unwrap_or_else(Utc::now);
+        let ts = jiff::Timestamp::from_second(created_offset_secs, 0).unwrap_or_else(Utc::now);
         EntityEntry {
             tenant_id: ctx.tenant_id,
             entity_id: id,

@@ -2555,7 +2555,7 @@ async fn share_command(cli: &Cli) -> Result<()> {
             plan.dropped_results
         );
     }
-    println!("  expires    : {}", plan.expires_at.to_rfc3339());
+    println!("  expires    : {}", plan.expires_at.to_string());
     println!("  share id   : {share_id}");
     println!();
     println!("Revoke it any time with: fmem share --revoke {share_id}");

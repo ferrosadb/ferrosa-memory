@@ -78,7 +78,7 @@ mod needs_cluster {
         let storage = migrated_storage("consolidation_lease_live_requeue").await;
         let ctx = ctx();
         let session_id = Uuid::new_v4();
-        let expires = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
 
         storage
             .consolidation_request_upsert(&ctx, session_id)
@@ -145,7 +145,7 @@ mod needs_cluster {
         let storage = migrated_storage("consolidation_lease_live_race").await;
         let ctx = ctx();
         let session_id = Uuid::new_v4();
-        let expires = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
 
         storage
             .consolidation_request_upsert(&ctx, session_id)
@@ -193,7 +193,7 @@ mod needs_cluster {
         let storage = migrated_storage("consolidation_lease_live_complete").await;
         let ctx = ctx();
         let session_id = Uuid::new_v4();
-        let expires = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
 
         storage
             .consolidation_request_upsert(&ctx, session_id)
@@ -227,14 +227,14 @@ mod needs_cluster {
         let storage = migrated_storage("consolidation_lease_live_version").await;
         let ctx = ctx();
         let session_id = Uuid::new_v4();
-        let future = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let future = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
 
         storage
             .consolidation_request_upsert(&ctx, session_id)
             .await
             .expect("create the request");
         // A holder whose lease lapsed long ago (well past the skew margin).
-        let lapsed = chrono::Utc::now() - chrono::Duration::minutes(2);
+        let lapsed = jiff::Timestamp::now() - jiff::SignedDuration::new((2) * 60, 0);
         assert!(
             storage
                 .consolidation_request_claim(&ctx, session_id, "replica-a@1", lapsed)
@@ -307,7 +307,7 @@ mod needs_cluster {
             .consolidation_request_upsert(&ctx, session_c)
             .await
             .expect("create the third request");
-        let just_lapsed = chrono::Utc::now() - chrono::Duration::seconds(5);
+        let just_lapsed = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
         assert!(
             storage
                 .consolidation_request_claim(&ctx, session_c, "replica-a@1", just_lapsed)

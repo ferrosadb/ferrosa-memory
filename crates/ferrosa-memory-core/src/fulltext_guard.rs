@@ -71,13 +71,13 @@ use tokio::time::Instant;
 /// `BULK_READ_TIMEOUT` in ferrosa-cluster `coordinate_fulltext_search`) tripped
 /// on ordinary queries and skipped the leg — the guard's job is to stop paying
 /// for an index that is NOT answering, not to police a slow one.
-pub const QUERY_DEADLINE: Duration = Duration::from_secs(4);
+pub const QUERY_DEADLINE: jiff::SignedDuration = Duration::from_secs(4);
 /// `document_bm25`'s own deadline. Its healthy cost is ~5.3 s (measured), so it
 /// needs a longer budget than the fast legs or it would trip its own breaker on
 /// every query. It runs LAST, so the shared breaker — opened by an earlier leg
 /// when the engine is genuinely hung — short-circuits it in the outage case, and
 /// the recall hook's budget is bounded by the first leg's deadline, not this one.
-pub const DOCUMENT_QUERY_DEADLINE: Duration = Duration::from_secs(9);
+pub const DOCUMENT_QUERY_DEADLINE: jiff::SignedDuration = Duration::from_secs(9);
 /// How long a RECOVERY PROBE may run before it is called a failure.
 ///
 /// A probe must NOT share [`QUERY_DEADLINE`]. The engine's own wait for a
@@ -95,19 +95,19 @@ pub const DOCUMENT_QUERY_DEADLINE: Duration = Duration::from_secs(9);
 /// fulltext latency with margin. It costs at most one slow request per cooldown
 /// — every other search during that window is skipped immediately — and stays
 /// far inside the daemon's own 180 s request budget.
-pub const PROBE_DEADLINE: Duration = Duration::from_secs(30);
+pub const PROBE_DEADLINE: jiff::SignedDuration = Duration::from_secs(30);
 /// A probe whose caller was cancelled never records an outcome. After this the
 /// next caller replaces it. Comfortably longer than [`PROBE_DEADLINE`], so a
 /// live probe is never stolen, but short enough that a cancelled one does not
 /// wedge recovery.
-pub const PROBE_ABANDONED_AFTER: Duration = Duration::from_secs(60);
+pub const PROBE_ABANDONED_AFTER: jiff::SignedDuration = Duration::from_secs(60);
 /// A failure that took at least this long waited on something that did not
 /// answer; a faster one is a statement about one query.
-pub const SLOW_FAILURE: Duration = Duration::from_secs(1);
+pub const SLOW_FAILURE: jiff::SignedDuration = Duration::from_secs(1);
 /// How long fulltext legs are skipped after the first slow failure.
-pub const COOLDOWN_BASE: Duration = Duration::from_secs(30);
+pub const COOLDOWN_BASE: jiff::SignedDuration = Duration::from_secs(30);
 /// The longest cooldown after repeated failed probes.
-pub const COOLDOWN_MAX: Duration = Duration::from_secs(300);
+pub const COOLDOWN_MAX: jiff::SignedDuration = Duration::from_secs(300);
 
 /// The fulltext-backed search legs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -156,7 +156,7 @@ pub enum Admission {
     /// The cooldown has passed and this caller is the one probe.
     Probe,
     /// Open, or another caller is probing.
-    Skip { retry_in: Duration },
+    Skip { retry_in: jiff::SignedDuration },
 }
 
 /// What an outcome changed, for edge logging.
@@ -172,8 +172,8 @@ pub enum BreakerEdge {
 #[derive(Debug, Clone, Copy)]
 enum State {
     Closed,
-    Open { until: Instant, cooldown: Duration },
-    Probing { since: Instant, cooldown: Duration },
+    Open { until: Instant, cooldown: jiff::SignedDuration },
+    Probing { since: Instant, cooldown: jiff::SignedDuration },
 }
 
 /// Pure breaker state; the caller supplies the clock.
@@ -181,14 +181,14 @@ enum State {
 pub struct FulltextBreaker {
     state: std::sync::Mutex<State>,
     /// Wait before the first probe after the breaker opens.
-    cooldown_base: Duration,
+    cooldown_base: jiff::SignedDuration,
     /// Longest wait between probes, however many fail. This is also the
     /// longest a recovered far end can go on being refused, so a caller
     /// whose availability matters keeps it short.
-    cooldown_max: Duration,
+    cooldown_max: jiff::SignedDuration,
     /// A probe that has not reported after this is presumed cancelled and
     /// the next caller probes instead.
-    probe_abandoned_after: Duration,
+    probe_abandoned_after: jiff::SignedDuration,
 }
 
 impl Default for FulltextBreaker {
@@ -200,7 +200,7 @@ impl Default for FulltextBreaker {
 impl FulltextBreaker {
     /// A breaker whose probe interval starts at `base` and doubles per failed
     /// probe up to `max`.
-    pub fn with_cooldown(base: Duration, max: Duration) -> Self {
+    pub fn with_cooldown(base: jiff::SignedDuration, max: jiff::SignedDuration) -> Self {
         assert!(
             base <= max,
             "cooldown base {base:?} must not exceed max {max:?}"
@@ -215,7 +215,7 @@ impl FulltextBreaker {
 
     /// Replace [`PROBE_ABANDONED_AFTER`]. Keep it above the longest a probe
     /// request can legitimately run, or a live probe is duplicated.
-    pub fn with_probe_abandoned_after(mut self, after: Duration) -> Self {
+    pub fn with_probe_abandoned_after(mut self, after: jiff::SignedDuration) -> Self {
         self.probe_abandoned_after = after;
         self
     }
@@ -273,7 +273,7 @@ impl FulltextBreaker {
     }
 
     /// Record a query outcome that took `elapsed`.
-    pub fn record(&self, now: Instant, succeeded: bool, elapsed: Duration) -> BreakerEdge {
+    pub fn record(&self, now: Instant, succeeded: bool, elapsed: jiff::SignedDuration) -> BreakerEdge {
         self.record_answered(now, succeeded || elapsed < SLOW_FAILURE)
     }
 
@@ -319,10 +319,10 @@ pub enum FulltextUnavailable {
     /// Not run: fulltext failed recently and is re-probed in `retry_in`.
     Skipped {
         leg: FulltextLeg,
-        retry_in: Duration,
+        retry_in: jiff::SignedDuration,
     },
     /// Run, and search stopped waiting after `after`.
-    NoAnswer { leg: FulltextLeg, after: Duration },
+    NoAnswer { leg: FulltextLeg, after: jiff::SignedDuration },
 }
 
 impl std::fmt::Display for FulltextUnavailable {
@@ -524,7 +524,7 @@ mod tests {
         assert_eq!(
             breaker.admit(at(t0, 24)),
             Admission::Skip {
-                retry_in: Duration::from_secs(1)
+                retry_in: jiff::SignedDuration::from_secs(1)
             },
             "the probe is still presumed live"
         );
@@ -902,7 +902,7 @@ mod tests {
     fn unavailable_messages_name_the_leg_and_what_happened() {
         let skipped = FulltextUnavailable::Skipped {
             leg: FulltextLeg::EntityContent,
-            retry_in: Duration::from_secs(12),
+            retry_in: jiff::SignedDuration::from_secs(12),
         }
         .to_string();
         assert!(skipped.contains("entity_content_fts"), "{skipped}");
@@ -934,8 +934,8 @@ mod tests {
     /// The assertion is deliberately a BAND CHECK against those measurements
     /// rather than `== 4s`: the values may be tuned, but the ordering invariant
     /// may not be broken.
-    const MEASURED_ENTITY_CONTENT_FTS_P50: Duration = Duration::from_millis(1200);
-    const MEASURED_DOCUMENT_BM25_P50: Duration = Duration::from_millis(1900);
+    const MEASURED_ENTITY_CONTENT_FTS_P50: jiff::SignedDuration = Duration::from_millis(1200);
+    const MEASURED_DOCUMENT_BM25_P50: jiff::SignedDuration = Duration::from_millis(1900);
 
     #[test]
     fn per_leg_deadlines_sit_above_each_legs_measured_band() {

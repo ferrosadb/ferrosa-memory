@@ -358,7 +358,7 @@ async fn run_decay_and_forget(config: &ferrosa_memory_core::config::Config) -> a
         &storage,
         "batch-decay-forget",
         config.forget.retract_purge_days,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await?;
     let swept = report.swept.len();
@@ -579,7 +579,7 @@ async fn backfill_rich_entities(
                 match result {
                     Ok(embedding) => {
                         if !dry_run {
-                            let now = chrono::Utc::now();
+                            let now = jiff::Timestamp::now();
                             if let Err(e) = storage
                                 .entity_update_embedding(
                                     &ctx,
@@ -766,7 +766,7 @@ async fn backfill_rich_entities(
         {
             working.description = Some(desc);
             working.context_snippet = orig;
-            working.updated_at = Some(chrono::Utc::now());
+            working.updated_at = Some(jiff::Timestamp::now());
             changed = true;
             p1_migrated += 1;
         }
@@ -779,7 +779,7 @@ async fn backfill_rich_entities(
             match embed_client.embed(desc, EmbeddingTask::Document).await {
                 Ok(v) => {
                     working.description_embedding = Some(v);
-                    working.updated_at = Some(chrono::Utc::now());
+                    working.updated_at = Some(jiff::Timestamp::now());
                     changed = true;
                     p2_embedded += 1;
                 }

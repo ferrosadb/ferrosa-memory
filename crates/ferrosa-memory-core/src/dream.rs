@@ -60,7 +60,7 @@ async fn persist_scene(
         member_ids: members.iter().map(|e| e.entity_id).collect(),
         summary: scene_summary(members),
         scene_embedding: mean_embedding(members),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     match storage.scene_put(ctx, &scene).await {
         Ok(()) => true,
@@ -160,7 +160,7 @@ async fn persist_profile(
             parts.join("; ")
         ),
         scene_count: scenes.len() as i32,
-        updated_at: chrono::Utc::now(),
+        updated_at: jiff::Timestamp::now(),
     };
     if let Err(e) = storage.profile_put(ctx, &profile).await {
         tracing::warn!(error = %e, "failed to persist session profile");
@@ -181,7 +181,7 @@ pub async fn run_consolidation(
     ctx: &TenantContext,
     session_id: Uuid,
 ) -> anyhow::Result<DreamResult> {
-    run_consolidation_at(storage, ctx, session_id, chrono::Utc::now()).await
+    run_consolidation_at(storage, ctx, session_id, jiff::Timestamp::now()).await
 }
 
 /// [`run_consolidation`] with its warmth decay measured at `as_of`.
@@ -193,7 +193,7 @@ pub async fn run_consolidation_at(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     session_id: Uuid,
-    as_of: chrono::DateTime<chrono::Utc>,
+    as_of: jiff::Timestamp,
 ) -> anyhow::Result<DreamResult> {
     let entities = storage.entity_list_session(ctx, session_id).await?;
     let entity_count = entities.len();
@@ -704,7 +704,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: Default::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }
     }
@@ -1184,11 +1184,11 @@ mod tests {
 
         // Create entities with distinct timestamps
         let mut e1 = make_entity(ctx.tenant_id, session_id, "Old", None);
-        e1.created_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        e1.created_at = jiff::Timestamp::now() - jiff::SignedDuration::new((2) * 3600, 0);
         let mut e2 = make_entity(ctx.tenant_id, session_id, "Middle", None);
-        e2.created_at = chrono::Utc::now() - chrono::Duration::hours(1);
+        e2.created_at = jiff::Timestamp::now() - jiff::SignedDuration::new((1) * 3600, 0);
         let mut e3 = make_entity(ctx.tenant_id, session_id, "Recent", None);
-        e3.created_at = chrono::Utc::now();
+        e3.created_at = jiff::Timestamp::now();
         {
             // Insert in non-chronological order
             let mut entities = store.entities.lock().await;
@@ -1842,12 +1842,12 @@ mod tests {
                 entity_delete(ctx: &TenantContext, session_id: Uuid, entity_id: Uuid) -> anyhow::Result<bool>;
                 retraction_put(ctx: &TenantContext, rec: &RetractionRecord) -> anyhow::Result<()>;
                 retraction_get_latest(ctx: &TenantContext, object_id: Uuid) -> anyhow::Result<Option<RetractionRecord>>;
-                retraction_list_purgeable(ctx: &TenantContext, now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<RetractionRecord>>;
-                retraction_delete(ctx: &TenantContext, object_id: Uuid, retracted_at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()>;
+                retraction_list_purgeable(ctx: &TenantContext, now: jiff::Timestamp) -> anyhow::Result<Vec<RetractionRecord>>;
+                retraction_delete(ctx: &TenantContext, object_id: Uuid, retracted_at: jiff::Timestamp) -> anyhow::Result<()>;
                 forget_journal_put(ctx: &TenantContext, entry: &ForgetJournalEntry) -> anyhow::Result<()>;
                 forget_journal_insert_if_absent(ctx: &TenantContext, entry: &ForgetJournalEntry) -> anyhow::Result<bool>;
-                forget_journal_update_status(ctx: &TenantContext, forget_id: Uuid, status: &str, step_states_json: &str, updated_at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()>;
-                forget_journal_claim(ctx: &TenantContext, created_at: chrono::DateTime<chrono::Utc>, forget_id: Uuid, observed: Option<i32>, next_version: i32, expires_at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool>;
+                forget_journal_update_status(ctx: &TenantContext, forget_id: Uuid, status: &str, step_states_json: &str, updated_at: jiff::Timestamp) -> anyhow::Result<()>;
+                forget_journal_claim(ctx: &TenantContext, created_at: jiff::Timestamp, forget_id: Uuid, observed: Option<i32>, next_version: i32, expires_at: jiff::Timestamp) -> anyhow::Result<bool>;
                 forget_journal_get(ctx: &TenantContext, forget_id: Uuid) -> anyhow::Result<Option<ForgetJournalEntry>>;
                 forget_journal_list_unfinished(ctx: &TenantContext) -> anyhow::Result<Vec<ForgetJournalEntry>>;
                 temporal_put(ctx: &TenantContext, event: &TemporalEvent) -> anyhow::Result<()>;
@@ -1858,8 +1858,8 @@ mod tests {
                 delete_session(ctx: &TenantContext, session_id: Uuid) -> anyhow::Result<usize>;
                 edge_folded_into(ctx: &TenantContext, source_fold_id: Uuid, target_fold_id: Uuid, session_id: Uuid) -> anyhow::Result<()>;
                 edge_mentioned_in(ctx: &TenantContext, entity_id: Uuid, fold_id: Uuid, session_id: Uuid) -> anyhow::Result<()>;
-                edge_prune_stale(ctx: &TenantContext, cutoff: chrono::DateTime<chrono::Utc>) -> anyhow::Result<usize>;
-                edge_decay_weights(ctx: &TenantContext, factor: f64, period_secs: u64, as_of: chrono::DateTime<chrono::Utc>) -> anyhow::Result<usize>;
+                edge_prune_stale(ctx: &TenantContext, cutoff: jiff::Timestamp) -> anyhow::Result<usize>;
+                edge_decay_weights(ctx: &TenantContext, factor: f64, period_secs: u64, as_of: jiff::Timestamp) -> anyhow::Result<usize>;
                 edge_supersedes(ctx: &TenantContext, new_event_id: Uuid, old_event_id: Uuid, entity_id: Uuid) -> anyhow::Result<()>;
                 edge_list_session(ctx: &TenantContext, session_id: Uuid) -> anyhow::Result<Vec<(Uuid, Uuid, String)>>;
                 edge_list_all(ctx: &TenantContext) -> anyhow::Result<Vec<(Uuid, Uuid, String)>>;
@@ -1874,7 +1874,7 @@ mod tests {
                 intention_put(ctx: &TenantContext, intention: &crate::intention::Intention) -> anyhow::Result<()>;
                 intention_list(ctx: &TenantContext, repo: &str) -> anyhow::Result<Vec<crate::intention::Intention>>;
                 intention_list_all(ctx: &TenantContext) -> anyhow::Result<Vec<crate::intention::Intention>>;
-                intention_update_status(ctx: &TenantContext, repo: &str, id: Uuid, status: &str, triggered_at: Option<chrono::DateTime<chrono::Utc>>, completed_at: Option<chrono::DateTime<chrono::Utc>>) -> anyhow::Result<()>;
+                intention_update_status(ctx: &TenantContext, repo: &str, id: Uuid, status: &str, triggered_at: Option<jiff::Timestamp>, completed_at: Option<jiff::Timestamp>) -> anyhow::Result<()>;
                 tool_usage_put(ctx: &TenantContext, tool_name: &str, repo: &str, input_bytes: i32, output_bytes: i32, estimated_tokens: i32, latency_ms: i32, error: bool) -> anyhow::Result<()>;
                 tool_usage_query(ctx: &TenantContext, day: &str) -> anyhow::Result<Vec<ToolUsageRow>>;
                 audit_put(ctx: &TenantContext, entry: &AuditEntry) -> anyhow::Result<()>;
@@ -1882,7 +1882,7 @@ mod tests {
                 warmth_put(ctx: &TenantContext, entry: &WarmthEntry) -> anyhow::Result<()>;
                 warmth_boost(ctx: &TenantContext, entity_id: Uuid, amount: f64, session_id: Uuid) -> anyhow::Result<()>;
                 warmth_list_session(ctx: &TenantContext, session_id: Uuid) -> anyhow::Result<Vec<WarmthEntry>>;
-                warmth_decay_all(ctx: &TenantContext, session_id: Uuid, as_of: chrono::DateTime<chrono::Utc>) -> anyhow::Result<usize>;
+                warmth_decay_all(ctx: &TenantContext, session_id: Uuid, as_of: jiff::Timestamp) -> anyhow::Result<usize>;
                 warmth_delete(ctx: &TenantContext, entity_id: Uuid) -> anyhow::Result<()>;
                 rule_put(ctx: &TenantContext, entry: &RuleEntry) -> anyhow::Result<()>;
                 rule_list_family(ctx: &TenantContext, family: &str, state: RuleState) -> anyhow::Result<Vec<RuleEntry>>;
@@ -1968,8 +1968,8 @@ mod tests {
                 import_batch_put(ctx: &TenantContext, batch: &ImportBatch) -> anyhow::Result<()>;
                 import_batch_get(ctx: &TenantContext, remote_id: Uuid, batch_id: Uuid) -> anyhow::Result<Option<ImportBatch>>;
                 consolidation_request_upsert(ctx: &TenantContext, session_id: Uuid) -> anyhow::Result<()>;
-                consolidation_request_claim(ctx: &TenantContext, session_id: Uuid, lease_owner: &str, lease_expires_at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool>;
-                consolidation_request_renew(ctx: &TenantContext, session_id: Uuid, lease_owner: &str, lease_expires_at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<bool>;
+                consolidation_request_claim(ctx: &TenantContext, session_id: Uuid, lease_owner: &str, lease_expires_at: jiff::Timestamp) -> anyhow::Result<bool>;
+                consolidation_request_renew(ctx: &TenantContext, session_id: Uuid, lease_owner: &str, lease_expires_at: jiff::Timestamp) -> anyhow::Result<bool>;
                 consolidation_request_complete(ctx: &TenantContext, session_id: Uuid, lease_owner: &str, result: ConsolidationResult, open_run: Option<crate::types::OpenRun>) -> anyhow::Result<()>;
                 consolidation_request_get(ctx: &TenantContext, session_id: Uuid) -> anyhow::Result<Option<ConsolidationRequest>>;
                 consolidation_request_stream_pending(ctx: TenantContext, tx: tokio::sync::mpsc::Sender<anyhow::Result<Uuid>>) -> ();
@@ -1984,7 +1984,7 @@ mod tests {
                 tenant_registry_list() -> anyhow::Result<Vec<crate::tenant_registry::TenantRegistration>>;
                 tenant_registry_page(_cursor: Option<crate::tenant_registry::RegistryCursor>, _page_size: usize) -> anyhow::Result<crate::tenant_registry::RegistryPage>;
                 tenant_registry_promote_legacy(tenant_id: Uuid, to: crate::tenant_registry::TenantKind) -> anyhow::Result<bool>;
-                tenant_registry_mark_adoption(adoption: &str, tenants_seen: usize, now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()>;
+                tenant_registry_mark_adoption(adoption: &str, tenants_seen: usize, now: jiff::Timestamp) -> anyhow::Result<()>;
             }
         }
 
@@ -2110,7 +2110,7 @@ mod tests {
                         make_entity(ctx.tenant_id, session, &format!("concept{i}"), fold);
                     entity.context_snippet = format!("shared detail{i}");
                     entity.created_at =
-                        chrono::DateTime::from_timestamp(1_700_000_000 - i as i64, 0).unwrap();
+                        jiff::Timestamp::from_second(1_700_000_000 - i as i64, 0).unwrap();
                     entity
                 })
                 .collect()

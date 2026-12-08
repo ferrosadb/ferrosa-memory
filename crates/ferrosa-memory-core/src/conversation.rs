@@ -5,7 +5,7 @@
 //! A storage failure can leave a prefix; exact same-page replay redoes indexing
 //! and repairs either missing temporal direction. No history scan is required.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -254,7 +254,7 @@ pub(crate) async fn prepare<S: Storage>(
     let mut links = Vec::with_capacity(page.turns.len() * 2);
     let mut native_ids = HashSet::with_capacity(page.turns.len());
     let mut source_names = HashSet::with_capacity(page.turns.len());
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     for turn in page.turns {
         let id = native_id(ctx, page.session_id, &page.conversation_id, turn.ordinal);
         let name = source_name(ctx, page.session_id, &page.conversation_id, &turn.id);

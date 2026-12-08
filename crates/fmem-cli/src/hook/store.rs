@@ -28,7 +28,7 @@
 //! for one rule would eventually disagree, and the one that ran second would be the one
 //! that was wrong.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::cursor::{CursorFault, Start};
 use super::entity::{Artifact, Commit, Provenance, Turn};
@@ -115,7 +115,7 @@ pub struct Invocation {
     pub start: Start,
     /// The reply text, for the degradation ladder's accounting.
     pub reply_text_present: bool,
-    pub now: DateTime<Utc>,
+    pub now: jiff::Timestamp,
 }
 
 /// The four events `fmem hook` accepts (ADR §2.2). A closed set: an event outside it is
@@ -217,7 +217,7 @@ pub fn plan(invocation: Invocation) -> Plan {
     // skip the turn. The distinction matters: "we looked and found nothing" and "we
     // never looked" are different records, and the second is what a person would have
     // to guess at when a turn's outcome never appeared.
-    let ended_at = invocation.now.to_rfc3339();
+    let ended_at = invocation.now.to_string();
     let outcome = invocation
         .event
         .implied_outcome()
@@ -327,7 +327,7 @@ pub fn advanced(
     transcript_path: &std::path::Path,
     identity: super::cursor::FileIdentity,
     advance_to: u64,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> super::cursor::Cursor {
     super::cursor::Cursor {
         version: super::cursor::CURSOR_VERSION,
@@ -337,7 +337,7 @@ pub fn advanced(
         device: identity.device,
         inode: identity.inode,
         offset: advance_to,
-        updated_at: now.to_rfc3339(),
+        updated_at: now.to_string(),
     }
 }
 
@@ -388,9 +388,9 @@ mod tests {
                 backfilled: false,
             },
             reply_text_present: false,
-            now: chrono::DateTime::parse_from_rfc3339("2026-11-09T18:04:11Z")
+            now: jiff::Timestamp::parse("2026-11-09T18:04:11Z")
                 .expect("fixed clock")
-                .with_timezone(&chrono::Utc),
+                .with_timezone(&jiff::Timestamp),
         }
     }
 

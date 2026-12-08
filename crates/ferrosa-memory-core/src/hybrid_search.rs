@@ -1807,7 +1807,7 @@ pub async fn hybrid_search_with_diagnostics(
             )
             && !facts.is_empty()
         {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let q_tokens = crate::storage::lexical_query_tokens(query);
             let mut scored: Vec<(f64, &crate::types::ForesightFact)> = facts
                 .iter()
@@ -1837,7 +1837,7 @@ pub async fn hybrid_search_with_diagnostics(
                             next_chunk_id: None,
                             hint: f
                                 .valid_until
-                                .map(|u| format!("valid until {}", u.to_rfc3339())),
+                                .map(|u| format!("valid until {}", u.to_string())),
                             expanded_context: Vec::new(),
                         })
                         .collect(),
@@ -2551,7 +2551,7 @@ pub async fn hybrid_search_with_diagnostics(
         query: query.to_string(),
         source_counts,
         result_ids: results.iter().map(|r| r.id).collect(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     if let Err(e) = timings
         .time("retrieval_trace", storage.trace_put(ctx, &trace))
@@ -2830,7 +2830,7 @@ mod tests {
             content_hash: "hash".into(),
             prev_segment_id: None,
             next_segment_id: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         };
 
         assert_eq!(
@@ -2863,7 +2863,7 @@ mod tests {
             content_hash: "hash".into(),
             prev_segment_id: None,
             next_segment_id: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         };
         let filter = SearchFilter {
             scope: SearchScope::Both,
@@ -2904,7 +2904,7 @@ mod tests {
             content_hash: "hash".into(),
             prev_segment_id: None,
             next_segment_id: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         };
         let filter = SearchFilter {
             scope: SearchScope::Both,
@@ -3818,7 +3818,7 @@ mod tests {
                         entity_embedding: None,
                         confidence: 1.0,
                         state: MemoryState::Active,
-                        created_at: chrono::Utc::now(),
+                        created_at: jiff::Timestamp::now(),
                         ..Default::default()
                     },
                 )
@@ -3893,7 +3893,7 @@ mod tests {
                     entity_embedding: None,
                     confidence: 1.0,
                     state: MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -3974,7 +3974,7 @@ mod tests {
             context_snippet: "zebracorn quartz lattice".into(),
             confidence: 1.0,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }
     }
@@ -4161,7 +4161,7 @@ mod tests {
                     entity_embedding: None,
                     confidence: 1.0,
                     state: MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -4223,7 +4223,7 @@ mod tests {
                     entity_embedding: None,
                     confidence: 1.0,
                     state: MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -4273,7 +4273,7 @@ mod tests {
             session_origin: "test".into(),
         };
         let sid = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let mk = |fact_id, valid_from, valid_until| ForesightFact {
             tenant_id: ctx.tenant_id,
             session_id: sid,
@@ -4289,21 +4289,21 @@ mod tests {
         storage
             .foresight_put(
                 &ctx,
-                &mk(valid_id, None, Some(now + chrono::Duration::days(3))),
+                &mk(valid_id, None, Some(now + jiff::SignedDuration::new((3) * 86400, 0))),
             )
             .await
             .unwrap();
         storage
             .foresight_put(
                 &ctx,
-                &mk(expired_id, None, Some(now - chrono::Duration::days(3))),
+                &mk(expired_id, None, Some(now - jiff::SignedDuration::new((3) * 86400, 0))),
             )
             .await
             .unwrap();
         storage
             .foresight_put(
                 &ctx,
-                &mk(future_id, Some(now + chrono::Duration::days(3)), None),
+                &mk(future_id, Some(now + jiff::SignedDuration::new((3) * 86400, 0)), None),
             )
             .await
             .unwrap();
@@ -4365,7 +4365,7 @@ mod tests {
                     entity_embedding: None,
                     confidence: 1.0,
                     state: MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -4387,7 +4387,7 @@ mod tests {
                     member_ids: vec![zid, gid, wid],
                     summary: "Zorblax Glorptastic Wibblewobble".into(),
                     scene_embedding: None,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -4437,7 +4437,7 @@ mod tests {
                     member_ids: vec![Uuid::new_v4()],
                     summary: "Glorptastic Wibblewobble planning cluster".into(),
                     scene_embedding: Some(vec![1.0, 0.0, 0.0]),
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -4503,7 +4503,7 @@ mod tests {
         let sid = Uuid::new_v4();
         let leaked_id = Uuid::new_v4();
         let local_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         storage.context_segments.lock().await.extend([
             crate::context_segment::ContextSegment {
                 tenant_id: ctx.tenant_id,
@@ -4592,7 +4592,7 @@ mod tests {
         let sid = Uuid::new_v4();
         let relevant_id = Uuid::new_v4();
         let stale_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let chunk = |chunk_id, ordinal, content: &str, embedding| DocumentChunk {
             tenant_id: ctx.tenant_id,
             session_id: sid,
@@ -4685,7 +4685,7 @@ mod tests {
                     context_snippet: "Lanternwick keeps ledgers in brass drawers".into(),
                     confidence: 1.0,
                     state: crate::types::MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -4756,7 +4756,7 @@ mod tests {
         let caller_session = Uuid::new_v4();
         let global_session = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
         let nil_session = Uuid::nil();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let global_chunk_id = Uuid::new_v4();
         let nil_chunk_id = Uuid::new_v4();
         let make_chunk = |session_id, chunk_id, content: &str| DocumentChunk {
@@ -4858,7 +4858,7 @@ mod tests {
         let sid = Uuid::new_v4();
         let seed_id = Uuid::new_v4();
         let inferred_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         storage
             .entity_put(
@@ -4965,7 +4965,7 @@ mod tests {
         let sid = Uuid::new_v4();
         let lexical_seed_id = Uuid::new_v4();
         let weak_ann_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         for (entity_id, entity_name, context_snippet) in [
             (
@@ -5056,7 +5056,7 @@ mod tests {
         let sid = Uuid::new_v4();
         let seed_id = Uuid::new_v4();
         let weak_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         storage
             .entity_put(
@@ -5149,7 +5149,7 @@ mod tests {
                         entity_embedding: Some(vec![0.1, 0.2, 0.3]),
                         confidence: 1.0,
                         state: MemoryState::Active,
-                        created_at: chrono::Utc::now(),
+                        created_at: jiff::Timestamp::now(),
                         ..Default::default()
                     },
                 )

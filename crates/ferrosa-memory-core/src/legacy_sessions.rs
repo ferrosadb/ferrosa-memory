@@ -1170,7 +1170,7 @@ mod tests {
             context_snippet: content.to_owned(),
             confidence: 1.0,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }
     }

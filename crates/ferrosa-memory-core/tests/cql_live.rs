@@ -87,7 +87,7 @@ mod needs_cluster {
         let session_id = Uuid::new_v4();
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         for (entity_id, name) in [(a, "seed-a"), (b, "seed-b")] {
             storage
                 .entity_put(
@@ -169,7 +169,7 @@ mod needs_cluster {
         let tenant_id = ctx.tenant_id;
         let src_id = Uuid::new_v4();
         let dst_id = Uuid::new_v4();
-        let computed_at = chrono::Utc::now();
+        let computed_at = jiff::Timestamp::now();
         let insert = "INSERT INTO agent_memory.derived_cache_by_query \
                   (tenant_id, cache_key, seq, src_id, pred, dst_id, confidence, rule_id, computed_at) \
                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";

@@ -31,7 +31,7 @@ fn agent_ctx(tenant_id: Uuid) -> TenantContext {
 /// An active rule at version 1 with an agent's proposal on the ledger,
 /// written straight to storage: neither write reads the mode.
 async fn proposed_rule(store: &MockStorage, ctx: &TenantContext) {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let rule = RuleEntry {
         tenant_id: ctx.tenant_id,
         rule_id: RULE_ID.into(),

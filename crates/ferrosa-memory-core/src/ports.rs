@@ -554,10 +554,10 @@ impl Signal {
 }
 
 /// How often the bounded wait asks whether the pid is still there.
-const GRACE_POLL: Duration = Duration::from_millis(25);
+const GRACE_POLL: jiff::SignedDuration = Duration::from_millis(25);
 
 /// The shortest wait after SIGKILL, even when a caller asked for a shorter grace.
-const MIN_KILL_WAIT: Duration = Duration::from_millis(500);
+const MIN_KILL_WAIT: jiff::SignedDuration = Duration::from_millis(500);
 
 /// Whether a pid is still there, counting a zombie as gone.
 ///
@@ -604,7 +604,7 @@ fn process_state(pid: u32) -> Option<char> {
 ///
 /// Only ever called for a pid whose command line was just read and found under the
 /// install root: see [`command_under`] and `repair::stop_is_ours`.
-pub fn terminate(pid: u32, grace: Duration) -> Result<Signal, String> {
+pub fn terminate(pid: u32, grace: jiff::SignedDuration) -> Result<Signal, String> {
     if !is_running(pid) {
         return Err(format!(
             "pid {pid} is not running, so nothing was signalled and nothing changed"
@@ -624,7 +624,7 @@ pub fn terminate(pid: u32, grace: Duration) -> Result<Signal, String> {
 }
 
 /// Wait up to `limit` for a pid to disappear.
-fn wait_gone(pid: u32, limit: Duration) -> bool {
+fn wait_gone(pid: u32, limit: jiff::SignedDuration) -> bool {
     let deadline = std::time::Instant::now() + limit;
     loop {
         if !is_running(pid) {
@@ -696,8 +696,8 @@ fn own_uid() -> Option<u32> {
 /// about the holder.
 #[derive(Debug, Clone)]
 pub struct SystemProbe {
-    connect_timeout: Duration,
-    read_timeout: Duration,
+    connect_timeout: jiff::SignedDuration,
+    read_timeout: jiff::SignedDuration,
     /// `launchctl list`, parsed once, because a host with three systems would
     /// otherwise run it three times.
     jobs: Option<BTreeMap<String, Option<u32>>>,
@@ -717,8 +717,8 @@ impl SystemProbe {
     pub const fn new() -> Self {
         Self {
             // Loopback either accepts at once or never will.
-            connect_timeout: Duration::from_millis(200),
-            read_timeout: Duration::from_millis(400),
+            connect_timeout: jiff::SignedDuration::from_millis(200),
+            read_timeout: jiff::SignedDuration::from_millis(400),
             jobs: None,
             account: None,
         }
@@ -727,7 +727,7 @@ impl SystemProbe {
     /// The same probe with explicit timeouts, for a caller that has to be faster
     /// or slower than a loopback connect.
     #[must_use]
-    pub const fn with_timeouts(connect_timeout: Duration, read_timeout: Duration) -> Self {
+    pub const fn with_timeouts(connect_timeout: jiff::SignedDuration, read_timeout: jiff::SignedDuration) -> Self {
         Self {
             connect_timeout,
             read_timeout,

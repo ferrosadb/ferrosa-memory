@@ -162,7 +162,7 @@ async fn move_one<S: Storage + ?Sized>(
     if to == TargetScope::Tenant {
         entry.ingested_by_session = entry.ingested_by_session.or(Some(from_session));
     }
-    entry.updated_at = Some(chrono::Utc::now());
+    entry.updated_at = Some(jiff::Timestamp::now());
     storage.entity_put(ctx, &entry).await?;
     if storage
         .entity_get_by_id(ctx, to_session, id)
@@ -253,7 +253,7 @@ mod tests {
     }
 
     fn entity(session: Uuid, id: Uuid, name: &str) -> EntityEntry {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         EntityEntry {
             tenant_id: ctx().tenant_id,
             entity_id: id,
@@ -286,7 +286,7 @@ mod tests {
             dst_id: dst,
             weight: 1.0,
             metadata: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 

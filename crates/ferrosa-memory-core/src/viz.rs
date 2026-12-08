@@ -425,7 +425,7 @@ pub fn entity_to_viz_node(entry: &crate::types::EntityEntry) -> VizNode {
         entity_type: entry.entity_type.clone(),
         state: entry.state.to_string(),
         confidence: entry.confidence,
-        created_at: entry.created_at.to_rfc3339(),
+        created_at: entry.created_at.to_string(),
         context: entry.context_snippet.clone(),
         child_count: None,
         session_id: entry.session_id.to_string(),
@@ -449,7 +449,7 @@ pub fn fold_to_viz_node(entry: &crate::types::FoldEntry) -> VizNode {
         entity_type: format!("fold-d{}", entry.depth),
         state: format!("{:?}", entry.status).to_lowercase(),
         confidence: entry.compression_ratio.unwrap_or(0.0),
-        created_at: entry.created_at.to_rfc3339(),
+        created_at: entry.created_at.to_string(),
         context: String::new(),
         child_count: None,
         session_id: entry.session_id.to_string(),
@@ -798,7 +798,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.85,
             state: crate::types::MemoryState::Dormant,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
 

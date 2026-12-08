@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use ferrosa_memory_core::context_segment::{
     ContextMessage, IngestContextSegmentsParams, SegmentationConfig, ingest_context_segments,
 };
@@ -394,7 +394,7 @@ async fn known_document_chunk_search_hint_is_usable() {
     let f = Fixture::new();
     let id = Uuid::new_v4();
     let text = "wiringdocumentquartz original document café";
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     f.storage
         .document_chunk_put(
             &f.ctx,

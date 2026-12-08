@@ -5,9 +5,9 @@ use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 /// Reuse an edge count for one minute; stats callers commonly poll at 10 s.
-pub(crate) const CACHE_TTL: Duration = Duration::from_secs(60);
+pub(crate) const CACHE_TTL: jiff::SignedDuration = Duration::from_secs(60);
 /// Keep an unavailable graph backend from turning stats polling into a retry storm.
-pub(crate) const RETRY_BACKOFF: Duration = Duration::from_secs(30);
+pub(crate) const RETRY_BACKOFF: jiff::SignedDuration = Duration::from_secs(30);
 const MAX_CACHE_ENTRIES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]

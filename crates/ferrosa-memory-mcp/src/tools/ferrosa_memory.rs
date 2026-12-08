@@ -1290,7 +1290,7 @@ fn write_owner_only(path: &Path, content: &str) -> io::Result<()> {
 }
 
 fn timestamped_backup_path(path: &Path) -> PathBuf {
-    let suffix = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let suffix = jiff::Timestamp::now().format("%Y%m%d-%H%M%S");
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())

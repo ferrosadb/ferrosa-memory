@@ -62,8 +62,17 @@ hex = "0.4"
 # UUIDs
 uuid = { version = "1", features = ["v1", "v4", "v5", "v7", "serde"] }
 
-# Time
-chrono = { version = "0.4", features = ["serde"] }
+# Time. jiff 1.x, with `serde` on so timestamps render as RFC 3339 strings in
+# JSON, which is what chrono's serde impl wrote before the migration.
+# `tz-system`/`tzdb-zoneinfo`: fmem-cli reads a local wall-clock time and
+# reports it in the operator's zone, so the system time zone must resolve
+# rather than fall back to UTC.
+jiff = { version = "1", default-features = false, features = [
+    "std",
+    "serde",
+    "tz-system",
+    "tzdb-zoneinfo",
+] }
 
 # Error handling
 thiserror = "2"
@@ -76,7 +85,7 @@ dirs = "7"
 # Replaces an earlier cdrs-tokio fork on the feature/vector-type branch.
 # The fork existed only for VECTOR type support; scylla 0.15 supports bytes/blob
 # round-trips which we use for vector embedding storage (encode_vector/decode_vector).
-scylla = { version = "0.15", features = ["chrono-04", "ssl"] }
+scylla = { version = "0.15", features = ["ssl"] }
 # TLS for the CQL client; must track scylla's `ssl` feature (openssl 0.10).
 # `vendored` makes openssl-sys compile its own OpenSSL from source, removing
 # the system-library dependency that broke musl cross-compile in CI (the musl

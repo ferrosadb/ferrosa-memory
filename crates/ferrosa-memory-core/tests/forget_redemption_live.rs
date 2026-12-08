@@ -17,7 +17,7 @@
 //!     -p ferrosa-memory-core --test forget_redemption_live
 
 mod needs_cluster {
-    use chrono::Utc;
+    use jiff::Timestamp;
     use ferrosa_memory_core::config::FerrosaCqlConfig;
     use ferrosa_memory_core::cql_storage::CqlStorage;
     use ferrosa_memory_core::forget::{self, CandidateRef, ForgetMode, ForgetToken};
@@ -90,7 +90,7 @@ mod needs_cluster {
                 content_hash: forget::entity_content_hash(entity),
             }],
             scope_hash: "forget-redemption-live".into(),
-            created_at: Utc::now().timestamp(),
+            created_at: jiff::Timestamp::now().timestamp(),
             tenant_id: ctx.tenant_id,
             actor: ctx.session_origin.clone(),
             nonce: Uuid::new_v4(),
@@ -117,7 +117,7 @@ mod needs_cluster {
             600,
             7,
             25,
-            Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
     }
@@ -150,7 +150,7 @@ mod needs_cluster {
             entity_type: "concept".into(),
             context_snippet: "forget me once".into(),
             confidence: 1.0,
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         storage
@@ -186,7 +186,7 @@ mod needs_cluster {
         );
 
         assert!(
-            forget::restore(&storage, &ctx, entity.entity_id, 7, Utc::now())
+            forget::restore(&storage, &ctx, entity.entity_id, 7, jiff::Timestamp::now())
                 .await
                 .expect("restore")
         );
@@ -209,7 +209,7 @@ mod needs_cluster {
     /// `int` because Ferrosa never matches one on a `timestamp`, t_07632c59.)
     #[tokio::test]
     async fn the_journal_lease_is_taken_by_exactly_one_claim() {
-        use chrono::{DurationRound, TimeDelta};
+        use jiff::SignedDuration;
         use ferrosa_memory_core::types::ForgetJournalEntry;
         let cfg = cluster();
         let storage = storage(&cfg, "forget_journal_lease_live").await;
@@ -217,8 +217,8 @@ mod needs_cluster {
             tenant_id: Uuid::new_v4(),
             session_origin: "stdio".into(),
         };
-        let ms = |t: chrono::DateTime<Utc>| t.duration_trunc(TimeDelta::milliseconds(1)).unwrap();
-        let now = ms(Utc::now());
+        let ms = |t: jiff::Timestamp| t.duration_trunc(TimeDelta::milliseconds(1)).unwrap();
+        let now = ms(jiff::Timestamp::now());
         let entry = ForgetJournalEntry {
             tenant_id: ctx.tenant_id,
             forget_id: Uuid::new_v4(),
@@ -296,7 +296,7 @@ mod needs_cluster {
     /// the mark is one column of the row and touches no other.
     #[tokio::test]
     async fn a_retract_mark_hides_an_items_facts_and_unmarking_restores_them() {
-        use chrono::{DurationRound, TimeDelta};
+        use jiff::SignedDuration;
         use ferrosa_memory_core::types::TemporalEvent;
         let cfg = cluster();
         let storage = storage(&cfg, "forget_retract_mark_live").await;
@@ -304,17 +304,17 @@ mod needs_cluster {
             tenant_id: Uuid::new_v4(),
             session_origin: "stdio".into(),
         };
-        let ms = |t: chrono::DateTime<Utc>| t.duration_trunc(TimeDelta::milliseconds(1)).unwrap();
+        let ms = |t: jiff::Timestamp| t.duration_trunc(TimeDelta::milliseconds(1)).unwrap();
         let (entity, other) = (Uuid::new_v4(), Uuid::new_v4());
         let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
         let fact = |entity_id: Uuid, event_id: Uuid, age: i64, until: Option<i64>| TemporalEvent {
             tenant_id: ctx.tenant_id,
             entity_id,
-            event_time: ms(Utc::now() - TimeDelta::days(age)),
+            event_time: ms(jiff::Timestamp::now() - TimeDelta::days(age)),
             event_id,
             fact_text: format!("fact {event_id}"),
             supersedes_id: None,
-            valid_until: until.map(|d| ms(Utc::now() - TimeDelta::days(d))),
+            valid_until: until.map(|d| ms(jiff::Timestamp::now() - TimeDelta::days(d))),
             source_session: Uuid::new_v4(),
             confidence: 0.75,
         };
@@ -445,7 +445,7 @@ mod needs_cluster {
             entity_type: "concept".into(),
             context_snippet: "purge me with my edges".into(),
             confidence: 1.0,
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         bare.entity_put(&ctx, &entity)
@@ -483,7 +483,7 @@ mod needs_cluster {
         );
 
         let storage = bare.with_graph_client(graph.clone());
-        let later = Utc::now() + chrono::Duration::hours(1);
+        let later = jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0);
         assert_eq!(
             forget::recover_unfinished_forgets(&storage, &ctx, 7, later)
                 .await
@@ -506,7 +506,7 @@ mod needs_cluster {
             "soft retraction must preserve the scoped vertex needed by hard purge"
         );
 
-        let after_window = later + chrono::Duration::days(8);
+        let after_window = later + jiff::SignedDuration::new((8) * 86400, 0);
         assert_eq!(
             forget::purge_expired_retractions(&storage, &ctx, after_window)
                 .await

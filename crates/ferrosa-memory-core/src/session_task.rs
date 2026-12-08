@@ -79,7 +79,7 @@ pub async fn put_task<S: Storage>(
     input: SessionTaskUpsert,
 ) -> anyhow::Result<SessionTaskWriteResult> {
     validate_title(&input.title)?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let generated_task_id = input.task_id.is_none();
     let task_id = input.task_id.unwrap_or_else(Uuid::now_v7);
     let existing = storage
@@ -277,7 +277,7 @@ pub async fn update_status<S: Storage>(
         .session_task_get(ctx, session_id, task_id)
         .await?
         .with_context(|| format!("session task not found: {task_id}"))?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     task.status = status.clone();
     task.updated_at = now;
     if let Some(summary) = outcome_summary {
@@ -343,7 +343,7 @@ pub async fn focus_task<S: Storage>(
         anyhow::bail!("cannot focus terminal session task: {task_id}");
     }
 
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let mut old_stack = storage.session_task_focus_get(ctx, session_id).await?;
     old_stack.retain(|entry| entry.task_id != task_id);
     let mut entries = Vec::with_capacity(old_stack.len() + 1);
@@ -490,7 +490,7 @@ pub async fn put_policy<S: Storage>(
     ctx: &TenantContext,
     mut policy: SessionTaskPolicy,
 ) -> anyhow::Result<SessionTaskPolicy> {
-    policy.updated_at = chrono::Utc::now();
+    policy.updated_at = jiff::Timestamp::now();
     storage.session_task_policy_put(ctx, &policy).await?;
     Ok(policy)
 }
@@ -522,7 +522,7 @@ async fn put_alias<S: Storage>(
     alias_scope: &str,
     alias: &str,
 ) -> anyhow::Result<()> {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     storage
         .session_task_alias_put(
             ctx,
@@ -561,7 +561,7 @@ async fn remove_from_focus_stack<S: Storage>(
             });
             let mut task = task;
             task.focus_rank = entries.len() as i32 - 1;
-            task.updated_at = chrono::Utc::now();
+            task.updated_at = jiff::Timestamp::now();
             storage.session_task_put(ctx, &task).await?;
         }
     }
@@ -582,7 +582,7 @@ async fn refresh_focus_ranks<S: Storage>(
             .await?
         {
             task.focus_rank = entry.stack_index;
-            task.updated_at = chrono::Utc::now();
+            task.updated_at = jiff::Timestamp::now();
             storage.session_task_put(ctx, &task).await?;
         }
     }
@@ -642,7 +642,7 @@ async fn record_event<S: Storage>(
                 task_id,
                 event_type: event_type.to_string(),
                 payload,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         )
         .await

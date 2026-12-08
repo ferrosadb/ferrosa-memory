@@ -143,7 +143,7 @@ mod needs_cluster {
         binary: &str,
         name: &str,
         config: &str,
-        grace: Duration,
+        grace: jiff::SignedDuration,
     ) -> Option<String> {
         let dir = std::env::temp_dir();
         let cfg_path = dir.join(format!("fmem-bootfuzz-{name}.toml"));

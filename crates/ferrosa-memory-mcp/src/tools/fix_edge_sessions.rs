@@ -146,7 +146,7 @@ async fn main() -> anyhow::Result<()> {
         sid: uuid::Uuid,
         weight: f64,
         metadata: String,
-        created_at: chrono::DateTime<chrono::Utc>,
+        created_at: jiff::Timestamp,
         src_retracted_by: Option<uuid::Uuid>,
         dst_retracted_by: Option<uuid::Uuid>,
     }
@@ -187,7 +187,7 @@ async fn main() -> anyhow::Result<()> {
                 sid,
                 weight,
                 metadata: cql_get::<String>(&row, &col_map, "metadata").unwrap_or_default(),
-                created_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+                created_at: cql_ts(&row, &col_map, "created_at")
                     .unwrap_or_default(),
                 // A mark that does not decode stops the repair: dropping it
                 // would unhide a retracted edge.

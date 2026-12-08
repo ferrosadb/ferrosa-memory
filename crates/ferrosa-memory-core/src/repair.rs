@@ -69,7 +69,7 @@ use crate::node_auth::{CqlAuthPosture, disable_cql_auth};
 ///
 /// Long enough for a node to close its listeners and finish the write it was in the
 /// middle of, short enough that a repair does not look hung.
-const STOP_GRACE: Duration = Duration::from_secs(5);
+const STOP_GRACE: jiff::SignedDuration = Duration::from_secs(5);
 
 /// The tables the serving path needs before it can answer anything.
 ///

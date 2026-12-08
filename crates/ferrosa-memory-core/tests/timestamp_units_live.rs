@@ -116,7 +116,7 @@ mod needs_cluster {
         let (session, storage) = migrated(&cfg, ks).await;
         let ctx = ctx();
         let entity_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         storage
             .warmth_put(
                 &ctx,
@@ -157,7 +157,7 @@ mod needs_cluster {
         let ctx = ctx();
         let session_id = Uuid::new_v4();
         let segment_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         storage
             .context_segment_put(
                 &ctx,
@@ -214,7 +214,7 @@ mod needs_cluster {
         .expect("graph connect");
         let (tenant_id, session_id) = (Uuid::new_v4(), Uuid::new_v4());
         let (entity_a, entity_b) = (Uuid::new_v4(), Uuid::new_v4());
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         graph
             .put_co_occurs_edge(tenant_id, session_id, entity_a, entity_b, 0.5)
             .await

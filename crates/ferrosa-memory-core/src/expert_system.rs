@@ -358,7 +358,7 @@ pub async fn record_human_approval(
         session_scope,
         mirror_entity_id: approval_mirror_entity_id(kind, artifact_ref),
         reviewed_version,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     if matches!(decision, ApprovalDecision::Approved)
         && let Some(version) = reviewed_version
@@ -549,7 +549,7 @@ pub fn claim_entity(
     support_count: i32,
     workspace_scope: Option<&str>,
 ) -> EntityEntry {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     EntityEntry {
         tenant_id: ctx.tenant_id,
         entity_id: claim_entity_id(claim_id),
@@ -720,7 +720,7 @@ pub async fn record_approval(
         // The agent path records proposals and rejections only (an approval
         // is refused upstream), so there is no reviewed version to pin here.
         reviewed_version: None,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
 
     storage.approval_append(ctx, &entry).await?;
@@ -821,8 +821,8 @@ mod property_tests {
         scope_ref: &str,
         updated_minutes: i64,
     ) -> AliasEntry {
-        let base = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let updated_at = base + chrono::Duration::minutes(updated_minutes);
+        let base = jiff::Timestamp::from_second(1_700_000_000, 0).unwrap();
+        let updated_at = base + jiff::SignedDuration::new((updated_minutes) * 60, 0);
         AliasEntry {
             tenant_id,
             alias_id: Uuid::new_v4(),

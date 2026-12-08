@@ -388,7 +388,7 @@ pub fn analyze(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -407,7 +407,7 @@ mod tests {
             entity_count: entities,
             edge_count: edges,
             derived_fact_count: derived,
-            timestamp: Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         }
     }
 

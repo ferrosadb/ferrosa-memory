@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use clap::Parser;
 use ferrosa_memory_core::config::FerrosaCqlConfig;
 use ferrosa_memory_core::cql_storage::connect_session_to_configured_nodes;
@@ -83,7 +83,7 @@ struct Args {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GuardState {
-    recorded_at: DateTime<Utc>,
+    recorded_at: jiff::Timestamp,
     entity_count: u64,
     node_count: u64,
     edge_count: u64,
@@ -523,7 +523,7 @@ fn write_state(args: &Args, counts: &ObservedCounts) -> anyhow::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let state = GuardState {
-        recorded_at: Utc::now(),
+        recorded_at: jiff::Timestamp::now(),
         entity_count: counts.entity_count,
         node_count: counts.node_count,
         edge_count: counts.edge_count,

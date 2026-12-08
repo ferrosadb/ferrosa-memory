@@ -56,7 +56,7 @@ fn assert_one_line_failure(out: &Output) {
 }
 
 /// Start the process and return it if it is still running after `settle`.
-fn start_and_settle(mut cmd: Command, settle: Duration) -> Child {
+fn start_and_settle(mut cmd: Command, settle: jiff::SignedDuration) -> Child {
     let mut child = cmd.spawn().expect("spawn ferrosa-memory-mcp");
     std::thread::sleep(settle);
     assert!(

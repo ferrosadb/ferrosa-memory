@@ -37,9 +37,9 @@ pub struct StartupRetry {
     /// Attempts in total, including the first. At least 1.
     pub max_attempts: u32,
     /// Sleep after the first failed attempt; doubled after each later one.
-    pub initial_backoff: Duration,
+    pub initial_backoff: jiff::SignedDuration,
     /// Ceiling on any single sleep.
-    pub max_backoff: Duration,
+    pub max_backoff: jiff::SignedDuration,
 }
 
 impl Default for StartupRetry {
@@ -50,8 +50,8 @@ impl Default for StartupRetry {
     fn default() -> Self {
         Self {
             max_attempts: 12,
-            initial_backoff: Duration::from_secs(1),
-            max_backoff: Duration::from_secs(30),
+            initial_backoff: jiff::SignedDuration::from_secs(1),
+            max_backoff: jiff::SignedDuration::from_secs(30),
         }
     }
 }
@@ -301,8 +301,8 @@ mod tests {
     fn backoff_doubles_up_to_its_ceiling() {
         let policy = StartupRetry {
             max_attempts: 10,
-            initial_backoff: Duration::from_millis(100),
-            max_backoff: Duration::from_millis(500),
+            initial_backoff: jiff::SignedDuration::from_millis(100),
+            max_backoff: jiff::SignedDuration::from_millis(500),
         };
         let sleeps: Vec<_> = (1..=5)
             .map(|attempt| policy.backoff_after(attempt))

@@ -1260,7 +1260,7 @@ pub trait Storage: Send + Sync {
     fn retraction_list_purgeable(
         &self,
         ctx: &TenantContext,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<RetractionRecord>>> + Send;
 
     /// Delete a specific retraction record by its full clustering key.
@@ -1268,7 +1268,7 @@ pub trait Storage: Send + Sync {
         &self,
         ctx: &TenantContext,
         object_id: Uuid,
-        retracted_at: chrono::DateTime<chrono::Utc>,
+        retracted_at: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
     // --- Forget journal (forget feature, atomicity backstop) ---
@@ -1301,7 +1301,7 @@ pub trait Storage: Send + Sync {
         forget_id: Uuid,
         status: &str,
         step_states_json: &str,
-        updated_at: chrono::DateTime<chrono::Utc>,
+        updated_at: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
     /// Take or renew the lease on a journal row: set `lease_version` to
@@ -1314,11 +1314,11 @@ pub trait Storage: Send + Sync {
     fn forget_journal_claim(
         &self,
         ctx: &TenantContext,
-        created_at: chrono::DateTime<chrono::Utc>,
+        created_at: jiff::Timestamp,
         forget_id: Uuid,
         observed: Option<i32>,
         next_version: i32,
-        expires_at: chrono::DateTime<chrono::Utc>,
+        expires_at: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
 
     /// Look up a single journal entry by `forget_id`, or `None`.
@@ -1421,7 +1421,7 @@ pub trait Storage: Send + Sync {
     fn edge_prune_stale(
         &self,
         ctx: &TenantContext,
-        cutoff: chrono::DateTime<chrono::Utc>,
+        cutoff: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<usize>> + Send;
 
     /// Decay the tenant's CO_OCCURS edge weights by `factor` per `period_secs`
@@ -1435,7 +1435,7 @@ pub trait Storage: Send + Sync {
         ctx: &TenantContext,
         factor: f64,
         period_secs: u64,
-        as_of: chrono::DateTime<chrono::Utc>,
+        as_of: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<usize>> + Send;
 
     /// Create a SUPERSEDES edge (new fact -> old fact).
@@ -1613,8 +1613,8 @@ pub trait Storage: Send + Sync {
         repo: &str,
         id: Uuid,
         status: &str,
-        triggered_at: Option<chrono::DateTime<chrono::Utc>>,
-        completed_at: Option<chrono::DateTime<chrono::Utc>>,
+        triggered_at: Option<jiff::Timestamp>,
+        completed_at: Option<jiff::Timestamp>,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
     // --- Tool usage logging ---
@@ -1689,7 +1689,7 @@ pub trait Storage: Send + Sync {
         &self,
         ctx: &TenantContext,
         session_id: Uuid,
-        as_of: chrono::DateTime<chrono::Utc>,
+        as_of: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<usize>> + Send;
 
     /// Delete a warmth entry by entity_id.
@@ -2521,7 +2521,7 @@ pub trait Storage: Send + Sync {
         ctx: &TenantContext,
         session_id: Uuid,
         lease_owner: &str,
-        lease_expires_at: chrono::DateTime<chrono::Utc>,
+        lease_expires_at: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
 
     /// Renew an existing lease owned by this caller.
@@ -2530,7 +2530,7 @@ pub trait Storage: Send + Sync {
         ctx: &TenantContext,
         session_id: Uuid,
         lease_owner: &str,
-        lease_expires_at: chrono::DateTime<chrono::Utc>,
+        lease_expires_at: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
 
     /// Mark a consolidation request completed or failed and release the lease.
@@ -2686,7 +2686,7 @@ pub trait Storage: Send + Sync {
         &self,
         adoption: &str,
         tenants_seen: usize,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 }
 
@@ -3120,7 +3120,7 @@ pub mod mock {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct MockAdoptionMarker {
         pub tenants_seen: usize,
-        pub completed_at: chrono::DateTime<chrono::Utc>,
+        pub completed_at: jiff::Timestamp,
     }
 
     impl MockStorage {
@@ -3258,7 +3258,7 @@ pub mod mock {
                 source_path: draft.source_path,
                 source_root: None,
                 matched_alias: None,
-                recorded_at: chrono::Utc::now(),
+                recorded_at: jiff::Timestamp::now(),
             })
         }
 
@@ -3424,7 +3424,7 @@ pub mod mock {
                 .find(|s| s.remote_id == remote_id && s.stub_id == stub_id && s.state == old_state)
             {
                 stub.state = new_state;
-                stub.updated_at = chrono::Utc::now();
+                stub.updated_at = jiff::Timestamp::now();
             }
             Ok(())
         }
@@ -3486,7 +3486,7 @@ pub mod mock {
                 .find(|c| c.local_entity_id == local_entity_id && c.conflict_id == conflict_id)
             {
                 conflict.resolved = true;
-                conflict.resolved_at = Some(chrono::Utc::now());
+                conflict.resolved_at = Some(jiff::Timestamp::now());
             }
             Ok(())
         }
@@ -3561,7 +3561,7 @@ pub mod mock {
                 .find(|m| m.content_hash == content_hash && m.model_version == model_version)
             {
                 m.hit_count += 1;
-                m.last_hit_at = Some(chrono::Utc::now());
+                m.last_hit_at = Some(jiff::Timestamp::now());
             }
             Ok(())
         }
@@ -3610,7 +3610,7 @@ pub mod mock {
                     p.outcome_summary = Some(summary.to_string());
                 }
                 if p.status == PlanStatus::Complete || p.status == PlanStatus::Failed {
-                    p.completed_at = Some(chrono::Utc::now());
+                    p.completed_at = Some(jiff::Timestamp::now());
                 }
             }
             Ok(())
@@ -3869,7 +3869,7 @@ pub mod mock {
                 f.fold_summary = Some(summary.to_string());
                 f.fold_embedding = Some(embedding);
                 f.compression_ratio = Some(compression_ratio);
-                f.folded_at = Some(chrono::Utc::now());
+                f.folded_at = Some(jiff::Timestamp::now());
             }
             Ok(())
         }
@@ -4696,7 +4696,7 @@ pub mod mock {
         async fn retraction_list_purgeable(
             &self,
             ctx: &TenantContext,
-            now: chrono::DateTime<chrono::Utc>,
+            now: jiff::Timestamp,
         ) -> anyhow::Result<Vec<RetractionRecord>> {
             let retractions = self.retractions.lock().await;
             Ok(retractions
@@ -4710,7 +4710,7 @@ pub mod mock {
             &self,
             ctx: &TenantContext,
             object_id: Uuid,
-            retracted_at: chrono::DateTime<chrono::Utc>,
+            retracted_at: jiff::Timestamp,
         ) -> anyhow::Result<()> {
             let mut retractions = self.retractions.lock().await;
             retractions.retain(|(t, r)| {
@@ -4755,7 +4755,7 @@ pub mod mock {
             forget_id: Uuid,
             status: &str,
             step_states_json: &str,
-            updated_at: chrono::DateTime<chrono::Utc>,
+            updated_at: jiff::Timestamp,
         ) -> anyhow::Result<()> {
             self.forget_write_point().await?;
             let mut journal = self.forget_journal.lock().await;
@@ -4775,11 +4775,11 @@ pub mod mock {
         async fn forget_journal_claim(
             &self,
             ctx: &TenantContext,
-            created_at: chrono::DateTime<chrono::Utc>,
+            created_at: jiff::Timestamp,
             forget_id: Uuid,
             observed: Option<i32>,
             next_version: i32,
-            expires_at: chrono::DateTime<chrono::Utc>,
+            expires_at: jiff::Timestamp,
         ) -> anyhow::Result<bool> {
             self.forget_write_point().await?;
             let mut journal = self.forget_journal.lock().await;
@@ -4861,7 +4861,7 @@ pub mod mock {
                 .iter_mut()
                 .find(|e| e.entity_id == entity_id && e.event_id == event_id)
             {
-                e.valid_until = Some(chrono::Utc::now());
+                e.valid_until = Some(jiff::Timestamp::now());
             }
             Ok(())
         }
@@ -4995,7 +4995,7 @@ pub mod mock {
             .await;
             // The graph's MERGE sets the strength and reinforcement time and
             // leaves the decay time alone.
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let mut weights = self.co_occurs.lock().await;
             match weights
                 .iter_mut()
@@ -5022,7 +5022,7 @@ pub mod mock {
         async fn edge_prune_stale(
             &self,
             ctx: &TenantContext,
-            cutoff: chrono::DateTime<chrono::Utc>,
+            cutoff: jiff::Timestamp,
         ) -> anyhow::Result<usize> {
             let mut weights = self.co_occurs.lock().await;
             let (stale, kept): (Vec<_>, Vec<_>) = weights.drain(..).partition(|w| {
@@ -5043,7 +5043,7 @@ pub mod mock {
             ctx: &TenantContext,
             factor: f64,
             period_secs: u64,
-            as_of: chrono::DateTime<chrono::Utc>,
+            as_of: jiff::Timestamp,
         ) -> anyhow::Result<usize> {
             let mut weights = self.co_occurs.lock().await;
             let mut decayed = 0;
@@ -5247,8 +5247,8 @@ pub mod mock {
             _repo: &str,
             id: Uuid,
             status: &str,
-            triggered_at: Option<chrono::DateTime<chrono::Utc>>,
-            completed_at: Option<chrono::DateTime<chrono::Utc>>,
+            triggered_at: Option<jiff::Timestamp>,
+            completed_at: Option<jiff::Timestamp>,
         ) -> anyhow::Result<()> {
             let mut intentions = self.intentions.lock().await;
             if let Some(i) = intentions.iter_mut().find(|i| i.id == id) {
@@ -5398,7 +5398,7 @@ pub mod mock {
             &self,
             adoption: &str,
             tenants_seen: usize,
-            now: chrono::DateTime<chrono::Utc>,
+            now: jiff::Timestamp,
         ) -> anyhow::Result<()> {
             self.tenant_registry_fault().await?;
             if let Some(error) = self
@@ -5486,8 +5486,8 @@ pub mod mock {
             {
                 existing.warmth += amount;
                 existing.access_count += 1;
-                existing.last_accessed_at = chrono::Utc::now();
-                existing.updated_at = chrono::Utc::now();
+                existing.last_accessed_at = jiff::Timestamp::now();
+                existing.updated_at = jiff::Timestamp::now();
             } else {
                 entries.push(WarmthEntry {
                     tenant_id: ctx.tenant_id,
@@ -5496,10 +5496,10 @@ pub mod mock {
                     warmth: amount,
                     pagerank: 0.0,
                     reputation: 0.0,
-                    last_accessed_at: chrono::Utc::now(),
+                    last_accessed_at: jiff::Timestamp::now(),
                     access_count: 1,
                     decay_zone: DecayZone::Knowledge,
-                    updated_at: chrono::Utc::now(),
+                    updated_at: jiff::Timestamp::now(),
                     decayed_at: None,
                 });
             }
@@ -5529,7 +5529,7 @@ pub mod mock {
             &self,
             _ctx: &TenantContext,
             session_id: Uuid,
-            as_of: chrono::DateTime<chrono::Utc>,
+            as_of: jiff::Timestamp,
         ) -> anyhow::Result<usize> {
             let mut entries = self.warmth_entries.lock().await;
             for entry in entries.iter_mut().filter(|e| e.session_id == session_id) {
@@ -5738,7 +5738,7 @@ pub mod mock {
                         confidence: fact.confidence,
                         rule_id: fact.rule_id.clone(),
                         cache_key: Some(cache_key.clone()),
-                        computed_at: chrono::Utc::now().to_string(),
+                        computed_at: jiff::Timestamp::now().to_string(),
                     });
                 }
             }
@@ -6551,7 +6551,7 @@ pub mod mock {
                     }
                     ConsolidationRequestState::Completed | ConsolidationRequestState::Failed => {
                         request.state = ConsolidationRequestState::Pending;
-                        request.requested_at = chrono::Utc::now();
+                        request.requested_at = jiff::Timestamp::now();
                         request.completed_at = None;
                         request.last_error = None;
                         request.lease_owner = None;
@@ -6565,7 +6565,7 @@ pub mod mock {
                 tenant_id: ctx.tenant_id,
                 session_id,
                 state: ConsolidationRequestState::Pending,
-                requested_at: chrono::Utc::now(),
+                requested_at: jiff::Timestamp::now(),
                 lease_owner: None,
                 lease_expires_at: None,
                 attempt_count: 0,
@@ -6583,9 +6583,9 @@ pub mod mock {
             ctx: &TenantContext,
             session_id: Uuid,
             lease_owner: &str,
-            lease_expires_at: chrono::DateTime<chrono::Utc>,
+            lease_expires_at: jiff::Timestamp,
         ) -> anyhow::Result<bool> {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let mut requests = self.consolidation_requests.lock().await;
             let Some(request) = requests
                 .iter_mut()
@@ -6620,7 +6620,7 @@ pub mod mock {
             ctx: &TenantContext,
             session_id: Uuid,
             lease_owner: &str,
-            lease_expires_at: chrono::DateTime<chrono::Utc>,
+            lease_expires_at: jiff::Timestamp,
         ) -> anyhow::Result<bool> {
             let mut requests = self.consolidation_requests.lock().await;
             let Some(request) = requests
@@ -6649,7 +6649,7 @@ pub mod mock {
             result: ConsolidationResult,
             open_run: Option<crate::types::OpenRun>,
         ) -> anyhow::Result<()> {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let mut requests = self.consolidation_requests.lock().await;
             let Some(request) = requests
                 .iter_mut()
@@ -6728,7 +6728,7 @@ pub mod mock {
             ctx: TenantContext,
             tx: tokio::sync::mpsc::Sender<anyhow::Result<Uuid>>,
         ) {
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let outstanding: Vec<Uuid> = self
                 .consolidation_requests
                 .lock()
@@ -6819,7 +6819,7 @@ pub mod mock {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let expires_at = chrono::Utc::now() + chrono::Duration::minutes(5);
+            let expires_at = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
 
             storage
                 .consolidation_request_upsert(&ctx, session_id)
@@ -6848,8 +6848,8 @@ pub mod mock {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let first_expires = chrono::Utc::now() + chrono::Duration::minutes(5);
-            let second_expires = chrono::Utc::now() + chrono::Duration::minutes(10);
+            let first_expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
+            let second_expires = jiff::Timestamp::now() + jiff::SignedDuration::new((10) * 60, 0);
 
             storage
                 .consolidation_request_upsert(&ctx, session_id)
@@ -6883,8 +6883,8 @@ pub mod mock {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let expired_at = chrono::Utc::now() - chrono::Duration::minutes(1);
-            let renewed_until = chrono::Utc::now() + chrono::Duration::minutes(5);
+            let expired_at = jiff::Timestamp::now() - jiff::SignedDuration::new((1) * 60, 0);
+            let renewed_until = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
 
             storage
                 .consolidation_request_upsert(&ctx, session_id)
@@ -6924,7 +6924,7 @@ pub mod mock {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let just_lapsed = chrono::Utc::now() - chrono::Duration::seconds(5);
+            let just_lapsed = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
             storage
                 .consolidation_request_upsert(&ctx, session_id)
                 .await
@@ -6941,7 +6941,7 @@ pub mod mock {
                         &ctx,
                         session_id,
                         "replica-b",
-                        chrono::Utc::now() + chrono::Duration::minutes(5),
+                        jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                     )
                     .await
                     .unwrap(),
@@ -6959,7 +6959,7 @@ pub mod mock {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let expires = chrono::Utc::now() + chrono::Duration::minutes(5);
+            let expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
             storage
                 .consolidation_request_upsert(&ctx, session_id)
                 .await
@@ -7019,7 +7019,7 @@ pub mod mock {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let expires = chrono::Utc::now() + chrono::Duration::minutes(5);
+            let expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
             storage
                 .consolidation_request_upsert(&ctx, session_id)
                 .await
@@ -7063,8 +7063,8 @@ pub mod mock {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let first_expires = chrono::Utc::now() + chrono::Duration::minutes(5);
-            let extended_expires = chrono::Utc::now() + chrono::Duration::minutes(20);
+            let first_expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
+            let extended_expires = jiff::Timestamp::now() + jiff::SignedDuration::new((20) * 60, 0);
 
             storage
                 .consolidation_request_upsert(&ctx, session_id)
@@ -7123,7 +7123,7 @@ pub mod mock {
                     &ctx,
                     session_id,
                     "replica-a",
-                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -7181,7 +7181,7 @@ pub mod mock {
                         &ctx,
                         session_id,
                         "replica-b",
-                        chrono::Utc::now() + chrono::Duration::minutes(5),
+                        jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                     )
                     .await
                     .unwrap(),
@@ -7207,7 +7207,7 @@ pub mod mock {
                     &ctx,
                     session_id,
                     "replica-a",
-                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -7264,7 +7264,7 @@ pub mod mock {
             let storage = MockStorage::new();
             let ctx = test_ctx();
             let session_id = Uuid::new_v4();
-            let expires = chrono::Utc::now() + chrono::Duration::minutes(5);
+            let expires = jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0);
 
             storage
                 .consolidation_request_upsert(&ctx, session_id)
@@ -7344,7 +7344,7 @@ pub mod mock {
                     &ctx,
                     session_id,
                     "replica-a",
-                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -7422,7 +7422,7 @@ pub mod mock {
                     &ctx,
                     session_id,
                     "replica-a",
-                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -7430,7 +7430,7 @@ pub mod mock {
             // What the worker does first: open the run so an operator can see
             // it in flight.
             let run_id = Uuid::now_v7();
-            let started_at = chrono::Utc::now() - chrono::Duration::seconds(30);
+            let started_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(30);
             storage
                 .consolidation_run_insert(
                     &ctx,
@@ -7514,7 +7514,7 @@ pub mod mock {
                     &ctx,
                     stale_session,
                     "replica-a",
-                    chrono::Utc::now() - chrono::Duration::minutes(1),
+                    jiff::Timestamp::now() - jiff::SignedDuration::new((1) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -7528,7 +7528,7 @@ pub mod mock {
                     &ctx,
                     fresh_session,
                     "replica-a",
-                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -7626,7 +7626,7 @@ pub mod mock {
                     &ctx,
                     stale_session,
                     "replica-a",
-                    chrono::Utc::now() - chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() - jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -7640,7 +7640,7 @@ pub mod mock {
                     &ctx,
                     fresh_session,
                     "replica-a",
-                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap();
@@ -7753,14 +7753,14 @@ pub mod mock {
 
             // Decay should reduce warmth but not prune
             let pruned = storage
-                .warmth_decay_all(&ctx, sid, chrono::Utc::now() + chrono::Duration::hours(10))
+                .warmth_decay_all(&ctx, sid, jiff::Timestamp::now() + jiff::SignedDuration::new((10) * 3600, 0))
                 .await
                 .unwrap();
             assert_eq!(pruned, 0); // 5.0 * exp(-0.1 * 10 * 1.0) ~ 1.84 > 0.01
 
             // Heavy decay should prune
             let pruned = storage
-                .warmth_decay_all(&ctx, sid, chrono::Utc::now() + chrono::Duration::hours(110))
+                .warmth_decay_all(&ctx, sid, jiff::Timestamp::now() + jiff::SignedDuration::new((110) * 3600, 0))
                 .await
                 .unwrap();
             assert_eq!(pruned, 1);
@@ -7784,8 +7784,8 @@ pub mod mock {
                 rule_body: "related(X, Y) :- co_occurs(X, Y).".into(),
                 rule_weight: 1.0,
                 incremental: false,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
+                updated_at: jiff::Timestamp::now(),
             };
             storage.rule_put(&ctx, &rule).await.unwrap();
 
@@ -7913,7 +7913,7 @@ pub mod mock {
                 support_count: 2,
                 confidence: 0.85,
                 batch_id: "batch_001".into(),
-                materialized_at: chrono::Utc::now(),
+                materialized_at: jiff::Timestamp::now(),
             };
 
             // Initially empty
@@ -8006,7 +8006,7 @@ pub mod mock {
             // Upsert (update status)
             let updated = PromotedPredicate {
                 status: PromotionStatus::Promoted,
-                materialized_at: Some(chrono::Utc::now()),
+                materialized_at: Some(jiff::Timestamp::now()),
                 batch_id: Some("batch_001".into()),
                 ..entry.clone()
             };
@@ -8048,7 +8048,7 @@ pub mod mock {
                 entity_embedding: None,
                 confidence: 1.0,
                 state: crate::types::MemoryState::default(),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 description: None,
                 description_embedding: None,
                 tags: Vec::new(),

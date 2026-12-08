@@ -16,7 +16,7 @@
 //! - `MENTIONED_IN` — entity -> fold
 //! - `SUPERSEDES` — new temporal fact -> old fact
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -99,9 +99,9 @@ pub struct CoOccursEdgeRow {
     pub src_id: Uuid,
     pub dst_id: Uuid,
     pub strength: f32,
-    pub last_reinforced: Option<DateTime<Utc>>,
+    pub last_reinforced: Option<jiff::Timestamp>,
     /// When a consolidation decay pass last decayed `strength`.
-    pub last_decayed: Option<DateTime<Utc>>,
+    pub last_decayed: Option<jiff::Timestamp>,
 }
 
 /// The strength a CO_OCCURS edge decays to by `as_of`, or `None` when the
@@ -119,7 +119,7 @@ pub struct CoOccursEdgeRow {
 /// decayed by a guess.
 pub fn decayed_co_occurs_strength(
     edge: &CoOccursEdgeRow,
-    as_of: DateTime<Utc>,
+    as_of: jiff::Timestamp,
     factor: f64,
     period_secs: u64,
 ) -> anyhow::Result<Option<f32>> {
@@ -616,13 +616,13 @@ impl GraphClient {
             let strength = row.get(2).and_then(|value| value.as_f64()).ok_or_else(|| {
                 anyhow::anyhow!("CO_OCCURS edge {src_id}->{dst_id} has no strength")
             })? as f32;
-            let timestamp = |column: usize| -> anyhow::Result<Option<DateTime<Utc>>> {
+            let timestamp = |column: usize| -> anyhow::Result<Option<jiff::Timestamp>> {
                 Ok(row
                     .get(column)
                     .and_then(|value| value.as_str())
-                    .map(DateTime::parse_from_rfc3339)
+                    .map(jiff::Timestamp::parse_from_rfc3339)
                     .transpose()?
-                    .map(|dt| dt.with_timezone(&Utc)))
+                    .map(|dt| dt))
             };
             rows.push(CoOccursEdgeRow {
                 src_id: Uuid::parse_str(src_id)?,
@@ -643,7 +643,7 @@ impl GraphClient {
         entity_a: Uuid,
         entity_b: Uuid,
         strength: f32,
-        decayed_at: DateTime<Utc>,
+        decayed_at: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         let cypher =
             build_co_occurs_decay_update_query(tenant_id, entity_a, entity_b, strength, decayed_at);
@@ -914,7 +914,7 @@ fn build_typed_edge_merge_query(
     weight: f64,
     metadata: Option<&str>,
 ) -> String {
-    let created_at = Utc::now().to_rfc3339();
+    let created_at = jiff::Timestamp::now().to_string();
     let metadata_clause = match metadata {
         Some(value) => format!(", r.metadata = {}", quote_cypher(value)),
         None => String::new(),
@@ -997,7 +997,7 @@ fn build_folded_into_merge_query(
     let session = quote_cypher(&session_id.to_string());
     let source = quote_cypher(&source_fold_id.to_string());
     let target = quote_cypher(&target_fold_id.to_string());
-    let created_at = quote_cypher(&Utc::now().to_rfc3339());
+    let created_at = quote_cypher(&jiff::Timestamp::now().to_string());
     format!(
         "MERGE (a:Fold {{tenant_id: {tenant}, session_id: {session}, fold_id: {source}}})\
          MERGE (b:Fold {{tenant_id: {tenant}, session_id: {session}, fold_id: {target}}})\
@@ -1016,7 +1016,7 @@ fn build_mentioned_in_merge_query(
     let session = quote_cypher(&session_id.to_string());
     let entity = quote_cypher(&entity_id.to_string());
     let fold = quote_cypher(&fold_id.to_string());
-    let created_at = quote_cypher(&Utc::now().to_rfc3339());
+    let created_at = quote_cypher(&jiff::Timestamp::now().to_string());
     format!(
         "MERGE (e:Entity {{tenant_id: {tenant}, session_id: {session}, entity_id: {entity}}})\
          MERGE (f:Fold {{tenant_id: {tenant}, session_id: {session}, fold_id: {fold}}})\
@@ -1032,7 +1032,7 @@ fn build_co_occurs_merge_query(
     entity_b: Uuid,
     strength: f32,
 ) -> String {
-    let now = Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     format!(
         "MERGE (a:Entity {{tenant_id: {}, session_id: {}, entity_id: {}}})\
          MERGE (b:Entity {{tenant_id: {}, session_id: {}, entity_id: {}}})\
@@ -1060,7 +1060,7 @@ fn build_co_occurs_decay_update_query(
     entity_a: Uuid,
     entity_b: Uuid,
     strength: f32,
-    decayed_at: DateTime<Utc>,
+    decayed_at: jiff::Timestamp,
 ) -> String {
     // IMPORTANT: update by the CO_OCCURS_WITH edge identity properties.
     // Ferrosa's graph storage exposes persisted co-occurrence identity on the
@@ -1075,7 +1075,7 @@ fn build_co_occurs_decay_update_query(
         quote_cypher(&entity_a.to_string()),
         quote_cypher(&entity_b.to_string()),
         strength,
-        quote_cypher(&decayed_at.to_rfc3339()),
+        quote_cypher(&decayed_at.to_string()),
     )
 }
 
@@ -1121,7 +1121,7 @@ fn build_supersedes_merge_query(
     let entity = quote_cypher(&entity_id.to_string());
     let new_event = quote_cypher(&new_event_id.to_string());
     let old_event = quote_cypher(&old_event_id.to_string());
-    let created_at = quote_cypher(&Utc::now().to_rfc3339());
+    let created_at = quote_cypher(&jiff::Timestamp::now().to_string());
     format!(
         "MATCH (n:Fact {{tenant_id: {tenant}, entity_id: {entity}, event_id: {new_event}}}), \
          (o:Fact {{tenant_id: {tenant}, entity_id: {entity}, event_id: {old_event}}})\
@@ -1864,9 +1864,9 @@ mod tests {
         let entity_a = Uuid::from_u128(0x2);
         let entity_b = Uuid::from_u128(0x3);
 
-        let decayed_at = DateTime::parse_from_rfc3339("2026-10-30T00:00:00Z")
+        let decayed_at = jiff::Timestamp::parse_from_rfc3339("2026-10-30T00:00:00Z")
             .unwrap()
-            .with_timezone(&Utc);
+            ;
         let update =
             build_co_occurs_decay_update_query(tenant_id, entity_a, entity_b, 0.25, decayed_at);
         assert!(

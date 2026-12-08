@@ -2738,7 +2738,7 @@ async fn handle_operator_request<S: Storage + OperatorQuerySurface>(
                         "rule_body": rule["rule_body"].clone(),
                         "rule_weight": rule.get("rule_weight").cloned().unwrap_or(Value::Null),
                         "state": rule["state"].clone(),
-                        "updated_at": chrono::Utc::now(),
+                        "updated_at": jiff::Timestamp::now(),
                         "enabled": rule["state"].as_str().unwrap_or("active") == "active",
                     })
                 })
@@ -2790,7 +2790,7 @@ async fn handle_operator_request<S: Storage + OperatorQuerySurface>(
                         "rule_body": rule["rule_body"].clone(),
                         "rule_weight": rule.get("rule_weight").cloned().unwrap_or(Value::Null),
                         "state": rule["state"].clone(),
-                        "updated_at": chrono::Utc::now(),
+                        "updated_at": jiff::Timestamp::now(),
                         "enabled": rule["state"].as_str().unwrap_or("active") == "active",
                     })
                 })
@@ -6148,7 +6148,7 @@ mod tests {
         };
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         for (entity_id, entity_name) in [(a, "alpha"), (b, "beta")] {
             storage
@@ -6228,7 +6228,7 @@ mod tests {
     }
 
     fn make_typed_edges(count: usize) -> Vec<crate::types::TypedEdge> {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         (0..count)
             .map(|i| crate::types::TypedEdge {
                 tenant_id: Uuid::from_u128(1),
@@ -6519,7 +6519,7 @@ mod tests {
         };
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         for (entity_id, name) in [(a, "alpha"), (b, "beta")] {
             storage
                 .entity_put(
@@ -8516,7 +8516,7 @@ mod tests {
                 dst_id: b,
                 weight: 1.0,
                 metadata: None,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
             TypedEdge {
                 tenant_id: ctx.tenant_id,
@@ -8526,7 +8526,7 @@ mod tests {
                 dst_id: c,
                 weight: 1.0,
                 metadata: None,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         ] {
             storage.typed_edge_put(&ctx, &edge).await.unwrap();
@@ -8580,8 +8580,8 @@ mod tests {
             fixed_arguments: serde_json::json!({}),
             args_templates: serde_json::json!({}),
             status: crate::types::ClaimStatus::Approved,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
         };
         storage.alias_put(&ctx, &seeded).await.unwrap();
         storage
@@ -8660,8 +8660,8 @@ mod tests {
             rule_body: r#"related(X, Z) :- edge(X, "shortcut", Z)."#.into(),
             rule_weight: 1.0,
             incremental: false,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
         };
         storage.rule_put(&ctx, &rule).await.unwrap();
 
@@ -8776,8 +8776,8 @@ mod tests {
                         rule_body: format!("{family}(X, Y) :- edge(X, \"{family}\", Y)."),
                         rule_weight: 1.0,
                         incremental: false,
-                        created_at: chrono::Utc::now(),
-                        updated_at: chrono::Utc::now(),
+                        created_at: jiff::Timestamp::now(),
+                        updated_at: jiff::Timestamp::now(),
                     },
                 )
                 .await
@@ -8838,7 +8838,7 @@ mod tests {
                     context_snippet: "summary".into(),
                     entity_embedding: None,
                     confidence: 1.0,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     state: crate::types::MemoryState::Active,
                     description: None,
                     description_embedding: None,
@@ -8865,8 +8865,8 @@ mod tests {
                     rule_body: r#"related(X, Y) :- edge(X, "related", Y)."#.into(),
                     rule_weight: 1.0,
                     incremental: false,
-                    created_at: chrono::Utc::now(),
-                    updated_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
+                    updated_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -8899,7 +8899,7 @@ mod tests {
                     context_snippet: "approval".into(),
                     entity_embedding: None,
                     confidence: 1.0,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     state: crate::types::MemoryState::Active,
                     description: None,
                     description_embedding: None,
@@ -9084,7 +9084,7 @@ mod tests {
                 dst_id: b,
                 weight: 1.0,
                 metadata: None,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
             TypedEdge {
                 tenant_id: ctx.tenant_id,
@@ -9094,7 +9094,7 @@ mod tests {
                 dst_id: c,
                 weight: 1.0,
                 metadata: None,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         ] {
             storage.typed_edge_put(&ctx, &edge).await.unwrap();
@@ -9241,7 +9241,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         }
     }
@@ -9261,7 +9261,7 @@ mod tests {
             dst_id: dst,
             weight: 1.0,
             metadata: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 
@@ -9318,10 +9318,10 @@ mod tests {
                 src_id: e1,
                 edge_type: "next_turn".into(),
                 dst_id: e2,
-                relation_time: chrono::Utc::now(),
+                relation_time: jiff::Timestamp::now(),
                 ordinal: 0,
                 metadata: format!("session_id={sid}"),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             });
 
         let snap = build_snapshot(&storage, &ctx, sid, VizSnapshotScope::SessionOnly).await;

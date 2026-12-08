@@ -35,10 +35,10 @@ use anyhow::Context;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
-use crate::cql_storage::{CqlSession, build_col_map, cql_get};
+use crate::cql_storage::{CqlSession, build_col_map, cql_get, cql_ts_value};
 use crate::embedding::{FailureEdges, OutcomeEdge};
 use crate::storage::Storage;
 
@@ -147,13 +147,13 @@ pub struct TenantRegistration {
     pub tenant_id: Uuid,
     pub kind: TenantKind,
     pub status: TenantStatus,
-    pub registered_at: DateTime<Utc>,
+    pub registered_at: jiff::Timestamp,
     pub registered_by: String,
 }
 
 impl TenantRegistration {
     /// A tenant adopted from the auth file.
-    pub fn adopted(tenant_id: Uuid, now: DateTime<Utc>) -> Self {
+    pub fn adopted(tenant_id: Uuid, now: jiff::Timestamp) -> Self {
         Self {
             tenant_id,
             kind: TenantKind::Legacy,
@@ -208,7 +208,7 @@ pub struct AdoptionReport {
 pub async fn adopt_auth_file_tenants<S: Storage + ?Sized>(
     storage: &S,
     tenants: &[Uuid],
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<AdoptionReport> {
     let report = register_auth_file_tenants(storage, tenants, now).await?;
     storage
@@ -225,7 +225,7 @@ pub async fn adopt_auth_file_tenants<S: Storage + ?Sized>(
 async fn register_auth_file_tenants<S: Storage + ?Sized>(
     storage: &S,
     tenants: &[Uuid],
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<AdoptionReport> {
     let unique: BTreeSet<Uuid> = tenants.iter().copied().collect();
     let mut report = AdoptionReport::default();
@@ -268,8 +268,8 @@ pub struct RegistryObservation {
     pub adoption_marker_failure_class: Option<&'static str>,
     pub registry_read: Option<bool>,
     pub registry_read_failure_class: Option<&'static str>,
-    pub last_successful_read: Option<DateTime<Utc>>,
-    pub last_completed_scan: Option<DateTime<Utc>>,
+    pub last_successful_read: Option<jiff::Timestamp>,
+    pub last_completed_scan: Option<jiff::Timestamp>,
     pub scan_complete: bool,
     pub observed_active_rows: usize,
     pub last_completed_active_rows: Option<usize>,
@@ -336,7 +336,7 @@ impl RegistrySync {
         &mut self,
         storage: &S,
         auth_tenants: &[Uuid],
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Vec<Uuid> {
         self.tick_with_page(storage, auth_tenants, now, None).await
     }
@@ -347,7 +347,7 @@ impl RegistrySync {
         &mut self,
         storage: &S,
         auth_tenants: &[Uuid],
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Vec<Uuid> {
         self.tick_with_page(
             storage,
@@ -362,7 +362,7 @@ impl RegistrySync {
         &mut self,
         storage: &S,
         auth_tenants: &[Uuid],
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
         page_size: Option<usize>,
     ) -> Vec<Uuid> {
         let mut start: BTreeSet<Uuid> = auth_tenants.iter().copied().collect();
@@ -402,7 +402,7 @@ impl RegistrySync {
         &mut self,
         storage: &S,
         auth_tenants: &BTreeSet<Uuid>,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
         page_size: Option<usize>,
     ) -> anyhow::Result<Vec<Uuid>> {
         let adoption_error = self
@@ -454,7 +454,7 @@ impl RegistrySync {
         &mut self,
         storage: &S,
         auth_tenants: &BTreeSet<Uuid>,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
         page_size: Option<usize>,
     ) -> Option<anyhow::Error> {
         let signature = self.observe_auth_set(auth_tenants);
@@ -503,7 +503,7 @@ impl RegistrySync {
         storage: &S,
         count: usize,
         signature: [u8; 32],
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         if self.marked_auth_set == Some(signature) {
             self.observation.adoption_marker_write = Some(true);
@@ -629,7 +629,7 @@ impl CqlTenantRegistry {
                     entry.tenant_id,
                     entry.kind.as_str().to_string(),
                     entry.status.as_str().to_string(),
-                    entry.registered_at,
+                    cql_ts_value(entry.registered_at),
                     entry.registered_by.clone(),
                 ),
             )
@@ -720,7 +720,7 @@ impl CqlTenantRegistry {
             "registry backend exceeded requested page size"
         );
         let mut rows = Vec::with_capacity(result.rows_num());
-        for row in result.rows::<(Uuid, String, String, DateTime<Utc>, String)>()? {
+        for row in result.rows::<(Uuid, String, String, jiff::Timestamp, String)>()? {
             let (tenant_id, kind, status, registered_at, registered_by) = row?;
             rows.push(TenantRegistration {
                 tenant_id,
@@ -761,7 +761,7 @@ impl CqlTenantRegistry {
         &self,
         adoption: &str,
         tenants_seen: usize,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         let tenants_seen = i32::try_from(tenants_seen)
             .map_err(|_| anyhow::anyhow!("adoption saw {tenants_seen} tenants, beyond int"))?;
@@ -802,7 +802,7 @@ fn registration_from_row(
         tenant_id,
         kind: TenantKind::parse(&kind)?,
         status: TenantStatus::parse(&status)?,
-        registered_at: cql_get(row, col_map, "registered_at")
+        registered_at: cql_ts(row, col_map, "registered_at")
             .map_err(|error| anyhow::anyhow!("tenant {tenant_id}: {error}"))?,
         registered_by: cql_get(row, col_map, "registered_by")
             .map_err(|error| anyhow::anyhow!("tenant {tenant_id}: {error}"))?,
@@ -814,8 +814,8 @@ mod tests {
     use super::*;
     use crate::storage::mock::MockStorage;
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(1_760_000_000 + seconds, 0).unwrap()
+    fn at(seconds: i64) -> jiff::Timestamp {
+        jiff::Timestamp::from_timestamp(1_760_000_000 + seconds, 0).unwrap()
     }
 
     /// The CQL insert must be conditional: an unconditional upsert would let

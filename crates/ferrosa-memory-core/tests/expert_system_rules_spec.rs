@@ -1,6 +1,6 @@
 //! Expert-system rule loading contract tests.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use ferrosa_memory_core::config::DatalogConfig;
 use ferrosa_memory_core::datalog;
 use ferrosa_memory_core::dispatch::{SessionState, dispatch};
@@ -48,8 +48,8 @@ fn active_rule(ctx: &TenantContext, rule_id: &str, family: &str, rule_body: &str
         rule_body: rule_body.to_string(),
         rule_weight: 1.0,
         incremental: false,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
+        updated_at: jiff::Timestamp::now(),
     }
 }
 
@@ -262,7 +262,7 @@ async fn query_predicate_uses_registered_active_rules() {
                 dst_id: b,
                 weight: 1.0,
                 metadata: None,
-                created_at: Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         )
         .await
@@ -278,7 +278,7 @@ async fn query_predicate_uses_registered_active_rules() {
                 dst_id: c,
                 weight: 1.0,
                 metadata: None,
-                created_at: Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         )
         .await
@@ -475,7 +475,7 @@ async fn put_edge(
                 dst_id: dst,
                 weight: 1.0,
                 metadata: None,
-                created_at: Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         )
         .await
@@ -1140,7 +1140,7 @@ async fn plant_legacy_approval(store: &MockStorage, ctx: &TenantContext, rule_id
                     rule_id,
                 ),
                 reviewed_version: None,
-                created_at: Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         )
         .await

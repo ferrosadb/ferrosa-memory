@@ -237,7 +237,7 @@ mod needs_cluster {
             result: "test result string".to_string(),
             result_embedding: None,
             hit_count: 0,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             last_hit_at: None,
             expires_at: None,
         };
@@ -327,7 +327,7 @@ mod needs_cluster {
             result: "embedding test".to_string(),
             result_embedding: Some(embedding.clone()),
             hit_count: 0,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             last_hit_at: None,
             expires_at: None,
         };
@@ -382,7 +382,7 @@ mod needs_cluster {
             result: "touch test".to_string(),
             result_embedding: None,
             hit_count: 0,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             last_hit_at: None,
             expires_at: None,
         };
@@ -501,7 +501,7 @@ mod needs_cluster {
             result: "tenant A result".to_string(),
             result_embedding: None,
             hit_count: 0,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             last_hit_at: None,
             expires_at: None,
         };

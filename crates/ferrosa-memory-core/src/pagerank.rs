@@ -102,7 +102,7 @@ pub async fn update_pagerank_scores(
         match storage.warmth_get(ctx, *entity_id).await? {
             Some(mut entry) => {
                 entry.pagerank = *score;
-                entry.updated_at = chrono::Utc::now();
+                entry.updated_at = jiff::Timestamp::now();
                 storage.warmth_put(ctx, &entry).await?;
             }
             None => {
@@ -113,10 +113,10 @@ pub async fn update_pagerank_scores(
                     warmth: 0.0,
                     pagerank: *score,
                     reputation: 0.0,
-                    last_accessed_at: chrono::Utc::now(),
+                    last_accessed_at: jiff::Timestamp::now(),
                     access_count: 0,
                     decay_zone: DecayZone::Knowledge,
-                    updated_at: chrono::Utc::now(),
+                    updated_at: jiff::Timestamp::now(),
                     decayed_at: None,
                 };
                 storage.warmth_put(ctx, &entry).await?;
@@ -141,7 +141,7 @@ pub async fn update_reputation_scores(
         match storage.warmth_get(ctx, *entity_id).await? {
             Some(mut entry) => {
                 entry.reputation = (entry.reputation + delta).clamp(-1.0, 1.0);
-                entry.updated_at = chrono::Utc::now();
+                entry.updated_at = jiff::Timestamp::now();
                 storage.warmth_put(ctx, &entry).await?;
             }
             None => {
@@ -152,10 +152,10 @@ pub async fn update_reputation_scores(
                     warmth: 0.0,
                     pagerank: 0.0,
                     reputation: delta.clamp(-1.0, 1.0),
-                    last_accessed_at: chrono::Utc::now(),
+                    last_accessed_at: jiff::Timestamp::now(),
                     access_count: 0,
                     decay_zone: DecayZone::Knowledge,
-                    updated_at: chrono::Utc::now(),
+                    updated_at: jiff::Timestamp::now(),
                     decayed_at: None,
                 };
                 storage.warmth_put(ctx, &entry).await?;
@@ -297,10 +297,10 @@ mod tests {
             warmth: 5.0,
             pagerank: 0.1,
             reputation: 0.0,
-            last_accessed_at: chrono::Utc::now(),
+            last_accessed_at: jiff::Timestamp::now(),
             access_count: 3,
             decay_zone: DecayZone::Identity,
-            updated_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
             decayed_at: None,
         };
         storage.warmth_put(&ctx, &existing).await.unwrap();
@@ -409,10 +409,10 @@ mod tests {
             warmth: 3.0,
             pagerank: 0.5,
             reputation: 0.0,
-            last_accessed_at: chrono::Utc::now(),
+            last_accessed_at: jiff::Timestamp::now(),
             access_count: 7,
             decay_zone: DecayZone::Identity,
-            updated_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
             decayed_at: None,
         };
         storage.warmth_put(&ctx, &existing).await.unwrap();

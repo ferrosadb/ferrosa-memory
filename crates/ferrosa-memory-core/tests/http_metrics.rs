@@ -42,7 +42,7 @@ async fn start_server() -> u16 {
     let config = HttpConfig {
         bind_addr: "127.0.0.1".into(),
         port,
-        request_budget: Duration::from_secs(30),
+        request_budget: jiff::SignedDuration::from_secs(30),
         require_tls: false,
         cert_path: None,
         key_path: None,

@@ -71,7 +71,7 @@ use std::time::Duration;
 pub const MAX_STDIN_BYTES: u64 = 64 * 1024;
 
 /// How long the one verification request may take.
-pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const VERIFY_TIMEOUT: jiff::SignedDuration = Duration::from_secs(10);
 
 /// A remote's credential: `username` and `password`.
 #[derive(serde::Deserialize, serde::Serialize)]

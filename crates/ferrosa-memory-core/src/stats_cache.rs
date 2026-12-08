@@ -24,21 +24,21 @@ use std::time::{Duration, Instant};
 use crate::stats_health::CountOutcome;
 
 /// How long a counted edge total is served before it is recounted.
-pub const EDGE_COUNT_TTL: Duration = Duration::from_secs(300);
+pub const EDGE_COUNT_TTL: jiff::SignedDuration = Duration::from_secs(300);
 
 /// How long after a failed recount the next one may start.
-pub const RECOUNT_FAILURE_BACKOFF: Duration = Duration::from_secs(60);
+pub const RECOUNT_FAILURE_BACKOFF: jiff::SignedDuration = Duration::from_secs(60);
 
 /// A recount that never reported (its caller was cancelled) is presumed lost
 /// after this and the next caller takes it over. Above the slowest observed
 /// count (87 s) so a live recount is not duplicated.
-pub const RECOUNT_ABANDONED_AFTER: Duration = Duration::from_secs(180);
+pub const RECOUNT_ABANDONED_AFTER: jiff::SignedDuration = Duration::from_secs(180);
 
 /// What the cache can say about a tenant's edge count right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CachedEdgeCount {
     /// Counted within the TTL; serve as-is.
-    Fresh { count: usize, age: Duration },
+    Fresh { count: usize, age: jiff::SignedDuration },
     /// Needs a recount, and this caller now owns it. `previous` is served
     /// only if the recount fails.
     NeedsRecount { previous: Option<(usize, Duration)> },
@@ -178,7 +178,7 @@ mod tests {
             cache.lookup(tenant(), t0 + Duration::from_secs(60)),
             CachedEdgeCount::Fresh {
                 count: 254_601,
-                age: Duration::from_secs(60)
+                age: jiff::SignedDuration::from_secs(60)
             }
         );
     }

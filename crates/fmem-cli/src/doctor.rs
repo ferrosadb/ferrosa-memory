@@ -380,7 +380,7 @@ pub trait Host {
     fn apply(&mut self, step: &contract::Step) -> Result<String, String>;
 
     /// Wait before re-probing a repaired service.
-    fn pause(&mut self, duration: Duration);
+    fn pause(&mut self, duration: jiff::SignedDuration);
 
     /// How long this doctor run has taken, for the transport's deadline.
     fn elapsed(&self) -> Duration;
@@ -459,7 +459,7 @@ impl<H: Host + Send> Host for OncePerUrl<'_, H> {
         self.host.apply(step)
     }
 
-    fn pause(&mut self, duration: Duration) {
+    fn pause(&mut self, duration: jiff::SignedDuration) {
         self.host.pause(duration);
     }
 
@@ -515,7 +515,7 @@ impl Host for LocalHost {
         apply_locally(self.uid, step)
     }
 
-    fn pause(&mut self, duration: Duration) {
+    fn pause(&mut self, duration: jiff::SignedDuration) {
         std::thread::sleep(duration);
     }
     async fn reach(&mut self, url: &str) -> Reach {
@@ -636,9 +636,9 @@ fn process_started(pid: u32) -> Option<SystemTime> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let naive = chrono::NaiveDateTime::parse_from_str(&text, "%a %b %e %T %Y").ok()?;
-    use chrono::TimeZone as _;
-    let local = chrono::Local.from_local_datetime(&naive).earliest()?;
+    let naive = jiff::Timestamp::parse(&text, "%a %b %e %T %Y").ok()?;
+    use jiff::tz::TimeZone;
+    let local = jiff::tz::TimeZone::system().from_local_datetime(&naive).earliest()?;
     Some(SystemTime::from(local))
 }
 
@@ -1025,7 +1025,7 @@ pub struct Service {
 /// How long the coordinator may take to plan. It answers in well under a
 /// second; the bound keeps a hung one inside the menu bar's 25 s probe
 /// deadline beside the memory (4 s) and gateway (5 s) probes.
-const PLAN_TIMEOUT: Duration = Duration::from_secs(8);
+const PLAN_TIMEOUT: jiff::SignedDuration = Duration::from_secs(8);
 
 /// Read the coordinator's plan for these harnesses under this home.
 ///
@@ -1877,7 +1877,7 @@ fn expand(path: &str, home: &Path) -> PathBuf {
 
 /// The time an operator can compare with the upgrade they remember.
 fn format_time(time: SystemTime) -> String {
-    let local: chrono::DateTime<chrono::Local> = time.into();
+    let local: jiff::Zoned = jiff::tz::TimeZone::system().to_zoned(jiff::Timestamp::from_second(time)?);
     local.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
@@ -2079,12 +2079,12 @@ impl Outcome {
 /// that ran still reads as failing: a restarted service takes a moment to
 /// answer. Bounded, and every wait is said on stderr.
 const SETTLE_TRIES: usize = 5;
-const SETTLE_PAUSE: Duration = Duration::from_secs(2);
+const SETTLE_PAUSE: jiff::SignedDuration = Duration::from_secs(2);
 
 /// How long a `--fix` run may take. The menu bar stops fmem at 115 s and then
 /// has no report to show (contract, "Transport: the lifecycle socket"); a run
 /// that stops re-probing at 100 s still reports which fixes did not take.
-const FIX_BUDGET: Duration = Duration::from_secs(100);
+const FIX_BUDGET: jiff::SignedDuration = Duration::from_secs(100);
 
 /// Probe everything once, asking each URL once (`OncePerUrl`).
 pub async fn examine<H: Host + Send>(home: &Path, harnesses: &[String], host: &mut H) -> Outcome {
@@ -2534,8 +2534,8 @@ mod tests {
         pub(crate) reached: Vec<String>,
         /// A fake clock: pauses advance it, and so does each probe by
         /// `reach_cost` (a server that hangs until the probe times out).
-        pub(crate) clock: Duration,
-        pub(crate) reach_cost: Duration,
+        pub(crate) clock: jiff::SignedDuration,
+        pub(crate) reach_cost: jiff::SignedDuration,
         next_pid: u32,
     }
 
@@ -2563,8 +2563,8 @@ mod tests {
                 failing: Vec::new(),
                 applied: Vec::new(),
                 reached: Vec::new(),
-                clock: Duration::ZERO,
-                reach_cost: Duration::ZERO,
+                clock: jiff::SignedDuration::ZERO,
+                reach_cost: jiff::SignedDuration::ZERO,
                 next_pid: 9000,
             }
         }
@@ -2676,7 +2676,7 @@ mod tests {
             }
         }
 
-        fn pause(&mut self, duration: Duration) {
+        fn pause(&mut self, duration: jiff::SignedDuration) {
             self.clock += duration;
         }
 

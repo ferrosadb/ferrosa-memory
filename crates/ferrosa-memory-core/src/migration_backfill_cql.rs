@@ -122,7 +122,7 @@ impl Checkpoints for CqlCheckpoints<'_> {
             self.keyspace
         );
         self.session
-            .query_unpaged(q, (job, cursor, chrono::Utc::now()))
+            .query_unpaged(q, (job, cursor, jiff::Timestamp::now()))
             .await?;
         Ok(())
     }

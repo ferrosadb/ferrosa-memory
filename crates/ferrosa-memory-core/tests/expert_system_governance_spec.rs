@@ -1,6 +1,6 @@
 //! Expert-system governance contract tests.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use ferrosa_memory_core::dispatch::{SessionState, dispatch};
 use ferrosa_memory_core::expert_system;
 use ferrosa_memory_core::storage::Storage;
@@ -234,7 +234,7 @@ async fn tu010_explanation_bounds_emit_metrics() {
                     dst_id: dst,
                     weight: 1.0,
                     metadata: None,
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -358,13 +358,13 @@ async fn tc003_approval_log_stays_authoritative_over_mirror() {
         entity_embedding: None,
         confidence: 1.0,
         state: ferrosa_memory_core::types::MemoryState::Active,
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
         description: None,
         description_embedding: None,
         tags: vec![],
         properties: json!({ "decision": ClaimStatus::Approved }),
         content_hash: None,
-        updated_at: Some(Utc::now()),
+        updated_at: Some(jiff::Timestamp::now()),
         scope: ferrosa_memory_core::types::EntityScope::Global,
         ingested_by_session: Some(session_id),
     };

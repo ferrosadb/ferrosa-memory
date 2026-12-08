@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -29,13 +29,13 @@ pub enum NoteShareContent {
 /// Read-only policy for one recipient's note capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteSharePolicy {
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: jiff::Timestamp,
     pub successful_read_limit: Option<u32>,
     pub re_share_allowed: bool,
 }
 
 impl NoteSharePolicy {
-    pub fn expires_at(expires_at: DateTime<Utc>) -> Self {
+    pub fn expires_at(expires_at: jiff::Timestamp) -> Self {
         Self {
             expires_at,
             successful_read_limit: None,
@@ -43,7 +43,7 @@ impl NoteSharePolicy {
         }
     }
 
-    pub fn with_read_limit(expires_at: DateTime<Utc>, successful_read_limit: u32) -> Self {
+    pub fn with_read_limit(expires_at: jiff::Timestamp, successful_read_limit: u32) -> Self {
         Self {
             expires_at,
             successful_read_limit: Some(successful_read_limit),
@@ -169,7 +169,7 @@ impl NoteShareLedger {
         &mut self,
         share_id: Uuid,
         recipient_account_id: Uuid,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Result<(NoteShareContent, NoteReadAttempt), NoteShareLedgerError> {
         let record = self
             .shares
@@ -188,7 +188,7 @@ impl NoteShareLedger {
         entitlement: &SignedEnvelope<NoteShareEntitlement>,
         owner_identity: &InstancePublicIdentity,
         recipient_account_id: Uuid,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Result<(NoteShareContent, NoteReadAttempt), NoteShareLedgerError> {
         entitlement.verify(owner_identity)?;
         let record = self
@@ -212,7 +212,7 @@ impl NoteShareLedger {
         &mut self,
         share_id: Uuid,
         attempt: NoteReadAttempt,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Result<(), NoteShareLedgerError> {
         let record = self
             .shares
@@ -256,7 +256,7 @@ impl NoteShareLedger {
         share_id: Uuid,
         recipient_account_id: Uuid,
         signer: &InstanceSigningIdentity,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Result<SignedEnvelope<NoteShareEntitlement>, NoteShareLedgerError> {
         let record = self
             .shares
@@ -290,7 +290,7 @@ pub struct NoteShareEntitlement {
     pub owner_instance_id: InstanceId,
     pub recipient_account_id: Uuid,
     pub content_is_frozen_summary: bool,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: jiff::Timestamp,
     pub successful_read_limit: Option<u32>,
 }
 
@@ -338,7 +338,7 @@ impl NoteShare {
     pub fn begin_read(
         &mut self,
         authenticated_account_id: Uuid,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Result<NoteReadAttempt, NoteShareError> {
         self.authorize(authenticated_account_id, now)?;
         let attempt = NoteReadAttempt(Uuid::new_v4());
@@ -360,7 +360,7 @@ impl NoteShare {
     pub fn complete_read(
         &mut self,
         attempt: NoteReadAttempt,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Result<(), NoteShareError> {
         if self.revoked {
             self.in_flight_reads.remove(&attempt.0);
@@ -432,7 +432,7 @@ impl NoteShare {
     fn authorize(
         &self,
         authenticated_account_id: Uuid,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Result<(), NoteShareError> {
         if self.revoked {
             return Err(NoteShareError::Revoked);
@@ -472,7 +472,7 @@ mod tests {
             Uuid::new_v4(),
             recipient,
             NoteShareContent::FrozenSummary("summary that is stored only on the owner".to_owned()),
-            NoteSharePolicy::with_read_limit(Utc::now() + Duration::hours(1), 2),
+            NoteSharePolicy::with_read_limit(jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0), 2),
         );
 
         let entitlement = share
@@ -501,7 +501,7 @@ mod tests {
                     Uuid::new_v4(),
                     recipient,
                     NoteShareContent::FrozenSummary("summary".into()),
-                    NoteSharePolicy::with_read_limit(Utc::now() + Duration::hours(1), 1),
+                    NoteSharePolicy::with_read_limit(jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0), 1),
                 ),
             )
             .unwrap();
@@ -510,11 +510,11 @@ mod tests {
             ledger.revoke(share_id, Uuid::new_v4()),
             Err(super::NoteShareLedgerError::OwnerMismatch)
         ));
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let (_, attempt) = ledger.begin_read(share_id, recipient, now).unwrap();
-        ledger.complete_read(share_id, attempt, Utc::now()).unwrap();
+        ledger.complete_read(share_id, attempt, jiff::Timestamp::now()).unwrap();
         assert!(matches!(
-            ledger.begin_read(share_id, recipient, Utc::now()),
+            ledger.begin_read(share_id, recipient, jiff::Timestamp::now()),
             Err(super::NoteShareLedgerError::Share(
                 NoteShareError::ReadLimitReached
             ))
@@ -532,7 +532,7 @@ mod tests {
             Uuid::new_v4(),
             recipient,
             NoteShareContent::FrozenSummary("peer-safe summary".into()),
-            NoteSharePolicy::expires_at(Utc::now() + Duration::hours(1)),
+            NoteSharePolicy::expires_at(jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0)),
         );
         let share_id = share.share_id;
         let entitlement = share.issue_entitlement(&signer).unwrap();
@@ -544,14 +544,14 @@ mod tests {
                 &entitlement,
                 &signer.public_identity(),
                 recipient,
-                Utc::now(),
+                jiff::Timestamp::now(),
             )
             .unwrap();
         assert_eq!(
             content,
             NoteShareContent::FrozenSummary("peer-safe summary".into())
         );
-        ledger.complete_read(share_id, attempt, Utc::now()).unwrap();
+        ledger.complete_read(share_id, attempt, jiff::Timestamp::now()).unwrap();
     }
 
     #[test]
@@ -568,13 +568,13 @@ mod tests {
                     Uuid::new_v4(),
                     Uuid::nil(),
                     NoteShareContent::FrozenSummary("pending".into()),
-                    NoteSharePolicy::expires_at(Utc::now() + Duration::hours(1)),
+                    NoteSharePolicy::expires_at(jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0)),
                 ),
             )
             .unwrap();
-        assert!(ledger.begin_read(share_id, recipient, Utc::now()).is_err());
+        assert!(ledger.begin_read(share_id, recipient, jiff::Timestamp::now()).is_err());
         ledger.bind_recipient(share_id, owner, recipient).unwrap();
-        assert!(ledger.begin_read(share_id, recipient, Utc::now()).is_ok());
+        assert!(ledger.begin_read(share_id, recipient, jiff::Timestamp::now()).is_ok());
     }
 
     #[test]
@@ -582,7 +582,7 @@ mod tests {
         let owner = Uuid::new_v4();
         let recipient = Uuid::new_v4();
         let share_id = Uuid::new_v4();
-        let expires_at = Utc::now() + Duration::hours(1);
+        let expires_at = jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0);
         let share = NoteShare::new(
             share_id,
             Uuid::new_v4(),
@@ -592,12 +592,12 @@ mod tests {
         );
         let mut ledger = NoteShareLedger::default();
         ledger.insert(owner, share.clone()).unwrap();
-        let (_, attempt) = ledger.begin_read(share_id, recipient, Utc::now()).unwrap();
+        let (_, attempt) = ledger.begin_read(share_id, recipient, jiff::Timestamp::now()).unwrap();
 
         // A remote device's counter/revocation poll refreshes the local
         // snapshot while this read is still being delivered.
         ledger.replace(owner, share);
-        ledger.complete_read(share_id, attempt, Utc::now()).unwrap();
+        ledger.complete_read(share_id, attempt, jiff::Timestamp::now()).unwrap();
         assert_eq!(ledger.record(share_id).unwrap().share.successful_reads(), 1);
     }
 
@@ -616,13 +616,13 @@ mod tests {
                     Uuid::new_v4(),
                     Uuid::nil(),
                     NoteShareContent::FrozenSummary("a bounded note summary".into()),
-                    NoteSharePolicy::with_read_limit(Utc::now() + Duration::hours(1), 1),
+                    NoteSharePolicy::with_read_limit(jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0), 1),
                 ),
             )
             .unwrap();
         ledger.bind_recipient(share_id, owner, recipient).unwrap();
         let entitlement = ledger
-            .entitlement(share_id, recipient, &signer, Utc::now())
+            .entitlement(share_id, recipient, &signer, jiff::Timestamp::now())
             .unwrap();
         let (_, attempt) = ledger
             .begin_read_with_entitlement(
@@ -630,10 +630,10 @@ mod tests {
                 &entitlement,
                 &signer.public_identity(),
                 recipient,
-                Utc::now(),
+                jiff::Timestamp::now(),
             )
             .unwrap();
-        ledger.complete_read(share_id, attempt, Utc::now()).unwrap();
+        ledger.complete_read(share_id, attempt, jiff::Timestamp::now()).unwrap();
         ledger.revoke(share_id, owner).unwrap();
         assert!(
             ledger
@@ -642,7 +642,7 @@ mod tests {
                     &entitlement,
                     &signer.public_identity(),
                     recipient,
-                    Utc::now(),
+                    jiff::Timestamp::now(),
                 )
                 .is_err()
         );
@@ -656,18 +656,18 @@ mod tests {
             Uuid::new_v4(),
             recipient,
             NoteShareContent::LiveNote,
-            NoteSharePolicy::expires_at(Utc::now() + Duration::hours(1)),
+            NoteSharePolicy::expires_at(jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0)),
         );
 
         assert_eq!(
-            share.begin_read(Uuid::new_v4(), Utc::now()),
+            share.begin_read(Uuid::new_v4(), jiff::Timestamp::now()),
             Err(NoteShareError::RecipientMismatch)
         );
         let read = share
-            .begin_read(recipient, Utc::now())
+            .begin_read(recipient, jiff::Timestamp::now())
             .expect("recipient may read");
         share
-            .complete_read(read, Utc::now())
+            .complete_read(read, jiff::Timestamp::now())
             .expect("successful read is audited");
         assert_eq!(share.successful_reads(), 1);
     }
@@ -680,19 +680,19 @@ mod tests {
             Uuid::new_v4(),
             recipient,
             NoteShareContent::LiveNote,
-            NoteSharePolicy::with_read_limit(Utc::now() + Duration::hours(1), 1),
+            NoteSharePolicy::with_read_limit(jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0), 1),
         );
 
-        let abandoned = share.begin_read(recipient, Utc::now()).expect("may start");
+        let abandoned = share.begin_read(recipient, jiff::Timestamp::now()).expect("may start");
         share
             .abandon_read(abandoned)
             .expect("failed delivery does not consume");
-        let delivered = share.begin_read(recipient, Utc::now()).expect("may retry");
+        let delivered = share.begin_read(recipient, jiff::Timestamp::now()).expect("may retry");
         share
-            .complete_read(delivered, Utc::now())
+            .complete_read(delivered, jiff::Timestamp::now())
             .expect("first successful delivery consumes budget");
         assert_eq!(
-            share.begin_read(recipient, Utc::now()),
+            share.begin_read(recipient, jiff::Timestamp::now()),
             Err(NoteShareError::ReadLimitReached)
         );
     }
@@ -705,17 +705,17 @@ mod tests {
             Uuid::new_v4(),
             recipient,
             NoteShareContent::LiveNote,
-            NoteSharePolicy::expires_at(Utc::now() + Duration::hours(1)),
+            NoteSharePolicy::expires_at(jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0)),
         );
-        let read = share.begin_read(recipient, Utc::now()).expect("may start");
+        let read = share.begin_read(recipient, jiff::Timestamp::now()).expect("may start");
         share.revoke();
 
         assert_eq!(
-            share.complete_read(read, Utc::now()),
+            share.complete_read(read, jiff::Timestamp::now()),
             Err(NoteShareError::Revoked)
         );
         assert_eq!(
-            share.begin_read(recipient, Utc::now()),
+            share.begin_read(recipient, jiff::Timestamp::now()),
             Err(NoteShareError::Revoked)
         );
     }
@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn expiration_terminates_an_in_flight_read_without_consuming_budget() {
         let recipient = Uuid::new_v4();
-        let expires_at = Utc::now() + Duration::seconds(1);
+        let expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1);
         let mut share = NoteShare::new(
             Uuid::new_v4(),
             Uuid::new_v4(),
@@ -731,7 +731,7 @@ mod tests {
             NoteShareContent::LiveNote,
             NoteSharePolicy::with_read_limit(expires_at, 1),
         );
-        let read = share.begin_read(recipient, Utc::now()).expect("may start");
+        let read = share.begin_read(recipient, jiff::Timestamp::now()).expect("may start");
 
         assert_eq!(
             share.complete_read(read, expires_at),
@@ -748,7 +748,7 @@ mod tests {
             Uuid::new_v4(),
             Uuid::new_v4(),
             NoteShareContent::FrozenSummary(summary.clone()),
-            NoteSharePolicy::expires_at(Utc::now() + Duration::hours(1)),
+            NoteSharePolicy::expires_at(jiff::Timestamp::now() + jiff::SignedDuration::new((1) * 3600, 0)),
         );
 
         assert_eq!(share.frozen_summary(), Some(summary.as_str()));

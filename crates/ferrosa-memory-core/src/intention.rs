@@ -7,7 +7,7 @@
 //! Unlike entities (what you know) or plans (what you're doing), intentions
 //! are about what you WILL need to do when certain conditions arise.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -21,9 +21,9 @@ pub struct Intention {
     pub trigger: IntentionTrigger,
     pub priority: Priority,
     pub status: IntentionStatus,
-    pub created_at: DateTime<Utc>,
-    pub triggered_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: jiff::Timestamp,
+    pub triggered_at: Option<jiff::Timestamp>,
+    pub completed_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,7 +93,7 @@ impl IntentionStore {
             trigger,
             priority,
             status: IntentionStatus::Pending,
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
             triggered_at: None,
             completed_at: None,
         };
@@ -130,7 +130,7 @@ impl IntentionStore {
                     context_lower.contains(&pattern.to_lowercase())
                 }
                 IntentionTrigger::Duration { minutes } => {
-                    let elapsed = Utc::now() - intention.created_at;
+                    let elapsed = jiff::Timestamp::now() - intention.created_at;
                     elapsed.num_minutes() >= i64::from(*minutes)
                 }
                 IntentionTrigger::Context { condition } => {
@@ -143,7 +143,7 @@ impl IntentionStore {
 
             if matches {
                 intention.status = IntentionStatus::Triggered;
-                intention.triggered_at = Some(Utc::now());
+                intention.triggered_at = Some(jiff::Timestamp::now());
                 tracing::info!(id = %intention.id, description = %intention.description, "intention TRIGGERED");
             }
         }
@@ -162,7 +162,7 @@ impl IntentionStore {
     pub fn complete(&mut self, id: Uuid) -> bool {
         if let Some(i) = self.intentions.iter_mut().find(|i| i.id == id) {
             i.status = IntentionStatus::Completed;
-            i.completed_at = Some(Utc::now());
+            i.completed_at = Some(jiff::Timestamp::now());
             true
         } else {
             false

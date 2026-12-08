@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -20,7 +20,7 @@ pub struct ContextMessage {
     pub role: String,
     pub content: String,
     pub turn_index: i32,
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<jiff::Timestamp>,
     #[serde(default)]
     pub metadata: serde_json::Value,
 }
@@ -57,8 +57,8 @@ pub struct ContextSegment {
     pub segment_index: i32,
     pub start_turn: i32,
     pub end_turn: i32,
-    pub start_time: Option<DateTime<Utc>>,
-    pub end_time: Option<DateTime<Utc>>,
+    pub start_time: Option<jiff::Timestamp>,
+    pub end_time: Option<jiff::Timestamp>,
     pub segment_text: String,
     pub segment_summary: Option<String>,
     pub bm25_text: String,
@@ -67,7 +67,7 @@ pub struct ContextSegment {
     pub content_hash: String,
     pub prev_segment_id: Option<Uuid>,
     pub next_segment_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -77,10 +77,10 @@ pub struct TemporalEdge {
     pub src_id: Uuid,
     pub edge_type: String,
     pub dst_id: Uuid,
-    pub relation_time: DateTime<Utc>,
+    pub relation_time: jiff::Timestamp,
     pub ordinal: i32,
     pub metadata: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,7 +173,7 @@ pub fn segment_messages(
     let mut segments = Vec::new();
     let mut current: Vec<ContextMessage> = Vec::new();
     let mut current_tokens = 0;
-    let mut last_time: Option<DateTime<Utc>> = None;
+    let mut last_time: Option<jiff::Timestamp> = None;
 
     for message in messages {
         let message_tokens = estimate_tokens(&message.content).max(1);
@@ -251,7 +251,7 @@ fn push_segment(
         content_hash,
         prev_segment_id: None,
         next_segment_id: None,
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
     });
     Ok(())
 }
@@ -344,10 +344,10 @@ pub async fn ingest_context_segments<S: Storage + ?Sized>(
             src_id: left.segment_id,
             edge_type: "next_context_segment".into(),
             dst_id: right.segment_id,
-            relation_time: right.start_time.unwrap_or_else(Utc::now),
+            relation_time: right.start_time.unwrap_or_else(jiff::Timestamp::now),
             ordinal: right.segment_index,
             metadata: format!("conversation_id={}", params.conversation_id),
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
         };
         let prev = TemporalEdge {
             tenant_id: ctx.tenant_id,
@@ -355,10 +355,10 @@ pub async fn ingest_context_segments<S: Storage + ?Sized>(
             src_id: right.segment_id,
             edge_type: "previous_context_segment".into(),
             dst_id: left.segment_id,
-            relation_time: left.end_time.unwrap_or_else(Utc::now),
+            relation_time: left.end_time.unwrap_or_else(jiff::Timestamp::now),
             ordinal: left.segment_index,
             metadata: format!("conversation_id={}", params.conversation_id),
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
         };
         storage.temporal_edge_put(ctx, &next).await?;
         storage.temporal_edge_put(ctx, &prev).await?;
@@ -496,8 +496,8 @@ async fn promote_segment_on_retrieval<S: Storage + ?Sized>(
         token_count: segment.token_count,
         compression_ratio: Some(summary_tokens / raw_tokens),
         status: FoldStatus::Folded,
-        created_at: Utc::now(),
-        folded_at: Some(Utc::now()),
+        created_at: jiff::Timestamp::now(),
+        folded_at: Some(jiff::Timestamp::now()),
     };
     storage.fold_put(ctx, &fold).await?;
     Ok(segment)

@@ -94,7 +94,7 @@ mod needs_cluster {
         );
 
         client
-            .set_co_occurs_decayed(tenant_id, entity_a, entity_b, 0.5, chrono::Utc::now())
+            .set_co_occurs_decayed(tenant_id, entity_a, entity_b, 0.5, jiff::Timestamp::now())
             .await
             .expect("relationship property update should succeed");
         let rows = client

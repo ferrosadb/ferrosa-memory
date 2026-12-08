@@ -368,7 +368,7 @@ fn hostname() -> String {
 }
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    jiff::Timestamp::now().to_string()
 }
 
 fn ps_listing() -> String {
@@ -503,9 +503,9 @@ fn file_facts(role: &str, path: &Path, secret: bool) -> FileFacts {
                     Some(metadata.mode()),
                     Some(metadata.size()),
                     Some(
-                        chrono::DateTime::from_timestamp(metadata.mtime(), 0).map_or_else(
+                        jiff::Timestamp::from_second(metadata.mtime(), 0).map_or_else(
                             || "(unreadable time)".to_owned(),
-                            |when| when.to_rfc3339(),
+                            |when| when.to_string(),
                         ),
                     ),
                 )

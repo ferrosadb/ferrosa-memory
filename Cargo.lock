@@ -382,10 +382,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
- "serde",
- "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -760,9 +757,9 @@ name = "ferrosa-memory-batch"
 version = "0.59.2"
 dependencies = [
  "anyhow",
- "chrono",
  "ferrosa-memory-core",
  "futures-util",
+ "jiff",
  "reqwest 0.12.28",
  "scylla",
  "serde_json",
@@ -780,13 +777,13 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "base64 0.23.1",
- "chrono",
  "dirs",
  "ed25519-dalek",
  "ferrosa-memory-core",
  "futures-util",
  "hex",
  "hmac",
+ "jiff",
  "libc",
  "nom 8.0.0",
  "nom-supreme",
@@ -824,11 +821,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
- "chrono",
  "clap",
  "dirs",
  "ferrosa-memory-core",
  "hex",
+ "jiff",
  "proptest",
  "regex",
  "reqwest 0.12.28",
@@ -853,12 +850,12 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "base64 0.23.1",
- "chrono",
  "ed25519-dalek",
  "ferrosa-memory-core",
  "fmem-cli",
  "futures-util",
  "hex",
+ "jiff",
  "reqwest 0.12.28",
  "scylla",
  "serde",
@@ -890,11 +887,11 @@ version = "0.59.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
- "chrono",
  "clap",
  "ed25519-dalek",
  "ferrosa-memory-core",
  "hex",
+ "jiff",
  "libc",
  "rand 0.8.8",
  "reqwest 0.12.28",
@@ -1408,6 +1405,42 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "jiff"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "jni"
@@ -2001,6 +2034,21 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
 
 [[package]]
 name = "potential_utf"
@@ -2617,7 +2665,6 @@ dependencies = [
  "async-trait",
  "byteorder",
  "bytes",
- "chrono",
  "lz4_flex",
  "scylla-macros",
  "snap",

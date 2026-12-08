@@ -91,7 +91,7 @@ mod needs_cluster {
                         entity_type: "concept".into(),
                         context_snippet: snippet,
                         confidence: 1.0,
-                        created_at: chrono::Utc::now(),
+                        created_at: jiff::Timestamp::now(),
                         ..Default::default()
                     },
                 )

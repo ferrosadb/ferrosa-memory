@@ -52,7 +52,7 @@ pub struct ReadinessReport {
 /// Pending counts describe this poll only; unvisited pages remain uncounted.
 #[derive(Debug, Clone, Serialize)]
 pub struct RegistryCoverage {
-    pub observed_at: chrono::DateTime<chrono::Utc>,
+    pub observed_at: jiff::Timestamp,
     pub registry: crate::tenant_registry::RegistryObservation,
     pub workers: WorkerCoverage,
 }
@@ -98,7 +98,7 @@ impl ProbeOutcome {
 pub async fn probe_cql_readiness(
     session: &Session,
     config: &FerrosaCqlConfig,
-    budget: Duration,
+    budget: jiff::SignedDuration,
 ) -> ProbeOutcome {
     let mut outcome = ProbeOutcome {
         stage: ProbeStage::DatabaseTransport,

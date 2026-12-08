@@ -63,7 +63,7 @@ mod needs_cluster {
     }
 
     fn chunk(tenant_id: Uuid, session_id: Uuid, chunk_id: Uuid) -> DocumentChunk {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         DocumentChunk {
             tenant_id,
             session_id,

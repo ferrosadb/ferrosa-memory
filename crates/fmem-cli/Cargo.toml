@@ -21,7 +21,7 @@ ferrosa-memory-core = { path = "../ferrosa-memory-core" }
 anyhow.workspace = true
 base64 = "0.23"
 rand = "0.8"
-chrono.workspace = true
+jiff = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 reqwest.workspace = true
 serde.workspace = true

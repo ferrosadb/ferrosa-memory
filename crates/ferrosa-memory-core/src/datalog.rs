@@ -1126,7 +1126,7 @@ pub fn evaluate(
         initial_facts,
         max_iterations,
         max_facts,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
 }
 
@@ -1143,7 +1143,7 @@ pub fn evaluate_at(
     initial_facts: &FactSet,
     max_iterations: usize,
     max_facts: usize,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Result<(FactSet, Vec<DerivedFact>), crate::types::StratifyError> {
     let (facts, derived, _completeness) =
         evaluate_checked(rules, initial_facts, max_iterations, max_facts, now)?;
@@ -1176,7 +1176,7 @@ pub fn evaluate_for_decision(
     initial_facts: &FactSet,
     max_iterations: usize,
     max_facts: usize,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Result<(FactSet, Vec<DerivedFact>), DecisionRefused> {
     let refused = |reason: DecisionRefused| {
         tracing::warn!(purpose, %reason, "datalog: decision evaluation refused; denying");
@@ -1209,7 +1209,7 @@ pub fn evaluate_checked(
     initial_facts: &FactSet,
     max_iterations: usize,
     max_facts: usize,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Result<(FactSet, Vec<DerivedFact>, Completeness), crate::types::StratifyError> {
     evaluate_with(
         Fixpoint::SemiNaive,
@@ -1227,7 +1227,7 @@ fn evaluate_with(
     initial_facts: &FactSet,
     max_iterations: usize,
     max_facts: usize,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Result<(FactSet, Vec<DerivedFact>, Completeness), crate::types::StratifyError> {
     let stamped: Vec<DatalogRule> = rules.iter().map(|r| stamp_clock(r, now)).collect();
     let rules = &stamped[..];
@@ -2130,7 +2130,7 @@ fn finish_retained(
 /// Done once up front rather than per row, so the whole run agrees about when
 /// it is. A rule with no `now()` is returned unchanged, which is what keeps
 /// this free for every rule that does not ask.
-fn stamp_clock(rule: &DatalogRule, now: chrono::DateTime<chrono::Utc>) -> DatalogRule {
+fn stamp_clock(rule: &DatalogRule, now: jiff::Timestamp) -> DatalogRule {
     if !rule_reads_the_clock(rule) {
         return rule.clone();
     }
@@ -2147,7 +2147,7 @@ fn stamp_clock(rule: &DatalogRule, now: chrono::DateTime<chrono::Utc>) -> Datalo
     out
 }
 
-fn stamp_filter(f: &mut BuiltinFilter, now: chrono::DateTime<chrono::Utc>) {
+fn stamp_filter(f: &mut BuiltinFilter, now: jiff::Timestamp) {
     match f {
         BuiltinFilter::Compare { lhs, rhs, .. } => {
             stamp_expr(lhs, now);
@@ -2170,7 +2170,7 @@ fn stamp_filter(f: &mut BuiltinFilter, now: chrono::DateTime<chrono::Utc>) {
     }
 }
 
-fn stamp_expr(e: &mut crate::types::FilterExpr, now: chrono::DateTime<chrono::Utc>) {
+fn stamp_expr(e: &mut crate::types::FilterExpr, now: jiff::Timestamp) {
     use crate::types::FilterExpr;
     match e {
         FilterExpr::Call { func, args } => {
@@ -2230,11 +2230,11 @@ fn rule_reads_the_clock(rule: &DatalogRule) -> bool {
 }
 
 /// Shift a time by a duration in milliseconds.
-fn shift_time(t: chrono::DateTime<chrono::Utc>, ms: f64) -> Eval {
+fn shift_time(t: jiff::Timestamp, ms: f64) -> Eval {
     if !ms.is_finite() {
         return Eval::Undefined;
     }
-    match chrono::Duration::try_milliseconds(ms as i64) {
+    match jiff::SignedDuration::try_milliseconds(ms as i64) {
         Some(d) => match t.checked_add_signed(d) {
             Some(shifted) => Eval::Value(EvalValue::Time(shifted)),
             // Beyond what a timestamp can represent. A wrapped or clamped
@@ -2252,14 +2252,14 @@ fn shift_time(t: chrono::DateTime<chrono::Utc>, ms: f64) -> Eval {
 ///
 /// Both because a corpus holds both: a full RFC-3339 stamp from a machine, and
 /// a plain day from a person.
-fn parse_iso8601(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    use chrono::TimeZone;
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text) {
-        return Some(dt.with_timezone(&chrono::Utc));
+fn parse_iso8601(text: &str) -> Option<jiff::Timestamp> {
+    use jiff::tz::TimeZone;
+    if let Ok(dt) = jiff::Timestamp::parse(text) {
+        return Some(dt.with_timezone(&jiff::Timestamp));
     }
-    let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+    let day = jiff::Timestamp::parse(text, "%Y-%m-%d").ok()?;
     let midnight = day.and_hms_opt(0, 0, 0)?;
-    chrono::Utc.from_local_datetime(&midnight).single()
+    jiff::Timestamp.from_local_datetime(&midnight).single()
 }
 
 /// Compare two ground terms of the same kind.
@@ -2525,7 +2525,7 @@ enum EvalValue {
     Num(f64),
     Str(String),
     Uuid(uuid::Uuid),
-    Time(chrono::DateTime<chrono::Utc>),
+    Time(jiff::Timestamp),
 }
 
 /// The outcome of evaluating a filter expression.
@@ -2914,7 +2914,7 @@ fn term_to_string(t: &Term) -> String {
         Term::ConstStr(s) => s.clone(),
         Term::ConstFloat(f) => f.to_string(),
         // RFC-3339, so a rendered time reads back through `date()`.
-        Term::ConstTime(t) => t.to_rfc3339(),
+        Term::ConstTime(t) => t.to_string(),
         Term::ConstNull => "null".to_string(),
     }
 }
@@ -3014,7 +3014,7 @@ pub fn builtin_rules() -> Vec<DatalogRule> {
 }
 
 pub fn synthetic_builtin_rule_entries(tenant_id: Uuid) -> Vec<RuleEntry> {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     BUILTIN_RULES_TEXT
         .iter()
         .enumerate()
@@ -3645,7 +3645,7 @@ pub async fn query_predicate(
         &facts,
         config.max_iterations,
         config.max_facts,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .map_err(|error| anyhow::anyhow!("{predicate}: {error}"))?;
     if let Completeness::Truncated { exhausted, stratum } = completeness {
@@ -3863,7 +3863,7 @@ pub async fn evaluate_caller_rules(
     rule_texts: &[String],
     predicates: &[String],
     budget: &DatalogConfig,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Result<CallerEvaluation, EvaluateError> {
     let (max_iterations, max_facts) = (budget.max_iterations, budget.max_facts);
     let rules = prepare_caller_rules(rule_texts, predicates)?;
@@ -3941,7 +3941,7 @@ pub fn term_to_json(term: &Term) -> serde_json::Value {
         Term::ConstFloat(value) => serde_json::Number::from_f64(value.0)
             .map(serde_json::Value::Number)
             .unwrap_or_else(|| serde_json::Value::String(value.0.to_string())),
-        Term::ConstTime(at) => serde_json::Value::String(at.to_rfc3339()),
+        Term::ConstTime(at) => serde_json::Value::String(at.to_string()),
         Term::ConstNull => serde_json::Value::Null,
         Term::Var(name) => serde_json::json!({ "unbound_variable": name }),
     }
@@ -4213,7 +4213,7 @@ mod settled_eval {
         initial_facts: &FactSet,
         max_iterations: usize,
         max_facts: usize,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> (FactSet, Vec<DerivedFact>) {
         super::evaluate_at(rules, initial_facts, max_iterations, max_facts, now)
             .expect("this test's rule set stratifies")
@@ -4542,7 +4542,7 @@ mod tests {
     fn a_large_base_does_not_spend_the_derived_fact_allowance() {
         let (rules, facts) = seeded(200, 3);
         let (all, derived, completeness) =
-            evaluate_checked(&rules, &facts, 100, 5, chrono::Utc::now()).unwrap();
+            evaluate_checked(&rules, &facts, 100, 5, jiff::Timestamp::now()).unwrap();
         assert_eq!(completeness, Completeness::Settled);
         assert_eq!(derived.len(), 3);
         assert_eq!(all.get("copy").map_or(0, |s| s.len()), 3);
@@ -4553,7 +4553,7 @@ mod tests {
     fn deriving_exactly_the_allowance_settles() {
         let (rules, facts) = seeded(10, 4);
         let (_, derived, completeness) =
-            evaluate_checked(&rules, &facts, 100, 4, chrono::Utc::now()).unwrap();
+            evaluate_checked(&rules, &facts, 100, 4, jiff::Timestamp::now()).unwrap();
         assert_eq!(completeness, Completeness::Settled);
         assert_eq!(derived.len(), 4);
     }
@@ -4564,7 +4564,7 @@ mod tests {
     fn a_refused_round_is_reported_and_left_out_of_the_answer() {
         let (rules, facts) = seeded(10, 4);
         let (all, derived, completeness) =
-            evaluate_checked(&rules, &facts, 100, 3, chrono::Utc::now()).unwrap();
+            evaluate_checked(&rules, &facts, 100, 3, jiff::Timestamp::now()).unwrap();
         assert_eq!(
             completeness,
             Completeness::Truncated {
@@ -4582,10 +4582,10 @@ mod tests {
         let (rules, facts) = seeded(5, 2);
         // Round 1 derives, round 2 confirms nothing new.
         let (_, _, completeness) =
-            evaluate_checked(&rules, &facts, 2, 100, chrono::Utc::now()).unwrap();
+            evaluate_checked(&rules, &facts, 2, 100, jiff::Timestamp::now()).unwrap();
         assert_eq!(completeness, Completeness::Settled);
         let (_, _, completeness) =
-            evaluate_checked(&rules, &facts, 1, 100, chrono::Utc::now()).unwrap();
+            evaluate_checked(&rules, &facts, 1, 100, jiff::Timestamp::now()).unwrap();
         assert_eq!(
             completeness,
             Completeness::Truncated {
@@ -4930,7 +4930,7 @@ mod tests {
                     entity_embedding: None,
                     confidence: 0.9,
                     state: crate::types::MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -4950,7 +4950,7 @@ mod tests {
                     entity_embedding: None,
                     confidence: 0.8,
                     state: crate::types::MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -5096,7 +5096,7 @@ mod tests {
                         entity_embedding: None,
                         confidence: 1.0,
                         state: crate::types::MemoryState::Active,
-                        created_at: chrono::Utc::now(),
+                        created_at: jiff::Timestamp::now(),
                         ..Default::default()
                     },
                 )
@@ -5569,12 +5569,12 @@ mod tests {
                 &facts,
                 100,
                 1000,
-                chrono::Utc::now()
+                jiff::Timestamp::now()
             ),
             Err(crate::types::StratifyError::RecursionThroughNegation { .. })
         ));
         assert!(matches!(
-            evaluate_for_decision("test", &[rule], &facts, 100, 1000, chrono::Utc::now()),
+            evaluate_for_decision("test", &[rule], &facts, 100, 1000, jiff::Timestamp::now()),
             Err(DecisionRefused::Unstratifiable(_))
         ));
     }
@@ -5593,7 +5593,7 @@ mod tests {
         // derived facts only; this used to read 12 because the ten base facts
         // were counted too.)
         assert!(matches!(
-            evaluate_for_decision("test", &[rule], &facts, 100, 9, chrono::Utc::now()),
+            evaluate_for_decision("test", &[rule], &facts, 100, 9, jiff::Timestamp::now()),
             Err(DecisionRefused::Incomplete { .. })
         ));
     }
@@ -5669,7 +5669,7 @@ mod tests {
         async fn register_approved_rule(store: &MockStorage, ctx: &TenantContext, rule_id: &str) {
             // The server installed its mode at startup; loading reads it.
             crate::enhanced_security::install_single_approver_for_tests();
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             store
                 .rule_put(
                     ctx,
@@ -7464,10 +7464,10 @@ mod grammar_tests {
 
     // ── Time ──────────────────────────────────────────────────────
 
-    fn at(iso: &str) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339(iso)
+    fn at(iso: &str) -> jiff::Timestamp {
+        jiff::Timestamp::parse(iso)
             .expect("test timestamp")
-            .with_timezone(&chrono::Utc)
+            .with_timezone(&jiff::Timestamp)
     }
 
     /// Documents dated across three weeks, as ISO-8601 STRINGS — which is how
@@ -8202,8 +8202,8 @@ mod evaluation_invariants {
                     rule_body: body.into(),
                     rule_weight: 1.0,
                     incremental: false,
-                    created_at: chrono::Utc::now(),
-                    updated_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
+                    updated_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -8248,7 +8248,7 @@ mod evaluation_invariants {
                     dst_id: Uuid::new_v4(),
                     weight: 1.0,
                     metadata: None,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -8282,7 +8282,7 @@ mod evaluation_invariants {
 
         let (log, _guard) = test_log::capture();
         let (all, derived, completeness) =
-            evaluate_checked(&rules, &facts, 100, 2, chrono::Utc::now()).unwrap();
+            evaluate_checked(&rules, &facts, 100, 2, jiff::Timestamp::now()).unwrap();
         assert_eq!(
             completeness,
             Completeness::Truncated {
@@ -8298,7 +8298,7 @@ mod evaluation_invariants {
         assert_eq!(log.at("WARN", "fact set is a prefix").len(), 1);
 
         let (all, _, completeness) =
-            evaluate_checked(&rules, &facts, 100, 3, chrono::Utc::now()).unwrap();
+            evaluate_checked(&rules, &facts, 100, 3, jiff::Timestamp::now()).unwrap();
         assert_eq!(completeness, Completeness::Settled);
         assert!(all.contains("reach", &[Term::Const(a), Term::Const(c)]));
     }
@@ -8317,7 +8317,7 @@ mod evaluation_invariants {
                     entity_type: "thing".into(),
                     context_snippet: "c".into(),
                     confidence: 1.0,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     properties: p,
                     ..Default::default()
                 },
@@ -8666,7 +8666,7 @@ mod caller_rule_invariants {
             &["q(X, X) :- node(X).".into()],
             &["missing".into()],
             &DatalogConfig::default(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap_err();
@@ -8695,7 +8695,7 @@ mod caller_rule_invariants {
                     entity_type: "thing".into(),
                     context_snippet: "c".into(),
                     confidence: 1.0,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     properties: json!(["not", "an", "object"]),
                     ..Default::default()
                 },
@@ -8711,7 +8711,7 @@ mod caller_rule_invariants {
             &["q(X, X) :- node(X), nod_label(X, _).".into()],
             &["q".into()],
             &DatalogConfig::default(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -8730,9 +8730,9 @@ mod caller_rule_invariants {
     #[test]
     fn every_term_renders_as_json_that_cannot_pass_for_another_kind() {
         let id = Uuid::new_v4();
-        let at = chrono::DateTime::parse_from_rfc3339("2026-10-08T12:00:00Z")
+        let at = jiff::Timestamp::parse("2026-10-08T12:00:00Z")
             .unwrap()
-            .with_timezone(&chrono::Utc);
+            .with_timezone(&jiff::Timestamp);
         assert_eq!(term_to_json(&Term::Const(id)), json!(id.to_string()));
         assert_eq!(term_to_json(&Term::ConstStr("lax".into())), json!("lax"));
         assert_eq!(term_to_json(&Term::float(2.5)), json!(2.5));
@@ -9144,7 +9144,7 @@ mod semi_naive_equivalence {
     );
 
     fn answer(strategy: Fixpoint, rules: &[DatalogRule], base: &FactSet) -> Answer {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let (facts, derived, completeness) =
             evaluate_with(strategy, rules, base, 100, 10_000, now).expect("stratifies");
         let facts = facts

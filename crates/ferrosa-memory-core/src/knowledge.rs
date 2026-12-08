@@ -16,11 +16,11 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::cql_storage::{build_col_map, cql_get};
+use crate::cql_storage::{build_col_map, cql_get, cql_ts_value};
 use crate::tiers::Tier;
 
 /// Where a deliverable is in its life.
@@ -192,7 +192,7 @@ pub fn priority_band(priority: i32) -> &'static str {
 ///
 /// The sweep reads today's bucket rather than everything ever approved, and a
 /// sweeper that missed days catches up by reading those days.
-pub fn expiry_day(expires_at: DateTime<Utc>) -> String {
+pub fn expiry_day(expires_at: jiff::Timestamp) -> String {
     expires_at.format("%Y-%m-%d").to_string()
 }
 
@@ -205,7 +205,7 @@ pub const DEFAULT_EXPIRY_DAYS: i64 = 30;
 /// not: several deliverables can land in one millisecond, and a cursor over
 /// tied rows steps over them — losing rows from a list that still looks
 /// complete.
-pub fn page_key(at: DateTime<Utc>, knowledge_id: Uuid) -> anyhow::Result<String> {
+pub fn page_key(at: jiff::Timestamp, knowledge_id: Uuid) -> anyhow::Result<String> {
     let millis = at.timestamp_millis();
     anyhow::ensure!(
         millis >= 0,
@@ -231,7 +231,7 @@ const REVIEW_MILLIS_MAX: i64 = 9_999_999_999_999;
 /// interleave by age, and sorting a fetched page is wrong past the first page.
 pub fn review_key(
     priority: i32,
-    created_at: DateTime<Utc>,
+    created_at: jiff::Timestamp,
     knowledge_id: Uuid,
 ) -> anyhow::Result<String> {
     let millis = created_at.timestamp_millis();
@@ -270,7 +270,7 @@ pub fn is_review_key(raw: &str) -> bool {
 pub struct ReviewEntry {
     pub review_key: String,
     pub knowledge_id: Uuid,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<jiff::Timestamp>,
 }
 
 /// A run of one state's review index, ascending by [`review_key`].
@@ -293,7 +293,7 @@ pub struct KnowledgeItem {
     pub state: KnowledgeState,
     pub current_version: Option<i32>,
     /// A claim carries one from creation; approval RESETS it (D44).
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<jiff::Timestamp>,
     /// So it can be sent back with feedback rather than silently rejected.
     /// The session too, because the agent may be gone by review time and its
     /// session is what a replacement picks up (D24).
@@ -302,10 +302,10 @@ pub struct KnowledgeItem {
     pub task_id: Option<String>,
     pub priority: i32,
     pub repo: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
     pub reviewed_by: Option<String>,
-    pub reviewed_at: Option<DateTime<Utc>>,
+    pub reviewed_at: Option<jiff::Timestamp>,
 }
 
 /// One revision.
@@ -322,8 +322,8 @@ pub struct KnowledgeVersion {
     /// what was asked for (D36).
     pub feedback: Option<String>,
     pub created_by: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub approved_at: Option<DateTime<Utc>>,
+    pub created_at: jiff::Timestamp,
+    pub approved_at: Option<jiff::Timestamp>,
 }
 
 /// What an agent supplies when it proposes a deliverable.
@@ -405,7 +405,7 @@ pub struct GithubDisagreement {
     /// `github:<login>` of whoever merged or closed it.
     pub actor: String,
     pub pr_url: String,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: jiff::Timestamp,
 }
 
 /// Everything the knowledge lifecycle stores.
@@ -562,7 +562,7 @@ struct TenantKnowledge {
     github_disagreements: std::collections::HashMap<Uuid, GithubDisagreement>,
 }
 
-type ReviewIndexed = (Uuid, Option<DateTime<Utc>>);
+type ReviewIndexed = (Uuid, Option<jiff::Timestamp>);
 
 impl InMemoryKnowledgeStore {
     /// Put a review row back under `state` as a late backfill write would.
@@ -595,7 +595,7 @@ impl InMemoryKnowledgeStore {
         reviewer: Option<&str>,
         feedback: Option<&str>,
     ) -> anyhow::Result<Option<KnowledgeItem>> {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         self.with(ctx, |tenant| {
             let item = tenant
                 .items
@@ -620,7 +620,7 @@ impl InMemoryKnowledgeStore {
                 moved.reviewed_at = Some(now);
                 // Approval RESETS the expiry rather than granting it: the
                 // claim already had one (D44, D27).
-                moved.expires_at = Some(now + chrono::Duration::days(DEFAULT_EXPIRY_DAYS));
+                moved.expires_at = Some(now + jiff::SignedDuration::new((DEFAULT_EXPIRY_DAYS) * 86400, 0));
             }
             if to == KnowledgeState::Rejected || to == KnowledgeState::Revisit {
                 moved.reviewed_by = reviewer.map(str::to_owned);
@@ -710,11 +710,11 @@ impl KnowledgeStore for InMemoryKnowledgeStore {
         ctx: &crate::types::TenantContext,
         draft: ClaimDraft,
     ) -> anyhow::Result<KnowledgeItem> {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let knowledge_id = Uuid::now_v7();
         // A claim expires too: an unreviewed proposal against a codebase that
         // has moved is worth less for never having been read (D44).
-        let expires_at = now + chrono::Duration::days(draft.expires_in_days);
+        let expires_at = now + jiff::SignedDuration::new((draft.expires_in_days) * 86400, 0);
         let item = KnowledgeItem {
             knowledge_id,
             title: draft.title,
@@ -986,7 +986,7 @@ impl CqlKnowledgeStore {
                     item.kind.as_str(),
                     item.priority,
                     item.repo.as_deref(),
-                    item.expires_at,
+                    cql_ts_value(item.expires_at),
                 ),
             )
             .await
@@ -1004,9 +1004,9 @@ impl CqlKnowledgeStore {
                 (
                     ctx.tenant_id,
                     item.state.as_str(),
-                    review_key(item.priority, item.created_at, item.knowledge_id)?,
+                    review_key(item.priority, cql_ts_value(item.created_at), item.knowledge_id)?,
                     item.knowledge_id,
-                    item.expires_at,
+                    cql_ts_value(item.expires_at),
                 ),
             )
             .await
@@ -1029,13 +1029,13 @@ impl CqlKnowledgeStore {
                     (
                         ctx.tenant_id,
                         item.state.as_str(),
-                        expiry_day(expires),
+                        expiry_day(cql_ts_value(expires)),
                         expiry_key.as_str(),
                         item.knowledge_id,
                         item.title.as_str(),
                         item.kind.as_str(),
                         item.priority,
-                        expires,
+                        cql_ts_value(expires),
                     ),
                 )
                 .await
@@ -1087,7 +1087,7 @@ impl CqlKnowledgeStore {
                 (
                     ctx.tenant_id,
                     item.state.as_str(),
-                    review_key(item.priority, item.created_at, item.knowledge_id)?,
+                    review_key(item.priority, cql_ts_value(item.created_at), item.knowledge_id)?,
                 ),
             )
             .await
@@ -1107,7 +1107,7 @@ impl CqlKnowledgeStore {
                     (
                         ctx.tenant_id,
                         item.state.as_str(),
-                        expiry_day(expires),
+                        expiry_day(cql_ts_value(expires)),
                         expiry_key.as_str(),
                     ),
                 )
@@ -1141,14 +1141,14 @@ impl CqlKnowledgeStore {
                     item.kind.as_str(),
                     item.state.as_str(),
                     item.current_version,
-                    item.expires_at,
+                    cql_ts_value(item.expires_at),
                     item.author_agent.as_deref(),
                     item.author_session,
                     item.task_id.as_deref(),
                     item.priority,
                     item.repo.as_deref(),
-                    item.created_at,
-                    item.updated_at,
+                    cql_ts_value(item.created_at),
+                    cql_ts_value(item.updated_at),
                     item.reviewed_by.as_deref(),
                     item.reviewed_at,
                 ),
@@ -1187,7 +1187,7 @@ impl CqlKnowledgeStore {
         // keyed by state, so this is a move (D43).
         self.unindex(ctx, &item).await?;
 
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let mut moved = item;
         moved.state = to;
         moved.updated_at = now;
@@ -1200,7 +1200,7 @@ impl CqlKnowledgeStore {
         }
         if to == KnowledgeState::Approved {
             // RESETS rather than grants: the claim already had one.
-            moved.expires_at = Some(now + chrono::Duration::days(DEFAULT_EXPIRY_DAYS));
+            moved.expires_at = Some(now + jiff::SignedDuration::new((DEFAULT_EXPIRY_DAYS) * 86400, 0));
         }
         self.write_item(ctx, &moved).await?;
         self.index(ctx, &moved).await?;
@@ -1244,7 +1244,7 @@ async fn review_backfill_marked(
     let result = session
         .query_unpaged(
             format!(
-                "SELECT completed_at FROM {keyspace}.knowledge_review_backfill_status \
+                "SELECT cql_ts_value(completed_at) FROM {keyspace}.knowledge_review_backfill_status \
                  WHERE job = ?"
             ),
             (REVIEW_BACKFILL_JOB,),
@@ -1311,8 +1311,8 @@ pub async fn backfill_review_index(
         // The same default `item_from_row` reads a missing priority as, so the
         // key here is the key `decide` will later delete.
         let priority = cql_get::<Option<i32>>(&row, &columns, "priority")?.unwrap_or(50);
-        let created_at: DateTime<Utc> = cql_get(&row, &columns, "created_at")?;
-        let expires_at: Option<DateTime<Utc>> = cql_get(&row, &columns, "expires_at")?;
+        let created_at: jiff::Timestamp = cql_get(&row, &columns, "created_at")?;
+        let expires_at: Option<jiff::Timestamp> = cql_get(&row, &columns, "expires_at")?;
         let key = review_key(priority, created_at, knowledge_id)?;
         session
             .execute_unpaged(
@@ -1322,7 +1322,7 @@ pub async fn backfill_review_index(
                     state.as_str(),
                     key.as_str(),
                     knowledge_id,
-                    expires_at,
+                    cql_ts_value(expires_at),
                 ),
             )
             .await
@@ -1334,9 +1334,9 @@ pub async fn backfill_review_index(
         .query_unpaged(
             format!(
                 "INSERT INTO {keyspace}.knowledge_review_backfill_status \
-                 (job, rows_indexed, completed_at) VALUES (?, ?, ?)"
+                 (job, rows_indexed, cql_ts_value(completed_at)) VALUES (?, ?, ?)"
             ),
-            (REVIEW_BACKFILL_JOB, indexed as i64, Utc::now()),
+            (REVIEW_BACKFILL_JOB, indexed as i64, cql_ts_value(jiff::Timestamp::now())),
         )
         .await
         .context("recording the knowledge review backfill")?;
@@ -1400,7 +1400,7 @@ impl KnowledgeStore for CqlKnowledgeStore {
         ctx: &crate::types::TenantContext,
         draft: ClaimDraft,
     ) -> anyhow::Result<KnowledgeItem> {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let knowledge_id = Uuid::now_v7();
         let item = KnowledgeItem {
             knowledge_id,
@@ -1409,7 +1409,7 @@ impl KnowledgeStore for CqlKnowledgeStore {
             state: KnowledgeState::Proposed,
             current_version: Some(1),
             // A claim expires too (D44).
-            expires_at: Some(now + chrono::Duration::days(draft.expires_in_days)),
+            expires_at: Some(now + jiff::SignedDuration::new((draft.expires_in_days) * 86400, 0)),
             author_agent: draft.author_agent,
             author_session: draft.author_session,
             task_id: draft.task_id,
@@ -1443,8 +1443,8 @@ impl KnowledgeStore for CqlKnowledgeStore {
                     "pending",
                     None::<&str>,
                     item.author_agent.as_deref(),
-                    now,
-                    None::<DateTime<Utc>>,
+                    cql_ts_value(now),
+                    None::<jiff::Timestamp>,
                 ),
             )
             .await
@@ -1500,7 +1500,7 @@ impl KnowledgeStore for CqlKnowledgeStore {
                     flag.outcome.as_str(),
                     flag.actor.as_str(),
                     flag.pr_url.as_str(),
-                    flag.observed_at,
+                    cql_ts_value(flag.observed_at),
                 ),
             )
             .await
@@ -1946,7 +1946,7 @@ mod tests {
 
     #[test]
     fn the_expiry_day_is_the_bucket_a_sweep_reads() {
-        let at = DateTime::from_timestamp_millis(1_767_225_600_000).expect("epoch millis");
+        let at = jiff::Timestamp::from_timestamp_millis(1_767_225_600_000).expect("epoch millis");
         assert_eq!(expiry_day(at), at.format("%Y-%m-%d").to_string());
         assert_eq!(expiry_day(at).len(), 10, "YYYY-MM-DD");
     }
@@ -1955,7 +1955,7 @@ mod tests {
     /// different keys, so a cursor cannot step over one.
     #[test]
     fn page_keys_are_unique_within_a_millisecond() {
-        let at = DateTime::from_timestamp_millis(1_767_225_600_000).expect("epoch millis");
+        let at = jiff::Timestamp::from_timestamp_millis(1_767_225_600_000).expect("epoch millis");
         let a = page_key(at, Uuid::from_u128(1)).expect("key");
         let b = page_key(at, Uuid::from_u128(2)).expect("key");
         assert_ne!(a, b);
@@ -1966,12 +1966,12 @@ mod tests {
     fn page_keys_sort_chronologically_across_a_digit_boundary() {
         let id = Uuid::from_u128(1);
         let early = page_key(
-            DateTime::from_timestamp_millis(999_999_999_999).expect("millis"),
+            jiff::Timestamp::from_timestamp_millis(999_999_999_999).expect("millis"),
             id,
         )
         .expect("key");
         let late = page_key(
-            DateTime::from_timestamp_millis(1_000_000_000_000).expect("millis"),
+            jiff::Timestamp::from_timestamp_millis(1_000_000_000_000).expect("millis"),
             id,
         )
         .expect("key");
@@ -1980,7 +1980,7 @@ mod tests {
 
     #[test]
     fn a_pre_epoch_timestamp_is_refused_rather_than_mis_sorted() {
-        let before = DateTime::from_timestamp_millis(-1).expect("millis");
+        let before = jiff::Timestamp::from_timestamp_millis(-1).expect("millis");
         assert!(page_key(before, Uuid::from_u128(1)).is_err());
     }
 

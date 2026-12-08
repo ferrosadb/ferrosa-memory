@@ -1773,7 +1773,7 @@ async fn request_consolidation<S: crate::storage::Storage>(
 }
 
 pub async fn record_consolidation_queued(session: &SessionState, session_id: uuid::Uuid) {
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = jiff::Timestamp::now().to_string();
     session.last_consolidation_status.lock().await.insert(
         session_id,
         ConsolidationRunStatus {
@@ -1789,7 +1789,7 @@ pub async fn record_consolidation_queued(session: &SessionState, session_id: uui
 }
 
 pub async fn record_consolidation_running(session: &SessionState, session_id: uuid::Uuid) {
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = jiff::Timestamp::now().to_string();
     session.last_consolidation_status.lock().await.insert(
         session_id,
         ConsolidationRunStatus {
@@ -1809,7 +1809,7 @@ pub async fn record_consolidation_finished(
     session_id: uuid::Uuid,
     result: Result<&crate::dream::DreamResult, &str>,
 ) {
-    let finished_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let finished_at = jiff::Timestamp::now().to_string();
     let started_at = session
         .last_consolidation_status
         .lock()
@@ -2575,7 +2575,7 @@ async fn handle_get_turn_chain<S: crate::storage::Storage>(
         "turns": turns.iter().map(|t| serde_json::json!({
             "entity_id": t.entity_id.to_string(),
             "entity_name": t.entity_name,
-            "created_at": t.created_at.to_rfc3339(),
+            "created_at": t.created_at.to_string(),
             "context_snippet": t.context_snippet,
             "properties": t.properties,
         })).collect::<Vec<_>>(),
@@ -2926,7 +2926,7 @@ async fn handle_upsert_entity<S: crate::storage::Storage>(
             entity_type: entity_type.to_string(),
             state: "active".into(),
             confidence: confidence.unwrap_or(1.0),
-            created_at: chrono::Utc::now().to_rfc3339(),
+            created_at: jiff::Timestamp::now().to_string(),
             context: context_snippet.to_string(),
             child_count: None,
             ..Default::default()
@@ -3029,7 +3029,7 @@ async fn handle_batch_ingest<S: crate::storage::Storage>(
                         entity_type: entity_type.to_string(),
                         state: "active".into(),
                         confidence: confidence.unwrap_or(1.0),
-                        created_at: chrono::Utc::now().to_rfc3339(),
+                        created_at: jiff::Timestamp::now().to_string(),
                         context: context.to_string(),
                         child_count: None,
                         ..Default::default()
@@ -3345,7 +3345,7 @@ async fn index_document_entity_chunks<S: crate::storage::Storage>(
         })
         .collect();
 
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let source_doc_id = entity
         .attrs
         .as_ref()
@@ -3422,7 +3422,7 @@ async fn index_document_entity_chunks<S: crate::storage::Storage>(
     if let Some(vocabulary) = crate::ner_proposal::proposal_vocabulary() {
         match crate::ner_proposal::propose_document_chunks(&chunks, &vocabulary) {
             crate::ner_proposal::ProposalOutcome::Proposed { proposals } => {
-                let now = chrono::Utc::now();
+                let now = jiff::Timestamp::now();
                 for proposal in &proposals {
                     // The evidence is the chunk the span indexes into, so a reviewer
                     // can open exactly what produced the claim.
@@ -3865,7 +3865,7 @@ async fn ingest_entities_request<S: crate::storage::Storage>(
         // Counted, not silent: the entity leaves vector search until it is
         // embedded again.
         let invalidates_embedding = stale_embedding && resolved_embedding.is_none();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let entry = crate::types::EntityEntry {
             tenant_id: ctx.tenant_id,
             entity_id: entity.id,
@@ -4714,7 +4714,7 @@ async fn handle_batch_update_entities<S: crate::storage::Storage>(
                 };
             }
 
-            entity.updated_at = Some(chrono::Utc::now());
+            entity.updated_at = Some(jiff::Timestamp::now());
             match storage.entity_put(ctx, &entity).await {
                 Ok(_) => {
                     session.dirty.store(true, Ordering::Relaxed);
@@ -5121,7 +5121,7 @@ async fn handle_retrieve_entities<S: crate::storage::Storage>(
 struct NoteShareCreateArgs {
     note_id: uuid::Uuid,
     recipient_account_id: uuid::Uuid,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<jiff::Timestamp>,
     successful_read_limit: Option<u32>,
     frozen_summary: Option<String>,
 }
@@ -5229,8 +5229,8 @@ async fn handle_note_share_create<S: crate::storage::Storage>(
         .map_err(|e| (INVALID_PARAMS, format!("invalid note share: {e}")))?;
     let expires_at = request
         .expires_at
-        .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::days(7));
-    if expires_at <= chrono::Utc::now() {
+        .unwrap_or_else(|| jiff::Timestamp::now() + jiff::SignedDuration::new((7) * 86400, 0));
+    if expires_at <= jiff::Timestamp::now() {
         return Err((INVALID_PARAMS, "expires_at must be in the future".into()));
     }
     let content = request
@@ -5276,7 +5276,7 @@ async fn handle_note_share_read<S: crate::storage::Storage>(
     session: &SessionState,
 ) -> Result<Value, (i32, String)> {
     let share_id = require_uuid(&args, "share_id")?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     if storage.note_share_persistence_enabled()
         && let Some((owner, share)) = storage
             .note_share_load(share_id)
@@ -5362,7 +5362,7 @@ async fn handle_note_share_read<S: crate::storage::Storage>(
     let completed = crate::note_share::global_ledger()
         .lock()
         .map_err(|_| (INTERNAL_ERROR, "note share ledger unavailable".into()))?
-        .complete_read(share_id, attempt, chrono::Utc::now());
+        .complete_read(share_id, attempt, jiff::Timestamp::now());
     if let Err(error) = completed {
         return Err((INVALID_PARAMS, error.to_string()));
     }
@@ -5563,7 +5563,7 @@ async fn handle_importance_score<S: crate::storage::Storage>(
         .find(|e| e.entity_id == entity_id)
         .ok_or_else(|| (INVALID_PARAMS, format!("entity not found: {entity_id}")))?;
 
-    let last_accessed_seconds_ago = (chrono::Utc::now() - entity.created_at).num_seconds();
+    let last_accessed_seconds_ago = (jiff::Timestamp::now() - entity.created_at).num_seconds();
 
     // Use retrieval tracker for attention signal
     let tracker = session.retrieval_tracker.lock().await;
@@ -5762,7 +5762,7 @@ async fn update_workspace_feedback<S: crate::storage::Storage>(
     judge_obj.insert(count_key.into(), serde_json::json!(count + 1));
 
     entity.properties = properties;
-    entity.updated_at = Some(chrono::Utc::now());
+    entity.updated_at = Some(jiff::Timestamp::now());
     storage.entity_put(ctx, &entity).await?;
     Ok(true)
 }
@@ -6341,7 +6341,7 @@ async fn handle_smart_ingest<S: crate::storage::Storage>(
                 entity_type: entity_type.to_string(),
                 state: "active".into(),
                 confidence: 1.0,
-                created_at: chrono::Utc::now().to_rfc3339(),
+                created_at: jiff::Timestamp::now().to_string(),
                 context: content.chars().take(256).collect(),
                 child_count: None,
                 ..Default::default()
@@ -6798,12 +6798,12 @@ async fn handle_set_foresight<S: crate::storage::Storage>(
     let session_id = optional_uuid(&args, "session_id")?
         .or_else(|| session.effective_default_session_id())
         .unwrap_or_else(uuid::Uuid::nil);
-    let parse_ts = |key: &str| -> Result<Option<chrono::DateTime<chrono::Utc>>, (i32, String)> {
+    let parse_ts = |key: &str| -> Result<Option<jiff::Timestamp>, (i32, String)> {
         args.get(key)
             .and_then(|v| v.as_str())
             .map(|s| {
-                chrono::DateTime::parse_from_rfc3339(s)
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                jiff::Timestamp::parse(s)
+                    .map(|dt| dt.with_timezone(&jiff::Timestamp))
                     .map_err(|e| (INVALID_PARAMS, format!("invalid {key} (want RFC3339): {e}")))
             })
             .transpose()
@@ -6822,7 +6822,7 @@ async fn handle_set_foresight<S: crate::storage::Storage>(
         content: content.to_string(),
         valid_from,
         valid_until,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     storage.foresight_put(ctx, &fact).await.map_err(|e| {
         (
@@ -6892,7 +6892,7 @@ async fn handle_complete_intention<S: crate::storage::Storage>(
 
     if completed
         && let Err(e) = storage
-            .intention_update_status(ctx, repo, id, "completed", None, Some(chrono::Utc::now()))
+            .intention_update_status(ctx, repo, id, "completed", None, Some(jiff::Timestamp::now()))
             .await
     {
         tracing::warn!(%id, error = %e, "failed to persist intention completion");
@@ -8958,7 +8958,7 @@ async fn set_memory_authority<S: crate::storage::Storage>(
     reputation: Option<f64>,
     pagerank: Option<f64>,
 ) -> Result<crate::types::WarmthEntry, (i32, String)> {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let mut entry = storage
         .warmth_get(ctx, target_id)
         .await
@@ -9723,7 +9723,7 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
                         source: r.source.clone(),
                     })
                     .collect(),
-                recorded_at: chrono::Utc::now().to_rfc3339(),
+                recorded_at: jiff::Timestamp::now().to_string(),
             },
         );
     }
@@ -9740,7 +9740,7 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
                     source: r.source.clone(),
                 })
                 .collect(),
-            recorded_at: chrono::Utc::now().to_rfc3339(),
+            recorded_at: jiff::Timestamp::now().to_string(),
         };
         let mut reviews = session.retrieval_reviews.lock().await;
         if reviews.len() >= 256
@@ -9930,13 +9930,13 @@ async fn handle_run_consolidation<S: crate::storage::Storage>(
         "run_when": "idle_or_nightly",
         "request": {
             "state": request.state,
-            "requested_at": request.requested_at.to_rfc3339(),
+            "requested_at": request.requested_at.to_string(),
             "rerun_requested": request.rerun_requested(),
             "generation": request.generation,
-            "lease_expires_at": request.lease_expires_at.map(|at| at.to_rfc3339()),
+            "lease_expires_at": request.lease_expires_at.map(|at| at.to_string()),
             "attempt_count": request.attempt_count,
             "last_error": request.last_error,
-            "completed_at": request.completed_at.map(|at| at.to_rfc3339()),
+            "completed_at": request.completed_at.map(|at| at.to_string()),
         },
         "hint": "Consolidation queued for the background idle/nightly worker; request path is non-blocking. A `leased` request is running now and will run again for this request."
     }))
@@ -10543,7 +10543,7 @@ async fn handle_forget<S: crate::storage::Storage>(
     ctx: &crate::types::TenantContext,
     session: &SessionState,
 ) -> Result<Value, (i32, String)> {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let key = session.forget_token_key.as_slice();
     let cfg = session.forget.lock().await.clone();
 
@@ -10700,7 +10700,7 @@ async fn handle_restore_forgotten<S: crate::storage::Storage>(
         "restore_forgotten requires 'entity_id'".into(),
     ))?;
     let purge_days = session.forget.lock().await.retract_purge_days;
-    let restored = crate::forget::restore(storage, ctx, entity_id, purge_days, chrono::Utc::now())
+    let restored = crate::forget::restore(storage, ctx, entity_id, purge_days, jiff::Timestamp::now())
         .await
         .map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
     Ok(serde_json::json!({
@@ -11178,7 +11178,7 @@ async fn handle_evaluate<S: crate::storage::Storage>(
         ..server
     };
 
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let evaluation = crate::datalog::evaluate_caller_rules(
         storage,
         ctx,
@@ -11222,7 +11222,7 @@ async fn handle_evaluate<S: crate::storage::Storage>(
         // Always true on success: a truncated evaluation is an error, never
         // an answer. Present so a caller can assert it rather than assume it.
         "complete": true,
-        "evaluated_at": now.to_rfc3339(),
+        "evaluated_at": now.to_string(),
         "results": results,
         "facts_loaded": evaluation.facts_loaded,
         "rules_evaluated": evaluation.rules_evaluated,
@@ -11418,8 +11418,8 @@ async fn handle_manage_rules<S: crate::storage::Storage>(
                 rule_body: rule_body.to_string(),
                 rule_weight: weight,
                 incremental: false,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
+                updated_at: jiff::Timestamp::now(),
             };
 
             storage
@@ -11473,7 +11473,7 @@ async fn handle_manage_rules<S: crate::storage::Storage>(
             {
                 Some(mut rule) => {
                     rule.state = crate::types::RuleState::Deprecated;
-                    rule.updated_at = chrono::Utc::now();
+                    rule.updated_at = jiff::Timestamp::now();
                     storage
                         .rule_put(ctx, &rule)
                         .await
@@ -11799,7 +11799,7 @@ async fn handle_manage_approvals<S: crate::storage::Storage>(
                 if let Some(properties) = claim.properties.as_object_mut() {
                     properties.insert("status".into(), Value::String(decision.to_string()));
                 }
-                claim.updated_at = Some(chrono::Utc::now());
+                claim.updated_at = Some(jiff::Timestamp::now());
                 storage
                     .entity_put(ctx, &claim)
                     .await
@@ -11904,7 +11904,7 @@ async fn handle_manage_aliases<S: crate::storage::Storage>(
                 .transpose()
                 .map_err(|e| (INVALID_PARAMS, e.to_string()))?
                 .unwrap_or(crate::types::ClaimStatus::Proposed);
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let alias = crate::types::AliasEntry {
                 tenant_id: ctx.tenant_id,
                 alias_id: uuid::Uuid::now_v7(),
@@ -12501,7 +12501,7 @@ async fn handle_batch_update_edges<S: crate::storage::Storage>(
                                 result: serde_json::json!({
                                     "index": idx,
                                     "status": "upserted",
-                                    "created_at": created.created_at.to_rfc3339(),
+                                    "created_at": created.created_at.to_string(),
                                     "weight": created.weight,
                                 }),
                             }
@@ -13131,7 +13131,7 @@ async fn handle_feedback_record<S: crate::storage::Storage>(
         target_id: request.target_id,
         feedback_type: signal.feedback_type,
         note: Some(note.clone()),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     storage
         .memory_feedback_put(ctx, &feedback)
@@ -13362,7 +13362,7 @@ async fn handle_pull_preview<S: crate::storage::Storage>(
         );
     }
     if let Some(ttl) = args.get("preview_ttl_seconds").and_then(|v| v.as_i64()) {
-        request.preview_ttl = chrono::Duration::seconds(ttl.clamp(1, 86400));
+        request.preview_ttl = jiff::SignedDuration::from_secs(ttl.clamp(1, 86400));
     }
     if let Some(remote) = storage
         .remote_get(ctx, request.remote_id)
@@ -13463,7 +13463,7 @@ struct RemotePolicyInputFact {
     kind: String,
     namespace: String,
     action: String,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -13549,7 +13549,7 @@ async fn handle_remote_add<S: crate::storage::Storage>(
         ));
     }
     validate_remote_endpoint(endpoint)?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let remote = crate::remotes::types::MemoryRemote {
         remote_id: request.remote_id.unwrap_or_else(uuid::Uuid::new_v4),
         instance_id: crate::remote_identity::InstanceId(request.instance_id),
@@ -13584,7 +13584,7 @@ async fn handle_remote_update_policy<S: crate::storage::Storage>(
     if request.facts.is_empty() {
         return Err((INVALID_PARAMS, "facts must not be empty".into()));
     }
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let mut stored = Vec::with_capacity(request.facts.len());
     for fact in request.facts {
         let namespace = fact.namespace.trim();
@@ -13655,7 +13655,7 @@ async fn handle_remote_remove<S: crate::storage::Storage>(
             )
         })?;
     remote.enabled = false;
-    remote.updated_at = chrono::Utc::now();
+    remote.updated_at = jiff::Timestamp::now();
     storage
         .remote_put(ctx, &remote)
         .await
@@ -13694,7 +13694,7 @@ async fn handle_remote_health<S: crate::storage::Storage>(
         "configured": true,
         "endpoint_valid": endpoint_valid,
         "status": if remote.enabled && endpoint_valid { "configured" } else { "disabled_or_invalid" },
-        "checked_at": chrono::Utc::now(),
+        "checked_at": jiff::Timestamp::now(),
     }))
 }
 
@@ -14291,7 +14291,7 @@ mod tests {
                         dst_id: dst,
                         weight: 1.0,
                         metadata: None,
-                        created_at: chrono::Utc::now(),
+                        created_at: jiff::Timestamp::now(),
                     },
                 )
                 .await
@@ -14507,7 +14507,7 @@ mod tests {
                     item_id,
                     content_hash: ContentHash("content".into()),
                     signature_hash: ContentHash("sig".into()),
-                    imported_at: chrono::Utc::now(),
+                    imported_at: jiff::Timestamp::now(),
                 },
             )
             .await
@@ -14817,7 +14817,7 @@ mod tests {
             crate::remote_identity::InstanceId(Uuid::new_v4()),
         );
         let packet_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let frame = |namespace: &str| crate::remotes::types::ApplicabilityFrame {
             namespaces: vec![namespace.into()],
             host_os: Some("linux".into()),
@@ -14859,7 +14859,7 @@ mod tests {
                 item("GPU build", "gpu_builds", "Use pinned CUDA image"),
                 item("Team note", "team_notes", "Keep as remote stub"),
             ],
-            expires_at: Some(now + chrono::Duration::hours(1)),
+            expires_at: Some(now + jiff::SignedDuration::new((1) * 3600, 0)),
             created_at: now,
         };
         let signed_packet = teacher.sign(packet).unwrap();
@@ -15187,7 +15187,7 @@ mod tests {
             entity_type: entity_type.into(),
             context_snippet: format!("{name} context"),
             confidence: 1.0,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             properties,
             ..Default::default()
         }
@@ -15214,7 +15214,7 @@ mod tests {
             entity_embedding: None,
             confidence: 1.0,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             description: None,
             description_embedding: None,
             tags: Vec::new(),
@@ -15995,7 +15995,7 @@ mod tests {
                     &ctx,
                     session_id,
                     "replica-a",
-                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
                 )
                 .await
                 .unwrap()
@@ -16273,7 +16273,7 @@ mod tests {
         let sid = Uuid::new_v4();
         let document_id = Uuid::new_v4();
         let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         for (ordinal, id) in ids.iter().enumerate() {
             store
@@ -16347,7 +16347,7 @@ mod tests {
         let ingest_session = Uuid::new_v4();
         let document_id = Uuid::new_v4();
         let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         for (ordinal, id) in ids.iter().enumerate() {
             store
@@ -16478,7 +16478,7 @@ mod tests {
         let store = MockStorage::new();
         let ctx = test_ctx();
         let chunk_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         store
             .document_chunk_put(
                 &ctx,
@@ -16543,7 +16543,7 @@ mod tests {
         let store = MockStorage::new();
         let ctx = test_ctx();
         let session_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let (fold_id, scene_id, fact_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         store
             .fold_put(
@@ -16725,7 +16725,7 @@ mod tests {
         let global_session = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
         let document_id = Uuid::new_v4();
         let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         for (ordinal, id) in ids.iter().enumerate() {
             store
@@ -16969,7 +16969,7 @@ mod tests {
             entity_embedding: Some(vec![0.2, 0.4]),
             confidence: 0.7,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             description: Some("old desc".into()),
             tags: vec!["old".into()],
             properties: serde_json::json!({"legacy": true}),
@@ -16985,7 +16985,7 @@ mod tests {
             context_snippet: "same".into(),
             confidence: 0.5,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
 
@@ -17064,7 +17064,7 @@ mod tests {
             context_snippet: "to delete".into(),
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
         store.entities.lock().await.push(crate::types::EntityEntry {
@@ -17076,7 +17076,7 @@ mod tests {
             context_snippet: "already gone".into(),
             confidence: 0.8,
             state: crate::types::MemoryState::Unavailable,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
 
@@ -18319,7 +18319,7 @@ mod tests {
         assert_eq!(facts[0].content, "code freeze until release");
         assert!(facts[0].valid_until.is_some());
         // Valid until 2099 -> active now, so retrieval would surface it.
-        assert!(facts[0].is_valid_at(chrono::Utc::now()));
+        assert!(facts[0].is_valid_at(jiff::Timestamp::now()));
 
         // A malformed timestamp is rejected.
         let bad = serde_json::json!({
@@ -18539,7 +18539,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: Default::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         store.entities.lock().await.push(entity.clone());
@@ -18644,7 +18644,7 @@ mod tests {
             entity_type: "concept".into(),
             context_snippet: "unrelated content".into(),
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
 
@@ -18960,7 +18960,7 @@ mod tests {
                     context_snippet: "Lanternwick keeps ledgers in brass drawers".into(),
                     confidence: 1.0,
                     state: crate::types::MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -19062,7 +19062,7 @@ mod tests {
             context_snippet: body.to_owned(),
             confidence: 1.0,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             scope: crate::types::EntityScope::Global,
             ..Default::default()
         }
@@ -19302,7 +19302,7 @@ mod tests {
             context_snippet: "zebracorn quartz lattice".into(),
             confidence: 1.0,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         store.entity_put(ctx, &probe).await.unwrap();
@@ -19735,7 +19735,7 @@ mod tests {
             entity_embedding: Some(vec![0.1, 0.2, 0.3]),
             confidence: 0.95,
             state: Default::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         store.entities.lock().await.push(entity);
@@ -19753,8 +19753,8 @@ mod tests {
             token_count: 100,
             compression_ratio: Some(0.5),
             status: crate::types::FoldStatus::Folded,
-            created_at: chrono::Utc::now(),
-            folded_at: Some(chrono::Utc::now()),
+            created_at: jiff::Timestamp::now(),
+            folded_at: Some(jiff::Timestamp::now()),
         };
         store.folds.lock().await.push(fold);
 
@@ -19906,7 +19906,7 @@ mod tests {
                 entity_embedding: None,
                 confidence: 0.9,
                 state: Default::default(),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 ..Default::default()
             };
             store.entities.lock().await.push(entity);
@@ -19919,7 +19919,7 @@ mod tests {
             entity_type: "concept".into(),
             context_snippet: "another session entity".into(),
             confidence: 0.9,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
 
@@ -19944,7 +19944,7 @@ mod tests {
         let sid = Uuid::new_v4();
         let global_sid = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
         let nil_sid = Uuid::nil();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let session = SessionState {
             default_session_id: Some(sid),
             ..SessionState::default()
@@ -20116,7 +20116,7 @@ mod tests {
             entity_type: "concept".into(),
             context_snippet: "entity visible in structured stats".into(),
             confidence: 0.9,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
 
@@ -20186,7 +20186,7 @@ mod tests {
             context_snippet: "a".into(),
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
         entities.push(crate::types::EntityEntry {
@@ -20198,7 +20198,7 @@ mod tests {
             context_snippet: "b".into(),
             confidence: 0.9,
             state: crate::types::MemoryState::Dormant,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
         entities.push(crate::types::EntityEntry {
@@ -20210,7 +20210,7 @@ mod tests {
             context_snippet: "c".into(),
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
         entities.push(crate::types::EntityEntry {
@@ -20222,7 +20222,7 @@ mod tests {
             context_snippet: "d".into(),
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
         entities.push(crate::types::EntityEntry {
@@ -20234,7 +20234,7 @@ mod tests {
             context_snippet: "e".into(),
             confidence: 0.9,
             state: crate::types::MemoryState::Silent,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
         entities.push(crate::types::EntityEntry {
@@ -20246,7 +20246,7 @@ mod tests {
             context_snippet: "f".into(),
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
         entities.push(crate::types::EntityEntry {
@@ -20258,7 +20258,7 @@ mod tests {
             context_snippet: "other".into(),
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
         drop(entities);
@@ -20326,7 +20326,7 @@ mod tests {
             context_snippet: "other".into(),
             confidence: 0.9,
             state: crate::types::MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
         drop(entities);
@@ -20611,7 +20611,7 @@ mod tests {
             },
             priority: Priority::High,
             status: IntentionStatus::Pending,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             triggered_at: None,
             completed_at: None,
         };
@@ -20770,7 +20770,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: Default::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         store.entities.lock().await.push(entity);
@@ -20859,7 +20859,7 @@ mod tests {
                     context_snippet: source.into(),
                     confidence: 0.9,
                     state: Default::default(),
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 });
             }
@@ -21076,7 +21076,7 @@ mod tests {
                 entity_type: "concept".into(),
                 context_snippet: format!("limit test context {idx}"),
                 confidence: 0.9,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 ..Default::default()
             });
         }
@@ -21278,7 +21278,7 @@ mod tests {
             entity_type: "concept".into(),
             context_snippet: "memory written under the hook-configured session".into(),
             confidence: 0.9,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         });
 
@@ -21400,7 +21400,7 @@ mod tests {
                 content_hash: segment_id.to_string(),
                 prev_segment_id: None,
                 next_segment_id: None,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             });
 
         let found = dispatch(
@@ -21475,7 +21475,7 @@ mod tests {
         let global_session = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
         let noisy_id = Uuid::new_v4();
         let curated_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let chunk = |chunk_id, ordinal, content: &str| crate::types::DocumentChunk {
             tenant_id: ctx.tenant_id,
             session_id: global_session,
@@ -21660,7 +21660,7 @@ mod tests {
                 dst_id: victim_id,
                 weight: 1.0,
                 metadata: None,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             });
 
         let propose = dispatch(
@@ -21914,7 +21914,7 @@ mod tests {
                 entity_embedding: None,
                 confidence: 0.9,
                 state: Default::default(),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 ..Default::default()
             };
             store.entities.lock().await.push(entity);
@@ -21946,7 +21946,7 @@ mod tests {
                 entity_type: "concept".into(),
                 context_snippet: format!("entity {i}"),
                 confidence: 0.9,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 ..Default::default()
             });
         }
@@ -22391,7 +22391,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: Default::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         let second = crate::types::EntityEntry {
@@ -22485,7 +22485,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: Default::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         let second = crate::types::EntityEntry {
@@ -22691,7 +22691,7 @@ mod tests {
             entity_embedding: None,
             confidence: 0.9,
             state: Default::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         let second = crate::types::EntityEntry {

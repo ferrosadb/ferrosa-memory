@@ -37,7 +37,7 @@ use crate::{enrollment, servers};
 pub const TENANT_HEADER: &str = "Fmem-Tenant";
 
 /// How long one gateway call may take before it is reported as timed out.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const REQUEST_TIMEOUT: jiff::SignedDuration = Duration::from_secs(30);
 
 /// Largest gateway response read into memory.
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;

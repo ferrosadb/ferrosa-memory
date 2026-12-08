@@ -86,7 +86,7 @@ mod needs_cluster {
                     token_count: 6,
                     compression_ratio: None,
                     status: FoldStatus::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     folded_at: None,
                 },
             )

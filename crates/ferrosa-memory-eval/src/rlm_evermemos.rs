@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Eval modes for ablations across current fmem behavior and the proposed stack.
@@ -85,13 +85,13 @@ impl MemoryLane {
 pub struct ForesightSignal {
     pub content: String,
     #[serde(default)]
-    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_from: Option<jiff::Timestamp>,
     #[serde(default)]
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<jiff::Timestamp>,
 }
 
 impl ForesightSignal {
-    pub fn is_valid_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_valid_at(&self, now: jiff::Timestamp) -> bool {
         self.valid_from.is_none_or(|start| start <= now)
             && self.valid_until.is_none_or(|end| now <= end)
     }
@@ -104,7 +104,7 @@ pub struct MemoryMetadata {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<jiff::Timestamp>,
 }
 
 impl MemoryMetadata {
@@ -176,9 +176,9 @@ pub struct ContextCandidate {
     #[serde(default)]
     pub has_provenance: bool,
     #[serde(default)]
-    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_from: Option<jiff::Timestamp>,
     #[serde(default)]
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<jiff::Timestamp>,
 }
 
 impl ContextCandidate {
@@ -218,8 +218,8 @@ impl ContextCandidate {
 
     pub fn validity(
         mut self,
-        valid_from: Option<DateTime<Utc>>,
-        valid_until: Option<DateTime<Utc>>,
+        valid_from: Option<jiff::Timestamp>,
+        valid_until: Option<jiff::Timestamp>,
     ) -> Self {
         self.valid_from = valid_from;
         self.valid_until = valid_until;
@@ -310,7 +310,7 @@ pub struct ControllerTrace {
 pub struct RetrievalTraceRecord {
     pub trace_id: String,
     pub query: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
     pub mode: ContextEvalMode,
     pub candidates_seen: usize,
     pub accepted: Vec<AcceptedEvidence>,
@@ -323,7 +323,7 @@ impl RetrievalTraceRecord {
         trace_id: impl Into<String>,
         query: impl Into<String>,
         trace: ControllerTrace,
-        created_at: DateTime<Utc>,
+        created_at: jiff::Timestamp,
     ) -> Self {
         Self {
             trace_id: trace_id.into(),
@@ -462,7 +462,7 @@ pub fn consolidate_mem_scenes(cells: &[MemCell], max_cells_per_scene: usize) -> 
     scenes
 }
 
-pub fn active_foresight_candidates(cells: &[MemCell], now: DateTime<Utc>) -> Vec<ContextCandidate> {
+pub fn active_foresight_candidates(cells: &[MemCell], now: jiff::Timestamp) -> Vec<ContextCandidate> {
     cells
         .iter()
         .flat_map(|cell| {
@@ -534,7 +534,7 @@ pub fn build_profile_workspace_summary(scenes: &[MemScene]) -> ProfileWorkspaceS
 pub fn evaluate_context_candidates(
     candidates: &[ContextCandidate],
     policy: &ControllerPolicy,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> ControllerTrace {
     let mut accepted = Vec::new();
     let mut dropped = Vec::new();
@@ -616,7 +616,7 @@ pub fn evaluate_context_candidates(
 fn classify_drop(
     candidate: &ContextCandidate,
     policy: &ControllerPolicy,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
     seen_ids: &HashSet<String>,
     injected_tokens: usize,
 ) -> Option<DropReason> {
@@ -724,11 +724,11 @@ pub fn score_controller_trace(
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
+    use jiff::tz::TimeZone;
 
     use super::*;
 
-    fn now() -> DateTime<Utc> {
+    fn now() -> jiff::Timestamp {
         Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap()
     }
 
@@ -797,7 +797,7 @@ mod tests {
             .sourced("foresight") // expired (valid_until in the past)
             .provenance(true)
             .tokens(60)
-            .validity(None, Some(now - chrono::Duration::days(5))),
+            .validity(None, Some(now - jiff::SignedDuration::new((5) * 86400, 0))),
         ];
         let truth = ContextGroundTruth {
             required_ids: vec!["api-decision".into(), "schema-fact".into()],

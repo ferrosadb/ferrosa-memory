@@ -16,7 +16,7 @@
 //! - [x] Through the real `ingest_many` write path, the entity and the edge
 //!   with its metadata land in the partition the fact loader reads.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use ferrosa_memory_core::datalog;
 use ferrosa_memory_core::dispatch::{SessionState, dispatch};
 use ferrosa_memory_core::storage::Storage;
@@ -55,7 +55,7 @@ async fn put_entity(
                 context_snippet: "a host".into(),
                 confidence: 1.0,
                 state: MemoryState::Active,
-                created_at: Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 properties,
                 ..Default::default()
             },
@@ -156,7 +156,7 @@ async fn edge_metadata_projects_as_edge_attr_and_bad_metadata_is_counted() {
                     dst_id: dst,
                     weight: 1.0,
                     metadata: metadata.map(str::to_string),
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 },
             )
             .await

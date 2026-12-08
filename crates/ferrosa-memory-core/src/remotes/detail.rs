@@ -4,7 +4,7 @@
 //! Last changed: Implemented Packet G detail refs, signed detail fetch, and stub fetch decisions.
 
 use anyhow::{anyhow, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -25,7 +25,7 @@ pub struct DetailGrantRecord {
     pub source_ref: String,
     pub detail_hash: ContentHash,
     pub grants: Vec<String>,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: jiff::Timestamp,
 }
 
 /// Expanded detail kind. Raw context is a separate capability from ordinary knowledge detail.
@@ -47,7 +47,7 @@ pub struct DetailResponsePayload {
     pub kind: DetailKind,
     pub safety: SafetyClassification,
     pub applicability: ApplicabilityFrame,
-    pub created_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 /// Learner-side request for a detail fetch.
@@ -118,7 +118,7 @@ impl TeacherDetailStore {
         detail_ref: &DetailRef,
         packet_id: Uuid,
         item_id: Uuid,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> anyhow::Result<&DetailGrantRecord> {
         if detail_ref.packet_id != packet_id {
             bail!("packet mismatch for detail ref");
@@ -280,7 +280,7 @@ mod tests {
     use crate::remotes::types::{
         ApplicabilityFrame, DetailRef, ImportState, RemoteStub, SafetyClassification, SafetyRisk,
     };
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use uuid::Uuid;
 
     fn id(n: u128) -> Uuid {
@@ -316,7 +316,7 @@ mod tests {
     }
 
     fn stub(detail_ref: DetailRef, summary: &str) -> RemoteStub {
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         RemoteStub {
             stub_id: id(100),
             remote_id: detail_ref.remote_id,
@@ -341,7 +341,7 @@ mod tests {
             source_ref: "context_segment:raw-secret-source-id".into(),
             detail_hash: ContentHash("hash".into()),
             grants: vec!["detail_fetch".into()],
-            expires_at: Utc::now() + Duration::minutes(5),
+            expires_at: jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
         });
 
         assert!(!detail_ref.token.contains("raw-secret-source-id"));
@@ -361,7 +361,7 @@ mod tests {
             source_ref: "entity:abc".into(),
             detail_hash: ContentHash("hash".into()),
             grants: vec!["detail_fetch".into()],
-            expires_at: Utc::now() - Duration::seconds(1),
+            expires_at: jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1),
         };
         let detail_ref = issue_detail_ref(record.clone());
         let store = TeacherDetailStore::from_records([record]);
@@ -371,7 +371,7 @@ mod tests {
                 &detail_ref,
                 detail_ref.packet_id,
                 detail_ref.item_id,
-                Utc::now(),
+                jiff::Timestamp::now(),
             )
             .unwrap_err();
         assert!(err.to_string().contains("expired"));
@@ -386,13 +386,13 @@ mod tests {
             source_ref: "entity:a".into(),
             detail_hash: ContentHash("hash".into()),
             grants: vec!["detail_fetch".into()],
-            expires_at: Utc::now() + Duration::minutes(5),
+            expires_at: jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
         };
         let detail_ref = issue_detail_ref(record.clone());
         let store = TeacherDetailStore::from_records([record]);
 
         let err = store
-            .resolve(&detail_ref, detail_ref.packet_id, id(4), Utc::now())
+            .resolve(&detail_ref, detail_ref.packet_id, id(4), jiff::Timestamp::now())
             .unwrap_err();
         assert!(err.to_string().contains("item mismatch"));
     }
@@ -407,7 +407,7 @@ mod tests {
             source_ref: "entity:a".into(),
             detail_hash: ContentHash::sha256_bytes(b"expanded detail"),
             grants: vec!["detail_fetch".into()],
-            expires_at: Utc::now() + Duration::minutes(5),
+            expires_at: jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
         });
         let client = MockRemoteDetailClient::signed(
             teacher
@@ -420,7 +420,7 @@ mod tests {
                     kind: DetailKind::Knowledge,
                     safety: safe(),
                     applicability: applicability("gpu_builds"),
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 })
                 .unwrap(),
         );
@@ -452,7 +452,7 @@ mod tests {
             source_ref: "entity:a".into(),
             detail_hash: ContentHash::sha256_bytes(b"expanded detail"),
             grants: vec!["detail_fetch".into()],
-            expires_at: Utc::now() + Duration::minutes(5),
+            expires_at: jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
         });
         let client = MockRemoteDetailClient::signed(
             teacher
@@ -465,7 +465,7 @@ mod tests {
                     kind: DetailKind::Knowledge,
                     safety: safe(),
                     applicability: applicability("team"),
-                    created_at: Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                 })
                 .unwrap(),
         );
@@ -497,7 +497,7 @@ mod tests {
             source_ref: "context_segment:abc".into(),
             detail_hash: ContentHash::sha256_bytes(b"raw context detail"),
             grants: vec!["detail_fetch".into(), "raw_context".into()],
-            expires_at: Utc::now() + Duration::minutes(5),
+            expires_at: jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
         });
         let response = teacher
             .sign(DetailResponsePayload {
@@ -509,7 +509,7 @@ mod tests {
                 kind: DetailKind::RawContext,
                 safety: safe(),
                 applicability: applicability("gpu_builds"),
-                created_at: Utc::now(),
+                created_at: jiff::Timestamp::now(),
             })
             .unwrap();
         let client = MockRemoteDetailClient::signed(response.clone());
@@ -554,7 +554,7 @@ mod tests {
             source_ref: "entity:a".into(),
             detail_hash: ContentHash("hash".into()),
             grants: vec!["detail_fetch".into()],
-            expires_at: Utc::now() + Duration::minutes(5),
+            expires_at: jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
         });
 
         let decision = decide_stub_detail_fetch(
@@ -577,7 +577,7 @@ mod tests {
             source_ref: "entity:a".into(),
             detail_hash: ContentHash("hash".into()),
             grants: vec!["detail_fetch".into()],
-            expires_at: Utc::now() + Duration::minutes(5),
+            expires_at: jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
         });
 
         let decision = decide_stub_detail_fetch(
@@ -600,7 +600,7 @@ mod tests {
             source_ref: "entity:a".into(),
             detail_hash: ContentHash("hash".into()),
             grants: vec!["detail_fetch".into()],
-            expires_at: Utc::now() + Duration::minutes(5),
+            expires_at: jiff::Timestamp::now() + jiff::SignedDuration::new((5) * 60, 0),
         });
 
         let decision = decide_stub_detail_fetch(
