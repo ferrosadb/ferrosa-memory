@@ -13,7 +13,6 @@
 //! Last revised: 2026-11-19
 
 mod graph_outage_backoff;
-mod mcp_mux;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -3359,91 +3358,6 @@ impl Storage for ReconnectingStorage {
     ) -> anyhow::Result<ApplicationRevisionAppendResult> {
         delegate!(self, application_revision_append, ctx, request)
     }
-
-    async fn learner_pack_applied_get(
-        &self,
-        ctx: &TenantContext,
-        pack_id: Uuid,
-    ) -> anyhow::Result<Option<ferrosa_memory_core::learner_pack::LearnerPackPointer>> {
-        delegate!(self, learner_pack_applied_get, ctx, pack_id)
-    }
-
-    async fn learner_pack_applied_cas(
-        &self,
-        ctx: &TenantContext,
-        pack_id: Uuid,
-        expected_version: Option<u64>,
-        next: &ferrosa_memory_core::learner_pack::LearnerPackPointer,
-    ) -> anyhow::Result<bool> {
-        delegate!(
-            self,
-            learner_pack_applied_cas,
-            ctx,
-            pack_id,
-            expected_version,
-            next
-        )
-    }
-
-    async fn learner_pack_applied_page(
-        &self,
-        ctx: &TenantContext,
-        after: Option<Uuid>,
-        limit: usize,
-    ) -> anyhow::Result<Vec<(Uuid, ferrosa_memory_core::learner_pack::LearnerPackPointer)>> {
-        delegate!(self, learner_pack_applied_page, ctx, after, limit)
-    }
-
-    async fn learner_pack_stage_put(
-        &self,
-        ctx: &TenantContext,
-        stage: &ferrosa_memory_core::learner_pack::LearnerPackStage,
-    ) -> anyhow::Result<()> {
-        delegate!(self, learner_pack_stage_put, ctx, stage)
-    }
-
-    async fn learner_pack_stage_chunk_put(
-        &self,
-        ctx: &TenantContext,
-        key: &ferrosa_memory_core::learner_pack::LearnerPackKey,
-        index: u32,
-        bytes: &[u8],
-    ) -> anyhow::Result<()> {
-        delegate!(self, learner_pack_stage_chunk_put, ctx, key, index, bytes)
-    }
-
-    async fn learner_pack_stage_get(
-        &self,
-        ctx: &TenantContext,
-        key: &ferrosa_memory_core::learner_pack::LearnerPackKey,
-    ) -> anyhow::Result<Option<ferrosa_memory_core::learner_pack::LearnerPackStage>> {
-        delegate!(self, learner_pack_stage_get, ctx, key)
-    }
-
-    async fn learner_pack_stage_chunk_get(
-        &self,
-        ctx: &TenantContext,
-        key: &ferrosa_memory_core::learner_pack::LearnerPackKey,
-        index: u32,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
-        delegate!(self, learner_pack_stage_chunk_get, ctx, key, index)
-    }
-
-    async fn learner_pack_stage_list(
-        &self,
-        ctx: &TenantContext,
-        pack_id: Uuid,
-    ) -> anyhow::Result<Vec<ferrosa_memory_core::learner_pack::LearnerPackStage>> {
-        delegate!(self, learner_pack_stage_list, ctx, pack_id)
-    }
-
-    async fn learner_pack_stage_delete(
-        &self,
-        ctx: &TenantContext,
-        key: &ferrosa_memory_core::learner_pack::LearnerPackKey,
-    ) -> anyhow::Result<()> {
-        delegate!(self, learner_pack_stage_delete, ctx, key)
-    }
 }
 
 impl http::OperatorQuerySurface for ReconnectingStorage {
@@ -4902,53 +4816,6 @@ impl TenantWorkers {
 /// re-checked against the control plane's grant rows by
 /// [`CqlControlPlaneGrants`], connected as that login (which must hold the
 /// `memory_grant_reader` role). It connects lazily: an unreachable cluster
-/// refuses gateway requests (503) instead of stopping the server.
-///
-/// A gateway principal WITHOUT those credentials refuses to start: such a
-/// server could never authorize a gateway request. With neither, the gateway
-/// path is [`UnwiredControlPlaneGrants`] (closed) and tenant principals are
-/// served as always.
-///
-/// [`CqlControlPlaneGrants`]: ferrosa_memory_core::control_plane_cql::CqlControlPlaneGrants
-/// [`UnwiredControlPlaneGrants`]: ferrosa_memory_core::control_plane_grants::UnwiredControlPlaneGrants
-fn gateway_auth_for(
-    validator: Arc<auth::FileAuthValidator>,
-    config: &Config,
-) -> anyhow::Result<ferrosa_memory_core::gateway_auth::GatewayAuth> {
-    let gateway = validator.gateway_assertion();
-    let grants: Arc<dyn ferrosa_memory_core::control_plane_grants::ControlPlaneGrants> =
-        match (&config.control_plane_grants, &gateway) {
-            (Some(credentials), _) => {
-                let password = credentials.resolve_password()?;
-                tracing::info!(
-                    username = %credentials.username,
-                    gateway_principal = gateway.is_some(),
-                    "gateway assertions are re-checked against the control plane's grant rows"
-                );
-                Arc::new(
-                    ferrosa_memory_core::control_plane_cql::CqlControlPlaneGrants::new(
-                        config.ferrosa.clone(),
-                        credentials.username.clone(),
-                        password,
-                    ),
-                )
-            }
-            (None, Some(_)) => anyhow::bail!(
-                "the auth file configures a kind = \"gateway\" principal, but the server config \
-                 has no [control_plane_grants] section. Gateway requests must be re-checked \
-                 against the control plane's grant rows as a login holding the \
-                 memory_grant_reader role: add [control_plane_grants] with username and \
-                 password_env (or password), or remove the gateway principal."
-            ),
-            (None, None) => {
-                Arc::new(ferrosa_memory_core::control_plane_grants::UnwiredControlPlaneGrants)
-            }
-        };
-    Ok(ferrosa_memory_core::gateway_auth::GatewayAuth::new(
-        validator, grants,
-    ))
-}
-
 /// One registry poll on this replica: every tenant the registry (or the auth
 /// file) says should be consolidated, started through the one [`TenantWorkers`].
 async fn start_registered_tenants<S: Storage>(
@@ -5588,43 +5455,15 @@ async fn run() -> anyhow::Result<()> {
                 });
             }
             let session_ref = Arc::clone(&session);
-            let mux = if std::env::var("FERROSA_MEMORY_DISABLE_MUX").as_deref() == Ok("1") {
-                None
-            } else {
-                std::env::var("FERROSA_MEMORY_HARNESS_ID")
-                    .ok()
-                    .map(mcp_mux::Mux::new)
-                    .transpose()?
-                    .map(Arc::new)
-            };
-            if mux.is_some() {
-                tracing::info!(
-                    "serving harness-scoped memory fan-out through the existing MCP server"
-                );
-            }
 
             let handler: transport::Handler = Box::new(move |method: &str, params| {
                 let storage = Arc::clone(&storage_ref);
                 let ctx = Arc::clone(&ctx_ref);
                 let session = Arc::clone(&session_ref);
-                let mux = mux.clone();
                 let method = method.to_string();
                 Box::pin(async move {
-                    let inner = move |method: String, params: serde_json::Value| async move {
-                        if let Some(mux) = mux {
-                            mux.call(&method, params).await
-                        } else {
-                            dispatch::dispatch(
-                                &method,
-                                params,
-                                storage.as_ref(),
-                                ctx.as_ref(),
-                                &session,
-                            )
-                            .await
-                        }
-                    };
-                    inner(method, params).await
+                    dispatch::dispatch(&method, params, storage.as_ref(), ctx.as_ref(), &session)
+                        .await
                 })
             });
 
@@ -5669,7 +5508,6 @@ async fn run() -> anyhow::Result<()> {
                 let v = Arc::clone(&auth_validator);
                 move |user: &str, pass: &str| v.validate(user, pass)
             });
-            let gateway_auth = Arc::new(gateway_auth_for(Arc::clone(&auth_validator), &config)?);
 
             let readiness_storage = Arc::clone(&storage);
             let report_storage = Arc::clone(&storage);
@@ -5704,7 +5542,6 @@ async fn run() -> anyhow::Result<()> {
                 forget_token_key: random_forget_token_key(),
                 config_path: ferrosa_memory_core::config::resolve_config_path(),
                 metrics: Some(Arc::clone(&metrics)),
-                gateway: Some(gateway_auth),
                 ..dispatch::SessionState::default()
             });
             session.set_debug_stop(config.server.debug_stop);
@@ -6931,29 +6768,6 @@ enabled = false
         .unwrap()
     }
 
-    /// t_aacb1ac7: a gateway principal cannot be served without the
-    /// grant-reader credentials, so the server refuses to START rather than
-    /// run a gateway path it can never authorize.
-    #[test]
-    fn a_gateway_principal_without_grant_reader_credentials_refuses_to_start() {
-        let (auth_path, _) = gateway_auth_file();
-        let validator =
-            Arc::new(auth::FileAuthValidator::from_path(auth_path.to_str().unwrap()).unwrap());
-        let error = gateway_auth_for(validator, &config_with(""))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("[control_plane_grants]"), "{error}");
-
-        let unset = config_with(
-            "\n[control_plane_grants]\nusername = \"fmem_grants\"\npassword_env = \"FMEM_UNSET_GRANTS_PW\"\n",
-        );
-        let validator =
-            Arc::new(auth::FileAuthValidator::from_path(auth_path.to_str().unwrap()).unwrap());
-        let error = gateway_auth_for(validator, &unset).unwrap_err().to_string();
-        assert!(error.contains("FMEM_UNSET_GRANTS_PW"), "{error}");
-        let _ = fs::remove_file(auth_path);
-    }
-
     /// Without a gateway principal no credentials are needed.
     #[test]
     fn a_server_without_a_gateway_principal_starts_without_grant_reader_credentials() {
@@ -6968,48 +6782,6 @@ enabled = false
 
     /// With credentials the reader connects lazily, so an unreachable cluster
     /// does not stop the server from starting; every gateway request is
-    /// refused (503) until it can be reached — closed, never open.
-    #[tokio::test]
-    async fn an_unreachable_control_plane_refuses_gateway_requests_rather_than_serving_them() {
-        let (auth_path, signing) = gateway_auth_file();
-        let validator =
-            Arc::new(auth::FileAuthValidator::from_path(auth_path.to_str().unwrap()).unwrap());
-        let gateway = gateway_auth_for(
-            validator,
-            &config_with(
-                "\n[control_plane_grants]\nusername = \"fmem_grants\"\npassword = \"x\"\n",
-            ),
-        )
-        .expect("credentials present: the server starts");
-
-        let storage = ferrosa_memory_core::storage::mock::MockStorage::new();
-        let tenant = uuid::Uuid::new_v4();
-        ferrosa_memory_core::tenant_registry::adopt_auth_file_tenants(
-            &storage,
-            &[tenant],
-            chrono::Utc::now(),
-        )
-        .await
-        .unwrap();
-        let now = chrono::Utc::now().timestamp();
-        let token = ferrosa_memory_core::gateway_assertion::sign_for_test(
-            &signing,
-            &serde_json::json!({"alg": "EdDSA", "typ": "fmem-assertion+jwt", "kid": "k"}),
-            &serde_json::json!({
-                "iss": "gateway:e", "aud": "memory:c", "iat": now, "exp": now + 60,
-                "jti": uuid::Uuid::new_v4().to_string(),
-                "sub": format!("account:{}", uuid::Uuid::new_v4()), "act": "user",
-                "read": [tenant.to_string()], "write": tenant.to_string()
-            }),
-        );
-        let error = gateway
-            .authorize(&storage, Some(&token), now)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "control_plane_grants_unavailable");
-        assert!(error.status.starts_with("503"));
-        let _ = fs::remove_file(auth_path);
-    }
 
     /// M1: an archived registration gets no worker on any replica.
     #[tokio::test]

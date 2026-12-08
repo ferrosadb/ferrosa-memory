@@ -307,11 +307,6 @@ pub struct SessionState {
     /// for `GET /metrics`, so what a tool call records is what a scrape sees.
     /// `None` in tests and tools that do not export metrics.
     pub metrics: Option<Arc<crate::metrics::MemoryMetrics>>,
-    /// Verifies and authorizes requests from a `kind = "gateway"` principal
-    /// (see [`crate::gateway_auth`]). `None` on stdio and in tests that do not
-    /// exercise the gateway; an HTTP server always has one, so a gateway
-    /// principal is never served without its assertion being checked.
-    pub gateway: Option<Arc<crate::gateway_auth::GatewayAuth>>,
 }
 
 impl Default for SessionState {
@@ -363,7 +358,6 @@ impl Default for SessionState {
             forget_token_key: b"forget-test-key-0000000000000000".to_vec(),
             config_path: None,
             metrics: None,
-            gateway: None,
         }
     }
 }

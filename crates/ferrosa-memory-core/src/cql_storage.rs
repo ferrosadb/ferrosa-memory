@@ -37,8 +37,6 @@ use crate::storage::EdgeCountSnapshot;
 use crate::storage::Storage;
 use crate::types::*;
 
-mod learner_pack_cql;
-
 // ---------------------------------------------------------------------------
 // Compatibility shim: by-name column access for scylla LegacyQueryResult rows
 // ---------------------------------------------------------------------------
@@ -3439,93 +3437,6 @@ impl CqlStorage {
 }
 
 impl Storage for CqlStorage {
-    async fn learner_pack_applied_get(
-        &self,
-        ctx: &TenantContext,
-        pack_id: Uuid,
-    ) -> anyhow::Result<Option<crate::learner_pack::LearnerPackPointer>> {
-        learner_pack_cql::applied_get(&self.session, &self.keyspace, ctx, pack_id).await
-    }
-
-    async fn learner_pack_applied_cas(
-        &self,
-        ctx: &TenantContext,
-        pack_id: Uuid,
-        expected_version: Option<u64>,
-        next: &crate::learner_pack::LearnerPackPointer,
-    ) -> anyhow::Result<bool> {
-        learner_pack_cql::applied_cas(
-            &self.session,
-            &self.keyspace,
-            ctx,
-            pack_id,
-            expected_version,
-            next,
-        )
-        .await
-    }
-
-    async fn learner_pack_applied_page(
-        &self,
-        ctx: &TenantContext,
-        after: Option<Uuid>,
-        limit: usize,
-    ) -> anyhow::Result<Vec<(Uuid, crate::learner_pack::LearnerPackPointer)>> {
-        learner_pack_cql::applied_page(&self.session, &self.keyspace, ctx, after, limit).await
-    }
-
-    async fn learner_pack_stage_put(
-        &self,
-        ctx: &TenantContext,
-        stage: &crate::learner_pack::LearnerPackStage,
-    ) -> anyhow::Result<()> {
-        learner_pack_cql::stage_put(&self.session, &self.keyspace, ctx, stage).await
-    }
-
-    async fn learner_pack_stage_chunk_put(
-        &self,
-        ctx: &TenantContext,
-        key: &crate::learner_pack::LearnerPackKey,
-        index: u32,
-        bytes: &[u8],
-    ) -> anyhow::Result<()> {
-        learner_pack_cql::stage_chunk_put(&self.session, &self.keyspace, ctx, key, index, bytes)
-            .await
-    }
-
-    async fn learner_pack_stage_get(
-        &self,
-        ctx: &TenantContext,
-        key: &crate::learner_pack::LearnerPackKey,
-    ) -> anyhow::Result<Option<crate::learner_pack::LearnerPackStage>> {
-        learner_pack_cql::stage_get(&self.session, &self.keyspace, ctx, key).await
-    }
-
-    async fn learner_pack_stage_chunk_get(
-        &self,
-        ctx: &TenantContext,
-        key: &crate::learner_pack::LearnerPackKey,
-        index: u32,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
-        learner_pack_cql::stage_chunk_get(&self.session, &self.keyspace, ctx, key, index).await
-    }
-
-    async fn learner_pack_stage_list(
-        &self,
-        ctx: &TenantContext,
-        pack_id: Uuid,
-    ) -> anyhow::Result<Vec<crate::learner_pack::LearnerPackStage>> {
-        learner_pack_cql::stage_list(&self.session, &self.keyspace, ctx, pack_id).await
-    }
-
-    async fn learner_pack_stage_delete(
-        &self,
-        ctx: &TenantContext,
-        key: &crate::learner_pack::LearnerPackKey,
-    ) -> anyhow::Result<()> {
-        learner_pack_cql::stage_delete(&self.session, &self.keyspace, ctx, key).await
-    }
-
     fn note_share_persistence_enabled(&self) -> bool {
         true
     }
