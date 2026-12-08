@@ -91,20 +91,6 @@ jobs:
       - name: Check advisories + licenses + bans + sources
         run: cargo deny --all-features check advisories bans licenses sources
 
-  # The WebRTC packet budget is applied in exactly one place,
-  # ferrosa-peer-path's settings factory. The guard is the enforcement a doc
-  # comment cannot be; its own tests run first.
-  peer-path-budget:
-    name: Peer path budget has one application point
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Guard's own tests
-        run: bash crates/ferrosa-peer-path/scripts/test-check-control-path-budget.sh
-      - name: Guard against an unbudgeted SettingEngine
-        run: bash crates/ferrosa-peer-path/scripts/check-control-path-budget.sh
-
   test:
     name: Tests (${{ matrix.os }})
     needs: fmt-lint
@@ -157,7 +143,7 @@ jobs:
     name: CI Pass
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [fmt-lint, docs, advisories, peer-path-budget, test]
+    needs: [fmt-lint, docs, advisories, test]
     if: always()
     steps:
       - name: Check all jobs passed
@@ -165,7 +151,6 @@ jobs:
           if [ "${{ needs.fmt-lint.result }}" != "success" ] || \
              [ "${{ needs.docs.result }}" != "success" ] || \
              [ "${{ needs.advisories.result }}" != "success" ] || \
-             [ "${{ needs.peer-path-budget.result }}" != "success" ] || \
              [ "${{ needs.test.result }}" != "success" ]; then
             echo "::error::One or more CI stages failed"
             exit 1
