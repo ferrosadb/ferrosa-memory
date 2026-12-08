@@ -2,19 +2,17 @@
 
 Ferrosa Memory: a Rust MCP server exposing Ferrosa DB as typed, durable memory
 for LLM agents (storage, search, ingest, consolidation, tiers, Datalog), plus
-peer-to-peer memory sharing.
+a standalone MCP memory service.
 
 ## What this repository contains
 
-The public workspace is seven crates:
+The public workspace is five crates:
 
 | Crate | Purpose |
 |-------|---------|
 | `ferrosa-memory-core` | Storage, search, ingest, consolidation, authorization decisions |
 | `ferrosa-memory-mcp` | The MCP server |
 | `fmem-cli` | The `fmem` command-line client |
-| `ferrosa-memory-p2p` | Peer-to-peer sharing: packs, pack crypto, peer sessions, signaling |
-| `ferrosa-peer-path` | The WebRTC data-channel transport and its packet budget |
 | `ferrosa-memory-batch` | Batch ingest |
 | `ferrosa-memory-eval` | Evaluation harness |
 
@@ -38,8 +36,7 @@ sequence, and must never silently drop, damage, or orphan legacy data.
 
 ## Architecture
 
-See [specs/](specs/) for architecture specs, DSM analysis, threat model and
-FMEA.
+Architecture and threat analysis live in the private development repository.
 
 ## No Workarounds for Ferrosa Bugs
 
