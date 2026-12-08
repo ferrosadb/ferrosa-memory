@@ -38,7 +38,17 @@ else
     COMPOSE_CMD=("${PODMAN}" compose)
 fi
 
+# The in-tree test-cluster compose definitions were removed with the public
+# tree's container surface. The needs_cluster tests still need a Ferrosa
+# cluster: start one out-of-tree (ferrosa's own scripts, or a dev cluster on
+# the +500 offset) and point FERROSA_TEST_CQL_HOST/PORT at it.
 COMPOSE_FILE="${REPO_ROOT}/docker-compose.test.yml"
+if [ ! -f "$COMPOSE_FILE" ]; then
+  echo "start-test-cluster: docker-compose.test.yml is not in the public tree." >&2
+  echo "  Start a Ferrosa cluster out-of-tree and set FERROSA_TEST_CQL_HOST/PORT," >&2
+  echo "  or run the needs_cluster profile against a dev cluster." >&2
+  exit 1
+fi
 
 if [[ "${1:-}" == "--env" ]]; then
     cat <<'EOF'

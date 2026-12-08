@@ -293,7 +293,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 67,
         description: "account-scoped launch blueprints",
-        ddl: include_str!("../../../ddl/067_account_blueprints.cql"),
+        // The DDL left the public tree (blueprints are the private product's
+        // launch orchestration). The registry entry stays: migrations are
+        // append-only and a keyspace that applied 067 must still verify.
+        // split_cql of a comment-only body yields no statements, so this is
+        // a no-op DDL for fresh installs and a no-op postcondition for old.
+        ddl: "-- account launch blueprints: private product feature; no public schema",
     },
     Migration {
         version: 68,
