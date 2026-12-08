@@ -11,9 +11,7 @@
 //! Never falls back to mock storage — mock silently loses data.
 //!
 //! Last revised: 2026-11-19
-//! Last changed: The stdio endpoint serves runtime-registered capabilities (brokered).
 
-mod brokered;
 mod graph_outage_backoff;
 mod mcp_mux;
 
@@ -5604,22 +5602,12 @@ async fn run() -> anyhow::Result<()> {
                     "serving harness-scoped memory fan-out through the existing MCP server"
                 );
             }
-            // Outermost, around the mux or plain dispatch, so a brokered tool
-            // is listed once. The mux's local child is started with the broker
-            // off for the same reason.
-            let brokered = brokered::Brokered::for_stdio(
-                &fmem_cli::settings::root(),
-                std::env::var(brokered::DISABLE_ENV).as_deref() == Ok("1"),
-                std::env::var("FERROSA_MEMORY_HARNESS_ID").ok(),
-            )
-            .map(Arc::new);
 
             let handler: transport::Handler = Box::new(move |method: &str, params| {
                 let storage = Arc::clone(&storage_ref);
                 let ctx = Arc::clone(&ctx_ref);
                 let session = Arc::clone(&session_ref);
                 let mux = mux.clone();
-                let brokered = brokered.clone();
                 let method = method.to_string();
                 Box::pin(async move {
                     let inner = move |method: String, params: serde_json::Value| async move {
@@ -5636,10 +5624,7 @@ async fn run() -> anyhow::Result<()> {
                             .await
                         }
                     };
-                    match brokered {
-                        Some(brokered) => brokered.handle(&method, params, inner).await,
-                        None => inner(method, params).await,
-                    }
+                    inner(method, params).await
                 })
             });
 

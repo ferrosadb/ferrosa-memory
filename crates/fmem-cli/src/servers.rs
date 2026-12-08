@@ -514,8 +514,11 @@ pub fn inventory(root: &Path, registry: &Registry) -> Result<Vec<Server>> {
     let mut servers = Vec::new();
     for system in known_systems(root)? {
         let key_path = system.key_path(root);
+        // The device key's fingerprint, computed from the key file with
+        // core's own loader (the p2p crate's peer_cli is private; the key
+        // file format lives in core::device_key for the public tree).
         let fingerprint = if key_path.exists() {
-            let identity = ferrosa_memory_p2p::peer_cli::load_identity(&key_path)
+            let identity = ferrosa_memory_core::device_key::load_identity(&key_path)
                 .with_context(|| format!("reading {}", key_path.display()))?;
             Some(identity.public_identity().public_key_fingerprint.0)
         } else {

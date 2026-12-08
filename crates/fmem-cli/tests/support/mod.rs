@@ -96,7 +96,7 @@ pub fn configure_system(home: &TempDir, port: u16) {
 pub fn make_key(home: &TempDir, port: u16) -> String {
     let dir = devices_dir(home);
     std::fs::create_dir_all(&dir).expect("devices dir");
-    let identity = ferrosa_memory_p2p::peer_cli::keygen(&dir.join(format!("{port}.json")))
+    let identity = ferrosa_memory_core::device_key::keygen(&dir.join(format!("{port}.json")))
         .expect("generate a device key");
     identity.public_identity().public_key_fingerprint.0
 }
@@ -342,7 +342,7 @@ pub fn fake_gateway<F>(key: &Path, answer: F) -> (String, GatewayLog)
 where
     F: Fn(&StubRequest) -> (u16, String) + Send + 'static,
 {
-    let public = ferrosa_memory_p2p::peer_cli::load_identity(key)
+    let public = ferrosa_memory_core::device_key::load_identity(key)
         .expect("load the registered device key")
         .public_identity();
     let log: GatewayLog = Arc::default();
@@ -376,7 +376,7 @@ fn verify_device(
             .map(str::to_string)
             .ok_or_else(|| format!("missing {name}"))
     };
-    let signed = ferrosa_memory_p2p::device_request::SignedHeaders {
+    let signed = ferrosa_memory_core::device_request::SignedHeaders {
         fingerprint: header("X-Device-Fingerprint")?,
         timestamp: header("X-Device-Timestamp")?,
         nonce: header("X-Device-Nonce")?,
@@ -386,7 +386,7 @@ fn verify_device(
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_secs() as i64;
-    ferrosa_memory_p2p::device_request::verify_request(
+    ferrosa_memory_core::device_request::verify_request(
         public,
         &request.method,
         &request.path,

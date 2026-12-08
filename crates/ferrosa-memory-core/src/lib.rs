@@ -42,6 +42,8 @@ pub mod datalog;
 pub mod datalog_filter_expr;
 pub mod debug_stop;
 pub mod dedup;
+pub mod device_key;
+pub mod device_request;
 pub mod discovery;
 pub mod dispatch;
 pub mod doctor_bundle;

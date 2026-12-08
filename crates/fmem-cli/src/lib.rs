@@ -26,7 +26,6 @@
 )]
 
 pub mod auth;
-pub mod broker;
 pub mod device_auth;
 pub mod doctor;
 pub mod enrollment;
@@ -38,7 +37,6 @@ pub mod helpers;
 pub mod hook;
 pub mod host;
 pub mod mcp;
-pub mod pack;
 pub mod remote;
 pub mod remote_credential;
 pub mod repair;

@@ -1173,10 +1173,8 @@ async fn local_stdio_call(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // The child is the local memory backend for this in-process mux.
-        // Prevent it from wrapping itself in another mux, or listing the
-        // brokered tools this process already lists.
-        .env("FERROSA_MEMORY_DISABLE_MUX", "1")
-        .env(crate::brokered::DISABLE_ENV, "1");
+        // Prevent it from wrapping itself in another mux.
+        .env("FERROSA_MEMORY_DISABLE_MUX", "1");
     if let Some(config) = server_config(&server.id)? {
         command.env("FERROSA_MEMORY_CONFIG", config);
     }
@@ -1756,7 +1754,7 @@ mod tests {
         status: u16,
         answer: Value,
     ) -> (String, GatewayLog) {
-        let public = ferrosa_memory_p2p::peer_cli::load_identity(&key)
+        let public = ferrosa_memory_core::device_key::load_identity(&key)
             .unwrap()
             .public_identity();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1775,14 +1773,14 @@ mod tests {
                         .find(|(k, _)| k == name)
                         .map(|(_, v)| v.clone())
                 };
-                let signed = ferrosa_memory_p2p::device_request::SignedHeaders {
+                let signed = ferrosa_memory_core::device_request::SignedHeaders {
                     fingerprint: header("x-device-fingerprint").unwrap_or_default(),
                     timestamp: header("x-device-timestamp").unwrap_or_default(),
                     nonce: header("x-device-nonce").unwrap_or_default(),
                     signature: header("x-device-signature").unwrap_or_default(),
                 };
                 let now = chrono::Utc::now().timestamp();
-                let verified = ferrosa_memory_p2p::device_request::verify_request(
+                let verified = ferrosa_memory_core::device_request::verify_request(
                     &public, &method, &path, &body, &signed, now,
                 )
                 .map_err(|e| e.to_string());
@@ -1872,7 +1870,8 @@ mod tests {
             "[server]\ntransport = \"http\"\nhttp_port = 43971\n",
         )
         .unwrap();
-        let identity = ferrosa_memory_p2p::peer_cli::keygen(&devices.join("43971.json")).unwrap();
+        let identity =
+            ferrosa_memory_core::device_key::keygen(&devices.join("43971.json")).unwrap();
         let mut record = json!({
             "contract": "ferrosa-memory.enrollment.v1",
             "system_port": 43971,
@@ -2311,101 +2310,6 @@ mod tests {
         assert!(
             !logged(&logs).contains(VM_PASSWORD),
             "the password reached a log line"
-        );
-    }
-
-    /// The local broker's tools are served here while memory goes to the VM.
-    #[tokio::test]
-    async fn a_brokered_tool_is_served_locally_while_memory_goes_to_the_remote() {
-        use ferrosa_memory_broker::wire::ToolDescriptor;
-        use std::os::unix::fs::PermissionsExt;
-        let root = ferrosa_root(None);
-        let (url, log) = fake_memory_server().await;
-        let id = register_remote_default(root.path(), &url);
-        write_credential(root.path(), &id, VM_PASSWORD, 0o600);
-        let key = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
-        let policy = ferrosa_memory_broker::socket::policy_path(root.path());
-        std::fs::write(
-            &policy,
-            format!(
-                "{}\n[callers]\nlocal = [\"observe\"]\n",
-                ferrosa_memory_broker::identity::enrolment_stanza("listener", &key, &["observe"])
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
-        // The socket path must fit sun_path; the tempdir root can be long.
-        let short = tempfile::Builder::new()
-            .prefix("mx")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let providers = ferrosa_memory_broker::socket::providers_dir(short.path());
-        let _serving = ferrosa_memory_broker::serve(
-            &providers,
-            ferrosa_memory_broker::ProviderSpec {
-                id: "listener".into(),
-                key,
-                tools: vec![ToolDescriptor {
-                    name: "status".into(),
-                    description: "d".into(),
-                    input_schema: json!({"type":"object"}),
-                    grant: "observe".into(),
-                    timeout_ms: None,
-                }],
-                handler: std::sync::Arc::new(|_, _, _| {
-                    Box::pin(async { Ok(json!({"served":"locally"})) })
-                }),
-            },
-        )
-        .await
-        .unwrap();
-        let (mux, _profiles) = mux_over(root.path(), None);
-        let mux = std::sync::Arc::new(mux);
-        let broker = ferrosa_memory_broker::Broker::new(ferrosa_memory_broker::BrokerConfig {
-            dir: providers,
-            ..ferrosa_memory_broker::BrokerConfig::for_prefix(root.path())
-        });
-        let brokered = crate::brokered::Brokered::over(broker, None);
-        let through = |method: &str, params: Value| {
-            let mux = mux.clone();
-            let method = method.to_owned();
-            let brokered = &brokered;
-            async move {
-                brokered
-                    .handle(&method, params, |m, p| async move { mux.call(&m, p).await })
-                    .await
-            }
-        };
-
-        let listed = through("tools/list", json!({})).await.unwrap();
-        let names: Vec<_> = listed["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(
-            names,
-            ["ingest", "memory", "hybrid_search", "listener_status"]
-        );
-        let local = through("tools/call", json!({"name":"listener_status"}))
-            .await
-            .unwrap();
-        assert_eq!(
-            local["content"][0]["text"],
-            json!("{\"served\":\"locally\"}")
-        );
-        let remote = through("tools/call", json!({"name":"ingest","arguments":{}}))
-            .await
-            .unwrap();
-        assert_eq!(remote["answered"], "vm");
-
-        let hits = log.lock().unwrap().clone();
-        let tools: Vec<_> = hits.iter().filter_map(|hit| hit.tool.clone()).collect();
-        assert_eq!(
-            tools,
-            ["ingest"],
-            "only memory calls reach the VM: {hits:?}"
         );
     }
 

@@ -69,7 +69,7 @@ use fmem_cli::hook;
 use fmem_cli::host::{group, hex, hostname, open_browser};
 use fmem_cli::review;
 use fmem_cli::{
-    auth, device_auth, doctor, enrollment, gateway, harness, mcp, pack, remote, repair, search,
+    auth, device_auth, doctor, enrollment, gateway, harness, mcp, remote, repair, search,
     selection, servers, settings, share, system,
 };
 
@@ -78,8 +78,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-
-use ferrosa_memory_p2p::peer_cli;
 
 /// What the CLI is for, grouped by the job someone arrives with.
 ///
@@ -440,12 +438,6 @@ The default memory server is now read with `fmem config get default`.")]
         #[command(subcommand)]
         command: RemoteCommand,
     },
-    /// Enrol capability providers and grant harnesses their tools
-    /// (`config/broker.toml`).
-    Broker {
-        #[command(subcommand)]
-        command: fmem_cli::broker::BrokerCommand,
-    },
     /// List every tool the memory server advertises, with its arguments.
     ///
     /// The server's catalog, not a hand-written list, so a tool added server-side
@@ -545,28 +537,6 @@ Expiry:
         #[arg(long)]
         json: bool,
     },
-    /// Build a locked query set and seal it into a pack another account can read offline.
-    ///
-    /// The pack is ciphertext: it carries the query and its bounds, sealed under a key
-    /// derived from your identity and the recipient's. The server that stores or forwards
-    /// it learns nothing about the contents.
-    #[command(after_help = "Examples:
-  fmem pack keygen                                  generate a key at ~/.ferrosa/pack-key
-  fmem pack new \"backpressure in rust\" \
-      --scope-tag rust --max-rows 50 --expires 30d \
-      --to <learner-fingerprint> --key-file ~/.ferrosa/pack-key -o q.knp
-  fmem pack info q.knp                              the manifest; safe, needs no key
-  fmem pack open q.knp --key-file ~/.ferrosa/pack-key --as <your-fingerprint>
-  fmem pack verify q.knp --key-file ~/.ferrosa/pack-key --as <your-fingerprint>
-
-Bounds are required: a locked set with no row bound, no derivation bound, no scope or no
-expiry is refused. An unbounded read over a pack you are not watching is the failure this
-shape exists to prevent.
-Sealing is not reading: `open` needs YOUR fingerprint, not the one recorded in the pack.")]
-    Pack {
-        #[command(subcommand)]
-        command: PackCommand,
-    },
     /// Inspect or persist search settings for every agent attached to this server.
     Tune {
         #[command(subcommand)]
@@ -659,81 +629,6 @@ enum TuneCommand {
     Set {
         #[arg(required = true)]
         values: Vec<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum PackCommand {
-    /// Generate a pack key and write it, readable only by you.
-    Keygen {
-        /// Where to write it. Defaults to ~/.ferrosa/pack-key.
-        #[arg(short, long)]
-        out: Option<std::path::PathBuf>,
-        /// Do not overwrite an existing key.
-        #[arg(long)]
-        no_clobber: bool,
-    },
-    /// Build a locked query set and seal it into a pack file.
-    New {
-        /// The query to lock.
-        query: String,
-        /// Traversal scope: a tag the query may read. Repeatable, and required.
-        #[arg(long = "scope-tag", value_name = "TAG")]
-        scope_tags: Vec<String>,
-        /// Hard cap on result rows. Required.
-        #[arg(long)]
-        max_rows: u64,
-        /// Hard cap on derivation work. Defaults to --max-rows times 200.
-        #[arg(long)]
-        max_derivation_cost: Option<u64>,
-        /// Allowed output fields. Repeatable.
-        #[arg(long = "output", value_name = "FIELD")]
-        outputs: Vec<String>,
-        /// How long the set stays current: 30d, 12h, 90m, or a timestamp. Required.
-        #[arg(long)]
-        expires: String,
-        /// The recipient learner's public-key fingerprint.
-        #[arg(long = "to", value_name = "FINGERPRINT")]
-        recipient: String,
-        /// The key used to seal. Required: there is no default key.
-        #[arg(long, value_name = "PATH")]
-        key_file: std::path::PathBuf,
-        /// The namespace carried in the pack's provenance.
-        #[arg(long, default_value = "default")]
-        namespace: String,
-        /// Where to write the pack.
-        #[arg(short, long)]
-        out: std::path::PathBuf,
-    },
-    /// Print a pack's manifest. Needs no key: the manifest holds no plaintext.
-    Info {
-        /// The pack file.
-        pack: std::path::PathBuf,
-        /// Print the manifest as JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Open a pack and print the locked set inside it.
-    Open {
-        /// The pack file.
-        pack: std::path::PathBuf,
-        /// The key it was sealed under.
-        #[arg(long, value_name = "PATH")]
-        key_file: std::path::PathBuf,
-        /// YOUR fingerprint: the learner identity the pack was sealed for.
-        #[arg(long = "as", value_name = "FINGERPRINT")]
-        reader: String,
-    },
-    /// Check that a pack opens and its contents are intact, printing nothing else.
-    Verify {
-        /// The pack file.
-        pack: std::path::PathBuf,
-        /// The key it was sealed under.
-        #[arg(long, value_name = "PATH")]
-        key_file: std::path::PathBuf,
-        /// YOUR fingerprint: the learner identity the pack was sealed for.
-        #[arg(long = "as", value_name = "FINGERPRINT")]
-        reader: String,
     },
 }
 
@@ -1039,12 +934,8 @@ async fn main() -> Result<()> {
         Command::Call { .. } => call_command(&cli).await,
         Command::Search { .. } => search_command(&cli).await,
         Command::Tune { .. } => tune_command(&cli).await,
-        Command::Pack { command } => pack_command(command).await,
         Command::Share { .. } => share_command(&cli).await,
         Command::Remote { command } => remote_command(&root, command).await,
-        Command::Broker { command } => {
-            fmem_cli::broker::run(&root, command, &mut std::io::stdin().lock())
-        }
     };
     let controller_was_requested = matches!(
         &cli.command,
@@ -1297,7 +1188,7 @@ async fn signed_get(
         .as_secs();
     let timestamp = i64::try_from(timestamp).context("the system clock is out of range")?;
     let nonce = uuid::Uuid::new_v4().to_string();
-    let signed = ferrosa_memory_p2p::device_request::sign_request(
+    let signed = ferrosa_memory_core::device_request::sign_request(
         identity, "GET", path, b"", timestamp, &nonce,
     );
     let client = fmem_cli::http_client()
@@ -1588,7 +1479,7 @@ fn login_list(cli: &Cli, root: &Path) -> Result<()> {
         println!("MCP port {}  ({})", system.port, system.server_id());
         let key_path = system.key_path(root);
         let fingerprint = if key_path.exists() {
-            let identity = peer_cli::load_identity(&key_path)
+            let identity = ferrosa_memory_core::device_key::load_identity(&key_path)
                 .with_context(|| format!("reading {}", key_path.display()))?;
             Some(identity.public_identity().public_key_fingerprint.0)
         } else {
@@ -1741,7 +1632,7 @@ fn status(cli: &Cli, root: &Path) -> Result<()> {
             println!();
             continue;
         }
-        let identity = peer_cli::load_identity(&key_path)
+        let identity = ferrosa_memory_core::device_key::load_identity(&key_path)
             .with_context(|| format!("reading {}", key_path.display()))?;
         let fingerprint = identity.public_identity().public_key_fingerprint.0;
         println!("  identity  {}", group(&fingerprint));
@@ -2131,14 +2022,15 @@ fn load_or_create_identity(
     path: &Path,
 ) -> Result<ferrosa_memory_core::remote_identity::InstanceSigningIdentity> {
     if path.exists() {
-        return peer_cli::load_identity(path)
+        return ferrosa_memory_core::device_key::load_identity(path)
             .with_context(|| format!("reading {}", path.display()));
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    let identity = peer_cli::keygen(path).with_context(|| format!("writing {}", path.display()))?;
+    let identity = ferrosa_memory_core::device_key::keygen(path)
+        .with_context(|| format!("writing {}", path.display()))?;
     println!("new device key: {}", path.display());
     Ok(identity)
 }
@@ -2668,150 +2560,4 @@ async fn share_command(cli: &Cli) -> Result<()> {
     println!();
     println!("Revoke it any time with: fmem share --revoke {share_id}");
     Ok(())
-}
-
-/// Run `fmem pack`.
-async fn pack_command(command: &PackCommand) -> Result<()> {
-    match command {
-        PackCommand::Keygen { out, no_clobber } => {
-            let path = out.clone().unwrap_or_else(pack::default_key_path);
-            if *no_clobber && path.exists() {
-                anyhow::bail!(
-                    "{} already exists; refusing to overwrite a key that packs may be \
-                     sealed under",
-                    path.display()
-                );
-            }
-            pack::PackKey::generate_to_file(&path).map_err(|error| anyhow::anyhow!("{error}"))?;
-            println!("Wrote a pack key to {}.", path.display());
-            println!("Keep it: a pack sealed under it cannot be opened without it.");
-            Ok(())
-        }
-
-        PackCommand::New {
-            query,
-            scope_tags,
-            max_rows,
-            max_derivation_cost,
-            outputs,
-            expires,
-            recipient,
-            key_file,
-            namespace,
-            out,
-        } => {
-            let expires_at =
-                share::parse_expiry(expires).map_err(|error| anyhow::anyhow!("{error}"))?;
-            if scope_tags.is_empty() {
-                anyhow::bail!(
-                    "a locked query set needs a scope: pass --scope-tag. Without one it would \
-                     read the whole graph rather than a chosen part of it."
-                );
-            }
-            let locked = pack::LockedQuerySet {
-                canonical_query: query.clone(),
-                scope_tags: scope_tags.clone(),
-                max_rows: *max_rows,
-                // A default derived from the row bound keeps the two in step: a bigger row
-                // bound implies more work, so an operator who sets one gets the other sized
-                // to match unless they say otherwise.
-                max_derivation_cost: max_derivation_cost.unwrap_or(max_rows.saturating_mul(200)),
-                output_fields: if outputs.is_empty() {
-                    vec!["result".to_owned()]
-                } else {
-                    outputs.clone()
-                },
-                expires_at,
-            };
-            // Refused here rather than at the server, so an unbounded set never leaves.
-            locked
-                .validate()
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-
-            let key =
-                pack::PackKey::from_file(key_file).map_err(|error| anyhow::anyhow!("{error}"))?;
-            let recipient =
-                pack::parse_fingerprint(recipient).map_err(|error| anyhow::anyhow!("{error}"))?;
-
-            // The teacher is this host. Without a device identity the pack is still sealed,
-            // but the provenance says so rather than inventing one.
-            let teacher = pack::local_teacher_fingerprint();
-            let provenance = ferrosa_memory_p2p::pack::PackProvenanceEnvelope {
-                teacher_instance_id: ferrosa_memory_core::remote_identity::InstanceId::new(),
-                teacher_fingerprint: teacher,
-                learner_fingerprint: recipient,
-                request_id: None,
-                source_namespace: namespace.clone(),
-            };
-
-            let sealed = pack::seal(&locked, &key, &provenance, pack::DEFAULT_SUITE)
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            pack::write_pack(out, &sealed).map_err(|error| anyhow::anyhow!("{error}"))?;
-
-            println!("Sealed a locked query set into {}.", out.display());
-            println!();
-            print!("{}", pack::render_locked(&locked));
-            println!();
-            println!("Sealed for  : {}", provenance.learner_fingerprint.0);
-            println!("Ciphertext  : {} bytes", sealed.pack_ref().ciphertext_len());
-            println!();
-            println!("Write it with `fmem pack info {}`.", out.display());
-            Ok(())
-        }
-
-        PackCommand::Info { pack: path, json } => {
-            let sealed = pack::read_pack(path).map_err(|error| anyhow::anyhow!("{error}"))?;
-            if *json {
-                let manifest = serde_json::to_value(&sealed.pack_ref().manifest)
-                    .unwrap_or_else(|_| serde_json::json!({}));
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".to_owned())
-                );
-            } else {
-                print!("{}", pack::render_info(&sealed));
-            }
-            Ok(())
-        }
-
-        PackCommand::Open {
-            pack: path,
-            key_file,
-            reader,
-        } => {
-            let sealed = pack::read_pack(path).map_err(|error| anyhow::anyhow!("{error}"))?;
-            let key =
-                pack::PackKey::from_file(key_file).map_err(|error| anyhow::anyhow!("{error}"))?;
-            let reader =
-                pack::parse_fingerprint(reader).map_err(|error| anyhow::anyhow!("{error}"))?;
-            let opened =
-                pack::open(&sealed, &key, &reader).map_err(|error| anyhow::anyhow!("{error}"))?;
-            println!("Opened {}.", path.display());
-            println!();
-            print!("{}", pack::render_locked(opened.locked_query_set()));
-            Ok(())
-        }
-
-        PackCommand::Verify {
-            pack: path,
-            key_file,
-            reader,
-        } => {
-            let sealed = pack::read_pack(path).map_err(|error| anyhow::anyhow!("{error}"))?;
-            let key =
-                pack::PackKey::from_file(key_file).map_err(|error| anyhow::anyhow!("{error}"))?;
-            let reader =
-                pack::parse_fingerprint(reader).map_err(|error| anyhow::anyhow!("{error}"))?;
-            let opened =
-                pack::open(&sealed, &key, &reader).map_err(|error| anyhow::anyhow!("{error}"))?;
-            let manifest = &opened.pack_ref().manifest;
-            println!(
-                "OK: {} opens and its contents are intact ({} chunk(s), {} bytes of ciphertext).",
-                path.display(),
-                manifest.chunk_macs.len(),
-                opened.pack_ref().ciphertext_len()
-            );
-            Ok(())
-        }
-    }
 }

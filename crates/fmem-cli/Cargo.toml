@@ -10,14 +10,13 @@ name = "fmem"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 ferrosa-memory-core = { path = "../ferrosa-memory-core" }
 # Without the WebRTC stack: fmem uses the key, signing and pack modules only,
 # and the memory server's fan-out mux links this crate for enrolled gateways.
-ferrosa-memory-p2p = { path = "../ferrosa-memory-p2p", default-features = false }
 # The uid and private-directory checks the mux applies to a remote's credential
 # file, so `fmem remote credential` writes exactly what the mux will read; and
 # `fmem broker`, the broker's policy file and its editor.
-ferrosa-memory-broker = { path = "../ferrosa-memory-broker" }
 
 anyhow.workspace = true
 base64 = "0.23"

@@ -1,3 +1,7 @@
+//! The v1 device-request signature scheme: the canonical message, the four
+//! authentication headers, and the signer/verifier pair the gateway and
+//! this workspace share. Moved out of the p2p crate for the public tree —
+//! pure crypto over core::remote_identity types, no transport.
 //! Signing one HTTP request with a device identity.
 //!
 //! This is how a memory system authenticates to the gateway now that device
@@ -29,10 +33,8 @@
 //! Last revised: 2026-08-22
 //! Last changed: Initial device request signing.
 
-use ferrosa_memory_core::remote_identity::InstanceSigningIdentity;
-// `sha2_kdf` is the sha2 crate under this workspace's alias; the plain name
-// is a different pinned version elsewhere in the tree.
-use sha2_kdf::{Digest, Sha256};
+use crate::remote_identity::InstanceSigningIdentity;
+use sha2::{Digest, Sha256};
 
 /// Header carrying the device's fingerprint, naming which key signed.
 pub const HDR_FINGERPRINT: &str = "X-Device-Fingerprint";
@@ -158,7 +160,7 @@ pub enum VerifyError {
 ///
 /// [`VerifyError`] naming the first check that failed.
 pub fn verify_request(
-    public: &ferrosa_memory_core::remote_identity::InstancePublicIdentity,
+    public: &crate::remote_identity::InstancePublicIdentity,
     method: &str,
     path: &str,
     body: &[u8],
@@ -203,7 +205,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrosa_memory_core::remote_identity::InstanceId;
+    use crate::remote_identity::InstanceId;
 
     fn identity() -> InstanceSigningIdentity {
         InstanceSigningIdentity::from_secret_bytes(InstanceId(uuid::Uuid::nil()), [7u8; 32])
