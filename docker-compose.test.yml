@@ -14,7 +14,8 @@
 #   19590-19592  Web console (node1-3)
 #   19500        RustFS S3
 #
-# Data volumes live under ~/data/ferrosa-memory-test/ — completely
+# Node data volumes live under ~/data/ferrosa-memory-test/ (RustFS uses the
+# named volume rustfs-test-data) — completely
 # separate from the dev cluster at ~/data/ferrosa-memory/.
 
 services:
@@ -35,8 +36,12 @@ services:
       RUSTFS_ACCESS_KEY: minioadmin
       RUSTFS_SECRET_KEY: minioadmin  # pragma: allowlist secret
     volumes:
-      # A new directory: RustFS must not be pointed at MinIO's on-disk layout.
-      - ~/data/ferrosa-memory-test/rustfs:/data
+      # A named volume, not a host directory. The image runs as the `rustfs`
+      # user, and a bind-mounted directory the Docker daemon creates is owned
+      # by root, so RustFS exited 1 at `mkdir -p /data/rustfs0` (Permission
+      # denied) and the cluster never started (run 47955342079). A named
+      # volume takes the image's ownership of /data.
+      - rustfs-test-data:/data
     healthcheck:
       test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/health"]
       interval: 5s
@@ -212,3 +217,6 @@ services:
       timeout: 5s
       retries: 30
       start_period: 15s
+
+volumes:
+  rustfs-test-data:
