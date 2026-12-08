@@ -27,7 +27,6 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::gateway_assertion::GatewayAssertionConfig;
 use crate::types::TenantContext;
 
 /// Authentication error types.
@@ -175,11 +174,10 @@ pub struct FileAuthValidator {
 }
 
 /// Everything one auth-file load produced, swapped as a unit so a reload can
-/// never pair new principals with old gateway keys or the reverse.
+/// never pair new principals with old keys.
 #[derive(Debug, Default)]
 struct LoadedAuth {
     principals: HashMap<String, PrincipalRecord>,
-    gateway: Option<Arc<GatewayAssertionConfig>>,
 }
 
 #[derive(Debug, Clone)]
@@ -204,11 +202,6 @@ impl FileAuthValidator {
     pub fn tenants(&self) -> Vec<Uuid> {
         let guard = self.read_state();
         Self::tenant_ids(&guard.principals)
-    }
-
-    /// The `[gateway_assertion]` section, when the auth file has one.
-    pub fn gateway_assertion(&self) -> Option<Arc<GatewayAssertionConfig>> {
-        self.read_state().gateway.clone()
     }
 
     fn read_state(&self) -> std::sync::RwLockReadGuard<'_, LoadedAuth> {
@@ -312,41 +305,27 @@ impl FileAuthValidator {
                 },
             );
         }
-        let gateway = parsed
-            .gateway_assertion
-            .map(|section| {
-                let keys: Vec<(String, String)> = section
-                    .keys
-                    .into_iter()
-                    .map(|key| (key.kid, key.public_key))
-                    .collect();
-                GatewayAssertionConfig::from_file(&section.issuer, &section.audience, &keys)
-                    .map(Arc::new)
-                    .map_err(AuthError::AuthFileLoad)
-            })
-            .transpose()?;
-        let has_gateway = principals
-            .values()
-            .any(|record| record.kind == PrincipalKind::Gateway);
-        if has_gateway && gateway.is_none() {
+        // The public server serves local principals: a gateway credential is
+        // coordinator territory, and an auth file that names one is refused
+        // loudly rather than silently dropping the principal it describes.
+        if parsed.gateway_assertion.is_some() {
             return Err(AuthError::AuthFileLoad(
-                "a kind = \"gateway\" principal needs a [gateway_assertion] section with its \
-                 issuer, audience and public keys; without it no gateway request could ever \
-                 be verified"
+                "this server serves local principals only; a [gateway_assertion] section is \
+                 coordinator configuration and is not accepted here"
                     .into(),
             ));
         }
-        if !has_gateway && gateway.is_some() {
-            tracing::warn!(
-                path,
-                "auth file has a [gateway_assertion] section but no kind = \"gateway\" \
-                 principal; the keys are unused"
-            );
+        if principals
+            .values()
+            .any(|record| record.kind == PrincipalKind::Gateway)
+        {
+            return Err(AuthError::AuthFileLoad(
+                "this server serves local principals only; a kind = \"gateway\" principal is \
+                 coordinator configuration and is not accepted here"
+                    .into(),
+            ));
         }
-        Ok(LoadedAuth {
-            principals,
-            gateway,
-        })
+        Ok(LoadedAuth { principals })
     }
 
     fn tenant_ids(principals: &HashMap<String, PrincipalRecord>) -> Vec<Uuid> {
@@ -907,111 +886,12 @@ mod tests {
     /// I2: a tenant is never invented. What a reload reports as ADDED must be
     /// exactly the tenants the file's principals name: a second principal joining
     /// an existing tenant adds no tenant, and one new tenant shared by two
-    /// principals is added once.
-    #[test]
-    fn a_reload_adds_exactly_the_tenants_the_principals_name() {
-        let existing = Uuid::new_v4();
-        let fresh = Uuid::new_v4();
-        let mut file = NamedTempFile::new().unwrap();
-        writeln!(
-            file,
-            "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"{}\"\ntenant_id = \"{}\"",
-            sha256_hex("password_a"),
-            existing
-        )
-        .unwrap();
-        let path = file.path().to_str().unwrap().to_string();
-        let validator = FileAuthValidator::from_path(&path).unwrap();
-
-        let replacement = format!(
-            "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"{}\"\ntenant_id = \"{existing}\"\n\n\
-             [[principal]]\nusername = \"bob\"\npassword_sha256 = \"{}\"\ntenant_id = \"{existing}\"\n\n\
-             [[principal]]\nusername = \"carol\"\npassword_sha256 = \"{}\"\ntenant_id = \"{fresh}\"\n\n\
-             [[principal]]\nusername = \"dave\"\npassword_sha256 = \"{}\"\ntenant_id = \"{fresh}\"\n",
-            sha256_hex("password_a"),
-            sha256_hex("password_b"),
-            sha256_hex("password_c"),
-            sha256_hex("password_d"),
-        );
-        std::fs::write(&path, replacement).unwrap();
-
-        let outcome = validator.reload_preserving_tenants().unwrap();
-        assert_eq!(
-            outcome.added_tenants,
-            vec![fresh],
-            "the only tenant to start is the one a principal newly names"
-        );
-        let mut expected = vec![existing, fresh];
-        expected.sort();
-        assert_eq!(
-            validator.tenants(),
-            expected,
-            "the tenant set must be exactly the principals' tenants, nothing else"
-        );
-        assert_eq!(validator.validate("carol", "password_c"), Some(fresh));
-        assert_eq!(validator.validate("dave", "password_d"), Some(fresh));
-    }
-
-    // --- M2: gateway principals --------------------------------------------
-
-    fn gateway_key_b64(seed: u8) -> String {
-        use base64::Engine as _;
-        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())
-    }
-
-    fn gateway_section(kid: &str, seed: u8) -> String {
-        format!(
-            "[gateway_assertion]\nissuer = \"gateway:ent-1\"\naudience = \"memory:cluster-a\"\n\n\
-             [[gateway_assertion.keys]]\nkid = \"{kid}\"\npublic_key = \"{}\"\n",
-            gateway_key_b64(seed)
-        )
-    }
 
     fn load(body: &str) -> Result<FileAuthValidator, AuthError> {
         let mut file = NamedTempFile::new().unwrap();
         write!(file, "{body}").unwrap();
         let path = file.into_temp_path().keep().unwrap();
         FileAuthValidator::from_path(path.to_str().unwrap())
-    }
-
-    /// A `kind = "gateway"` principal authenticates as the gateway, has no
-    /// tenant, and is invisible to every tenant-principal path: `validate`
-    /// (which the workbench, viz and the legacy MCP path use) refuses it.
-    #[test]
-    fn a_gateway_principal_authenticates_as_the_gateway_and_never_as_a_tenant() {
-        let tenant = Uuid::new_v4();
-        let body = format!(
-            "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"{}\"\ntenant_id = \"{tenant}\"\n\n\
-             [[principal]]\nusername = \"ferrosa-gateway\"\npassword_sha256 = \"{}\"\nkind = \"gateway\"\n\n{}",
-            sha256_hex("pa"),
-            sha256_hex("pg"),
-            gateway_section("k1", 1)
-        );
-        let v = load(&body).unwrap();
-        assert_eq!(
-            v.authenticate("ferrosa-gateway", "pg"),
-            Some(AuthenticatedPrincipal::Gateway {
-                username: "ferrosa-gateway".into()
-            })
-        );
-        assert_eq!(v.validate("ferrosa-gateway", "pg"), None);
-        assert_eq!(v.authenticate("ferrosa-gateway", "wrong"), None);
-        assert_eq!(
-            v.authenticate("alice", "pa"),
-            Some(AuthenticatedPrincipal::Tenant(tenant))
-        );
-        assert_eq!(v.validate("alice", "pa"), Some(tenant));
-        assert_eq!(
-            v.tenants(),
-            vec![tenant],
-            "a gateway principal names no tenant"
-        );
-        let config = v
-            .gateway_assertion()
-            .expect("the assertion config is loaded");
-        assert_eq!(config.audience, "memory:cluster-a");
-        assert_eq!(config.keys.len(), 1);
     }
 
     #[test]
@@ -1022,80 +902,6 @@ mod tests {
             sha256_hex("p")
         );
         assert_eq!(load(&body).unwrap().validate("a", "p"), Some(tenant));
-    }
-
-    /// Every misconfiguration that would leave a gateway unverifiable, or a
-    /// principal without a clear tenant, fails the load loudly.
-    #[test]
-    fn gateway_misconfiguration_fails_the_load() {
-        let tenant = Uuid::new_v4();
-        let gw = |extra: &str| {
-            format!(
-                "[[principal]]\nusername = \"gw\"\npassword_sha256 = \"x\"\nkind = \"gateway\"\n{extra}\n"
-            )
-        };
-        let cases = [
-            (gw(""), "gateway_assertion"),
-            (
-                gw(&format!(
-                    "tenant_id = \"{tenant}\"\n{}",
-                    gateway_section("k1", 1)
-                )),
-                "no tenant of its own",
-            ),
-            (
-                "[[principal]]\nusername = \"a\"\npassword_sha256 = \"x\"\n".to_string(),
-                "tenant_id",
-            ),
-            (
-                "[[principal]]\nusername = \"a\"\npassword_sha256 = \"x\"\nkind = \"admin\"\n"
-                    .to_string(),
-                "unknown principal kind",
-            ),
-            (
-                gw("[gateway_assertion]\nissuer = \"i\"\naudience = \"a\"\nkeys = []\n"),
-                "no keys",
-            ),
-            (
-                gw(
-                    "[gateway_assertion]\nissuer = \"i\"\naudience = \"a\"\n\n[[gateway_assertion.keys]]\nkid = \"k\"\npublic_key = \"AAAA\"\n",
-                ),
-                "32",
-            ),
-        ];
-        for (body, needle) in cases {
-            match load(&body) {
-                Err(AuthError::AuthFileLoad(message)) => {
-                    assert!(message.contains(needle), "{needle}: {message}\n{body}")
-                }
-                other => {
-                    panic!("expected a load error containing {needle:?}, got {other:?}\n{body}")
-                }
-            }
-        }
-    }
-
-    /// Key rotation is a SIGHUP: the reload swaps the key list, and adding a
-    /// gateway principal is not a tenant-set change.
-    #[test]
-    fn a_reload_rotates_the_gateway_keys() {
-        let tenant = Uuid::new_v4();
-        let path = std::env::temp_dir().join(format!("fmem-auth-{}.toml", Uuid::new_v4()));
-        let principals = format!(
-            "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"{}\"\ntenant_id = \"{tenant}\"\n\n\
-             [[principal]]\nusername = \"gw\"\npassword_sha256 = \"{}\"\nkind = \"gateway\"\n\n",
-            sha256_hex("pa"),
-            sha256_hex("pg")
-        );
-        std::fs::write(&path, format!("{principals}{}", gateway_section("old", 1))).unwrap();
-        let v = FileAuthValidator::from_path(path.to_str().unwrap()).unwrap();
-        assert_eq!(v.gateway_assertion().unwrap().keys[0].kid, "old");
-
-        std::fs::write(&path, format!("{principals}{}", gateway_section("new", 2))).unwrap();
-        let outcome = v.reload_preserving_tenants().unwrap();
-        assert!(outcome.added_tenants.is_empty());
-        assert_eq!(v.gateway_assertion().unwrap().keys[0].kid, "new");
-        std::fs::remove_file(&path).ok();
     }
 
     /// I5: a reload that REMOVES a tenant is still refused, even when it adds one

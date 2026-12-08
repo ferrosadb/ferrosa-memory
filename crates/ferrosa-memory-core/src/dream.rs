@@ -1662,7 +1662,6 @@ mod tests {
         use tokio::sync::Semaphore;
 
         use crate::context_segment::{ContextSegment, TemporalEdge};
-        use crate::learner_pack::{LearnerPackKey, LearnerPackPointer, LearnerPackStage};
         use crate::migration::MigrationStatus;
         use crate::remotes::types::{
             ImportBatch, ImportState, MemoryConflict, MemoryFeedback, MemoryProvenance,
@@ -1794,15 +1793,6 @@ mod tests {
                 application_revision_get(ctx: &TenantContext, application_id: &str, revision_id: &str) -> anyhow::Result<Option<ApplicationRevision>>;
                 application_revision_head_get(ctx: &TenantContext, application_id: &str) -> anyhow::Result<Option<String>>;
                 application_revision_append(ctx: &TenantContext, request: &ApplicationRevisionAppend) -> anyhow::Result<ApplicationRevisionAppendResult>;
-                learner_pack_applied_get(ctx: &TenantContext, pack_id: Uuid) -> anyhow::Result<Option<LearnerPackPointer>>;
-                learner_pack_applied_cas(ctx: &TenantContext, pack_id: Uuid, expected_version: Option<u64>, next: &LearnerPackPointer) -> anyhow::Result<bool>;
-                learner_pack_applied_page(ctx: &TenantContext, after: Option<Uuid>, limit: usize) -> anyhow::Result<Vec<(Uuid, LearnerPackPointer)>>;
-                learner_pack_stage_put(ctx: &TenantContext, stage: &LearnerPackStage) -> anyhow::Result<()>;
-                learner_pack_stage_chunk_put(ctx: &TenantContext, key: &LearnerPackKey, index: u32, bytes: &[u8]) -> anyhow::Result<()>;
-                learner_pack_stage_get(ctx: &TenantContext, key: &LearnerPackKey) -> anyhow::Result<Option<LearnerPackStage>>;
-                learner_pack_stage_chunk_get(ctx: &TenantContext, key: &LearnerPackKey, index: u32) -> anyhow::Result<Option<Vec<u8>>>;
-                learner_pack_stage_list(ctx: &TenantContext, pack_id: Uuid) -> anyhow::Result<Vec<LearnerPackStage>>;
-                learner_pack_stage_delete(ctx: &TenantContext, key: &LearnerPackKey) -> anyhow::Result<()>;
                 entity_find_phonetic(ctx: &TenantContext, session_id: Uuid, name: &str) -> anyhow::Result<Vec<EntityEntry>>;
                 entity_find_content_fts(ctx: &TenantContext, session_id: Uuid, query: &str, k: usize) -> anyhow::Result<Vec<EntityEntry>>;
                 entity_text_scan_bounded(ctx: &TenantContext, session_id: Uuid, query: &str, cap: usize, budget: TextScanBudget) -> anyhow::Result<TextScan>;

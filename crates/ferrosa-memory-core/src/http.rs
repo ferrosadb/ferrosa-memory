@@ -1295,15 +1295,12 @@ async fn handle_http_request_with_session<S: Storage + OperatorQuerySurface>(
             Ok(handle_register_tenant(headers, body, storage, session).await)
         }
         ("POST", "/mcp") => {
-            let caller = match authenticate_mcp_caller(
-                headers,
-                credential_validator,
-                session,
-                storage,
-            )
-            .await
-            {
-                Ok(caller) => caller,
+            // The public server serves local principals only: Basic auth
+            // names the tenant. The gateway-principal path (signed
+            // assertions, grant re-checks) is coordinator territory and is
+            // not part of this tree.
+            let ctx = match authenticate_tenant(headers, credential_validator) {
+                Ok(ctx) => ctx,
                 Err(response) => return Ok(response),
             };
 
@@ -1316,23 +1313,6 @@ async fn handle_http_request_with_session<S: Storage + OperatorQuerySurface>(
                 .unwrap_or("");
             let params = rpc_request.get("params").cloned().unwrap_or(Value::Null);
             let id = rpc_request.get("id").cloned();
-            let ctx = match &caller {
-                McpCaller::Tenant(ctx) => ctx.clone(),
-                McpCaller::Gateway(request) => {
-                    let Some(gateway) = session.gateway.as_deref() else {
-                        // `McpCaller::Gateway` is only built when a gateway is
-                        // configured; refuse rather than serve unchecked.
-                        tracing::error!("gateway request without a configured gateway authorizer");
-                        return Ok(unauthorized_response());
-                    };
-                    if let Err(response) =
-                        admit_gateway_call(gateway, request, rpc_method, &params, storage).await
-                    {
-                        return Ok(response);
-                    }
-                    request.tenant_context()
-                }
-            };
             let is_modern = is_modern_mcp_http_request(rpc_method, headers, &params);
             if is_modern
                 && let Err(error) =
@@ -5204,145 +5184,26 @@ fn credentials_from_headers(headers: &[(String, String)]) -> anyhow::Result<(Str
     Ok((username.to_string(), password.to_string()))
 }
 
-/// Who is calling `/mcp`.
-enum McpCaller {
-    /// A tenant principal: served as its tenant, exactly as before M2.
-    Tenant(TenantContext),
-    /// The gateway, with a verified and re-checked assertion.
-    Gateway(Box<crate::gateway_auth::RequestContext>),
-}
-
-fn gateway_error_response(error: &crate::gateway_auth::GatewayError) -> String {
-    json_response(error.status, &error.body().to_string())
-}
-
-/// The gateway principal's credentials, when these headers carry them and
-/// this server has a gateway configured.
-fn gateway_principal<'a>(
-    headers: &[(String, String)],
-    session: &'a dispatch::SessionState,
-) -> Option<&'a crate::gateway_auth::GatewayAuth> {
-    let gateway = session.gateway.as_deref()?;
-    let (user, pass) = credentials_from_headers(headers).ok()?;
-    matches!(
-        gateway.validator().authenticate(&user, &pass),
-        Some(auth::AuthenticatedPrincipal::Gateway { .. })
-    )
-    .then_some(gateway)
-}
-
-/// Authenticate a `/mcp` caller. `Err` is the complete refusal response.
+/// Authenticate the local tenant principal for `/mcp`.
 ///
-/// `Fmem-Assertion` is trusted only from the gateway principal; a tenant
-/// principal that sends one is refused rather than having it ignored, because
-/// it means a gateway is misconfigured with a tenant credential.
-async fn authenticate_mcp_caller<S: Storage>(
+/// The public server serves the local machine: Basic auth names the tenant.
+/// A signed gateway assertion is coordinator territory and is refused here —
+/// a caller that sends one is told so rather than having it ignored.
+fn authenticate_tenant(
     headers: &[(String, String)],
     validator: &CredentialValidator,
-    session: &dispatch::SessionState,
-    storage: &S,
-) -> Result<McpCaller, String> {
-    let assertion = header_value(headers, crate::gateway_assertion::ASSERTION_HEADER);
-    if let Some(gateway) = gateway_principal(headers, session) {
-        let now = chrono::Utc::now().timestamp();
-        return match gateway.authorize(storage, assertion, now).await {
-            Ok(request) => Ok(McpCaller::Gateway(Box::new(request))),
-            Err(error) => {
-                tracing::warn!(code = error.code, message = %error.message, "refused a gateway request");
-                Err(gateway_error_response(&error))
-            }
-        };
+) -> Result<TenantContext, String> {
+    if header_value(headers, "Fmem-Assertion").is_some() {
+        tracing::warn!("refused Fmem-Assertion: this server serves local principals only");
+        return Err(json_response(
+            "401 Unauthorized",
+            &serde_json::json!({
+                "error": {"code": "gateway_assertion_unsupported",
+                        "message": "Fmem-Assertion is a coordinator credential; this server serves local principals."}
+            }).to_string(),
+        ));
     }
-    if assertion.is_some() {
-        tracing::warn!("refused Fmem-Assertion from a principal that is not the gateway");
-        return Err(gateway_error_response(&crate::gateway_auth::GatewayError {
-            status: "401 Unauthorized",
-            code: "gateway_assertion_invalid",
-            message: "Fmem-Assertion is accepted only from a kind = \"gateway\" principal".into(),
-        }));
-    }
-    authenticate_from_headers(headers, validator)
-        .map(McpCaller::Tenant)
-        .map_err(|_| unauthorized_response())
-}
-
-/// Before a gateway request is dispatched: refuse a write without a write
-/// tenant, record the actor of a write, and log every request's read set.
-/// `Err` is the complete refusal response.
-async fn admit_gateway_call<S: Storage>(
-    gateway: &crate::gateway_auth::GatewayAuth,
-    request: &crate::gateway_auth::RequestContext,
-    rpc_method: &str,
-    params: &Value,
-    storage: &S,
-) -> Result<(), String> {
-    let tool = params.get("name").and_then(Value::as_str);
-    let operation = match tool {
-        Some(tool) if rpc_method == "tools/call" => format!("{rpc_method}:{tool}"),
-        _ => rpc_method.to_string(),
-    };
-    tracing::info!(
-        target: "gateway_audit",
-        sub = %request.assertion.sub,
-        dev = ?request.assertion.dev,
-        act = request.actor.act(),
-        jti = %request.assertion.jti,
-        read = ?request.read,
-        write = ?request.write,
-        operation = %operation,
-        "gateway request"
-    );
-    let reads_only = crate::gateway_auth::served_without_write_tenant(rpc_method, params);
-    if request.write.is_none() && !reads_only {
-        return Err(gateway_error_response(&crate::gateway_auth::GatewayError {
-            status: "403 Forbidden",
-            code: "no_write_tenant",
-            message: format!(
-                "{operation} writes, and this request's assertion names no write tenant"
-            ),
-        }));
-    }
-    // A super-admin on someone else's personal tenant: audit first, or refuse.
-    gateway
-        .audit_superadmin_access(request, &operation)
-        .await
-        .map_err(|error| gateway_error_response(&error))?;
-    let Some(write) = request.write else {
-        if reads_only {
-            return Ok(());
-        }
-        return Err(gateway_error_response(&crate::gateway_auth::GatewayError {
-            status: "403 Forbidden",
-            code: "no_write_tenant",
-            message: format!(
-                "{operation} writes, and this request's assertion names no write tenant"
-            ),
-        }));
-    };
-    if reads_only {
-        return Ok(());
-    }
-    let entry = crate::types::AuditEntry {
-        tenant_id: write,
-        audit_id: Uuid::now_v7(),
-        operation: format!("gateway:{operation}"),
-        target_table: "mcp_request".into(),
-        target_id: request.assertion.jti.to_string(),
-        session_id: Uuid::nil(),
-        created_at: chrono::Utc::now(),
-        actor: Some(request.audit_actor()),
-    };
-    // The signed trail is the defence against a compromised gateway, so a
-    // write whose actor cannot be recorded is not performed.
-    if let Err(error) = storage.audit_put(&request.tenant_context(), &entry).await {
-        tracing::error!(%error, jti = %request.assertion.jti, "gateway write refused: its actor audit row could not be written");
-        return Err(gateway_error_response(&crate::gateway_auth::GatewayError {
-            status: "503 Service Unavailable",
-            code: "audit_unavailable",
-            message: format!("the actor audit row could not be written: {error}"),
-        }));
-    }
-    Ok(())
+    authenticate_from_headers(headers, validator).map_err(|_| unauthorized_response())
 }
 
 #[derive(serde::Deserialize)]
@@ -5351,84 +5212,22 @@ struct RegisterTenantBody {
     kind: String,
 }
 
-/// `POST /admin/tenants` — the gateway's registrar registers a tenant on this
-/// memory cluster. Every replica serves it at once (the registry is read per
-/// request) and starts its consolidation worker at its next registry poll.
-async fn handle_register_tenant<S: Storage>(
-    headers: &[(String, String)],
-    body: &str,
-    storage: &S,
-    session: &dispatch::SessionState,
+/// `POST /admin/tenants` — tenant registration is the coordinator's
+/// registrar's job. This server serves the local machine and does not accept
+/// registrations over HTTP; the refusal names where the credential lives.
+async fn handle_register_tenant<S: crate::storage::Storage>(
+    _headers: &[(String, String)],
+    _body: &str,
+    _storage: &S,
+    _session: &dispatch::SessionState,
 ) -> String {
-    use crate::gateway_auth::GatewayError;
-    let Some(gateway) = gateway_principal(headers, session) else {
-        return gateway_error_response(&GatewayError {
-            status: "401 Unauthorized",
-            code: "gateway_principal_required",
-            message: "POST /admin/tenants is served only to the gateway principal".into(),
-        });
-    };
-    let request: RegisterTenantBody = match serde_json::from_str(body) {
-        Ok(request) => request,
-        Err(error) => {
-            return gateway_error_response(&GatewayError {
-                status: "400 Bad Request",
-                code: "invalid_request",
-                message: format!("expected {{\"tenant_id\": <uuid>, \"kind\": <kind>}}: {error}"),
-            });
-        }
-    };
-    let kind = match crate::tenant_registry::TenantKind::parse(&request.kind) {
-        Ok(kind) => kind,
-        Err(error) => {
-            return gateway_error_response(&GatewayError {
-                status: "400 Bad Request",
-                code: "tenant_kind_invalid",
-                message: error.to_string(),
-            });
-        }
-    };
-    let now = chrono::Utc::now();
-    let assertion = header_value(headers, crate::gateway_assertion::ASSERTION_HEADER);
-    let verified = match gateway
-        .authorize_registration(assertion, now.timestamp(), request.tenant_id, kind)
-        .await
-    {
-        Ok(verified) => verified,
-        Err(error) => {
-            tracing::warn!(code = error.code, message = %error.message, "refused a tenant registration");
-            return gateway_error_response(&error);
-        }
-    };
-    let registered_by = format!("gateway:{}:{}", verified.actor.act(), verified.jti);
-    match crate::gateway_auth::register_tenant(
-        storage,
-        request.tenant_id,
-        kind,
-        &registered_by,
-        now,
+    json_response(
+        "401 Unauthorized",
+        &serde_json::json!({
+            "error": {"code": "registration_not_served",
+                    "message": "Tenant registration is coordinator work; this server serves local principals only."}
+        }).to_string(),
     )
-    .await
-    {
-        Ok(outcome) => {
-            let row = &outcome.registration;
-            let reply = serde_json::json!({
-                "tenant_id": row.tenant_id,
-                "short_id": row.short_id(),
-                "kind": row.kind.as_str(),
-                "status": row.status.as_str(),
-                "created": outcome.created,
-                "promoted_from_legacy": outcome.promoted_from_legacy,
-            });
-            let status = if outcome.created {
-                "201 Created"
-            } else {
-                "200 OK"
-            };
-            json_response(status, &reply.to_string())
-        }
-        Err(error) => gateway_error_response(&error),
-    }
 }
 
 /// Minimal base64 decode (standard alphabet, no padding required).
@@ -5582,8 +5381,6 @@ fn parse_http_request(raw: &str) -> anyhow::Result<ParsedRequest<'_>> {
 
 #[cfg(test)]
 #[path = "http_gateway_tests.rs"]
-mod gateway_tests;
-
 #[cfg(test)]
 mod tests {
     /// An unauthenticated viz request is refused by the gate in FRONT of the

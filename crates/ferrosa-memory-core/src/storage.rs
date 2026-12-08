@@ -14,7 +14,6 @@
 use uuid::Uuid;
 
 use crate::context_segment::{ContextSegment, TemporalEdge};
-use crate::learner_pack::{LearnerPackKey, LearnerPackPointer, LearnerPackStage};
 use crate::migration::{MIGRATIONS, MigrationStatus, PRE_VERSIONING_BASELINE};
 use crate::remotes::types::{
     ImportBatch, ImportState, MemoryConflict, MemoryFeedback, MemoryProvenance, MemoryRemote,
@@ -623,109 +622,10 @@ pub trait Storage: Send + Sync {
         async { anyhow::bail!("application revisions are not supported by this storage backend") }
     }
 
-    // --- Learner pack apply store (migration 077, crate::learner_pack) ---
-
-    /// The applied pointer of a received pack, if one has been applied.
-    fn learner_pack_applied_get(
-        &self,
-        ctx: &TenantContext,
-        pack_id: Uuid,
-    ) -> impl std::future::Future<Output = anyhow::Result<Option<LearnerPackPointer>>> + Send {
-        let _ = (ctx, pack_id);
-        async { anyhow::bail!("the learner pack store is not supported by this storage backend") }
-    }
-
-    /// Advance a pack's applied pointer to `next` only if it still holds
+    /// The applied pointer of a received pack, if one has been applied.    /// Advance a pack's applied pointer to `next` only if it still holds
     /// `expected_version` (`None`: only if there is no pointer yet). Returns
-    /// whether the write happened; `false` means another writer moved it.
-    fn learner_pack_applied_cas(
-        &self,
-        ctx: &TenantContext,
-        pack_id: Uuid,
-        expected_version: Option<u64>,
-        next: &LearnerPackPointer,
-    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send {
-        let _ = (ctx, pack_id, expected_version, next);
-        async { anyhow::bail!("the learner pack store is not supported by this storage backend") }
-    }
-
-    /// Up to `limit` applied pointers of the tenant, in pack id order, after
-    /// `after`. Page through all of them by passing the last id back.
-    fn learner_pack_applied_page(
-        &self,
-        ctx: &TenantContext,
-        after: Option<Uuid>,
-        limit: usize,
-    ) -> impl std::future::Future<Output = anyhow::Result<Vec<(Uuid, LearnerPackPointer)>>> + Send
-    {
-        let _ = (ctx, after, limit);
-        async { anyhow::bail!("the learner pack store is not supported by this storage backend") }
-    }
-
-    /// Write (or overwrite) a staged pack's bookkeeping row.
-    fn learner_pack_stage_put(
-        &self,
-        ctx: &TenantContext,
-        stage: &LearnerPackStage,
-    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send {
-        let _ = (ctx, stage);
-        async { anyhow::bail!("the learner pack store is not supported by this storage backend") }
-    }
-
-    /// Write one chunk of a staged pack's bytes.
-    fn learner_pack_stage_chunk_put(
-        &self,
-        ctx: &TenantContext,
-        key: &LearnerPackKey,
-        index: u32,
-        bytes: &[u8],
-    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send {
-        let _ = (ctx, key, index, bytes);
-        async { anyhow::bail!("the learner pack store is not supported by this storage backend") }
-    }
-
-    /// A staged pack's bookkeeping row.
-    fn learner_pack_stage_get(
-        &self,
-        ctx: &TenantContext,
-        key: &LearnerPackKey,
-    ) -> impl std::future::Future<Output = anyhow::Result<Option<LearnerPackStage>>> + Send {
-        let _ = (ctx, key);
-        async { anyhow::bail!("the learner pack store is not supported by this storage backend") }
-    }
-
-    /// One chunk of a staged pack's bytes.
-    fn learner_pack_stage_chunk_get(
-        &self,
-        ctx: &TenantContext,
-        key: &LearnerPackKey,
-        index: u32,
-    ) -> impl std::future::Future<Output = anyhow::Result<Option<Vec<u8>>>> + Send {
-        let _ = (ctx, key, index);
-        async { anyhow::bail!("the learner pack store is not supported by this storage backend") }
-    }
-
-    /// Every staged pack row of one pack.
-    fn learner_pack_stage_list(
-        &self,
-        ctx: &TenantContext,
-        pack_id: Uuid,
-    ) -> impl std::future::Future<Output = anyhow::Result<Vec<LearnerPackStage>>> + Send {
-        let _ = (ctx, pack_id);
-        async { anyhow::bail!("the learner pack store is not supported by this storage backend") }
-    }
-
-    /// Remove a staged pack: its chunks, then its bookkeeping row.
-    fn learner_pack_stage_delete(
-        &self,
-        ctx: &TenantContext,
-        key: &LearnerPackKey,
-    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send {
-        let _ = (ctx, key);
-        async { anyhow::bail!("the learner pack store is not supported by this storage backend") }
-    }
-
-    /// Find entities by name match, ranked by relevance.
+    /// whether the write happened; `false` means another writer moved it.    /// Up to `limit` applied pointers of the tenant, in pack id order, after
+    /// `after`. Page through all of them by passing the last id back.    /// Write (or overwrite) a staged pack's bookkeeping row.    /// Write one chunk of a staged pack's bytes.    /// A staged pack's bookkeeping row.    /// One chunk of a staged pack's bytes.    /// Every staged pack row of one pack.    /// Remove a staged pack: its chunks, then its bookkeeping row.    /// Find entities by name match, ranked by relevance.
     /// Matches on exact name, :: segment, and substring (in that priority order).
     fn entity_find_phonetic(
         &self,
@@ -2966,12 +2866,6 @@ pub mod mock {
     }
 
     /// In-memory stand-in for the three learner pack tables (migration 077).
-    #[derive(Default)]
-    pub struct MockLearnerPacks {
-        pub applied: HashMap<(Uuid, Uuid), LearnerPackPointer>,
-        pub stages: std::collections::BTreeMap<(Uuid, LearnerPackKey), LearnerPackStage>,
-        pub chunks: std::collections::BTreeMap<(Uuid, LearnerPackKey, u32), Vec<u8>>,
-    }
 
     #[derive(Default)]
     pub struct MockStorage {
@@ -3033,7 +2927,6 @@ pub mod mock {
         pub consolidation_runs: Mutex<Vec<ConsolidationRun>>,
         /// Learner pack apply store rows, keyed by tenant. One lock covers
         /// all three tables, so the pointer CAS is atomic as an LWT is.
-        pub learner_packs: Mutex<MockLearnerPacks>,
         pub edge_list_all_calls: AtomicUsize,
         pub edge_list_session_calls: AtomicUsize,
         pub edge_list_for_entity_calls: AtomicUsize,
@@ -3350,127 +3243,6 @@ pub mod mock {
     }
 
     impl Storage for MockStorage {
-        async fn learner_pack_applied_get(
-            &self,
-            ctx: &TenantContext,
-            pack_id: Uuid,
-        ) -> anyhow::Result<Option<LearnerPackPointer>> {
-            let packs = self.learner_packs.lock().await;
-            Ok(packs.applied.get(&(ctx.tenant_id, pack_id)).cloned())
-        }
-
-        async fn learner_pack_applied_cas(
-            &self,
-            ctx: &TenantContext,
-            pack_id: Uuid,
-            expected_version: Option<u64>,
-            next: &LearnerPackPointer,
-        ) -> anyhow::Result<bool> {
-            let mut packs = self.learner_packs.lock().await;
-            let slot = (ctx.tenant_id, pack_id);
-            let current = packs.applied.get(&slot).map(|p| p.pack_version);
-            if current != expected_version {
-                return Ok(false);
-            }
-            packs.applied.insert(slot, next.clone());
-            Ok(true)
-        }
-
-        async fn learner_pack_applied_page(
-            &self,
-            ctx: &TenantContext,
-            after: Option<Uuid>,
-            limit: usize,
-        ) -> anyhow::Result<Vec<(Uuid, LearnerPackPointer)>> {
-            let packs = self.learner_packs.lock().await;
-            let mut page: Vec<(Uuid, LearnerPackPointer)> = packs
-                .applied
-                .iter()
-                .filter(|((tenant, pack), _)| {
-                    *tenant == ctx.tenant_id && after.is_none_or(|a| *pack > a)
-                })
-                .map(|((_, pack), pointer)| (*pack, pointer.clone()))
-                .collect();
-            page.sort_by_key(|(pack, _)| *pack);
-            page.truncate(limit.max(1));
-            Ok(page)
-        }
-
-        async fn learner_pack_stage_put(
-            &self,
-            ctx: &TenantContext,
-            stage: &LearnerPackStage,
-        ) -> anyhow::Result<()> {
-            let mut packs = self.learner_packs.lock().await;
-            packs
-                .stages
-                .insert((ctx.tenant_id, stage.key.clone()), stage.clone());
-            Ok(())
-        }
-
-        async fn learner_pack_stage_chunk_put(
-            &self,
-            ctx: &TenantContext,
-            key: &LearnerPackKey,
-            index: u32,
-            bytes: &[u8],
-        ) -> anyhow::Result<()> {
-            let mut packs = self.learner_packs.lock().await;
-            packs
-                .chunks
-                .insert((ctx.tenant_id, key.clone(), index), bytes.to_vec());
-            Ok(())
-        }
-
-        async fn learner_pack_stage_get(
-            &self,
-            ctx: &TenantContext,
-            key: &LearnerPackKey,
-        ) -> anyhow::Result<Option<LearnerPackStage>> {
-            let packs = self.learner_packs.lock().await;
-            Ok(packs.stages.get(&(ctx.tenant_id, key.clone())).cloned())
-        }
-
-        async fn learner_pack_stage_chunk_get(
-            &self,
-            ctx: &TenantContext,
-            key: &LearnerPackKey,
-            index: u32,
-        ) -> anyhow::Result<Option<Vec<u8>>> {
-            let packs = self.learner_packs.lock().await;
-            Ok(packs
-                .chunks
-                .get(&(ctx.tenant_id, key.clone(), index))
-                .cloned())
-        }
-
-        async fn learner_pack_stage_list(
-            &self,
-            ctx: &TenantContext,
-            pack_id: Uuid,
-        ) -> anyhow::Result<Vec<LearnerPackStage>> {
-            let packs = self.learner_packs.lock().await;
-            Ok(packs
-                .stages
-                .iter()
-                .filter(|((tenant, key), _)| *tenant == ctx.tenant_id && key.pack_id == pack_id)
-                .map(|(_, stage)| stage.clone())
-                .collect())
-        }
-
-        async fn learner_pack_stage_delete(
-            &self,
-            ctx: &TenantContext,
-            key: &LearnerPackKey,
-        ) -> anyhow::Result<()> {
-            let mut packs = self.learner_packs.lock().await;
-            packs
-                .chunks
-                .retain(|(tenant, k, _), _| !(*tenant == ctx.tenant_id && k == key));
-            packs.stages.remove(&(ctx.tenant_id, key.clone()));
-            Ok(())
-        }
-
         /// Resolves against an empty alias set, so a test entity has a path
         /// and no root. Tests that care about tiering use InMemoryTierStore,
         /// which has the rules.
