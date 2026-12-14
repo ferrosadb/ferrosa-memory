@@ -30,7 +30,7 @@ pub async fn log_write(
         target_table: target_table.to_string(),
         target_id: target_id.to_string(),
         session_id,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         actor: None,
     };
     tracing::debug!(operation, target_table, target_id, "audit log entry");

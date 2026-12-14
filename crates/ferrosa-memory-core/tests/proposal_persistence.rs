@@ -92,7 +92,7 @@ fn proposals_for(doc: &str, source_doc_id: &str) -> Vec<EntityProposal> {
                 decided_by: None,
                 decided_at: None,
                 decision_reason: None,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             }
         })
         .collect()
@@ -187,7 +187,7 @@ async fn re_running_extraction_does_not_re_open_a_decided_proposal() {
     let mut decided = proposals[0].clone();
     decided.status = PROPOSAL_ACCEPTED.to_owned();
     decided.decided_by = Some(Uuid::nil());
-    decided.decided_at = Some(chrono::Utc::now());
+    decided.decided_at = Some(jiff::Timestamp::now());
     decided.decision_reason = Some("reviewed".to_owned());
     store.proposal_put(&ctx(), &decided).await.unwrap();
 

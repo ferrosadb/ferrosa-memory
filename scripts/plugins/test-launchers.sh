@@ -15,13 +15,30 @@ mkdir -p "$work/bin" "$work/home" "$work/data/bin"
 printf '#!/bin/sh\necho "fake ferrosa-memory-mcp $* harness=${FERROSA_MEMORY_HARNESS_ID:-}" >&2\nexit 0\n' >"$work/bin/ferrosa-memory-mcp"
 printf '#!/bin/sh\nif [ "$1 $2" = "remote credential" ]; then\n  if [ "${FAKE_UPSTREAM:-}" = ready ]; then echo "fake upstream $3 ready"; exit 0; fi\n  echo "fake: $3 is not the default; run fmem set default $3" >&2; exit 1\nfi\necho "fake fmem $* url=${FERROSA_MEMORY_MCP_URL:-} auth=${FERROSA_MEMORY_AUTH_HEADER%%%% *} tenant=${FERROSA_MEMORY_TENANT_ID:-}" >&2\nexit 0\n' >"$work/bin/fmem"
 chmod +x "$work/bin/ferrosa-memory-mcp" "$work/bin/fmem"
+
+# The PATH every launcher runs under: the system utilities, and none of
+# Ferrosa's binaries. Case "a hook with no fmem" asserts what a launcher does
+# when `fmem` is absent, so a PATH holding the developer's own install
+# (/usr/bin/fmem, ~/.ferrosa/bin/fmem) would test the opposite: resolve.sh's
+# last resort is `NAME on PATH`. Shadowing the Ferrosa names keeps the run
+# hermetic on a machine that has the plugin installed.
+path=$work/path
+mkdir -p "$path"
+for dir in /usr/bin /bin; do
+  [ -d "$dir" ] || continue
+  for f in "$dir"/*; do
+    name=${f##*/}
+    case $name in fmem | ferrosa*) continue ;; esac
+    [ -e "$path/$name" ] || ln -s "$f" "$path/$name" 2>/dev/null || true
+  done
+done
 # macOS assesses a file the first time it is exec'd, one file at a time for the
 # whole machine; under load that alone takes seconds. Exec everything once now,
 # untimed, so the bound checked below measures the launcher, not that queue
 # (crates/fmem-cli/tests/doctor_command.rs::warm_up has the measurements).
 # Their exit status here is irrelevant: every path is asserted below.
 for exe in "$work/bin/ferrosa-memory-mcp" "$work/bin/fmem" "$plugin"/bin/* "$repo"/plugin/ferrosa-memory-remote/bin/*; do
-  env -i PATH=/usr/bin:/bin HOME="$work/home" FERROSA_HOME="$work/home/.ferrosa" "$exe" </dev/null >/dev/null 2>&1 || true
+  env -i PATH="$path" HOME="$work/home" FERROSA_HOME="$work/home/.ferrosa" "$exe" </dev/null >/dev/null 2>&1 || true
 done
 
 tenant=9a5f8fbf-d842-4d30-8ea5-1aa931e618a8
@@ -64,7 +81,7 @@ expect() {
   done
   [ $# -gt 0 ] && shift
   start=$(date +%s)
-  eval "env -i PATH=/usr/bin:/bin HOME=\"\$work/home\" FERROSA_HOME=\"\$work/home/.ferrosa\" $envs \
+  eval "env -i PATH=\"\$path\" HOME=\"\$work/home\" FERROSA_HOME=\"\$work/home/.ferrosa\" $envs \
     \"\$plugin/bin/\$launcher\" \"\$@\"" </dev/null >"$work/out" 2>"$work/err"
   got=$?
   took=$(($(date +%s) - start))

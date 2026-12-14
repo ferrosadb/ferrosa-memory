@@ -28,7 +28,7 @@ pub async fn write_temporal_fact(
     confidence: f64,
 ) -> anyhow::Result<Uuid> {
     let event_id = Uuid::now_v7();
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     // Check for existing current fact
     let current = storage.temporal_get_current(ctx, entity_id).await?;

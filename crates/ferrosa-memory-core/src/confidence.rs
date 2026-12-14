@@ -13,13 +13,14 @@ use crate::types::{ConfidenceScore, TenantContext};
 
 pub fn compute_confidence(
     source_count: usize,
-    last_confirmed_at: chrono::DateTime<chrono::Utc>,
+    last_confirmed_at: jiff::Timestamp,
     contradiction_count: usize,
 ) -> f64 {
     let source_support = (source_count as f64 / 5.0).min(1.0);
-    let age_days = chrono::Utc::now()
-        .signed_duration_since(last_confirmed_at)
-        .num_days() as f64;
+    let age_days = (jiff::Timestamp::now()
+        .duration_since(last_confirmed_at)
+        .as_secs()
+        / 86_400) as f64;
     let recency_bonus = (-age_days / 30.0).exp();
     let contradiction_penalty = (0.2 * contradiction_count as f64).min(0.5);
     (source_support * recency_bonus * (1.0 - contradiction_penalty)).clamp(0.0, 1.0)
@@ -34,7 +35,7 @@ pub async fn record_fact_confidence(
     contradiction_count: usize,
 ) -> anyhow::Result<f64> {
     let fact_hash = hex::encode(sha2::Sha256::digest(fact_text.as_bytes()));
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let confidence = compute_confidence(source_count, now, contradiction_count);
     let score = ConfidenceScore {
         entity_id,
@@ -54,17 +55,19 @@ mod tests {
 
     #[test]
     fn compute_confidence_fresh_high_sources() {
-        assert!((0.9..=1.0).contains(&compute_confidence(5, chrono::Utc::now(), 0)));
+        assert!((0.9..=1.0).contains(&compute_confidence(5, jiff::Timestamp::now(), 0)));
     }
 
     #[test]
     fn compute_confidence_decayed() {
-        let old = chrono::Utc::now() - chrono::Duration::days(60);
+        let old = jiff::Timestamp::now()
+            .checked_sub(jiff::Span::new().hours(60 * 24))
+            .expect("timestamp arithmetic stays in range");
         assert!(compute_confidence(5, old, 0) < 0.5);
     }
 
     #[test]
     fn compute_confidence_contradicted() {
-        assert!(compute_confidence(2, chrono::Utc::now(), 3) < 0.5);
+        assert!(compute_confidence(2, jiff::Timestamp::now(), 3) < 0.5);
     }
 }

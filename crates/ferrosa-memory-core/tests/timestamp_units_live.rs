@@ -14,6 +14,7 @@
 //! (t_78c7f689), not a unit error here. These stay as the guard that no writer
 //! regresses into one.
 //!
+
 //! Run against the isolated test cluster (never the memory cluster):
 //!   scripts/start-test-cluster.sh
 //!   export $(scripts/start-test-cluster.sh --env)
@@ -116,7 +117,7 @@ mod needs_cluster {
         let (session, storage) = migrated(&cfg, ks).await;
         let ctx = ctx();
         let entity_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         storage
             .warmth_put(
                 &ctx,
@@ -146,7 +147,7 @@ mod needs_cluster {
             2,
         )
         .await;
-        assert_millis_near("entity_warmth", &raw, now.timestamp_millis());
+        assert_millis_near("entity_warmth", &raw, now.as_millisecond());
     }
 
     #[tokio::test]
@@ -157,7 +158,7 @@ mod needs_cluster {
         let ctx = ctx();
         let session_id = Uuid::new_v4();
         let segment_id = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         storage
             .context_segment_put(
                 &ctx,
@@ -196,7 +197,7 @@ mod needs_cluster {
             3,
         )
         .await;
-        assert_millis_near("context_segments", &raw, now.timestamp_millis());
+        assert_millis_near("context_segments", &raw, now.as_millisecond());
     }
 
     #[tokio::test]
@@ -214,7 +215,7 @@ mod needs_cluster {
         .expect("graph connect");
         let (tenant_id, session_id) = (Uuid::new_v4(), Uuid::new_v4());
         let (entity_a, entity_b) = (Uuid::new_v4(), Uuid::new_v4());
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         graph
             .put_co_occurs_edge(tenant_id, session_id, entity_a, entity_b, 0.5)
             .await
@@ -229,6 +230,6 @@ mod needs_cluster {
             3,
         )
         .await;
-        assert_millis_near("co_occurs_with", &raw, now.timestamp_millis());
+        assert_millis_near("co_occurs_with", &raw, now.as_millisecond());
     }
 }

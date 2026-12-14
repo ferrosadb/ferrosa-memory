@@ -111,10 +111,11 @@ pub async fn store_memo_result_with_config(
     }
 
     let hash = content_hash(params.prompt, params.context_slice);
-    let now = chrono::Utc::now();
-    let expires = params
-        .ttl_days
-        .map(|d| now + chrono::Duration::days(i64::from(d)));
+    let now = jiff::Timestamp::now();
+    let expires = params.ttl_days.map(|d| {
+        now.checked_add(jiff::Span::new().hours((i64::from(d)) * 24))
+            .expect("timestamp arithmetic stays in range")
+    });
 
     let entry = MemoEntry {
         content_hash: hash.clone(),

@@ -16,6 +16,7 @@ use ferrosa_memory_core::cql_storage::build_col_map;
 use ferrosa_memory_core::test_cluster::TestClusterConfig;
 use scylla::{
     LegacySession, SessionBuilder,
+    frame::value::CqlTimestamp,
     statement::{Consistency, query::Query},
 };
 use uuid::Uuid;
@@ -187,7 +188,7 @@ mod needs_cluster {
                 "concept".to_string(),
                 "test context".to_string(),
                 1.0_f32,
-                chrono::Utc::now(),
+                CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
             ),
         )
         .await
@@ -440,7 +441,7 @@ mod needs_cluster {
         let tenant_id = Uuid::new_v4();
         let session_id = Uuid::new_v4();
         let entity_id = Uuid::new_v4();
-        let created_at = chrono::Utc::now().timestamp_millis();
+        let created_at = jiff::Timestamp::now().as_millisecond();
         #[allow(deprecated)]
     s.query_unpaged(
         local_quorum_query(format!(
@@ -530,7 +531,7 @@ mod needs_cluster {
         };
 
         // Corpus deliberately contains "reports" and "emitted" but NOT "were".
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let chunk = DocumentChunk {
             tenant_id,
             session_id,
@@ -618,7 +619,7 @@ mod needs_cluster {
         // Insert a valid entity
         let valid_id = Uuid::new_v4();
         let session = storage.session();
-        let inserted_at = chrono::Utc::now();
+        let inserted_at = jiff::Timestamp::now();
         #[allow(deprecated)]
         session
             .query_unpaged(
@@ -636,7 +637,7 @@ mod needs_cluster {
                     "concept".to_string(),
                     "a real entity".to_string(),
                     1.0_f32,
-                    inserted_at,
+                    CqlTimestamp(inserted_at.as_millisecond()),
                 ),
             )
             .await
@@ -651,7 +652,13 @@ mod needs_cluster {
                  (tenant_id, session_id, entity_id, confidence, created_at) \
                  VALUES (?, ?, ?, ?, ?)"
                 ),
-                (tenant_id, session_id, Uuid::new_v4(), 0.5_f32, inserted_at),
+                (
+                    tenant_id,
+                    session_id,
+                    Uuid::new_v4(),
+                    0.5_f32,
+                    CqlTimestamp(inserted_at.as_millisecond()),
+                ),
             )
             .await
             .expect("insert ghost entity");
@@ -673,7 +680,7 @@ mod needs_cluster {
                     Uuid::new_v4(),
                     0.9_f64,
                     "".to_string(),
-                    inserted_at,
+                    CqlTimestamp(inserted_at.as_millisecond()),
                 ),
             )
             .await
@@ -695,7 +702,7 @@ mod needs_cluster {
                     "".to_string(),
                     Uuid::new_v4(),
                     0.0_f64,
-                    inserted_at,
+                    CqlTimestamp(inserted_at.as_millisecond()),
                 ),
             )
             .await

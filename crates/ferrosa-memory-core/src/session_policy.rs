@@ -515,7 +515,7 @@ pub fn decide(request: &Request) -> Verdict {
         &facts,
         MAX_ITERATIONS,
         MAX_FACTS,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     ) {
         Ok(evaluated) => evaluated,
         Err(error) => {
@@ -588,7 +588,7 @@ pub fn ownership_reportable(runtime: Runtime) -> bool {
         &vocabulary(),
         MAX_ITERATIONS,
         MAX_FACTS,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     ) {
         Ok(evaluated) => evaluated,
         Err(error) => {
@@ -845,7 +845,7 @@ mod tests {
                 &facts_for(&request),
                 MAX_ITERATIONS,
                 MAX_FACTS,
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             )
             .expect("the session policy stratifies");
             assert_eq!(

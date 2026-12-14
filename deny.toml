@@ -27,12 +27,13 @@ yanked = "deny"
 # ferrosa-memory-sync, and both now parse PEM with rustls-pki-types' PemObject.
 # An entry added here needs the advisory id, a reason and a board task id.
 ignore = [
-    # chrono unmaintained, all versions; no safe upgrade exists. Used by every
-    # memory crate and, transitively, by scylla and object_store, so it cannot
-    # be removed here alone. Not a vulnerability. Board t_f06fc1a9.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no successor release; migration tracked in t_f06fc1a9" },
-    # humantime unmaintained because it wraps chrono. Same task.
-    { id = "RUSTSEC-2026-0542", reason = "humantime wraps chrono; migration tracked in t_f06fc1a9" },
+    # chrono is unmaintained. No crate here declares it any more — jiff 1.x
+    # replaced it (t_f06fc1a9) — but it still arrives transitively through
+    # scylla 0.15's default features and object_store, and neither offers a way
+    # to leave it out. No vulnerability is reported against it.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, transitive via scylla/object_store only" },
+    # humantime's ignore (RUSTSEC-2026-0542) is gone: it wrapped chrono and
+    # reached this tree only through object_store, which no longer pulls it.
 ]
 [licenses]
 # Workspace crates don't declare `license = ...` individually — they're

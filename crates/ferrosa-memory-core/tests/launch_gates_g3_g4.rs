@@ -89,7 +89,7 @@ mod needs_cluster {
             entity_embedding: None,
             confidence: 1.0,
             state: MemoryState::Active,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         storage
@@ -143,7 +143,7 @@ mod needs_cluster {
                 };
                 working.description = Some(desc);
                 working.context_snippet = orig;
-                working.updated_at = Some(chrono::Utc::now());
+                working.updated_at = Some(jiff::Timestamp::now());
                 p1_migrated += 1;
 
                 // Phase 2: generate description_embedding if provider is up.
@@ -283,7 +283,7 @@ mod needs_cluster {
             dst_id,
             weight: 0.8,
             metadata: Some("g4-regression".into()),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         };
         graph
             .put_typed_edge(
@@ -358,7 +358,7 @@ mod needs_cluster {
                 entity_embedding: None,
                 confidence: 1.0,
                 state: MemoryState::Active,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 ..Default::default()
             };
             storage.entity_put(&ctx, &entry).await.expect("put");

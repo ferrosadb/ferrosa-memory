@@ -51,7 +51,7 @@ async fn put_entity(
                 entity_embedding: None,
                 confidence: 1.0,
                 state: MemoryState::Active,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 ..Default::default()
             },
         )

@@ -11,7 +11,7 @@ mod needs_cluster {
     use ferrosa_memory_core::migration_backfill_cql::backfill_derived_cache_endpoints;
     use ferrosa_memory_core::test_cluster::TestClusterConfig;
     use scylla::frame::response::result::CqlValue;
-    use scylla::{LegacySession, SessionBuilder};
+    use scylla::{LegacySession, SessionBuilder, frame::value::CqlTimestamp};
     use std::collections::HashSet;
     use uuid::Uuid;
 
@@ -107,7 +107,7 @@ mod needs_cluster {
                         dst,
                         0.9f64,
                         "isa:-instance_of",
-                        chrono::Utc::now(),
+                        CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
                     ),
                 )
                 .await

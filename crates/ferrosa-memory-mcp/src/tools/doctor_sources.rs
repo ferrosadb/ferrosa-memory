@@ -368,7 +368,7 @@ fn hostname() -> String {
 }
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    jiff::Timestamp::now().to_string()
 }
 
 fn ps_listing() -> String {
@@ -496,20 +496,19 @@ fn file_facts(role: &str, path: &Path, secret: bool) -> FileFacts {
     match std::fs::metadata(path) {
         Ok(metadata) => {
             #[cfg(unix)]
-            let (uid, mode, size, mtime) = {
-                use std::os::unix::fs::MetadataExt as _;
-                (
-                    Some(metadata.uid()),
-                    Some(metadata.mode()),
-                    Some(metadata.size()),
-                    Some(
-                        chrono::DateTime::from_timestamp(metadata.mtime(), 0).map_or_else(
-                            || "(unreadable time)".to_owned(),
-                            |when| when.to_rfc3339(),
-                        ),
-                    ),
-                )
-            };
+            let (uid, mode, size, mtime) =
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    (
+                        Some(metadata.uid()),
+                        Some(metadata.mode()),
+                        Some(metadata.size()),
+                        Some(jiff::Timestamp::from_second(metadata.mtime()).map_or_else(
+                            |_| "(unreadable time)".to_owned(),
+                            |when| when.to_string(),
+                        )),
+                    )
+                };
             #[cfg(not(unix))]
             let (uid, mode, size, mtime) = (None, None, Some(metadata.len()), None);
             let owner = uid.map(|uid| owner_name(uid, path));

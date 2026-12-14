@@ -41,6 +41,12 @@ pub const MAX_SNIPPET_CHARS: usize = 500;
 /// The default lifetime of a share when the operator names none.
 pub const DEFAULT_EXPIRY_DAYS: i64 = 30;
 
+/// That default as an exact offset: days in hours, because a `Timestamp` has no
+/// time zone to resolve a calendar day against.
+fn default_expiry() -> jiff::SignedDuration {
+    jiff::SignedDuration::from_hours(DEFAULT_EXPIRY_DAYS * 24)
+}
+
 /// Why a share could not be planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShareError {
@@ -126,13 +132,12 @@ pub fn parse_account_id(raw: &str) -> Result<uuid::Uuid, String> {
 }
 
 /// Read an expiry: a duration (`30d`, `12h`, `90m`) or an RFC 3339 timestamp.
-pub fn parse_expiry(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, ExpiryError> {
+pub fn parse_expiry(raw: &str) -> Result<jiff::Timestamp, ExpiryError> {
     let raw = raw.trim();
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
 
     // A timestamp, if it parses as one.
-    if let Ok(fixed) = chrono::DateTime::parse_from_rfc3339(raw) {
-        let fixed = fixed.with_timezone(&chrono::Utc);
+    if let Ok(fixed) = raw.parse::<jiff::Timestamp>() {
         return if fixed <= now {
             Err(ExpiryError::Past)
         } else {
@@ -154,9 +159,11 @@ pub fn parse_expiry(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, ExpiryEr
     };
 
     let duration = match unit {
-        "d" => chrono::Duration::days(amount),
-        "h" => chrono::Duration::hours(amount),
-        "m" => chrono::Duration::minutes(amount),
+        // A span's calendar units are refused by `Timestamp::checked_add`, and
+        // an expiry is an exact offset, so days and hours are hours.
+        "d" => jiff::SignedDuration::from_hours(amount * 24),
+        "h" => jiff::SignedDuration::from_hours(amount),
+        "m" => jiff::SignedDuration::from_mins(amount),
         _ => {
             return Err(ExpiryError::Unparsable {
                 raw: raw.to_owned(),
@@ -177,7 +184,7 @@ pub struct SharePlan {
     /// The recipient account.
     pub recipient: uuid::Uuid,
     /// When the share stops working.
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: jiff::Timestamp,
     /// How many results the payload carries.
     pub included_results: usize,
     /// Results the query matched beyond those included.
@@ -200,7 +207,7 @@ impl SharePlan {
         serde_json::json!({
             "note_id": note_id,
             "recipient_account_id": self.recipient,
-            "expires_at": self.expires_at.to_rfc3339(),
+            "expires_at": self.expires_at.to_string(),
             "frozen_summary": self.summary,
         })
     }
@@ -265,9 +272,10 @@ pub fn plan_share(
     }
 
     let expires_at = match expiry {
-        Some(raw) => parse_expiry(raw)
-            .unwrap_or_else(|_| chrono::Utc::now() + chrono::Duration::days(DEFAULT_EXPIRY_DAYS)),
-        None => chrono::Utc::now() + chrono::Duration::days(DEFAULT_EXPIRY_DAYS),
+        Some(raw) => {
+            parse_expiry(raw).unwrap_or_else(|_| jiff::Timestamp::now() + default_expiry())
+        }
+        None => jiff::Timestamp::now() + default_expiry(),
     };
 
     // Bounding happens before the summary is built, so what is previewed is what is sent.
@@ -336,10 +344,7 @@ pub fn render_preview(plan: &SharePlan, query: &str) -> String {
             plan.dropped_results
         ));
     }
-    out.push_str(&format!(
-        "  expires          : {}\n",
-        plan.expires_at.to_rfc3339()
-    ));
+    out.push_str(&format!("  expires          : {}\n", plan.expires_at));
     out.push_str("\n--- what the recipient will see ---\n");
     out.push_str(&plan.summary);
     out.push_str("\n--- end ---\n");

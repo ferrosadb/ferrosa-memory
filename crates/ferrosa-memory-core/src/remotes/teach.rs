@@ -4,7 +4,6 @@
 //! Last changed: Implemented Packet E teacher-side planning, stream events, and policy gates.
 
 use anyhow::{anyhow, bail};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -181,7 +180,7 @@ pub fn plan_teaching_items(
     }
 
     hits.sort_by(|a, b| adjusted_score(b).total_cmp(&adjusted_score(a)));
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     let max_items = request.max_items.max(1) as usize;
     hits.into_iter()
         .take(max_items)
@@ -218,7 +217,9 @@ pub fn plan_teaching_items(
                 metadata["stale"] = serde_json::json!(true);
             }
             let item_id = Uuid::new_v4();
-            let detail_expires_at = now + chrono::Duration::minutes(15);
+            let detail_expires_at = now
+                .checked_add(jiff::Span::new().minutes(15))
+                .expect("timestamp arithmetic stays in range");
             let detail_token = ContentHash::sha256_bytes(
                 format!(
                     "{}:{}:{}:{}:{}",
@@ -226,7 +227,7 @@ pub fn plan_teaching_items(
                     packet_id,
                     item_id,
                     hit.source_ref,
-                    detail_expires_at.timestamp_millis()
+                    detail_expires_at.as_millisecond()
                 )
                 .as_bytes(),
             )
@@ -350,7 +351,7 @@ where
         query: request.query.clone(),
         items,
         expires_at: None,
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     emit(TeachQueryEvent::Completed {
         packet,
@@ -518,7 +519,7 @@ fn negative_item(
             "signature_hash": hash.0,
             "rank_score": 0.0,
         }),
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
     }
 }
 

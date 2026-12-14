@@ -225,7 +225,7 @@ impl TagGrant {
             &facts,
             iteration_budget,
             max_facts,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         )
         .map_err(|error| AccessError::Rule {
             body: bodies.join(" "),

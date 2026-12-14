@@ -46,7 +46,7 @@ pub async fn write_plan_node(
         goal_text: goal_text.to_string(),
         status: PlanStatus::Pending,
         outcome_summary: None,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         completed_at: None,
     };
 
