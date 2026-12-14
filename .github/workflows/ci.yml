@@ -99,7 +99,13 @@ jobs:
       # cancelled job because Linux failed first.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14]
+        # macos-15, not macos-14: GitHub retired the macOS 14 image on
+        # 2 November 2026, and a job on it is cancelled at startup with
+        # "The configuration 'macos-14-arm64-us-default' is not supported"
+        # before a single step runs. macos-15 is the same arm64 image one
+        # major version on. Standard runners are free on a public repo, so
+        # this leg costs nothing.
+        os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
