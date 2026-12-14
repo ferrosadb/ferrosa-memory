@@ -2030,9 +2030,15 @@ mod tests {
         // A symlink, not a copy: macOS kills a copied system binary on exec (code
         // signature), while a symlink runs it and keeps this path as argv[0], which
         // is what `ps` then reports and what the root check reads.
-        std::os::unix::fs::symlink("/bin/sleep", &binary).expect("a binary under that root");
+        //
+        // The target is /bin/sh, not /bin/sleep: a multi-call coreutils (uutils, the
+        // default on newer Ubuntu, as on GitHub's hosted runners) dispatches on
+        // argv[0], so `ferrosa-node` -> sleep exits at once as an unknown utility. A
+        // shell ignores its argv[0]. The loop keeps the shell itself alive (no
+        // `exec`), and leaves at most a one-second `sleep` behind once it is stopped.
+        std::os::unix::fs::symlink("/bin/sh", &binary).expect("a binary under that root");
         let mut child = std::process::Command::new(&binary)
-            .arg("30")
+            .args(["-c", "while :; do sleep 1; done"])
             .spawn()
             .expect("spawn a process under the root");
         let pid = child.id();
