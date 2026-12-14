@@ -72,8 +72,14 @@ async fn ingest_fleet(store: &MockStorage, ctx: &TenantContext, session: &Sessio
         vm: Uuid::new_v4(),
         laptop: Uuid::new_v4(),
     };
-    let yesterday = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
-    let last_month = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+    let yesterday = (jiff::Timestamp::now()
+        .checked_sub(jiff::Span::new().hours(24))
+        .expect("timestamp arithmetic stays in range"))
+    .to_string();
+    let last_month = (jiff::Timestamp::now()
+        .checked_sub(jiff::Span::new().hours(30 * 24))
+        .expect("timestamp arithmetic stays in range"))
+    .to_string();
     let body = call(
         store,
         ctx,

@@ -29,10 +29,10 @@
 
 use futures_util::StreamExt;
 use scylla::frame::response::result::{CqlValue, Row};
-use scylla::frame::value::CqlTimeuuid;
+use scylla::frame::value::{CqlTimestamp, CqlTimeuuid};
 use uuid::Uuid;
 
-use crate::cql_storage::{ColMap, CqlSession, build_col_map, cql_get};
+use crate::cql_storage::{ColMap, CqlSession, build_col_map, cql_get, cql_ts, cql_ts_value};
 
 /// Operator-facing schema status for the running binary and target keyspace.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -1332,7 +1332,7 @@ async fn apply_bootstrap_files(
     files: &[&str],
     resume: bool,
 ) -> anyhow::Result<()> {
-    let applied_at = chrono::Utc::now();
+    let applied_at = jiff::Timestamp::now();
     for (file_idx, ddl) in files.iter().enumerate() {
         let rewritten = qualify_ddl(ddl, keyspace);
         for (i, stmt) in split_cql(&rewritten).iter().enumerate() {
@@ -2030,14 +2030,12 @@ async fn refuse_unsafe_destruction(
     Ok(())
 }
 
-pub fn prepare_bootstrap_statement(
-    stmt: &str,
-    applied_at: chrono::DateTime<chrono::Utc>,
-) -> String {
-    let timestamp_literal = format!(
-        "'{}'",
-        applied_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-    );
+pub fn prepare_bootstrap_statement(stmt: &str, applied_at: jiff::Timestamp) -> String {
+    // Whole milliseconds, three digits, `Z`: what the CQL `timestamp` column
+    // stores, and the literal shape this statement has always carried.
+    let applied_at = jiff::Timestamp::from_millisecond(applied_at.as_millisecond())
+        .expect("millisecond truncation stays in range");
+    let timestamp_literal = format!("'{}'", applied_at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ"));
     stmt.replace("toTimestamp(now())", &timestamp_literal)
         .replace("now()", &timestamp_literal)
 }
@@ -2402,7 +2400,7 @@ async fn copy_feedback_outcomes_rows(
         let latency_ms: i32 = cql_get(&row, &col_map, "latency_ms")?;
         let token_cost: i32 = cql_get(&row, &col_map, "token_cost")?;
         let guideline_version = cql_get_raw(&row, &col_map, "guideline_version");
-        let created_at: chrono::DateTime<chrono::Utc> = cql_get(&row, &col_map, "created_at")?;
+        let created_at: jiff::Timestamp = cql_ts(&row, &col_map, "created_at")?;
 
         session
             .execute_unpaged(
@@ -2418,7 +2416,7 @@ async fn copy_feedback_outcomes_rows(
                     latency_ms,
                     token_cost,
                     guideline_version,
-                    created_at,
+                    CqlTimestamp(created_at.as_millisecond()),
                 ),
             )
             .await?;
@@ -2439,7 +2437,7 @@ async fn feedback_outcomes_uuid_write_probe(
     let tenant_id = Uuid::from_u128(0xfeed_bacc_0000_4000_8000_0000_0000_0036);
     let session_id = Uuid::from_u128(0xfeed_bacc_0000_4000_8000_0000_0000_0037);
     let query_id = Uuid::from_u128(0xfeed_bacc_0000_4000_8000_0000_0000_0038);
-    let created_at = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+    let created_at = jiff::Timestamp::UNIX_EPOCH;
     let insert_result = session
         .query_unpaged(
             format!(
@@ -2457,7 +2455,7 @@ async fn feedback_outcomes_uuid_write_probe(
                 true,
                 0i32,
                 0i32,
-                created_at,
+                CqlTimestamp(created_at.as_millisecond()),
             ),
         )
         .await;
@@ -2477,7 +2475,7 @@ async fn feedback_outcomes_uuid_write_probe(
                 "DELETE FROM {keyspace}.{table} \
              WHERE tenant_id = ? AND created_at = ? AND query_id = ?"
             ),
-            (tenant_id, created_at, query_id),
+            (tenant_id, cql_ts_value(created_at), query_id),
         )
         .await?;
     Ok(true)
@@ -3017,15 +3015,17 @@ async fn last_applied_at(session: &CqlSession, keyspace: &str) -> anyhow::Result
     let result = session.query_unpaged(q, ()).await?;
     let col_map = build_col_map(result.col_specs());
     let rows = result.rows_or_empty();
-    let mut last: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut last: Option<jiff::Timestamp> = None;
     for row in rows {
-        if let Ok(applied_at) =
-            cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "applied_at")
-        {
+        if let Ok(applied_at) = cql_ts(&row, &col_map, "applied_at") {
             last = Some(last.map_or(applied_at, |current| current.max(applied_at)));
         }
     }
-    Ok(last.map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)))
+    Ok(last.map(|dt| {
+        jiff::Timestamp::from_second(dt.as_second())
+            .expect("whole-second truncation stays in range")
+            .to_string()
+    }))
 }
 
 fn schema_version_insert_query(keyspace: &str) -> String {
@@ -3043,13 +3043,18 @@ pub async fn record_version(
     description: &str,
 ) -> anyhow::Result<()> {
     let host = hostname().unwrap_or_else(|| "unknown".into());
-    let applied_at = chrono::Utc::now();
+    let applied_at = jiff::Timestamp::now();
     let q = schema_version_insert_query(keyspace);
     #[allow(deprecated)]
     session
         .query_unpaged(
             q,
-            (version as i32, applied_at, description.to_string(), host),
+            (
+                version as i32,
+                cql_ts_value(applied_at),
+                description.to_string(),
+                host,
+            ),
         )
         .await?;
     Ok(())
@@ -3826,9 +3831,9 @@ mod tests {
     fn prepare_bootstrap_statement_rewrites_now_to_apply_time_timestamp_literal() {
         let stmt = "INSERT INTO agent_memory.entity_types (type_name, description, created_at)\n\
                     VALUES ('person', 'desc', toTimestamp(now()))";
-        let applied_at = chrono::DateTime::parse_from_rfc3339("2026-05-04T22:53:21.123Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let applied_at = "2026-05-04T22:53:21.123Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap();
 
         let prepared = prepare_bootstrap_statement(stmt, applied_at);
 

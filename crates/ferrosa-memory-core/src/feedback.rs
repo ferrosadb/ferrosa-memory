@@ -30,7 +30,7 @@ pub async fn record_outcome(
         succeeded,
         latency_ms,
         token_cost,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
 
     storage.feedback_put(ctx, &outcome).await?;

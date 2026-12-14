@@ -171,7 +171,7 @@ pub async fn explore(
             &facts,
             datalog_config.max_iterations,
             datalog_config.max_facts,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         ) {
             Ok(evaluated) => evaluated,
             Err(refused) => {
@@ -422,7 +422,7 @@ mod tests {
                     entity_embedding: None,
                     confidence: 0.9,
                     state: MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -461,7 +461,7 @@ mod tests {
                     context_snippet: "authentication module".into(),
                     confidence: 0.9,
                     state: MemoryState::Active,
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -515,7 +515,7 @@ mod tests {
         let ctx = test_ctx();
         let sid = Uuid::new_v4();
         one_edge_session(&storage, &ctx, sid).await;
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         storage
             .rule_put(
                 &ctx,

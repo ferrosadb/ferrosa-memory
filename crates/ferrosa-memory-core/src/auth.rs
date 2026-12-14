@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -62,18 +62,18 @@ pub struct ReloadOutcome {
 struct AuthFile {
     #[serde(default)]
     principal: Vec<AuthPrincipal>,
-    /// How a `kind = "gateway"` principal's per-request assertion is verified
-    /// (see [`crate::gateway_assertion`]).
+    /// A `[gateway_assertion]` section is coordinator configuration. It is
+    /// parsed only so that [`FileAuthValidator::load`] can refuse the file
+    /// loudly by name; nothing here verifies an assertion.
     #[serde(default)]
-    gateway_assertion: Option<GatewayAssertionSection>,
+    gateway_assertion: Option<toml::Value>,
 }
 
 /// One `[[principal]]`.
 ///
 /// `kind` absent or `"tenant"`: a tenant principal, bound to `tenant_id` —
-/// every pre-existing auth file, unchanged. `kind = "gateway"`: the memory
-/// gateway, which has NO tenant of its own and is served only with a valid
-/// signed assertion.
+/// every pre-existing auth file, unchanged. `kind = "gateway"` is coordinator
+/// configuration, refused by name in [`FileAuthValidator::load`].
 #[derive(Debug, Deserialize)]
 struct AuthPrincipal {
     username: String,
@@ -82,32 +82,6 @@ struct AuthPrincipal {
     tenant_id: Option<String>,
     #[serde(default)]
     kind: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GatewayAssertionSection {
-    issuer: String,
-    audience: String,
-    #[serde(default)]
-    keys: Vec<GatewayKeyEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GatewayKeyEntry {
-    kid: String,
-    /// Raw 32-byte Ed25519 public key, base64url without padding.
-    public_key: String,
-}
-
-/// Who a set of credentials belongs to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthenticatedPrincipal {
-    /// A tenant principal: its requests are served as this tenant.
-    Tenant(Uuid),
-    /// The memory gateway: served only with a verified tenant assertion.
-    Gateway { username: String },
 }
 
 /// Whether a file mode lets anyone but the owner read or write it.
@@ -183,13 +157,9 @@ struct LoadedAuth {
 #[derive(Debug, Clone)]
 struct PrincipalRecord {
     password_sha256: String,
-    kind: PrincipalKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PrincipalKind {
-    Tenant(Uuid),
-    Gateway,
+    /// Every principal that survives loading is a tenant principal: a
+    /// `kind = "gateway"` entry is refused by [`FileAuthValidator::load`].
+    tenant: Uuid,
 }
 
 impl FileAuthValidator {
@@ -294,17 +264,6 @@ impl FileAuthValidator {
         let parsed: AuthFile =
             toml::from_str(&raw).map_err(|e| AuthError::AuthFileLoad(e.to_string()))?;
 
-        let mut principals = HashMap::new();
-        for principal in parsed.principal {
-            let kind = principal_kind(&principal).map_err(AuthError::AuthFileLoad)?;
-            principals.insert(
-                principal.username,
-                PrincipalRecord {
-                    password_sha256: principal.password_sha256.to_ascii_lowercase(),
-                    kind,
-                },
-            );
-        }
         // The public server serves local principals: a gateway credential is
         // coordinator territory, and an auth file that names one is refused
         // loudly rather than silently dropping the principal it describes.
@@ -315,65 +274,42 @@ impl FileAuthValidator {
                     .into(),
             ));
         }
-        if principals
-            .values()
-            .any(|record| record.kind == PrincipalKind::Gateway)
-        {
-            return Err(AuthError::AuthFileLoad(
-                "this server serves local principals only; a kind = \"gateway\" principal is \
-                 coordinator configuration and is not accepted here"
-                    .into(),
-            ));
+        let mut principals = HashMap::new();
+        for principal in parsed.principal {
+            let tenant = principal_tenant(&principal).map_err(AuthError::AuthFileLoad)?;
+            principals.insert(
+                principal.username,
+                PrincipalRecord {
+                    password_sha256: principal.password_sha256.to_ascii_lowercase(),
+                    tenant,
+                },
+            );
         }
         Ok(LoadedAuth { principals })
     }
 
     fn tenant_ids(principals: &HashMap<String, PrincipalRecord>) -> Vec<Uuid> {
-        let mut tenants: Vec<Uuid> = principals
-            .values()
-            .filter_map(|p| match p.kind {
-                PrincipalKind::Tenant(tenant) => Some(tenant),
-                PrincipalKind::Gateway => None,
-            })
-            .collect();
+        let mut tenants: Vec<Uuid> = principals.values().map(|p| p.tenant).collect();
         tenants.sort();
         tenants.dedup();
         tenants
     }
 
-    /// Who these credentials belong to, of either kind.
-    pub fn authenticate(&self, username: &str, password: &str) -> Option<AuthenticatedPrincipal> {
+    /// The tenant these credentials belong to, if they are valid.
+    pub fn validate(&self, username: &str, password: &str) -> Option<Uuid> {
         let guard = self.read_state();
         let record = guard.principals.get(username)?;
         let provided = sha256_hex(password);
         if !constant_time_eq(record.password_sha256.as_bytes(), provided.as_bytes()) {
             return None;
         }
-        Some(match record.kind {
-            PrincipalKind::Tenant(tenant) => AuthenticatedPrincipal::Tenant(tenant),
-            PrincipalKind::Gateway => AuthenticatedPrincipal::Gateway {
-                username: username.to_string(),
-            },
-        })
-    }
-
-    /// The tenant for TENANT-principal credentials.
-    ///
-    /// A gateway principal is refused here (`None`): every path that serves a
-    /// request as "the principal's tenant" — the workbench, viz, subscriptions,
-    /// and `/mcp` without an assertion — must never serve the gateway, which
-    /// has no tenant of its own.
-    pub fn validate(&self, username: &str, password: &str) -> Option<Uuid> {
-        match self.authenticate(username, password)? {
-            AuthenticatedPrincipal::Tenant(tenant) => Some(tenant),
-            AuthenticatedPrincipal::Gateway { .. } => None,
-        }
+        Some(record.tenant)
     }
 }
 
-/// Classify one `[[principal]]`, refusing any shape that leaves its tenant
+/// The tenant one `[[principal]]` serves, refusing any shape that leaves it
 /// ambiguous.
-fn principal_kind(principal: &AuthPrincipal) -> Result<PrincipalKind, String> {
+fn principal_tenant(principal: &AuthPrincipal) -> Result<Uuid, String> {
     let name = &principal.username;
     match principal.kind.as_deref() {
         None | Some("tenant") => {
@@ -381,14 +317,12 @@ fn principal_kind(principal: &AuthPrincipal) -> Result<PrincipalKind, String> {
                 .tenant_id
                 .as_deref()
                 .ok_or_else(|| format!("principal {name:?} has no tenant_id"))?;
-            Uuid::parse_str(raw)
-                .map(PrincipalKind::Tenant)
-                .map_err(|e| format!("principal {name:?} tenant_id: {e}"))
+            Uuid::parse_str(raw).map_err(|e| format!("principal {name:?} tenant_id: {e}"))
         }
-        Some("gateway") if principal.tenant_id.is_some() => Err(format!(
-            "gateway principal {name:?} sets tenant_id; a gateway has no tenant of its own"
+        Some("gateway") => Err(format!(
+            "this server serves local principals only; a kind = \"gateway\" principal \
+             ({name:?}) is coordinator configuration and is not accepted here"
         )),
-        Some("gateway") => Ok(PrincipalKind::Gateway),
         Some(other) => Err(format!(
             "principal {name:?} has unknown principal kind {other:?} (expected tenant or gateway)"
         )),
@@ -590,6 +524,76 @@ mod tests {
             "two principals sharing a tenant must yield it once, and a distinct \
              tenant must not be dropped"
         );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A gateway credential is coordinator configuration: the file is refused
+    /// by name, never loaded with the principal silently dropped. Dropping it
+    /// would leave an operator's file describing a principal that no request
+    /// can ever authenticate as, and nothing in the logs to say so.
+    #[test]
+    fn a_gateway_principal_in_the_auth_file_is_refused_by_name() {
+        let path = std::env::temp_dir().join(format!("fmem-auth-{}.toml", Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            "[[principal]]\nusername = \"gw\"\npassword_sha256 = \"00\"\n\
+             kind = \"gateway\"\n",
+        )
+        .unwrap();
+        let error = FileAuthValidator::from_path(path.to_str().unwrap())
+            .expect_err("a gateway principal must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("local principals only") && message.contains("gateway"),
+            "the refusal must name the shape it refused: {message}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A `[gateway_assertion]` section is refused even beside otherwise valid
+    /// tenant principals: a server that ignored it would accept the credentials
+    /// and then have no way to verify the assertions the file describes.
+    #[test]
+    fn a_gateway_assertion_section_is_refused_even_with_valid_tenants() {
+        let path = std::env::temp_dir().join(format!("fmem-auth-{}.toml", Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            format!(
+                "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"00\"\n\
+                 tenant_id = \"{}\"\n\n\
+                 [gateway_assertion]\nissuer = \"gateway:e\"\naudience = \"memory:c\"\n",
+                Uuid::new_v4()
+            ),
+        )
+        .unwrap();
+        let error = FileAuthValidator::from_path(path.to_str().unwrap())
+            .expect_err("a [gateway_assertion] section must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("gateway_assertion") && message.contains("local principals only"),
+            "the refusal must name the section and the reason: {message}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A tenant principal is served as its tenant and nothing else: the
+    /// kind = "gateway" path used to be a second, un-tenant'd identity here.
+    #[test]
+    fn a_tenant_principal_validates_to_its_tenant() {
+        let tenant = Uuid::new_v4();
+        let path = std::env::temp_dir().join(format!("fmem-auth-{}.toml", Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            format!(
+                "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"{}\"\n\
+                 tenant_id = \"{tenant}\"\n",
+                sha256_hex("s3cret")
+            ),
+        )
+        .unwrap();
+        let v = FileAuthValidator::from_path(path.to_str().unwrap()).unwrap();
+        assert_eq!(v.validate("alice", "s3cret"), Some(tenant));
+        assert_eq!(v.validate("alice", "wrong"), None);
         std::fs::remove_file(&path).ok();
     }
 
@@ -886,7 +890,7 @@ mod tests {
     /// I2: a tenant is never invented. What a reload reports as ADDED must be
     /// exactly the tenants the file's principals name: a second principal joining
     /// an existing tenant adds no tenant, and one new tenant shared by two
-
+    /// principals is reported once. The reload tests below hold this line.
     fn load(body: &str) -> Result<FileAuthValidator, AuthError> {
         let mut file = NamedTempFile::new().unwrap();
         write!(file, "{body}").unwrap();

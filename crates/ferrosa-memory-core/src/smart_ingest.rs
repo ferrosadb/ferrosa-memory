@@ -238,7 +238,7 @@ pub async fn smart_ingest(
             entity_embedding: embedding.map(|e| e.to_vec()),
             confidence: 1.0,
             state: crate::types::MemoryState::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         storage.entity_put(ctx, &entry).await?;
@@ -268,7 +268,7 @@ pub async fn smart_ingest(
         let updated = crate::types::EntityEntry {
             context_snippet: content.to_string(),
             entity_embedding: embedding.map(|e| e.to_vec()),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             // Preserve the physical session partition, but retain the caller
             // that most recently refreshed this entity as provenance.
             ingested_by_session: Some(session_id),
@@ -332,7 +332,7 @@ pub async fn smart_ingest(
             entity_embedding: embedding.map(|e| e.to_vec()),
             confidence: 1.0,
             state: crate::types::MemoryState::default(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
         storage.entity_put(ctx, &entry).await?;
@@ -427,7 +427,7 @@ pub async fn smart_ingest(
         entity_embedding: embedding.map(|e| e.to_vec()),
         confidence: 1.0,
         state: crate::types::MemoryState::default(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         ..Default::default()
     };
     storage.entity_put(ctx, &entry).await?;
@@ -900,7 +900,7 @@ mod tests {
             dst_id: dst,
             weight: 1.0,
             metadata: None,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         };
         // Two edges touch `target` (as src, then as dst), under a drifted session.
         store
@@ -1177,7 +1177,7 @@ mod tests {
                     entity_name: "BRIGHT-Pro".into(),
                     entity_type: "concept".into(),
                     context_snippet: "BRIGHT-Pro evaluates reasoning-intensive retrieval".into(),
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -1253,7 +1253,7 @@ mod tests {
                     entity_name: "Old Topic".into(),
                     entity_type: "concept".into(),
                     context_snippet: "alpha beta gamma".into(),
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )
@@ -1276,7 +1276,7 @@ mod tests {
                         dst_id,
                         weight: 1.0,
                         metadata: None,
-                        created_at: chrono::Utc::now(),
+                        created_at: jiff::Timestamp::now(),
                     },
                 )
                 .await
@@ -1355,7 +1355,7 @@ mod tests {
                     entity_name: "Old Topic".into(),
                     entity_type: "concept".into(),
                     context_snippet: "alpha beta gamma".into(),
-                    created_at: chrono::Utc::now(),
+                    created_at: jiff::Timestamp::now(),
                     ..Default::default()
                 },
             )

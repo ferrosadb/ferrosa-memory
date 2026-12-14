@@ -4,7 +4,6 @@
 //! Last changed: Added Packet J archive lifecycle regression tests.
 
 use anyhow::{anyhow, bail};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use uuid::Uuid;
@@ -51,8 +50,8 @@ pub struct ArchiveSourceRecord {
     pub kind: TeachingKind,
     pub namespace: String,
     pub warmth: f64,
-    pub last_used_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
+    pub last_used_at: jiff::Timestamp,
+    pub created_at: jiff::Timestamp,
     pub current_ops: bool,
     pub safety: SafetyClassification,
     pub applicability: ApplicabilityFrame,
@@ -82,7 +81,7 @@ pub struct ArchivePacketPayload {
     pub summary: String,
     pub namespace: String,
     pub content_hash: ContentHash,
-    pub archived_at: DateTime<Utc>,
+    pub archived_at: jiff::Timestamp,
 }
 
 /// Result of committing one archive candidate.
@@ -109,7 +108,7 @@ pub struct ArchiveDetailFetchRequest {
 pub struct LocalFactVersion {
     pub local_entity_id: Uuid,
     pub content_hash: ContentHash,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: jiff::Timestamp,
     pub state: ImportState,
 }
 
@@ -118,7 +117,7 @@ pub struct LocalFactVersion {
 pub struct ArchivedDetailVersion {
     pub local_entity_id: Uuid,
     pub content_hash: ContentHash,
-    pub archived_at: DateTime<Utc>,
+    pub archived_at: jiff::Timestamp,
 }
 
 /// Merge action for archived detail relative to the current local fact.
@@ -192,10 +191,10 @@ impl ArchiveRemoteClient for MockArchiveRemoteClient {
 pub fn select_archive_candidate(
     record: &ArchiveSourceRecord,
     config: &ArchiveSelectionConfig,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> Option<ArchiveCandidate> {
     let detail_bytes = record.detail.len();
-    let idle_days = now.signed_duration_since(record.last_used_at).num_days();
+    let idle_days = now.duration_since(record.last_used_at).as_secs() / 86_400;
     if record.current_ops {
         return None;
     }
@@ -235,7 +234,7 @@ pub async fn archive_candidate<C: ArchiveRemoteClient>(
         bail!("archive candidate does not match source record");
     }
 
-    let archived_at = Utc::now();
+    let archived_at = jiff::Timestamp::now();
     let detail_hash = ContentHash::sha256_bytes(record.detail.as_bytes());
     let detail_ref = DetailRef {
         remote_id: archive_remote_id,
@@ -251,7 +250,9 @@ pub async fn archive_candidate<C: ArchiveRemoteClient>(
         .0,
         detail_hash: detail_hash.clone(),
         more_available: true,
-        expires_at: archived_at + chrono::Duration::days(3650),
+        expires_at: archived_at
+            .checked_add(jiff::Span::new().hours(3650 * 24))
+            .expect("timestamp arithmetic stays in range"),
     };
 
     let packet = ArchivePacketPayload {
@@ -409,7 +410,9 @@ mod tests {
             token: format!("token-{item_id}"),
             detail_hash: ContentHash::sha256_bytes(detail.as_bytes()),
             more_available: true,
-            expires_at: chrono::Utc::now() + chrono::Duration::days(7),
+            expires_at: jiff::Timestamp::now()
+                .checked_add(jiff::Span::new().hours(7 * 24))
+                .expect("timestamp arithmetic stays in range"),
         }
     }
 
@@ -420,7 +423,7 @@ mod tests {
         last_used_days_ago: i64,
         current_ops: bool,
     ) -> ArchiveSourceRecord {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         ArchiveSourceRecord {
             local_entity_id: id(10),
             remote_id: id(20),
@@ -432,8 +435,12 @@ mod tests {
             kind: TeachingKind::Decision,
             namespace: namespace.into(),
             warmth,
-            last_used_at: now - chrono::Duration::days(last_used_days_ago),
-            created_at: now - chrono::Duration::days(90),
+            last_used_at: now
+                .checked_sub(jiff::Span::new().hours(last_used_days_ago * 24))
+                .expect("timestamp arithmetic stays in range"),
+            created_at: now
+                .checked_sub(jiff::Span::new().hours(90 * 24))
+                .expect("timestamp arithmetic stays in range"),
             current_ops,
             safety: safety(),
             applicability: applicability(namespace),
@@ -446,8 +453,8 @@ mod tests {
         let warm = source_record("historical_detail", 0.9, 64_000, 120, false);
         let recent = source_record("historical_detail", 0.1, 64_000, 1, false);
 
-        assert!(select_archive_candidate(&warm, &config, chrono::Utc::now()).is_none());
-        assert!(select_archive_candidate(&recent, &config, chrono::Utc::now()).is_none());
+        assert!(select_archive_candidate(&warm, &config, jiff::Timestamp::now()).is_none());
+        assert!(select_archive_candidate(&recent, &config, jiff::Timestamp::now()).is_none());
     }
 
     #[test]
@@ -455,7 +462,7 @@ mod tests {
         let config = ArchiveSelectionConfig::default();
         let record = source_record("historical_detail", 0.05, 64_000, 120, false);
 
-        let candidate = select_archive_candidate(&record, &config, chrono::Utc::now())
+        let candidate = select_archive_candidate(&record, &config, jiff::Timestamp::now())
             .expect("cold large detail should be archiveable");
 
         assert_eq!(candidate.local_entity_id, record.local_entity_id);
@@ -468,7 +475,7 @@ mod tests {
         let config = ArchiveSelectionConfig::default();
         let record = source_record("current_ops", 0.05, 64_000, 120, true);
 
-        assert!(select_archive_candidate(&record, &config, chrono::Utc::now()).is_none());
+        assert!(select_archive_candidate(&record, &config, jiff::Timestamp::now()).is_none());
     }
 
     #[tokio::test]
@@ -479,7 +486,7 @@ mod tests {
         let candidate = select_archive_candidate(
             &record,
             &ArchiveSelectionConfig::default(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         )
         .unwrap();
         let mut archive = MockArchiveRemoteClient::default();
@@ -534,7 +541,7 @@ mod tests {
             kind: DetailKind::Knowledge,
             safety: safety(),
             applicability: applicability("historical_detail"),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         };
         let signed = signer.sign(payload).unwrap();
         let archive = MockArchiveRemoteClient::with_detail(signed);
@@ -548,8 +555,8 @@ mod tests {
             summary: "historical_detail archived".into(),
             state: ImportState::ActiveStub,
             detail_ref: Some(detail_ref),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
         };
         let request = ArchiveDetailFetchRequest {
             remote_name: "cold-store".into(),
@@ -569,13 +576,15 @@ mod tests {
         let local = LocalFactVersion {
             local_entity_id: id(10),
             content_hash: ContentHash("newer".into()),
-            updated_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
             state: ImportState::Active,
         };
         let archived = ArchivedDetailVersion {
             local_entity_id: id(10),
             content_hash: ContentHash("older".into()),
-            archived_at: chrono::Utc::now() - chrono::Duration::days(30),
+            archived_at: jiff::Timestamp::now()
+                .checked_sub(jiff::Span::new().hours(30 * 24))
+                .expect("timestamp arithmetic stays in range"),
         };
 
         let decision = decide_archived_detail_merge(&local, &archived);

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::bright_pro::BrightProScore;
@@ -148,7 +148,7 @@ pub struct ScenarioResult {
 /// Top-level report covering all scenarios in a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReport {
-    pub run_timestamp: DateTime<Utc>,
+    pub run_timestamp: Timestamp,
     pub results: Vec<ScenarioResult>,
     pub total_duration: Duration,
     /// Configurable level weights for composite (L1, L2, L3).
@@ -158,7 +158,7 @@ pub struct EvalReport {
 impl EvalReport {
     /// Create a new report with default equal weights.
     pub fn new(
-        run_timestamp: DateTime<Utc>,
+        run_timestamp: Timestamp,
         results: Vec<ScenarioResult>,
         total_duration: Duration,
     ) -> Self {
@@ -172,7 +172,7 @@ impl EvalReport {
 
     /// Create a report with custom level weights.
     pub fn with_weights(
-        run_timestamp: DateTime<Utc>,
+        run_timestamp: Timestamp,
         results: Vec<ScenarioResult>,
         total_duration: Duration,
         weights: [f64; 3],
@@ -256,7 +256,10 @@ impl EvalReport {
     /// Write JSON to `results/run-{timestamp}.json` under `output_dir`.
     /// Creates the directory if needed.
     pub fn write_json(&self, output_dir: &Path) -> anyhow::Result<PathBuf> {
-        let ts = self.run_timestamp.format("%Y-%m-%dT%H-%M-%SZ");
+        let ts = self
+            .run_timestamp
+            .strftime("%Y-%m-%dT%H-%M-%SZ")
+            .to_string();
         let filename = format!("run-{ts}.json");
         let dir = output_dir.join("results");
         std::fs::create_dir_all(&dir)?;
@@ -283,7 +286,7 @@ impl EvalReport {
         out.push_str("=== ferrosa-memory-mcp Evaluation Report ===\n");
         out.push_str(&format!(
             "Run: {}  |  Scenarios: {} run, {} passed, {} failed  |  Duration: {:.1}s\n",
-            self.run_timestamp.format("%Y-%m-%dT%H:%M:%SZ"),
+            self.run_timestamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
             total,
             passed,
             failed,
@@ -599,7 +602,6 @@ fn format_tokens(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use std::time::Duration;
 
     // -- Fixtures --
@@ -790,8 +792,8 @@ mod tests {
         }
     }
 
-    fn test_timestamp() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 4, 5, 14, 32, 0).unwrap()
+    fn test_timestamp() -> Timestamp {
+        "2026-04-05T14:32:00Z".parse().expect("a fixed instant")
     }
 
     fn make_5_scenario_report() -> EvalReport {

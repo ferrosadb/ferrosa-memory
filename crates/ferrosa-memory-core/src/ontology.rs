@@ -246,7 +246,7 @@ pub fn shadow_evaluate(
     initial_facts: &FactSet,
     max_iterations: usize,
     max_facts: usize,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Result<ShadowObservation, anyhow::Error> {
     let rules = datalog::parse_rules(rule_text)?;
     // An unstratifiable proposal is an error, not a "complete" observation
@@ -404,7 +404,7 @@ mod tests {
             &facts,
             32,
             128,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         )
         .unwrap();
 

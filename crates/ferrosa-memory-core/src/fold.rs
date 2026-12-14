@@ -68,7 +68,7 @@ pub async fn start_fold_as(
         token_count,
         compression_ratio: None,
         status: FoldStatus::Active,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         folded_at: None,
     };
 

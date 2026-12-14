@@ -87,7 +87,7 @@ mod needs_cluster {
         let session_id = Uuid::new_v4();
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         for (entity_id, name) in [(a, "seed-a"), (b, "seed-b")] {
             storage
                 .entity_put(
@@ -112,7 +112,7 @@ mod needs_cluster {
         // have something to read — issue them via raw CQL on the admin
         // session, matching the schema the graph engine would persist.
         let admin = connect_plain("127.0.0.1:19042").await;
-        let created_ts = scylla::frame::value::CqlTimestamp(now.timestamp_millis());
+        let created_ts = scylla::frame::value::CqlTimestamp(now.as_millisecond());
         #[allow(deprecated)]
         admin
             .query_unpaged(
@@ -169,7 +169,7 @@ mod needs_cluster {
         let tenant_id = ctx.tenant_id;
         let src_id = Uuid::new_v4();
         let dst_id = Uuid::new_v4();
-        let computed_at = chrono::Utc::now();
+        let computed_at = jiff::Timestamp::now();
         let insert = "INSERT INTO agent_memory.derived_cache_by_query \
                   (tenant_id, cache_key, seq, src_id, pred, dst_id, confidence, rule_id, computed_at) \
                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
@@ -212,7 +212,7 @@ mod needs_cluster {
                             dst_id,
                             0.99_f64,
                             "test:count-boundary",
-                            computed_at,
+                            scylla::frame::value::CqlTimestamp(computed_at.as_millisecond()),
                         ),
                     )
                     .await

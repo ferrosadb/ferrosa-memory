@@ -686,7 +686,7 @@ impl RemotePolicy {
             &fact_set,
             POLICY_MAX_ITERATIONS,
             POLICY_MAX_FACTS,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         )
         .map_err(|refused| {
             PolicyReason::new(

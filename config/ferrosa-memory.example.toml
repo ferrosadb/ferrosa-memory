@@ -62,16 +62,6 @@ password = "ferrosa_admin"
 admin_username = "ferrosa_admin"
 admin_password = "ferrosa_admin"
 
-# Enterprise only. REQUIRED when the auth file has a kind = "gateway" principal
-# (the server refuses to start without it). Every gateway request is re-checked
-# against the control plane's tenant grant rows (memory-tenant-grants/v1) by a
-# separate session, on the same cluster as [ferrosa], logged in as this user.
-# The login must hold ONLY the memory_grant_reader role (ferrosa-dbaas
-# migrations 44 and 45). Give exactly one of password / password_env.
-# [control_plane_grants]
-# username = "fmem_grant_reader"
-# password_env = "FMEM_CONTROL_PLANE_GRANTS_PASSWORD"
-
 [memory]
 # default_ttl_days = 7
 # fold_ttl_days = 30

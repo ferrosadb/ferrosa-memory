@@ -171,7 +171,7 @@ pub async fn persist_concepts<S: crate::storage::Storage + ?Sized>(
         crate::types::EntityScope::Global,
         ctx.tenant_id,
     );
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let mut stats = PersistOutcome::default();
 
     // One upsert per distinct concept, however many links name it.
@@ -238,7 +238,7 @@ async fn ensure_concept_entity<S: crate::storage::Storage + ?Sized>(
     ingested_by: Option<uuid::Uuid>,
     concept_id: &uuid::Uuid,
     concept_name: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> anyhow::Result<()> {
     let entry = crate::types::EntityEntry {
         tenant_id: ctx.tenant_id,

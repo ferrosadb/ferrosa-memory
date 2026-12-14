@@ -28,7 +28,7 @@ pub async fn create_typed_edge<S: Storage + ?Sized>(
         dst_id,
         weight,
         metadata,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     storage.typed_edge_put(ctx, &edge).await?;
     Ok(edge)

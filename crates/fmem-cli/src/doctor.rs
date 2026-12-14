@@ -636,10 +636,15 @@ fn process_started(pid: u32) -> Option<SystemTime> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let naive = chrono::NaiveDateTime::parse_from_str(&text, "%a %b %e %T %Y").ok()?;
-    use chrono::TimeZone as _;
-    let local = chrono::Local.from_local_datetime(&naive).earliest()?;
-    Some(SystemTime::from(local))
+    let civil = jiff::civil::DateTime::strptime("%a %b %e %T %Y", &text).ok()?;
+    // `lstart` is a local wall-clock time. Take the earlier instant of a
+    // fall-back hour, as `chrono`'s `.earliest()` did; a spring-forward gap has
+    // no instant and yields `None`.
+    let local = jiff::tz::TimeZone::system()
+        .to_ambiguous_zoned_datetime(civil)
+        .earlier()
+        .ok()?;
+    SystemTime::try_from(local).ok()
 }
 
 /// The binary `pid` was started from, from `lsof`'s `txt` entry.
@@ -1877,8 +1882,10 @@ fn expand(path: &str, home: &Path) -> PathBuf {
 
 /// The time an operator can compare with the upgrade they remember.
 fn format_time(time: SystemTime) -> String {
-    let local: chrono::DateTime<chrono::Local> = time.into();
-    local.format("%Y-%m-%d %H:%M:%S").to_string()
+    jiff::ZonedDateTime::try_from(time).map_or_else(
+        |_| "an unreadable time".to_owned(),
+        |local| local.strftime("%Y-%m-%d %H:%M:%S").to_string(),
+    )
 }
 
 /// The endpoint this host's hooks use, or the one local system it runs.

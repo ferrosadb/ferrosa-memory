@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use ferrosa_memory_core::FromCqlTimestamp;
 use ferrosa_memory_core::auth;
 use ferrosa_memory_core::config::FerrosaCqlConfig;
 use ferrosa_memory_core::config::{Config, ConsolidationConfig, validate_shared_http_config};
@@ -926,9 +927,9 @@ fn cql_cell_to_json(row: &Row, index: usize) -> serde_json::Value {
             // ts.0 is milliseconds since epoch (CqlTimestamp wraps i64)
             let millis = ts.0;
             serde_json::Value::String(
-                chrono::DateTime::from_timestamp_millis(millis)
-                    .map(|dt| dt.to_rfc3339())
-                    .unwrap_or_else(|| format!("<ts:{millis}>")),
+                FromCqlTimestamp::from_cql_timestamp(Some(millis))
+                    .map(|at: jiff::Timestamp| at.to_string())
+                    .unwrap_or_else(|_| format!("<ts:{millis}>")),
             )
         }
         Some(CqlValue::Blob(bytes)) => {
@@ -1230,7 +1231,7 @@ impl Storage for ReconnectingStorage {
         &self,
         adoption: &str,
         tenants_seen: usize,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         delegate!(
             self,
@@ -1511,7 +1512,7 @@ impl Storage for ReconnectingStorage {
         ctx: &TenantContext,
         session_id: uuid::Uuid,
         lease_owner: &str,
-        lease_expires_at: chrono::DateTime<chrono::Utc>,
+        lease_expires_at: jiff::Timestamp,
     ) -> anyhow::Result<bool> {
         delegate!(
             self,
@@ -1528,7 +1529,7 @@ impl Storage for ReconnectingStorage {
         ctx: &TenantContext,
         session_id: uuid::Uuid,
         lease_owner: &str,
-        lease_expires_at: chrono::DateTime<chrono::Utc>,
+        lease_expires_at: jiff::Timestamp,
     ) -> anyhow::Result<bool> {
         delegate!(
             self,
@@ -2084,7 +2085,7 @@ impl Storage for ReconnectingStorage {
     async fn retraction_list_purgeable(
         &self,
         ctx: &TenantContext,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> anyhow::Result<Vec<RetractionRecord>> {
         delegate!(self, retraction_list_purgeable, ctx, now)
     }
@@ -2093,7 +2094,7 @@ impl Storage for ReconnectingStorage {
         &self,
         ctx: &TenantContext,
         object_id: uuid::Uuid,
-        retracted_at: chrono::DateTime<chrono::Utc>,
+        retracted_at: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         delegate!(self, retraction_delete, ctx, object_id, retracted_at)
     }
@@ -2120,7 +2121,7 @@ impl Storage for ReconnectingStorage {
         forget_id: uuid::Uuid,
         status: &str,
         step_states_json: &str,
-        updated_at: chrono::DateTime<chrono::Utc>,
+        updated_at: jiff::Timestamp,
     ) -> anyhow::Result<()> {
         delegate!(
             self,
@@ -2136,11 +2137,11 @@ impl Storage for ReconnectingStorage {
     async fn forget_journal_claim(
         &self,
         ctx: &TenantContext,
-        created_at: chrono::DateTime<chrono::Utc>,
+        created_at: jiff::Timestamp,
         forget_id: uuid::Uuid,
         observed: Option<i32>,
         next_version: i32,
-        expires_at: chrono::DateTime<chrono::Utc>,
+        expires_at: jiff::Timestamp,
     ) -> anyhow::Result<bool> {
         delegate!(
             self,
@@ -2454,7 +2455,7 @@ impl Storage for ReconnectingStorage {
     async fn edge_prune_stale(
         &self,
         ctx: &TenantContext,
-        cutoff: chrono::DateTime<chrono::Utc>,
+        cutoff: jiff::Timestamp,
     ) -> anyhow::Result<usize> {
         let graph = self.graph_client()?;
         let edges = graph.list_co_occurs_edges(ctx.tenant_id).await?;
@@ -2477,7 +2478,7 @@ impl Storage for ReconnectingStorage {
         ctx: &TenantContext,
         factor: f64,
         period_secs: u64,
-        as_of: chrono::DateTime<chrono::Utc>,
+        as_of: jiff::Timestamp,
     ) -> anyhow::Result<usize> {
         let graph = self.graph_client()?;
         let edges = graph.list_co_occurs_edges(ctx.tenant_id).await?;
@@ -2583,8 +2584,8 @@ impl Storage for ReconnectingStorage {
         repo: &str,
         id: uuid::Uuid,
         status: &str,
-        triggered_at: Option<chrono::DateTime<chrono::Utc>>,
-        completed_at: Option<chrono::DateTime<chrono::Utc>>,
+        triggered_at: Option<jiff::Timestamp>,
+        completed_at: Option<jiff::Timestamp>,
     ) -> anyhow::Result<()> {
         delegate!(
             self,
@@ -2732,7 +2733,7 @@ impl Storage for ReconnectingStorage {
         &self,
         ctx: &TenantContext,
         session_id: uuid::Uuid,
-        as_of: chrono::DateTime<chrono::Utc>,
+        as_of: jiff::Timestamp,
     ) -> anyhow::Result<usize> {
         delegate!(self, warmth_decay_all, ctx, session_id, as_of)
     }
@@ -4190,7 +4191,8 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
                     break;
                 }
             };
-            let lease_expires = chrono::Utc::now() + chrono::Duration::seconds(lease_secs as i64);
+            let lease_expires =
+                jiff::Timestamp::now() + jiff::SignedDuration::from_secs(lease_secs as i64);
             let claimed = match storage
                 .consolidation_request_claim(&ctx, sid, &lease_owner, lease_expires)
                 .await
@@ -4224,7 +4226,7 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
                 session_id: sid,
                 run_id,
                 lease_owner: Some(lease_owner.clone()),
-                started_at: chrono::Utc::now(),
+                started_at: jiff::Timestamp::now(),
                 finished_at: None,
                 status: "running".to_string(),
                 entities_processed: 0,
@@ -4297,7 +4299,7 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
                     "consolidation finished but its request was not completed: {e:#}"
                 );
                 let closed = ferrosa_memory_core::types::ConsolidationRun {
-                    finished_at: Some(chrono::Utc::now()),
+                    finished_at: Some(jiff::Timestamp::now()),
                     status: status.to_string(),
                     error: Some(format!("{e:#}")),
                     ..run
@@ -4393,7 +4395,7 @@ struct HeldLease<'a> {
     /// How often the holder renews; well inside `lease_secs`.
     renew_every: Duration,
     /// The expiry the database last CONFIRMED for this holder.
-    confirmed_until: chrono::DateTime<chrono::Utc>,
+    confirmed_until: jiff::Timestamp,
 }
 
 /// Why a holder stopped holding its lease.
@@ -4428,7 +4430,7 @@ async fn run_consolidation_with_lease<S: Storage>(
     cfg: &ConsolidationConfig,
 ) -> LeasedRun<ferrosa_memory_core::dream::DreamResult> {
     let session_id = lease.session_id;
-    let steps = consolidation_steps(storage, ctx, session_id, cfg, chrono::Utc::now());
+    let steps = consolidation_steps(storage, ctx, session_id, cfg, jiff::Timestamp::now());
     hold_lease_while(storage, ctx, lease, steps).await
 }
 
@@ -4439,7 +4441,7 @@ async fn consolidation_steps<S: Storage>(
     ctx: &TenantContext,
     session_id: uuid::Uuid,
     cfg: &ConsolidationConfig,
-    as_of: chrono::DateTime<chrono::Utc>,
+    as_of: jiff::Timestamp,
 ) -> anyhow::Result<ferrosa_memory_core::dream::DreamResult> {
     // 1. Decay edge weights by the time since each was last reinforced or
     //    decayed, so unreinforced edges lose strength at a fixed rate however
@@ -4471,7 +4473,7 @@ async fn consolidation_steps<S: Storage>(
 
     // 3. Optionally prune stale edges (0 = disabled).
     if cfg.stale_edge_max_days > 0 {
-        let cutoff = as_of - chrono::Duration::days(cfg.stale_edge_max_days as i64);
+        let cutoff = as_of - jiff::SignedDuration::from_hours(cfg.stale_edge_max_days as i64 * 24);
         match storage.edge_prune_stale(ctx, cutoff).await {
             Ok(pruned) if pruned > 0 => {
                 tracing::info!(pruned, "edge pruning complete")
@@ -4558,7 +4560,7 @@ async fn renew_lease<S: Storage>(
     lease: &mut HeldLease<'_>,
 ) -> Result<(), ConsolidationLeaseLost> {
     let session_id = lease.session_id;
-    let expires = chrono::Utc::now() + chrono::Duration::seconds(lease.lease_secs as i64);
+    let expires = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(lease.lease_secs as i64);
     match storage
         .consolidation_request_renew(ctx, session_id, lease.owner, expires)
         .await
@@ -4573,8 +4575,8 @@ async fn renew_lease<S: Storage>(
             reason: "renewal refused: another replica holds the lease".to_string(),
         }),
         Err(e) => {
-            let cadence = chrono::Duration::milliseconds(lease.renew_every.as_millis() as i64);
-            if chrono::Utc::now() + cadence >= lease.confirmed_until {
+            let cadence = jiff::SignedDuration::from_millis(lease.renew_every.as_millis() as i64);
+            if jiff::Timestamp::now() + cadence >= lease.confirmed_until {
                 // Give up BEFORE the confirmed expiry, not after: past it,
                 // another replica may legitimately take the lease over.
                 return Err(ConsolidationLeaseLost {
@@ -4810,12 +4812,6 @@ impl TenantWorkers {
     }
 }
 
-/// The gateway authorizer for an HTTP server.
-///
-/// With `[control_plane_grants]` credentials, gateway assertions are
-/// re-checked against the control plane's grant rows by
-/// [`CqlControlPlaneGrants`], connected as that login (which must hold the
-/// `memory_grant_reader` role). It connects lazily: an unreachable cluster
 /// One registry poll on this replica: every tenant the registry (or the auth
 /// file) says should be consolidated, started through the one [`TenantWorkers`].
 async fn start_registered_tenants<S: Storage>(
@@ -4826,7 +4822,7 @@ async fn start_registered_tenants<S: Storage>(
     spawn: impl FnMut(Uuid),
 ) -> Vec<Uuid> {
     let wanted = sync
-        .tick_page(storage, auth_tenants, chrono::Utc::now())
+        .tick_page(storage, auth_tenants, jiff::Timestamp::now())
         .await;
     let started = workers.start_with(&wanted, spawn);
     *workers
@@ -4835,7 +4831,7 @@ async fn start_registered_tenants<S: Storage>(
         .lock()
         .unwrap_or_else(|e| e.into_inner()) =
         Some(ferrosa_memory_core::readiness::RegistryCoverage {
-            observed_at: chrono::Utc::now(),
+            observed_at: jiff::Timestamp::now(),
             registry: sync.observation(),
             workers: workers.coverage(&wanted),
         });
@@ -4884,14 +4880,14 @@ async fn tenant_registry_loop(
             }
             None => {
                 let eligible = sync
-                    .tick_page(storage.as_ref(), &auth_tenants, chrono::Utc::now())
+                    .tick_page(storage.as_ref(), &auth_tenants, jiff::Timestamp::now())
                     .await;
                 *storage
                     .registry_coverage
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) =
                     Some(ferrosa_memory_core::readiness::RegistryCoverage {
-                        observed_at: chrono::Utc::now(),
+                        observed_at: jiff::Timestamp::now(),
                         registry: sync.observation(),
                         workers: ferrosa_memory_core::readiness::WorkerCoverage {
                             enabled: false,
@@ -5065,7 +5061,7 @@ async fn run() -> anyhow::Result<()> {
         &config,
         tenant_id,
         default_session_id,
-        chrono::Utc::now().to_rfc3339(),
+        jiff::Timestamp::now().to_string(),
     ));
     let metrics = Arc::new(ferrosa_memory_core::metrics::MemoryMetrics::new()?);
     tracing::info!("metrics registered");
@@ -5823,7 +5819,7 @@ mod tests {
             .await
             .unwrap();
         // Replica A claimed, then stalled past its lease; replica B took over.
-        let lapsed = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let lapsed = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5);
         assert!(
             storage
                 .consolidation_request_claim(&ctx, sid, "replica-a", lapsed)
@@ -5836,7 +5832,7 @@ mod tests {
                     &ctx,
                     sid,
                     "replica-b",
-                    chrono::Utc::now() + chrono::Duration::minutes(5),
+                    jiff::Timestamp::now() + jiff::SignedDuration::from_mins(5),
                 )
                 .await
                 .unwrap()
@@ -5905,7 +5901,7 @@ mod tests {
             .consolidation_request_upsert(&ctx, sid)
             .await
             .unwrap();
-        let expires = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let expires = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(5);
         assert!(
             storage
                 .consolidation_request_claim(&ctx, sid, "replica-a", expires)
@@ -6043,12 +6039,12 @@ mod tests {
         storage: &ferrosa_memory_core::storage::mock::MockStorage,
         ctx: &TenantContext,
         sid: uuid::Uuid,
-        base: chrono::DateTime<chrono::Utc>,
+        base: jiff::Timestamp,
     ) {
         use ferrosa_memory_core::storage::mock::{MockCoOccurs, MockEdge};
         use ferrosa_memory_core::types::{DecayZone, EntityEntry, WarmthEntry};
 
-        let touched = base - chrono::Duration::hours(10);
+        let touched = base - jiff::SignedDuration::from_hours(10);
         for (n, name) in ["alpha", "beta", "gamma", "delta"].iter().enumerate() {
             let entity_id = uuid::Uuid::from_u128(0xe000 + n as u128);
             storage.entities.lock().await.push(EntityEntry {
@@ -6091,7 +6087,7 @@ mod tests {
                 src_id: a,
                 dst_id: b,
                 strength: 0.8,
-                last_reinforced: Some(base - chrono::Duration::days(2)),
+                last_reinforced: Some(base - jiff::SignedDuration::from_hours(2 * 24)),
                 last_decayed: None,
             },
         });
@@ -6120,10 +6116,10 @@ mod tests {
         };
         let sid = uuid::Uuid::from_u128(0x5e5);
         let cfg = ConsolidationConfig::default();
-        let base = chrono::DateTime::parse_from_rfc3339("2026-11-13T12:00:00Z")
-            .expect("fixed instant")
-            .with_timezone(&chrono::Utc);
-        let later = base + chrono::Duration::seconds(1);
+        let base = "2026-11-13T12:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .expect("fixed instant");
+        let later = base + jiff::SignedDuration::from_secs(1);
 
         let once = MockStorage::new();
         seed_session_for_consolidation(&once, &ctx, sid, base).await;
@@ -6694,7 +6690,7 @@ enabled = false
                 tenant_id: registered,
                 kind: TenantKind::Personal,
                 status: TenantStatus::Active,
-                registered_at: chrono::Utc::now(),
+                registered_at: jiff::Timestamp::now(),
                 registered_by: "gateway:system:registrar".into(),
             })
             .await
@@ -6738,50 +6734,44 @@ enabled = false
         assert_eq!(spawned_b, vec![auth_tenant, registered]);
     }
 
-    /// A gateway auth file, and the key that signs for it.
-    fn gateway_auth_file() -> (std::path::PathBuf, ed25519_dalek::SigningKey) {
-        let signing = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
-        let public = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(signing.verifying_key().to_bytes())
-        };
-        let auth_path =
-            std::env::temp_dir().join(format!("ferrosa-auth-{}.toml", uuid::Uuid::new_v4()));
-        fs::write(
-            &auth_path,
-            format!(
-                "[[principal]]\nusername = \"gw\"\npassword_sha256 = \"{}\"\nkind = \"gateway\"\n\n\
-                 [gateway_assertion]\nissuer = \"gateway:e\"\naudience = \"memory:c\"\n\n\
-                 [[gateway_assertion.keys]]\nkid = \"k\"\npublic_key = \"{public}\"\n",
-                "0".repeat(64)
-            ),
-        )
-        .unwrap();
-        (auth_path, signing)
-    }
-
-    fn config_with(section: &str) -> Config {
-        ferrosa_memory_core::config::parse_config(&format!(
-            "[ferrosa]\ncontact_points = [\"127.0.0.1:1\"]\n{section}"
-        ))
-        .unwrap()
-    }
-
-    /// Without a gateway principal no credentials are needed.
+    /// A gateway credential is coordinator configuration, so an auth file that
+    /// names one is refused at load with an error naming the repair -- never
+    /// silently dropped, which would leave the operator's file describing a
+    /// principal this server does not serve.
     #[test]
-    fn a_server_without_a_gateway_principal_starts_without_grant_reader_credentials() {
-        let auth_path =
-            std::env::temp_dir().join(format!("ferrosa-auth-{}.toml", uuid::Uuid::new_v4()));
-        write_auth_file(&auth_path, &[("alice", "pa", uuid::Uuid::new_v4())]);
-        let validator =
-            Arc::new(auth::FileAuthValidator::from_path(auth_path.to_str().unwrap()).unwrap());
-        assert!(gateway_auth_for(validator, &config_with("")).is_ok());
-        let _ = fs::remove_file(auth_path);
+    fn an_auth_file_with_a_gateway_principal_or_assertion_section_is_refused() {
+        let cases = [
+            (
+                "a kind = \"gateway\" principal",
+                format!(
+                    "[[principal]]\nusername = \"gw\"\npassword_sha256 = \"{}\"\n\
+                     kind = \"gateway\"\n",
+                    "0".repeat(64)
+                ),
+            ),
+            (
+                "a [gateway_assertion] section",
+                "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"00\"\n\
+                 tenant_id = \"00000000-0000-0000-0000-000000000123\"\n\n\
+                 [gateway_assertion]\nissuer = \"gateway:e\"\naudience = \"memory:c\"\n"
+                    .to_string(),
+            ),
+        ];
+        for (what, body) in cases {
+            let auth_path =
+                std::env::temp_dir().join(format!("ferrosa-auth-{}.toml", uuid::Uuid::new_v4()));
+            fs::write(&auth_path, body).unwrap();
+            let error = auth::FileAuthValidator::from_path(auth_path.to_str().unwrap())
+                .err()
+                .unwrap_or_else(|| panic!("{what} must be refused, not served"));
+            let message = error.to_string();
+            assert!(
+                message.contains("local principals only"),
+                "{what}: the refusal must say this server serves local principals: {message}"
+            );
+            let _ = fs::remove_file(auth_path);
+        }
     }
-
-    /// With credentials the reader connects lazily, so an unreachable cluster
-    /// does not stop the server from starting; every gateway request is
 
     /// M1: an archived registration gets no worker on any replica.
     #[tokio::test]
@@ -6798,7 +6788,7 @@ enabled = false
                 tenant_id: archived,
                 kind: TenantKind::Group,
                 status: TenantStatus::Archived,
-                registered_at: chrono::Utc::now(),
+                registered_at: jiff::Timestamp::now(),
                 registered_by: "gateway:system:registrar".into(),
             })
             .await
@@ -6875,7 +6865,7 @@ enabled = false
             storage
                 .tenant_registry_insert_if_absent(&TenantRegistration::adopted(
                     Uuid::from_u128(n),
-                    chrono::Utc::now(),
+                    jiff::Timestamp::now(),
                 ))
                 .await
                 .unwrap();
@@ -6971,7 +6961,7 @@ enabled = false
                     tenant_id,
                     kind: TenantKind::Org,
                     status: TenantStatus::Active,
-                    registered_at: chrono::Utc::now(),
+                    registered_at: jiff::Timestamp::now(),
                     registered_by: "gateway:registrar".into(),
                 })
                 .await
@@ -7026,8 +7016,8 @@ enabled = false
         );
     }
 
-    /// Publication synchronization only; live serving grants are covered by
-    /// control_plane_grants_live. No database or synthetic session is required.
+    /// Publication synchronization only. No database or synthetic session is
+    /// required.
     #[tokio::test]
     async fn delayed_old_probe_does_not_overwrite_new_generation_observation() {
         use ferrosa_memory_core::readiness::{ProbeChecks, ProbeOutcome, ProbeStage};

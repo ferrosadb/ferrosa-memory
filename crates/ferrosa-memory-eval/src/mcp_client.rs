@@ -1812,7 +1812,7 @@ for line in sys.stdin:
                     &ctx,
                     dead_session,
                     &dead_owner,
-                    chrono::Utc::now() - chrono::Duration::seconds(60),
+                    jiff::Timestamp::now() - jiff::SignedDuration::from_secs(60),
                 )
                 .await
                 .expect("seed: lease the request as the dead holder");
@@ -1951,7 +1951,7 @@ for line in sys.stdin:
                     &ctx,
                     session_id,
                     "upsert-absent-row-test@1",
-                    chrono::Utc::now() + chrono::Duration::seconds(30),
+                    jiff::Timestamp::now() + jiff::SignedDuration::from_secs(30),
                 )
                 .await
                 .expect("claim the created request");

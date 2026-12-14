@@ -11,7 +11,7 @@
 
 use ferrosa_memory_core::config::load_config;
 use ferrosa_memory_core::cql_storage::CqlStorage;
-use ferrosa_memory_core::cql_storage::{build_col_map, cql_get};
+use ferrosa_memory_core::cql_storage::{build_col_map, cql_get, cql_ts, cql_ts_value};
 use futures_util::StreamExt;
 
 #[tokio::main]
@@ -146,7 +146,7 @@ async fn main() -> anyhow::Result<()> {
         sid: uuid::Uuid,
         weight: f64,
         metadata: String,
-        created_at: chrono::DateTime<chrono::Utc>,
+        created_at: jiff::Timestamp,
         src_retracted_by: Option<uuid::Uuid>,
         dst_retracted_by: Option<uuid::Uuid>,
     }
@@ -187,7 +187,7 @@ async fn main() -> anyhow::Result<()> {
                 sid,
                 weight,
                 metadata: cql_get::<String>(&row, &col_map, "metadata").unwrap_or_default(),
-                created_at: cql_get::<chrono::DateTime<chrono::Utc>>(&row, &col_map, "created_at")
+                created_at: cql_ts::<jiff::Timestamp>(&row, &col_map, "created_at")
                     .unwrap_or_default(),
                 // A mark that does not decode stops the repair: dropping it
                 // would unhide a retracted edge.
@@ -265,7 +265,7 @@ async fn main() -> anyhow::Result<()> {
                         edge.dst,
                         edge.weight,
                         edge.metadata.clone(),
-                        edge.created_at,
+                        cql_ts_value(edge.created_at),
                         edge.src_retracted_by,
                         edge.dst_retracted_by,
                     ),
