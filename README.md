@@ -256,7 +256,7 @@ See [`skills/README.md`](skills/README.md).
 ## Install
 
 ```sh
-curl -fsSL https://downloads.ferrosa.ai/memory/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ferrosadb/ferrosa-memory/main/scripts/install.sh | bash
 ```
 
 That installs the free, standalone memory service — the `ferrosa-memory-mcp`
@@ -265,8 +265,11 @@ server and the `fmem` CLI — from a checksum-verified release tarball into
 to edit to connect your MCP services. Nothing else is installed: no VMs, no
 product components.
 
-Supported: macOS (Apple silicon and Intel) and Linux (musl, with a glibc
-fallback). Pin a version or move the install root with `FERROSA_MEMORY_VERSION`
+Supported: macOS (Apple silicon and Intel) and Linux (x86_64 and aarch64; the
+binaries are static musl, so they run on glibc systems too). The tarballs are
+this repository's [release assets](https://github.com/ferrosadb/ferrosa-memory/releases),
+built and published by `.github/workflows/release.yml` when a version tag is
+pushed. Pin a version or move the install root with `FERROSA_MEMORY_VERSION`
 and `FERROSA_MEMORY_PREFIX`. Build from source instead? See
 [Development](#development) below.
 
@@ -418,7 +421,7 @@ ddl/                     CQL schema definitions
 examples/                Config file templates
 skills/                  Portable agent skills (installed by install-memory.sh)
 docs/                    Guides (recall-quality.md), brand assets, operations
-scripts/                 install.sh (the curl installer) and its test
+scripts/                 install.sh (the curl installer), its test, the release tarball stager
 ```
 
 ## Security

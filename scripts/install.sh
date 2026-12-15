@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install.sh — Ferrosa Memory: the free, standalone memory service.
 #
-#   curl -fsSL https://downloads.ferrosa.ai/memory/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/ferrosadb/ferrosa-memory/main/scripts/install.sh | bash
 #
 # Installs the ferrosa-memory-mcp server and the fmem CLI from a published
 # release tarball, writes a config template, and prints exactly which files
@@ -9,11 +9,18 @@
 # product components, no private-repo artifacts. (The full product install is
 # install-full.sh, not documented here.)
 #
+# The tarballs are this repository's GitHub release assets, published by
+# .github/workflows/release.yml when a version tag is pushed:
+#   $BASE_URL/latest                      redirects to the newest release's tag
+#   $BASE_URL/download/<tag>/<asset>      one tarball per target
+#   $BASE_URL/download/<tag>/SHA256SUMS   the checksums of that tag's tarballs
+#
 # Environment overrides (all optional):
-#   FERROSA_MEMORY_VERSION   release tag to install (default: latest)
-#   FERROSA_MEMORY_PREFIX    install root (default: $HOME/.ferrosa-memory)
-#   FERROSA_MEMORY_BASE_URL  release base URL
-#                            (default: https://downloads.ferrosa.ai/memory)
+#   FERROSA_MEMORY_VERSION     release tag to install (default: latest)
+#   FERROSA_MEMORY_PREFIX      install root (default: $HOME/.ferrosa-memory)
+#   FERROSA_MEMORY_BASE_URL    release base URL, laid out as above (default:
+#                              https://github.com/ferrosadb/ferrosa-memory/releases)
+#   FERROSA_MEMORY_LINUX_LIBC  musl (default; the only libc a release ships)
 #
 # Exit 0 on success. Every failure prints what to do next and exits non-zero.
 
@@ -21,7 +28,8 @@ set -euo pipefail
 
 VERSION="${FERROSA_MEMORY_VERSION:-latest}"
 PREFIX="${FERROSA_MEMORY_PREFIX:-$HOME/.ferrosa-memory}"
-BASE_URL="${FERROSA_MEMORY_BASE_URL:-https://downloads.ferrosa.ai/memory}"
+BASE_URL="${FERROSA_MEMORY_BASE_URL:-https://github.com/ferrosadb/ferrosa-memory/releases}"
+BASE_URL="${BASE_URL%/}"
 
 log()  { printf 'ferrosa-memory install: %s\n' "$*" >&2; }
 die()  { log "$*"; exit 1; }
@@ -30,19 +38,13 @@ die()  { log "$*"; exit 1; }
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
 arch=$(uname -m)
 case "$os" in
-  darwin) os=darwin ;;
+  # Rust target triples: <arch>-apple-darwin, <arch>-unknown-linux-<libc>.
+  darwin) os=apple-darwin ;;
   linux)
-    # glibc and musl builds are interchangeable for statically-shaped service
-    # binaries; prefer a musl asset when the release publishes one, and fall
-    # back to gnu. FERROSA_MEMORY_LINUX_LIBC pins the choice.
-    libc="${FERROSA_MEMORY_LINUX_LIBC:-}"
-    if [ -z "$libc" ]; then
-      libc=musl
-      curl -fsI "$BASE_URL/releases/ferrosa-memory-$VERSION-aarch64-unknown-linux-musl.tar.gz" >/dev/null 2>&1 \
-        || curl -fsI "$BASE_URL/releases/ferrosa-memory-$VERSION-$(uname -m)-unknown-linux-musl.tar.gz" >/dev/null 2>&1 \
-        || libc=gnu
-    fi
-    os="linux-$libc" ;;
+    # A release ships static musl binaries, which run on glibc and musl
+    # systems alike. FERROSA_MEMORY_LINUX_LIBC names another libc for a feed
+    # that publishes one; a release without that asset fails at the download.
+    os="unknown-linux-${FERROSA_MEMORY_LINUX_LIBC:-musl}" ;;
   *) die "unsupported OS: $os (macOS and Linux are supported)" ;;
 esac
 case "$arch" in
@@ -50,13 +52,21 @@ case "$arch" in
   x86_64|amd64)  arch=x86_64 ;;
   *) die "unsupported architecture: $arch" ;;
 esac
-target="${arch}-unknown-${os}"
+target="${arch}-${os}"
 
 # --- resolve the version -------------------------------------------------------
 if [ "$VERSION" = "latest" ]; then
   log "resolving the latest release"
-  VERSION=$(curl -fsSL "$BASE_URL/latest-version" 2>/dev/null) \
-    || die "cannot resolve the latest version from $BASE_URL; set FERROSA_MEMORY_VERSION explicitly"
+  # $BASE_URL/latest redirects to .../tag/<tag>; the tag is the last segment
+  # of where the redirects end. No API call, so no API rate limit.
+  effective=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$BASE_URL/latest" 2>/dev/null) \
+    || die "cannot resolve the latest release from $BASE_URL/latest; set FERROSA_MEMORY_VERSION explicitly"
+  VERSION="${effective##*/}"
+  # With no release published the redirect ends at the release list, not a tag.
+  case "$VERSION" in
+    v[0-9]*) ;;
+    *) die "no published release at $BASE_URL/latest (it led to $effective); set FERROSA_MEMORY_VERSION explicitly" ;;
+  esac
 fi
 [ -n "$VERSION" ] || die "empty version"
 log "installing ferrosa-memory $VERSION ($target)"
@@ -65,10 +75,11 @@ log "installing ferrosa-memory $VERSION ($target)"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 asset="ferrosa-memory-${VERSION}-${target}.tar.gz"
-curl -fsSL -o "$tmp/$asset" "$BASE_URL/releases/$asset" \
-  || die "download failed: $BASE_URL/releases/$asset"
-curl -fsSL -o "$tmp/SHA256SUMS" "$BASE_URL/releases/SHA256SUMS" \
-  || die "cannot fetch SHA256SUMS"
+feed="$BASE_URL/download/$VERSION"
+curl -fsSL -o "$tmp/$asset" "$feed/$asset" \
+  || die "download failed: $feed/$asset (release $VERSION may not exist, or may have no build for $target)"
+curl -fsSL -o "$tmp/SHA256SUMS" "$feed/SHA256SUMS" \
+  || die "cannot fetch $feed/SHA256SUMS"
 
 expected=$(awk -v f="$asset" '$2 == f || $2 == "*" f {print $1}' "$tmp/SHA256SUMS")
 [ -n "$expected" ] || die "$asset is not in SHA256SUMS"
@@ -101,23 +112,25 @@ for dir in "$tmp" "$tmp"/*; do
   install -m 755 "$dir/bin/ferrosa-memory-mcp" "$PREFIX/bin/" 2>/dev/null \
     || die "ferrosa-memory-mcp missing from the tarball"
   install -m 755 "$dir/bin/fmem" "$PREFIX/bin/" 2>/dev/null \
-    || log "warning: fmem CLI not in the tarball; skipping"
+    || die "fmem missing from the tarball"
   for example in "$dir"/examples/*.toml "$dir"/config/*.toml; do
     [ -f "$example" ] && install -m 644 "$example" "$PREFIX/share/"
   done
   found=1
   break
 done
-[ "$found" = "1" ] || die "the tarball has no bin/ directory"
+[ "$found" = "1" ] || die "the $VERSION tarball has no bin/ directory: that release predates this installer; install a newer one"
 
 # Config template: never overwrite an existing config.
 config="$PREFIX/config/ferrosa-memory.toml"
 if [ -f "$config" ]; then
   log "keeping the existing $config"
 else
-  template=$(ls "$PREFIX/share/"ferrosa-memory*.toml 2>/dev/null | head -1)
-  [ -n "$template" ] && cp "$template" "$config" \
-    || die "no example config in the tarball to seed $config"
+  # Named, not globbed: share/ also holds ferrosa-memory-http.toml and the
+  # cluster example, and a glob seeds the config from whichever sorts first.
+  template="$PREFIX/share/ferrosa-memory.example.toml"
+  [ -f "$template" ] || die "ferrosa-memory.example.toml missing from the tarball; cannot seed $config"
+  cp "$template" "$config"
   log "wrote $config (EDIT IT — see below)"
 fi
 

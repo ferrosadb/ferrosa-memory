@@ -2,17 +2,20 @@
 # test-install.sh — the install test for install.sh.
 #
 # Runs the installer the way a user would (curl-equivalent: BASE_URL pointed at
-# a local file server over a locally built tarball) and asserts the effect:
-# the binaries land, run, the config template is written without clobbering an
-# existing one, and the configuration instructions name real files.
+# a file:// feed over a tarball staged by stage-release-tarball.sh) and asserts
+# the effect: the binaries land, run, the config template is written without
+# clobbering an existing one, and the configuration instructions name real
+# files.
 #
 # Usage:
 #   scripts/test-install.sh                       # build + test locally
-#   FERROSA_INSTALL_TARBALL=path scripts/test-install.sh   # use a given tarball
-#   FERROSA_INSTALL_VM=tart|linux scripts/test-install.sh  # run inside a VM
+#   FERROSA_INSTALL_TARBALL=dir FERROSA_INSTALL_VERSION=v FERROSA_INSTALL_TARGET=t \
+#     scripts/test-install.sh                     # test a feed already staged
 #
-# Inside a VM (the release gate), the same script runs with no arguments:
-# it expects the tarball and install.sh already copied in, or a BASE_URL.
+# The second form is what .github/workflows/release.yml runs on every target
+# before anything is published. Neither form covers resolving "latest", which
+# needs a real redirect; the release workflow checks that against the published
+# release.
 #
 # Exit 0 when every assertion holds.
 
@@ -30,34 +33,36 @@ if [ -z "$TARBALL" ]; then
   echo "test-install: building the release tarball (this is the CI path)"
   (cd "$REPO_ROOT" && cargo build --release -p ferrosa-memory-mcp -p fmem-cli) \
     || fail "release build"
-  target="$(uname -m | sed 's/arm64/aarch64/;s/x86_64/x86_64/')-unknown-$(uname -s | tr '[:upper:]' '[:lower:]' | sed 's/darwin/darwin/;s/linux/linux-musl/')"
-  stage="$WORK/stage"
-  mkdir -p "$stage/bin" "$stage/examples"
-  install -m 755 "$REPO_ROOT/target/release/ferrosa-memory-mcp" "$stage/bin/"
-  install -m 755 "$REPO_ROOT/target/release/fmem" "$stage/bin/" 2>/dev/null || true
-  cp "$REPO_ROOT"/config/*.toml "$stage/examples/" 2>/dev/null || true
+  # The name the installer will ask for on this machine: it always asks for
+  # musl on Linux, whatever libc this local build happens to link.
+  case "$(uname -s)" in
+    Darwin) target="$(uname -m | sed 's/arm64/aarch64/')-apple-darwin" ;;
+    Linux)  target="$(uname -m | sed 's/arm64/aarch64/')-unknown-linux-musl" ;;
+    *) fail "unsupported OS: $(uname -s)" ;;
+  esac
   version="vtest.$(date +%s)"
   asset="ferrosa-memory-${version}-${target}.tar.gz"
-  tar -czf "$WORK/$asset" -C "$stage" bin examples
-  (cd "$WORK" && shasum -a 256 "$asset" > SHA256SUMS 2>/dev/null || sha256sum "$asset" > SHA256SUMS)
-  echo "$version" > "$WORK/latest-version"
-  # The installer fetches $BASE_URL/releases/<asset>; lay the work dir out that way.
-  mkdir -p "$WORK/releases"
-  mv "$WORK/$asset" "$WORK/releases/"
-  mv "$WORK/SHA256SUMS" "$WORK/releases/"
-  TARBALL="$WORK"
+  # The installer fetches $BASE_URL/download/<version>/<asset>; stage it there.
+  feed="$WORK/download/$version"
+  bash "$REPO_ROOT/scripts/stage-release-tarball.sh" \
+    "$target" "$REPO_ROOT/target/release" "$version" "$feed" > /dev/null \
+    || fail "staging the tarball"
+  (cd "$feed" && { shasum -a 256 "$asset" > SHA256SUMS 2>/dev/null || sha256sum "$asset" > SHA256SUMS; }) \
+    || fail "writing SHA256SUMS"
 else
   version="${FERROSA_INSTALL_VERSION:?FERROSA_INSTALL_VERSION required with FERROSA_INSTALL_TARBALL}"
   target="${FERROSA_INSTALL_TARGET:?FERROSA_INSTALL_TARGET required with FERROSA_INSTALL_TARBALL}"
   asset="ferrosa-memory-${version}-${target}.tar.gz"
   # FERROSA_INSTALL_TARBALL is a directory laid out like the release feed:
-  # releases/<asset> + releases/SHA256SUMS (the layout the installer fetches).
-  mkdir -p "$WORK/releases"
-  [ -f "$TARBALL/releases/$asset" ] && cp "$TARBALL/releases/$asset" "$WORK/releases/" \
-    || fail "no $asset under $TARBALL/releases/"
-  [ -f "$TARBALL/releases/SHA256SUMS" ] && cp "$TARBALL/releases/SHA256SUMS" "$WORK/releases/" \
-    || fail "no SHA256SUMS under $TARBALL/releases/"
-  echo "$version" > "$WORK/latest-version"
+  # download/<version>/<asset> + download/<version>/SHA256SUMS.
+  feed="$WORK/download/$version"
+  mkdir -p "$feed"
+  [ -f "$TARBALL/download/$version/$asset" ] \
+    || fail "no $asset under $TARBALL/download/$version/"
+  cp "$TARBALL/download/$version/$asset" "$feed/"
+  [ -f "$TARBALL/download/$version/SHA256SUMS" ] \
+    || fail "no SHA256SUMS under $TARBALL/download/$version/"
+  cp "$TARBALL/download/$version/SHA256SUMS" "$feed/"
 fi
 pass "artifact ready: $asset"
 
@@ -83,15 +88,16 @@ pass "completion banner printed"
   || fail "ferrosa-memory-mcp --version failed: $(cat "$WORK/version.out")"
 pass "ferrosa-memory-mcp runs: $(head -1 "$WORK/version.out")"
 
-if [ -x "$prefix/bin/fmem" ]; then
-  "$prefix/bin/fmem" --help > /dev/null 2>&1 || fail "fmem --help failed"
-  pass "fmem CLI runs"
-fi
+[ -x "$prefix/bin/fmem" ] || fail "fmem not installed"
+"$prefix/bin/fmem" --help > /dev/null 2>&1 || fail "fmem --help failed"
+pass "fmem CLI runs"
 
 # --- 4. the config template: written, and never clobbering -----------------------
 config="$prefix/config/ferrosa-memory.toml"
 [ -f "$config" ] || fail "no config template written"
-pass "config template written"
+cmp -s "$config" "$REPO_ROOT/config/ferrosa-memory.example.toml" \
+  || fail "the config was not seeded from config/ferrosa-memory.example.toml"
+pass "config template written from ferrosa-memory.example.toml"
 
 echo "# my own config, do not touch" > "$config"
 FERROSA_MEMORY_BASE_URL="file://$WORK" \

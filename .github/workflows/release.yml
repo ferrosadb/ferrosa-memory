@@ -1,0 +1,242 @@
+name: Release
+
+# Builds the release tarballs and publishes them as this repository's GitHub
+# release assets, which is the feed scripts/install.sh installs from:
+#
+#   https://github.com/ferrosadb/ferrosa-memory/releases/latest
+#   https://github.com/ferrosadb/ferrosa-memory/releases/download/<tag>/<asset>
+#   https://github.com/ferrosadb/ferrosa-memory/releases/download/<tag>/SHA256SUMS
+#
+# Pushing a `v*` tag is the whole release procedure. A tag with a hyphen
+# (v1.2.3-rc.1) publishes a prerelease, which `latest` never resolves to; any
+# other tag becomes `latest`, so the README's curl command installs it.
+#
+# A pull request that touches the installer, the stager or this file runs the
+# same builds and the same install test on every target and publishes nothing,
+# so a change to the release path is proven before a tag depends on it.
+#
+# Everything runs on GitHub-hosted runners with no secrets but the job's own
+# GITHUB_TOKEN, and only the publish job can write.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - scripts/install.sh
+      - scripts/test-install.sh
+      - scripts/stage-release-tarball.sh
+
+permissions:
+  contents: read
+
+# One run per ref. A superseded pull-request run is cancelled; a tag's run
+# never is, so a release cannot be cut off half-uploaded.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      # Every target reports: a failure on one is not hidden behind the
+      # cancellation of the others.
+      fail-fast: false
+      matrix:
+        include:
+          # Each target builds natively, so the install test below runs the
+          # binaries it is about to ship. Standard runners are free on a
+          # public repository.
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The tag on a release; a name that can never be a release on a pull
+      # request. Read from the environment, never interpolated into a script.
+      - name: Resolve the version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT" = "push" ]; then
+            [ "$REF_TYPE" = "tag" ] || { echo "::error::a release needs a tag, got $REF_TYPE $REF_NAME"; exit 1; }
+            case "$REF_NAME" in
+              v[0-9]*) ;;
+              *) echo "::error::tag $REF_NAME is not a version (v<number>...)"; exit 1 ;;
+            esac
+            version="$REF_NAME"
+          else
+            version="v0.0.0-pr.${GITHUB_SHA:0:12}"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "version: $version"
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
+        with:
+          toolchain: "1.98.0"   # keep in sync with rust-toolchain.toml
+          targets: ${{ matrix.target }}
+
+      # musl-gcc compiles the C in the dependency tree (the vendored OpenSSL,
+      # aws-lc, ring) for the musl targets; cmake is aws-lc's build tool.
+      - name: Install the musl C toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools cmake
+
+      # No build cache: a released binary is compiled from this checkout and
+      # the locked dependency set, with nothing restored from an earlier run.
+      - name: Build
+        run: |
+          cargo build --release --locked --target "$TARGET" \
+            -p ferrosa-memory-mcp --bin ferrosa-memory-mcp \
+            -p fmem-cli --bin fmem
+
+      - name: The Linux binaries are static
+        if: runner.os == 'Linux'
+        run: |
+          for bin in ferrosa-memory-mcp fmem; do
+            desc="$(file "target/$TARGET/release/$bin")"
+            echo "$desc"
+            case "$desc" in
+              *"statically linked"*|*"static-pie linked"*) ;;
+              *) echo "::error::$bin is not a static binary"; exit 1 ;;
+            esac
+          done
+
+      - name: Stage the tarball
+        run: |
+          feed="dist/download/$VERSION"
+          bash scripts/stage-release-tarball.sh "$TARGET" "target/$TARGET/release" "$VERSION" "$feed"
+          # A one-line SHA256SUMS so the install test can verify this tarball;
+          # the publish job writes the real one over all four.
+          (cd "$feed" && { shasum -a 256 ./*.tar.gz 2>/dev/null || sha256sum ./*.tar.gz; } | sed 's#\./##' > SHA256SUMS)
+          cat "$feed/SHA256SUMS"
+
+      # The installer, run as a user runs it, against exactly this tarball.
+      - name: Install test
+        env:
+          FERROSA_INSTALL_TARBALL: ${{ github.workspace }}/dist
+          FERROSA_INSTALL_TARGET: ${{ matrix.target }}
+        run: FERROSA_INSTALL_VERSION="$VERSION" bash scripts/test-install.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarball-${{ matrix.target }}
+          path: dist/download/${{ env.VERSION }}/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # ── Publish: only for a tag, only after every target built and installed ──
+  publish:
+    name: Publish the release
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tarball-*
+          merge-multiple: true
+          path: dist
+
+      - name: Write SHA256SUMS over all four tarballs
+        working-directory: dist
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin \
+                        x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            [ -s "ferrosa-memory-$TAG-$target.tar.gz" ] \
+              || { echo "::error::missing ferrosa-memory-$TAG-$target.tar.gz"; exit 1; }
+          done
+          count=$(ls ferrosa-memory-*.tar.gz | wc -l)
+          [ "$count" -eq 4 ] || { echo "::error::expected 4 tarballs, found $count"; ls -la; exit 1; }
+          sha256sum ferrosa-memory-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      # gh uploads the assets to a draft and publishes it last, so `latest`
+      # never points at a release that is missing a tarball.
+      #
+      # An existing release is refused, not overwritten: replacing a published
+      # tarball changes its checksum under anyone who already recorded it. To
+      # redo a release, delete it and its tag and push a new tag.
+      - name: Create the GitHub release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::release $TAG already exists; its assets are not replaced. Push a new tag."
+            exit 1
+          fi
+          case "$TAG" in
+            *-*) channel=(--prerelease --latest=false) ;;
+            *)   channel=(--latest) ;;
+          esac
+          gh release create "$TAG" dist/ferrosa-memory-*.tar.gz dist/SHA256SUMS \
+            --verify-tag \
+            --title "Ferrosa Memory $TAG" \
+            --generate-notes \
+            "${channel[@]}"
+
+  # ── Verify: the README's command, against what was just published ─────────
+  verify:
+    name: Install from the release (${{ matrix.os }})
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ github.ref_name }}
+      INSTALLER: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/scripts/install.sh
+    steps:
+      - name: Install this tag
+        run: |
+          prefix="$RUNNER_TEMP/pinned"
+          curl -fsSL "$INSTALLER" | FERROSA_MEMORY_VERSION="$TAG" FERROSA_MEMORY_PREFIX="$prefix" bash
+          "$prefix/bin/ferrosa-memory-mcp" --version
+          "$prefix/bin/fmem" --help > /dev/null
+
+      # No version given, exactly as the README has it. A prerelease is never
+      # `latest`, so there is nothing to check for one.
+      - name: Install latest, and it is this tag
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          prefix="$RUNNER_TEMP/latest"
+          curl -fsSL "$INSTALLER" | FERROSA_MEMORY_PREFIX="$prefix" bash 2> install.err \
+            || { cat install.err >&2; exit 1; }
+          cat install.err >&2
+          grep -q "installing ferrosa-memory $TAG " install.err \
+            || { echo "::error::latest did not resolve to $TAG"; exit 1; }
+          "$prefix/bin/ferrosa-memory-mcp" --version
