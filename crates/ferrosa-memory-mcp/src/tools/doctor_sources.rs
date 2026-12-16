@@ -473,7 +473,7 @@ fn supervisor_jobs(system: &discovery::DiscoveredSystem) -> Vec<Job> {
         return jobs;
     }
     // A host with the job's files but no label may still run a systemd unit. The
-    // unit name is the convention install-memory.sh writes.
+    // unit name is the one systemd/ferrosa-memory.service is installed under.
     if cfg!(target_os = "linux")
         && let Ok(body) = run(
             "systemctl",

@@ -25,8 +25,8 @@
 //! The verdict at the end covers the three services this command installs: the
 //! `ferrosa-memory` and `forge` MCP servers (the coordinator) and the lifecycle
 //! hooks (the hook installer). The memory SKILL bundle is reported from the same
-//! plan, but it is installed by `docs/install-memory.sh`, and this command names
-//! that rather than claiming to have placed it: a setup that reports success for
+//! plan, but it is installed by copying `skills/` out of a ferrosa-memory
+//! checkout, and this command names that rather than claiming to have placed it: a setup that reports success for
 //! something it never wrote is how the last machine ended up broken.
 //!
 //! Nothing here needs the coordinator daemon or the app. The hook installer reads
@@ -61,8 +61,9 @@ const PYTHON: &str = "python3";
 /// Where a product install puts its binaries.
 const BIN_DIR: &str = ".ferrosa/bin";
 
-/// The installer that places the memory skill bundle: named, not run.
-const SKILLS_INSTALLER: &str = "docs/install-memory.sh";
+/// What places the memory skill bundle, run from a ferrosa-memory checkout:
+/// named, not run. The destination follows it.
+const SKILLS_COPY: &str = "cp -R skills/*";
 
 /// The coordinator's harness id for a harness whose name the hook installer
 /// spells differently.
@@ -390,9 +391,9 @@ fn verify(coordinator: &Path, home: &Path, harnesses: &[String]) -> Result<()> {
                 (*label, configured, describe_verified(key, service))
             })
             .collect();
-        // Skills are reported, never gated: `docs/install-memory.sh` owns them,
-        // and claiming otherwise here would be a success this command did not
-        // produce.
+        // Skills are reported, never gated: copying them from a checkout is
+        // the reader's step, and claiming otherwise here would be a success
+        // this command did not produce.
         let configured = statuses.iter().filter(|(label, ..)| *label != "skills");
         let okay = configured.clone().all(|(_, configured, _)| *configured);
         if !okay {
@@ -418,10 +419,11 @@ fn verify(coordinator: &Path, home: &Path, harnesses: &[String]) -> Result<()> {
 
     if !skills_absent.is_empty() {
         println!(
-            "skills: not installed for {}. This command does not install them; run:",
+            "skills: not installed for {}. This command does not install them; from a \
+             ferrosa-memory checkout, run:",
             skills_absent.join(", ")
         );
-        println!("  {SKILLS_INSTALLER} --skills-dir <that harness's skill directory>");
+        println!("  {SKILLS_COPY} <that harness's skill directory>/");
         println!();
     }
     if !incomplete.is_empty() {
@@ -534,7 +536,7 @@ fn describe_preview(key: &str, agent: &AgentPlan, service: Option<&ServiceState>
     match (key, service.current.as_str()) {
         ("skills", "on") => format!("configured ({path})"),
         ("skills", _) => {
-            format!("not configured — install with `{SKILLS_INSTALLER} --skills-dir {path}`")
+            format!("not configured — from a ferrosa-memory checkout, run `{SKILLS_COPY} {path}/`")
         }
         ("hooks", "on") => format!("configured ({path})"),
         ("hooks", _) => match HOOK_INSTALLER_NAMES.iter().find(|(id, _)| *id == agent.id) {

@@ -334,8 +334,9 @@ Nothing is written until it is confirmed. With no terminal attached, a run refus
 without --yes rather than reading EOF as consent.
 
 The last step re-reads every harness's configuration and exits non-zero when one of
-them is not configured. The skill bundle is installed by docs/install-memory.sh, not
-by this command, and the report says so rather than claiming it.")]
+them is not configured. The skill bundle is installed by copying skills/ out of a
+ferrosa-memory checkout, not by this command, and the report says so rather than
+claiming it.")]
     Harness {
         #[command(subcommand)]
         command: HarnessCommand,
