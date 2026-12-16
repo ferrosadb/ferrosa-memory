@@ -62,7 +62,9 @@ Choose one setup path. Do not mix the quick install with a source checkout unles
 
 ### Quick install
 
-Use the installer for the fastest single-user setup on a machine without an existing checkout. It installs the prebuilt `ferrosa-memory-mcp` server and the `fmem` CLI from this repository's latest release into `~/.ferrosa-memory`, writes a config template at `~/.ferrosa-memory/config/ferrosa-memory.toml` (an existing one is kept), and prints the MCP configuration for Claude Code, Codex and any stdio client:
+This file onboards the open-source Ferrosa Memory, installed from this repository's releases or built from its source.
+
+Use the installer for the fastest single-user setup on a machine without an existing checkout. It installs the prebuilt open-source `ferrosa-memory-mcp` server and the `fmem` CLI from this repository's latest release into `~/.ferrosa-memory`, writes a config template at `~/.ferrosa-memory/config/ferrosa-memory.toml` (an existing one is kept), and prints the MCP configuration for Claude Code, Codex and any stdio client:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ferrosadb/ferrosa-memory/main/scripts/install.sh | bash

@@ -258,15 +258,19 @@ See [`skills/README.md`](skills/README.md).
 
 ## Install
 
+This repository is the open-source Ferrosa Memory, and this is how to install
+it: a prebuilt binary from this repository's releases, or a
+[build from source](#build-and-run-from-source). Both give you the same code.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ferrosadb/ferrosa-memory/main/scripts/install.sh | bash
 ```
 
-That installs the free, standalone memory service — the `ferrosa-memory-mcp`
-server and the `fmem` CLI — from a checksum-verified release tarball into
-`~/.ferrosa-memory`, writes a config template, and prints exactly which files
-to edit to connect your MCP services. Nothing else is installed: no VMs, no
-product components.
+That installs the open-source build — the `ferrosa-memory-mcp` server and the
+`fmem` CLI, compiled from this repository at the release's tag — from a
+checksum-verified release tarball into `~/.ferrosa-memory`, writes a config
+template, and prints exactly which files to edit to connect your MCP services.
+Nothing else is installed.
 
 Supported: macOS (Apple silicon and Intel) and Linux (x86_64 and aarch64; the
 binaries are static musl, so they run on glibc systems too). The tarballs are
