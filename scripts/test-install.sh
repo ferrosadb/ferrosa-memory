@@ -114,10 +114,10 @@ for needle in "$config" "ferrosa-memory-mcp" "contact_points"; do
 done
 pass "configuration instructions name the config, the binary, and contact_points"
 
-# The instructions must NOT promise private-repo things.
+# The instructions describe the open-source build and nothing outside it.
 if grep -qiE "ferrosa-memory-private|trust_zone|cohort|connector" "$WORK/install.err"; then
-  fail "instructions leak private-repo concepts"
+  fail "instructions name something that is not in the open-source build"
 fi
-pass "instructions are free-tier only"
+pass "instructions describe the open-source build only"
 
 echo "test-install: ALL CHECKS PASSED"

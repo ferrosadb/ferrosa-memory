@@ -1,7 +1,8 @@
 # Ferrosa Memory MCP server systemd user-unit template (Linux).
 #
-# install-memory.sh copies this file to ~/.config/systemd/user/ferrosa-memory.service
-# and runs:
+# scripts/install.sh does not register a service. To run the server under
+# systemd, copy this file to ~/.config/systemd/user/ferrosa-memory.service,
+# check its paths against your install, and run:
 #
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now ferrosa-memory.service

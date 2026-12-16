@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# install.sh — Ferrosa Memory: the free, standalone memory service.
+# install.sh — installs the open-source Ferrosa Memory.
 #
 #   curl -fsSL https://raw.githubusercontent.com/ferrosadb/ferrosa-memory/main/scripts/install.sh | bash
 #
 # Installs the ferrosa-memory-mcp server and the fmem CLI from a published
 # release tarball, writes a config template, and prints exactly which files
-# to edit to connect your MCP services. It installs nothing else: no VMs, no
-# product components, no private-repo artifacts. (The full product install is
-# install-full.sh, not documented here.)
+# to edit to connect your MCP services. It installs nothing else. The binaries
+# are built from this repository at the release's tag, so they are the same
+# code a source build gives you.
 #
 # The tarballs are this repository's GitHub release assets, published by
 # .github/workflows/release.yml when a version tag is pushed:
@@ -145,7 +145,7 @@ esac
 cat >&2 <<EOF
 
 ────────────────────────────────────────────────────────────────────────────
-Ferrosa Memory $VERSION installed to $PREFIX
+Ferrosa Memory $VERSION (open source) installed to $PREFIX
 
 NEXT: configure your MCP services. Two files.
 

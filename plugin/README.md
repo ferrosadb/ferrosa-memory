@@ -109,8 +109,7 @@ and how to fix it.
 ## One source per skill
 
 `skills/<name>` at the repository root stays the source of the three memory
-skills, because the release tarball, `install-memory.sh` and `fmem doctor` read
-it. The plugin needs real files (a harness installs the plugin directory alone,
+skills, because `fmem doctor` reads it. The plugin needs real files (a harness installs the plugin directory alone,
 and refuses a symlinked source), so `plugin/ferrosa-memory/skills/<name>` is a
 copy, and `crates/fmem-cli/tests/plugin.rs` fails if any file differs. When D15
 retires those readers, move the skills here and delete the copies.
