@@ -238,10 +238,13 @@ with recall held at **1.00**.
 ## Skills
 
 The [`skills/`](skills/) directory ships portable agent **skills** (slash-command
-playbooks) that the installer copies into your agent skill directory
-(`~/.claude/skills/` by default; `--no-skills` to opt out). A same-named entry that is a
-symlink is warned about and skipped — pass `--replace-symlinked-skills` to replace it
-with the released snapshot instead:
+playbooks). The installer does not install them; copy them into your agent skill
+directory from a checkout (`~/.claude/skills/` for Claude Code), as
+[`skills/README.md`](skills/README.md) describes:
+
+```sh
+cp -R skills/* ~/.claude/skills/
+```
 
 - `/memory-session-start` — restore context (`check_intentions` + `hybrid_search`) at session start
 - `/set-foresight` — declare a time-bounded fact
@@ -271,7 +274,18 @@ this repository's [release assets](https://github.com/ferrosadb/ferrosa-memory/r
 built and published by `.github/workflows/release.yml` when a version tag is
 pushed. Pin a version or move the install root with `FERROSA_MEMORY_VERSION`
 and `FERROSA_MEMORY_PREFIX`. Build from source instead? See
-[Development](#development) below.
+[Build and run from source](#build-and-run-from-source) below.
+
+**You also need a Ferrosa database.** Ferrosa Memory stores everything in one,
+and the config template points at `localhost:9042`. The installer does not
+install it. To run one locally:
+
+```sh
+curl -fsSL https://www.ferrosa.ai/install.sh | bash
+```
+
+That installer has no Intel macOS build; on an Intel Mac, point
+`contact_points` at a Ferrosa instance on another machine.
 
 ### Configure your MCP services
 
@@ -320,11 +334,12 @@ Verify:
 ~/.ferrosa-memory/bin/fmem doctor
 ```
 
-For an auth-protected shared HTTP deployment, do not replace the generated
-`~/.ferrosa/config/http-auth.toml` with the repository example — the installed
-config and the auth file must carry one matching per-install tenant. The
-published templates are available without a source checkout at
-`~/.ferrosa-memory/share/`.
+For an auth-protected shared HTTP deployment, the installer puts the published
+templates in `~/.ferrosa-memory/share/`, so no source checkout is needed. It
+does not generate an auth file. Copy `ferrosa-memory-http.toml` and
+`http-auth.toml` into `~/.ferrosa-memory/config/`, set `server.auth_file` to the
+copied `http-auth.toml`, and replace its seeded principals: their passwords are
+published in the template.
 
 ## Configuration
 
@@ -419,7 +434,7 @@ crates/
   ferrosa-memory-eval/   Evaluation runner and scenarios
 ddl/                     CQL schema definitions
 examples/                Config file templates
-skills/                  Portable agent skills (installed by install-memory.sh)
+skills/                  Portable agent skills (copy into your agent skill directory)
 docs/                    Guides (recall-quality.md), brand assets, operations
 scripts/                 install.sh (the curl installer), its test, the release tarball stager
 ```
@@ -452,6 +467,33 @@ The design is grounded in recent work on recursive language models, agent memory
 Citations for the underlying research are listed above.
 
 ## Development
+
+### Build and run from source
+
+You need `rustup` (it installs the toolchain `rust-toolchain.toml` pins), a C
+compiler, `cmake` and `perl` (OpenSSL and aws-lc are compiled from source), and
+a Ferrosa database to point at (see [Install](#install)).
+
+```sh
+git clone https://github.com/ferrosadb/ferrosa-memory.git
+cd ferrosa-memory
+cargo build --release -p ferrosa-memory-mcp -p fmem-cli
+
+# The server reads --config <path>, then FERROSA_MEMORY_CONFIG, then
+# ./ferrosa-memory.toml, then ~/.config/ferrosa/memory.toml.
+mkdir -p ~/.config/ferrosa
+cp config/ferrosa-memory.example.toml ~/.config/ferrosa/memory.toml
+$EDITOR ~/.config/ferrosa/memory.toml      # [ferrosa] contact_points
+
+target/release/ferrosa-memory-mcp --version
+target/release/ferrosa-memory-mcp          # serves MCP over stdio
+target/release/fmem doctor
+```
+
+Point your agent's MCP config at `target/release/ferrosa-memory-mcp`, as in
+[Configure your MCP services](#configure-your-mcp-services).
+
+### Checks
 
 ```sh
 # Format, lint, test

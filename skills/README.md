@@ -7,39 +7,32 @@ agent that loads `SKILL.md`-style skills, e.g. Pi).
 
 ## Installation
 
-The [`install-memory.sh`](../docs/install-memory.sh) installer copies these into your
-agent skill directory (`~/.claude/skills/` by default) automatically:
+Copy them into your agent skill directory from a source checkout
+(`~/.claude/skills/` for Claude Code):
 
 ```sh
-curl -fsSL https://www.ferrosa.ai/install-memory.sh | bash
+git clone https://github.com/ferrosadb/ferrosa-memory.git
+cp -R ferrosa-memory/skills/* ~/.claude/skills/
 ```
 
-Skip skill installation with `--no-skills`, or point it elsewhere with
-`--skills-dir <path>`. A same-named entry that is a **symlink** is left alone and
-warned about rather than replaced — it is usually your own catalog linked into the
-skill directory, and swapping the link for a snapshot would detach your harness from
-that source. Pass `--replace-symlinked-skills` to replace such a link with the
-released snapshot instead.
+The binary installer ([`scripts/install.sh`](../scripts/install.sh)) installs the
+server and the `fmem` CLI only. It does not install skills and takes no flags.
 
-To install manually from a source checkout:
-
-```sh
-cp -R skills/* ~/.claude/skills/
-```
+`cp -R` copies through a same-named entry that is a **symlink** into whatever the
+link points at. Such a link is usually your own catalog linked into the skill
+directory, so check for one before copying (`ls -l ~/.claude/skills`).
 
 Then invoke a skill in your agent with `/<name>` (e.g. `/set-foresight`).
 
 ## One source, many mirrors
 
-`skills/` **in this repo is the canonical copy.** The release tarball carries it
-verbatim and [`install-memory.sh`](../docs/install-memory.sh) copies it into the agent skill
-directory, **replacing** any same-named plain directory it finds there (a same-named
-symlink is warned about and skipped, unless `--replace-symlinked-skills` is passed).
-Two rules follow:
+`skills/` **in this repo is the canonical copy.** The release tarball does not
+carry it and no installer copies it: the copy in an agent skill directory is one
+somebody made by hand from a checkout. Two rules follow:
 
 - **Edit here first.** The installed copy is downstream of this tree, not a peer. A copy
   that is older *here* than on a machine silently downgrades that machine the next time
-  the package is installed, because the installer deletes and re-copies.
+  somebody copies this tree over it.
 - **Compare mirrors by hash, never by eye.** Other trees carry copies of these skills (a
   research catalog, usually symlinked into `~/.claude/skills` and `~/.codex/skills`, and
   other worktrees of this repo at older commits). Hash every file on both sides

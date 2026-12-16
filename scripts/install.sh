@@ -156,7 +156,11 @@ NEXT: configure your MCP services. Two files.
        contact_points = ["localhost:9042"]
        keyspace = "agent_memory"
 
-   Then start it:
+   No Ferrosa instance yet? This installer does not install one. Get it with:
+
+       curl -fsSL https://www.ferrosa.ai/install.sh | bash
+
+   Then start the memory server:
 
        $PREFIX/bin/ferrosa-memory-mcp        # stdio, or
        FERROSA_MEMORY_CONFIG=$config $PREFIX/bin/ferrosa-memory-mcp
