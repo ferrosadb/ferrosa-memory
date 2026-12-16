@@ -56,23 +56,25 @@ Native binaries + local filesystem storage for the quickest single-user setup, D
 
 ---
 
-## Phase 1 — Hosted quick install or source checkout
+## Phase 1 — Quick install or source checkout
 
-Choose one setup path. Do not mix the hosted bootstrap command with a source checkout unless the user explicitly wants both.
+Choose one setup path. Do not mix the quick install with a source checkout unless the user explicitly wants both.
 
-### Hosted quick install
+### Quick install
 
-Use the hosted bootstrap for the fastest single-user setup on a machine without an existing checkout. The script is published from `ferrosadb.com`; it is **not** a file that should already exist in this repository checkout. It installs the prebuilt binaries, downloads this onboarding file, **installs the LLM-harness hooks** (session-start / recall / turn-finalization), optionally clones or updates the public repos, offers to pull the Nomic embedding model, and then hands the user to the selected LLM harness for the `onboard me` flow:
+Use the installer for the fastest single-user setup on a machine without an existing checkout. It installs the prebuilt `ferrosa-memory-mcp` server and the `fmem` CLI from this repository's latest release into `~/.ferrosa-memory`, writes a config template at `~/.ferrosa-memory/config/ferrosa-memory.toml` (an existing one is kept), and prints the MCP configuration for Claude Code, Codex and any stdio client:
 
 ```bash
-curl -fsSL https://www.ferrosa.ai/setup-memory.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ferrosadb/ferrosa-memory/main/scripts/install.sh | bash
 ```
 
-The hosted `setup-memory.sh` uses this `ONBOARDING.md` as its source of truth for skills, hints, hooks, prompts, runtime choices, credentials, and ports. It does **not** require cloning either repo: hook installation works without a checkout by fetching the self-contained hook installer pinned to the release tag. Useful flags: `--no-clone` (skip the source checkout), `--harness auto|all|codex|claude|hermes|pi|generic`, `--mcp-url <url>`, `--no-hooks` (skip hook install), `--no-nomic`, `--no-hermes`.
+That is all it installs. It takes no flags; `FERROSA_MEMORY_VERSION` pins a release and `FERROSA_MEMORY_PREFIX` moves the install root. It does **not** install:
 
-Supported harnesses: **Codex**, **Claude** (Desktop/Code), **Hermes**, and **Pi** ([pi.dev](https://pi.dev)). `--harness auto` detects which are installed and wires each. Codex/Claude/Hermes integrate by patching their hook config files; **Pi** has no hook-config file — instead the installer drops a self-loading TypeScript extension at `~/.pi/agent/extensions/ferrosa-memory.ts` that calls the same recall/ingest hooks on Pi's `before_agent_start` and `agent_end` lifecycle events. Remove it (or run `--no-hooks`) to disable.
+- **the Ferrosa database** the config points at (`localhost:9042`). Install it first with `curl -fsSL https://www.ferrosa.ai/install.sh | bash`;
+- **the LLM-harness hooks** (session-start / recall / turn-finalization) or the **skills**. Those come from a source checkout: see the next section;
+- **the Nomic embedding model**. Pull it yourself when the user chose Nomic embeddings.
 
-> Note: there are **two** scripts named `setup.sh`. The hosted `https://www.ferrosa.ai/setup.sh` installs only the **Ferrosa database** binary. The repo-local `./setup.sh` (below) is the **contributor** harness installer and exists only inside a source checkout. The hosted `setup-memory.sh` is what end users run; it does not depend on the repo-local `./setup.sh`.
+> Note: there are **two** scripts named `setup.sh`. The hosted `https://www.ferrosa.ai/setup.sh` installs only the **Ferrosa database** binary. The repo-local `./setup.sh` (below) is the **contributor** harness installer and exists only inside a source checkout.
 
 ### Source checkout setup
 
@@ -164,39 +166,31 @@ Install missing prerequisites with the OS package manager. Do not invent one-siz
 
 ### Option A: minimal native binaries
 
-Use this for the smallest single-user setup. It avoids Compose and S3-compatible object storage. Run Ferrosa Database and Ferrosa Memory directly from the prebuilt binaries installed by `setup.sh` / `setup-memory.sh`.
+Use this for the smallest single-user setup. It avoids Compose and S3-compatible object storage. Run Ferrosa Database and Ferrosa Memory directly from the prebuilt binaries: `setup.sh` installs the database under `~/.ferrosa`, and `scripts/install.sh` installs Ferrosa Memory under `~/.ferrosa-memory`.
 
 ```bash
 ~/.ferrosa/bin/ferrosa --version
-~/.ferrosa/bin/ferrosa-memory-mcp --help
+~/.ferrosa-memory/bin/ferrosa-memory-mcp --version
 ```
 
-If the hosted setup scripts were not used, install both directly. The memory
-script installs the binary **and** the harness hooks without a checkout
-(`--no-clone` skips only the optional source clone, not the hooks):
+If they are not installed yet, install both:
 
 ```bash
 curl -fsSL https://www.ferrosa.ai/setup.sh | bash -s -- --no-service --no-password
-curl -fsSL https://www.ferrosa.ai/setup-memory.sh | bash -s -- --no-clone --no-nomic --no-hermes
+curl -fsSL https://raw.githubusercontent.com/ferrosadb/ferrosa-memory/main/scripts/install.sh | bash
 ```
 
-To (re)install the harness hooks by themselves — e.g. after switching harnesses
-— the simplest path is to re-run `setup-memory.sh` (it is idempotent). To run
-the installer directly, fetch **both** of its self-contained files (the wrappers
-reference the turn hook by path, so it must live somewhere stable) pinned to
-your installed version `$VER`:
+The memory installer does not install the harness hooks. To install them — or
+to reinstall them after switching harnesses — run the hook installer from a
+source checkout:
 
 ```bash
-VER=$(curl -fsSL https://www.ferrosa.ai/LATEST | tr -d '[:space:]')
-RAW="https://raw.githubusercontent.com/ferrosadb/ferrosa-memory-private/${VER}"
-DEST="$HOME/.ferrosa/share/ferrosa-memory"
-mkdir -p "$DEST/scripts/hooks"
-curl -fsSL "$RAW/scripts/install-agent-hooks.py"            -o "$DEST/scripts/install-agent-hooks.py"
-curl -fsSL "$RAW/scripts/hooks/ferrosa-memory-turn-hook.py" -o "$DEST/scripts/hooks/ferrosa-memory-turn-hook.py"
-( cd "$DEST" && python3 scripts/install-agent-hooks.py --harness auto --mcp-url http://127.0.0.1:18765/mcp )
+git clone https://github.com/ferrosadb/ferrosa-memory.git
+cd ferrosa-memory
+python3 scripts/install-agent-hooks.py --harness auto --mcp-url http://127.0.0.1:18765/mcp
 ```
 
-A native setup still needs a Ferrosa node listening on CQL and graph ports, plus a Ferrosa Memory config pointing at those ports. Both setup scripts drop example configs at `~/.ferrosa/config/{ferrosa,ferrosa-memory}.toml`. Keep data under the user-selected data directory, for example:
+A native setup still needs a Ferrosa node listening on CQL and graph ports, plus a Ferrosa Memory config pointing at those ports. `setup.sh` drops the database config at `~/.ferrosa/config/ferrosa.toml`; the memory installer writes `~/.ferrosa-memory/config/ferrosa-memory.toml`. Keep data under the user-selected data directory, for example:
 
 ```text
 ~/data/ferrosa-memory/native/node1
