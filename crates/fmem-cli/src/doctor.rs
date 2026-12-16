@@ -104,9 +104,9 @@ const ENTRY_KEY: &str = "ferrosa-memory";
 /// The bundled skills, by directory name.
 ///
 /// This is the product's own bundle (`skills/` in the source tree), not a second
-/// copy of `ferrosa-coordinator`'s harness knowledge: the coordinator installs
-/// them through `docs/install-memory.sh`, and this is the list that script
-/// copies. `bundled_skills_match_the_source_tree` fails if the two drift.
+/// copy of `ferrosa-coordinator`'s harness knowledge: these are the directories
+/// a `cp -R skills/*` from a checkout places.
+/// `bundled_skills_match_the_source_tree` fails if the two drift.
 pub const BUNDLED_SKILLS: &[&str] = &[
     "consolidate-wrapup",
     "defer",
@@ -1640,12 +1640,13 @@ fn skills_link(agent: &Agent, home: &Path) -> Finding {
     }
     let remedy = if dir.is_dir() {
         format!(
-            "run `docs/install-memory.sh --skills-dir {}`",
+            "from a ferrosa-memory checkout, run `cp -R skills/* {}/`",
             dir.display()
         )
     } else {
         format!(
-            "{} does not exist; run `docs/install-memory.sh --skills-dir {}`",
+            "{} does not exist; from a ferrosa-memory checkout, run `mkdir -p {} && cp -R skills/* {}/`",
+            dir.display(),
             dir.display(),
             dir.display()
         )

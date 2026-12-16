@@ -3,8 +3,8 @@
 //! what keep it from drifting from them.
 //!
 //! - Its memory skills are byte copies of `skills/<name>`. `skills/` stays the
-//!   source because the release tarball, `install-memory.sh` and `fmem doctor`
-//!   read it; the plugin needs real files because a harness installs the plugin
+//!   source because `fmem doctor` reads it and a checkout is where skills are
+//!   copied from; the plugin needs real files because a harness installs the plugin
 //!   directory alone. A copy that differs fails here, so it cannot drift.
 //! - Both manifests carry the workspace version (`.semver-bump.toml` bumps all
 //!   three together).

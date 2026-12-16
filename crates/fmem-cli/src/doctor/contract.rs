@@ -459,8 +459,8 @@ fn skills_fix(harness: &str, agent: Option<&Agent>, context: &FixContext) -> Fix
         ),
         (Some(dir), None) => Fix::manual(format!(
             "Install the Ferrosa skills into {}: this machine has no services-package skill \
-             bundle to copy from, so run `docs/install-memory.sh --skills-dir {}` from a \
-             ferrosa-memory checkout",
+             bundle to copy from, so run `cp -R skills/* {}/` from a ferrosa-memory \
+             checkout",
             dir.display(),
             dir.display()
         )),

@@ -28,15 +28,13 @@ LAUNCHD = REPO_ROOT / "launchd"
 CONSUMERS = [
     "scripts/install-launch-agent.sh",
     "scripts/install-launch-agent-mcp.sh",
-    "docs/install-memory.sh",
     ".github/scripts/stage-release-tarball.sh",
 ]
 
-# The three that write a plist and must prove the substitution happened.
+# The two that write a plist and must prove the substitution happened.
 INSTALLERS = [
     "scripts/install-launch-agent.sh",
     "scripts/install-launch-agent-mcp.sh",
-    "docs/install-memory.sh",
 ]
 
 

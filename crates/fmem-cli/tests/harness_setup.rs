@@ -446,14 +446,14 @@ fn an_absent_skill_bundle_is_reported_with_the_command_that_installs_it() {
     let printed = ok(&output);
 
     // This command does not install skills; it must say so plainly and name the
-    // installer that does, rather than leaving a gap the reader has to notice.
+    // command that does, rather than leaving a gap the reader has to notice.
     let line = line_naming(&printed, "skills");
     assert!(
         line.contains("not configured"),
         "an absent skill bundle must not read as configured: {line}"
     );
     assert!(
-        line.contains("install-memory.sh"),
+        line.contains("cp -R skills/*"),
         "the skills line must name the command that installs them: {line}"
     );
 }
