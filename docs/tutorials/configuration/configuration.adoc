@@ -128,7 +128,8 @@ On Linux:
 include::steps.sh[tag=ollama-linux]
 ----
 
-Download the model. This takes some minutes:
+Download the model. The first line waits until Ollama answers. The download takes some
+minutes:
 
 [source,bash,timeout=1800]
 ----
