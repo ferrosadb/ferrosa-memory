@@ -9,7 +9,7 @@
 //!   is also how much text has to follow before a part is finished.
 //! - **Edits in finished parts.** [`Sealed::digest`] covers all of them. They
 //!   are compared with it when the log changed without growing, when they are
-//!   short (64 parts), and otherwise once at the next full check.
+//!   short (64 parts), and otherwise at the next full check.
 //!   Until then only the first bytes and the last ones ([`Sealed::seam`]) are
 //!   looked at, which tells a rotated log from one that was appended to. When
 //!   anything differs the log is read from its start.
@@ -142,7 +142,7 @@ impl LogReader {
             } else if !grew || sealed.bytes <= COMPARE_AT_ONCE {
                 comparing = Some(Comparison::default());
             } else if let Some(comparing) = &mut comparing {
-                comparing.again = true;
+                comparing.again |= comparing.at.parts > 0;
             } else {
                 sealed.unverified = true;
             }
@@ -269,11 +269,17 @@ fn readable(bytes: &[u8]) -> String {
 }
 
 /// Where the part that begins `window` ends: after its last line, or, when it
-/// is one long line, before its last character, which may not be all there.
+/// is one long line, after a word in its second half, so that the word is found.
+/// Without one it ends before its last character, which may not be all there.
 fn part_end(window: &[u8]) -> usize {
     let line = window.iter().rposition(|b| *b == b'\n').map(|at| at + 1);
+    let word = || {
+        let last = window.iter().rposition(u8::is_ascii_whitespace);
+        last.filter(|at| *at >= window.len() / 2).map(|at| at + 1)
+    };
     let character = || window.iter().rposition(|b| b & 0xC0 != 0x80);
-    line.or_else(character)
+    line.or_else(word)
+        .or_else(character)
         .filter(|end| *end > 0)
         .unwrap_or(window.len())
 }
@@ -424,11 +430,17 @@ mod tests {
     }
 
     #[test]
-    fn a_part_ends_at_a_line_or_between_characters() {
+    fn a_part_ends_at_a_line_a_word_or_between_characters() {
         assert_eq!(part_end(b"ab\ncd"), 3);
         assert_eq!(part_end("abé".as_bytes()), 2);
         assert_eq!(part_end(&"abé".as_bytes()[..3]), 2);
         assert_eq!(part_end(b"\x80\x80"), 2);
+        assert_eq!(part_end(b"ab cd ef"), 6);
+        assert_eq!(
+            part_end(b"a bcdefgh"),
+            8,
+            "a word at the start leaves a tiny part"
+        );
         assert_eq!(part_end(b"a"), 1);
         assert_eq!(part_end(b""), 0);
     }
