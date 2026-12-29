@@ -1,0 +1,40 @@
+# cargo-deny configuration for the model servers. The same policy as the root
+# deny.toml, with this workspace's own Git sources.
+[advisories]
+yanked = "deny"
+ignore = []
+
+[licenses]
+private = { ignore = true }
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    # xxhash-rust, through the tokenizer. Permissive, like MIT.
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    # colored, through the tokenizer. Used unmodified.
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+allow-wildcard-paths = true
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Pinned by revision in gliner/Cargo.toml.
+allow-git = [
+    "https://github.com/ferrosadb/gliner2-rs",
+    "https://github.com/ferrosadb/gliner25-rs",
+]

@@ -1,0 +1,10 @@
+[package]
+name = "fxhash"
+version = "0.2.1"
+description = "The one type ptr_hash takes from fxhash, from a maintained crate"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustc-hash = "2.1"
