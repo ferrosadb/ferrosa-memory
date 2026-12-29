@@ -48,7 +48,7 @@ memory skills, and a test fails when they differ, so a change here means copying
 
 | Skill | What it does |
 |-------|--------------|
-| [`memory-session-start`](memory-session-start/SKILL.md) | Restore working context (`check_intentions` + `hybrid_search`) at session start, before reading files. |
+| [`memory-session-start`](memory-session-start/SKILL.md) | Restore working context (`check` + `search`) at session start, before reading files. |
 | [`set-foresight`](set-foresight/SKILL.md) | Declare a time-bounded fact / temporary constraint (`valid_from` / `valid_until`) so search surfaces it only while valid. |
 | [`consolidate-wrapup`](consolidate-wrapup/SKILL.md) | Force a consolidation pass (edges, scenes, profiles) at the end of a session. |
 

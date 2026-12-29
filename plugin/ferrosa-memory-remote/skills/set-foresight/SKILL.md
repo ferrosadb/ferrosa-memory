@@ -38,9 +38,9 @@ an open-ended bound. Returns the new `fact_id`.
 
 ## Retrieving it
 
-Nothing special is required: a normal `hybrid_search` surfaces active foresight facts
-(labeled `result_type: "foresight"`, with a `valid until …` hint) ranked alongside
-other results. A fact whose window has passed — or hasn't started — is filtered out
+`search` returns active foresight facts (labeled `result_type: "foresight"`, with a
+`valid until …` hint) next to other results, if the server gives them a weight. They have
+none until someone runs `fmem tune set fusion.foresight_weight=1.6`. A fact whose window has passed — or hasn't started — is filtered out
 automatically.
 
 ## Notes
@@ -48,5 +48,5 @@ automatically.
 - Foresight facts are session-scoped. Pass `session_id` to scope to a specific session.
 - Validity is evaluated at *now*. (Parameterized "as-of T" time-travel queries are a
   future extension.)
-- Pairs with [`memory-session-start`](../memory-session-start/SKILL.md) — active
-  foresight surfaces automatically when you restore context.
+- Pairs with [`memory-session-start`](../memory-session-start/SKILL.md) — the search there
+  can return active foresight facts.

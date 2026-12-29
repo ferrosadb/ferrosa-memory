@@ -16,7 +16,7 @@
     "server_url": {
       "type": "string",
       "title": "Memory server URL",
-      "description": "The memory server's MCP endpoint, such as https://memory.example.com/mcp or http://127.0.0.1:18765/mcp. The MCP server and the hooks both use it.",
+      "description": "The memory server's MCP endpoint, such as https://memory.example.com/mcp or http://127.0.0.1:8765/mcp. The MCP server and the hooks both use it.",
       "required": true
     },
     "authorization": {
