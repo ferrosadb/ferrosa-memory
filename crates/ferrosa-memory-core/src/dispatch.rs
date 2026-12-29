@@ -10261,76 +10261,6 @@ async fn handle_system_describe<S: crate::storage::Storage>(
 /// Propose (no `forget_token`): searches candidates, returns a signed token +
 /// blast radius, mutates nothing. Confirm (`forget_token` + `confirm: true`):
 /// retracts (default, reversible) or hard-deletes the explicitly selected ids.
-async fn collect_forget_dependent_authority_targets<S: crate::storage::Storage>(
-    storage: &S,
-    ctx: &crate::types::TenantContext,
-    token: &crate::forget::ForgetToken,
-    selected_ids: &[uuid::Uuid],
-) -> Result<HashSet<uuid::Uuid>, (i32, String)> {
-    let selected = selected_ids.iter().copied().collect::<HashSet<_>>();
-    let mut dependents = HashSet::new();
-    for candidate in token
-        .candidates
-        .iter()
-        .filter(|candidate| selected.contains(&candidate.object_id))
-    {
-        let inbound = storage
-            .typed_edge_list_to(ctx, candidate.session_id, candidate.object_id)
-            .await
-            .map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
-        for edge in inbound {
-            if !selected.contains(&edge.src_id) {
-                dependents.insert(edge.src_id);
-            }
-        }
-    }
-    Ok(dependents)
-}
-
-async fn apply_forget_authority<S: crate::storage::Storage>(
-    storage: &S,
-    ctx: &crate::types::TenantContext,
-    token: &crate::forget::ForgetToken,
-    forgotten: &[crate::forget::ForgottenItem],
-    dependent_ids: &HashSet<uuid::Uuid>,
-) -> Result<Value, (i32, String)> {
-    let sessions = token
-        .candidates
-        .iter()
-        .map(|candidate| (candidate.object_id, candidate.session_id))
-        .collect::<HashMap<_, _>>();
-    let mut forgotten_updated = Vec::new();
-    for item in forgotten {
-        let session_id = sessions
-            .get(&item.id)
-            .copied()
-            .unwrap_or_else(uuid::Uuid::nil);
-        set_memory_authority(storage, ctx, item.id, session_id, Some(-1.0), Some(0.0)).await?;
-        forgotten_updated.push(item.id);
-    }
-
-    let mut dependent_updated = Vec::new();
-    for dependent_id in dependent_ids {
-        set_memory_authority(
-            storage,
-            ctx,
-            *dependent_id,
-            uuid::Uuid::nil(),
-            Some(-0.35),
-            None,
-        )
-        .await?;
-        dependent_updated.push(*dependent_id);
-    }
-    dependent_updated.sort_unstable();
-
-    Ok(serde_json::json!({
-        "forgotten_hard_negative": forgotten_updated,
-        "dependents_demoted": dependent_updated,
-        "dependent_reputation": -0.35
-    }))
-}
-
 async fn handle_forget<S: crate::storage::Storage>(
     args: Value,
     storage: &S,
@@ -10388,11 +10318,6 @@ async fn handle_forget<S: crate::storage::Storage>(
             .get("actor")
             .and_then(|v| v.as_str())
             .unwrap_or(ctx.session_origin.as_str());
-        let authority_token = crate::forget::decode(token_str, key, cfg.token_ttl_seconds, now)
-            .map_err(|e| (INVALID_PARAMS, e.to_string()))?;
-        let dependent_authority_targets =
-            collect_forget_dependent_authority_targets(storage, ctx, &authority_token, &selected)
-                .await?;
         let result = crate::forget::confirm(
             storage,
             ctx,
@@ -10410,27 +10335,17 @@ async fn handle_forget<S: crate::storage::Storage>(
         )
         .await
         .map_err(|e| (INVALID_PARAMS, e.to_string()))?;
-        // A passage of a monitored folder has no authority to lower.
-        let (passages, items): (Vec<_>, Vec<_>) = result
+        // The next check of the folder drops other copies of a forgotten passage.
+        if result
             .forgotten
             .iter()
-            .cloned()
-            .partition(|item| item.outcome == crate::forget::PASSAGE_FORGOTTEN);
-        if !passages.is_empty() {
+            .any(|item| item.outcome == crate::forget::PASSAGE_FORGOTTEN)
+        {
             ask_folders_to_look(session);
         }
-        let authority = apply_forget_authority(
-            storage,
-            ctx,
-            &authority_token,
-            &items,
-            &dependent_authority_targets,
-        )
-        .await?;
         let mut value =
             serde_json::to_value(result).map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
         if let Some(obj) = value.as_object_mut() {
-            obj.insert("authority".into(), authority);
             obj.insert(
                 "hint".into(),
                 Value::String(
@@ -10539,7 +10454,7 @@ async fn handle_restore_forgotten<S: crate::storage::Storage>(
         "restored": restored,
         "entity_id": entity_id.to_string(),
         "hint": if restored {
-            "Entity restored to its prior state. Note: edges removed at forget time are not auto-recreated in v1."
+            "Entity restored to its prior state, with its links, facts and search ranking."
         } else {
             "No active retraction found for this entity (already restored, never retracted, or purged)."
         }

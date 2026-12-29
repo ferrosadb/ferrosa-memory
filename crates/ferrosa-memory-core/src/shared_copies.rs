@@ -103,13 +103,13 @@ const SWEEP_BATCH_ROWS: usize = 5_000;
 /// Progress through a paged read. A backend that hands back the cursor it was
 /// given would never finish, so that is an error.
 #[derive(Default)]
-struct Pages {
-    cursor: Option<PageCursor>,
-    finished: bool,
+pub(crate) struct Pages {
+    pub(crate) cursor: Option<PageCursor>,
+    pub(crate) finished: bool,
 }
 
 impl Pages {
-    fn advance(&mut self, next: Option<PageCursor>) -> anyhow::Result<()> {
+    pub(crate) fn advance(&mut self, next: Option<PageCursor>) -> anyhow::Result<()> {
         anyhow::ensure!(
             next.is_none() || next != self.cursor,
             "paged read returned the cursor it was given"
