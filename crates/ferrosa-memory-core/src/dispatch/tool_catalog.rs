@@ -48,8 +48,6 @@ pub enum CatalogSurface {
     LegacyToolsList,
     /// Modern MCP `tools/list`.
     ModernToolsList,
-    /// Operator/workbench HTTP catalog.
-    Operator,
 }
 
 /// Server-selected visibility policy for one catalog request.
@@ -60,8 +58,6 @@ pub enum CatalogVisibility {
     Tier1,
     /// Complete public discovery surface.
     Full,
-    /// Authenticated operator discovery surface.
-    Operator,
 }
 
 /// Typed catalog failure with machine-readable recovery fields.
@@ -153,9 +149,7 @@ impl CatalogQuery {
             }
         };
         let mut detail = match args.get("detail").and_then(Value::as_str) {
-            None if matches!(surface, CatalogSurface::AllTools | CatalogSurface::Operator) => {
-                CatalogDetail::Compact
-            }
+            None if matches!(surface, CatalogSurface::AllTools) => CatalogDetail::Compact,
             None => CatalogDetail::Schema,
             Some("compact") => CatalogDetail::Compact,
             Some("schema") => CatalogDetail::Schema,
@@ -662,7 +656,7 @@ fn encoded_len(surface: CatalogSurface, page: &Value) -> Result<usize, CatalogEr
             add_modern_envelope(result, false)
         }
         CatalogSurface::ModernToolsList => add_modern_envelope(page.clone(), true),
-        CatalogSurface::LegacyToolsList | CatalogSurface::Operator => page.clone(),
+        CatalogSurface::LegacyToolsList => page.clone(),
     };
     serde_json::to_vec(&result)
         .map(|bytes| bytes.len())

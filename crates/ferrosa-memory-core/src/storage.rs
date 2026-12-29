@@ -184,17 +184,6 @@ pub enum TextScanStop {
     Deadline,
 }
 
-/// Outcome of a bounded, tenant-wide count of entities per session partition.
-#[derive(Debug, Default)]
-pub struct SessionCountScan {
-    /// Entity rows per session id, every state included.
-    pub counts: std::collections::BTreeMap<Uuid, usize>,
-    /// Rows read.
-    pub rows_scanned: usize,
-    /// `Some` when the scan stopped on its budget with rows left unread.
-    pub stopped: Option<TextScanStop>,
-}
-
 /// Outcome of a bounded enumeration of one tenant's entity partitions.
 #[derive(Debug, Default, Clone)]
 pub struct SessionPartitionScan {
@@ -690,32 +679,6 @@ pub trait Storage: Send + Sync {
                 budget,
             )
             .await
-        }
-    }
-
-    /// Count this tenant's entity rows per session partition, bounded by
-    /// `budget`, reading only the session id.
-    ///
-    /// Used to find partitions earlier server processes stranded
-    /// ([`crate::legacy_sessions`]). The default composes
-    /// [`Storage::entity_list_all`], fine for in-memory stores; the CQL backend
-    /// pages a one-column projection.
-    fn entity_session_counts(
-        &self,
-        ctx: &TenantContext,
-        budget: TextScanBudget,
-    ) -> impl std::future::Future<Output = anyhow::Result<SessionCountScan>> + Send {
-        async move {
-            let mut scan = SessionCountScan::default();
-            for entry in self.entity_list_all(ctx).await? {
-                if scan.rows_scanned >= budget.max_rows {
-                    scan.stopped = Some(TextScanStop::RowBudget);
-                    break;
-                }
-                scan.rows_scanned += 1;
-                *scan.counts.entry(entry.session_id).or_insert(0) += 1;
-            }
-            Ok(scan)
         }
     }
 
@@ -2592,47 +2555,6 @@ pub trait Storage: Send + Sync {
         session_id: Uuid,
     ) -> impl std::future::Future<Output = anyhow::Result<Option<ConsolidationRun>>> + Send;
 
-    /// Whether note-share records are durably persisted by this backend.
-    /// In-memory test stores deliberately return false; the CQL backend
-    /// overrides this and implements the four persistence operations below.
-    fn note_share_persistence_enabled(&self) -> bool {
-        false
-    }
-
-    fn note_share_persist(
-        &self,
-        _owner_account_id: Uuid,
-        _share: &crate::note_share::NoteShare,
-    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send {
-        async { anyhow::bail!("note-share persistence is unavailable") }
-    }
-
-    fn note_share_load(
-        &self,
-        _share_id: Uuid,
-    ) -> impl std::future::Future<
-        Output = anyhow::Result<Option<(Uuid, crate::note_share::NoteShare)>>,
-    > + Send {
-        async { anyhow::bail!("note-share persistence is unavailable") }
-    }
-
-    fn note_share_audit_read(
-        &self,
-        _share_id: Uuid,
-        _recipient_account_id: Uuid,
-        _result: &str,
-    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send {
-        async { anyhow::bail!("note-share persistence is unavailable") }
-    }
-
-    fn note_share_revoke_durable(
-        &self,
-        _share_id: Uuid,
-        _owner_account_id: Uuid,
-    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send {
-        async { anyhow::bail!("note-share persistence is unavailable") }
-    }
-
     // --- Tenant registry (ddl/073_tenant_registry.cql) ---
     //
     // Cross-tenant by design: the registry is the list of tenants, so these
@@ -2671,15 +2593,6 @@ pub trait Storage: Send + Sync {
     {
         async { anyhow::bail!("bounded tenant registry paging is unavailable") }
     }
-
-    /// Replace a `legacy` kind with the control plane's kind, conditionally:
-    /// `true` only when the row was `legacy` and now has `to`. No other kind
-    /// ever changes.
-    fn tenant_registry_promote_legacy(
-        &self,
-        tenant_id: Uuid,
-        to: crate::tenant_registry::TenantKind,
-    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
 
     /// Record that an adoption pass completed.
     fn tenant_registry_mark_adoption(
@@ -2746,7 +2659,6 @@ pub fn preserve_decision(
 #[cfg(any(test, feature = "mock-storage"))]
 pub mod mock {
     use super::*;
-    use crate::http::OperatorQuerySurface;
     use crate::types::{ConsolidationRequestState, DecayZone, FoldStatus};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2990,8 +2902,7 @@ pub mod mock {
         /// The deadline and breaker every fulltext leg runs under.
         pub fulltext_guard: crate::fulltext_guard::FulltextGuard,
         /// Test hook: storage calls that are SLOW but succeed, keyed by leg
-        /// (`entity_ann`, `context_ann`, `document_ann`,
-        /// `entity_session_counts`). Lets a test check that a search's timing
+        /// (`entity_ann`, `context_ann`, `document_ann`). Lets a test check that a search's timing
         /// breakdown attributes the delay to the leg that caused it. Use with
         /// a paused tokio clock so the delay costs virtual time only.
         pub leg_delay: std::sync::Mutex<HashMap<&'static str, std::time::Duration>>,
@@ -3197,48 +3108,6 @@ pub mod mock {
     impl MockStorage {
         pub fn new() -> Self {
             Self::default()
-        }
-    }
-
-    impl OperatorQuerySurface for MockStorage {
-        async fn cql_query_passthrough(
-            &self,
-            _ctx: &TenantContext,
-            query: &str,
-            limit: usize,
-        ) -> anyhow::Result<serde_json::Value> {
-            if query.trim().is_empty() {
-                anyhow::bail!("query must not be empty");
-            }
-            Ok(serde_json::json!({
-                "query": query,
-                "columns": ["value"],
-                "rows": [{"value": format!("limit:{limit}")}],
-                "count": 1,
-                "total_rows": 1,
-                "truncated": false,
-                "source": "mock-cql",
-            }))
-        }
-
-        async fn sparql_query_passthrough(
-            &self,
-            _ctx: &TenantContext,
-            query: &str,
-            limit: usize,
-        ) -> anyhow::Result<serde_json::Value> {
-            if query.trim().is_empty() {
-                anyhow::bail!("query must not be empty");
-            }
-            Ok(serde_json::json!({
-                "query": query,
-                "columns": ["value"],
-                "rows": [{"value": format!("limit:{limit}")}],
-                "count": 1,
-                "total_rows": 1,
-                "truncated": false,
-                "source": "mock-sparql",
-            }))
         }
     }
 
@@ -5376,22 +5245,6 @@ pub mod mock {
                 rows: selected.into_values().cloned().collect(),
                 next,
             })
-        }
-
-        async fn tenant_registry_promote_legacy(
-            &self,
-            tenant_id: Uuid,
-            to: crate::tenant_registry::TenantKind,
-        ) -> anyhow::Result<bool> {
-            self.tenant_registry_fault().await?;
-            let mut registry = self.tenant_registry.lock().await;
-            match registry.get_mut(&tenant_id) {
-                Some(row) if row.kind == crate::tenant_registry::TenantKind::Legacy => {
-                    row.kind = to;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            }
         }
 
         async fn tenant_registry_mark_adoption(

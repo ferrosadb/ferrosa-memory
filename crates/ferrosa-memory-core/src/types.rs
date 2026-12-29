@@ -756,23 +756,6 @@ pub struct AuditEntry {
     pub target_id: String,
     pub session_id: Uuid,
     pub created_at: jiff::Timestamp,
-    /// The acting user behind a gateway request, from its signed assertion
-    /// (migration 74). `None` for tenant principals and stdio, whose rows
-    /// carry no actor, exactly as before.
-    #[serde(default)]
-    pub actor: Option<AuditActor>,
-}
-
-/// Who acted, as the gateway's signed assertion names them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditActor {
-    /// `account:<uuid>`, or the system actor's name.
-    pub sub: String,
-    pub device: Option<String>,
-    /// `user`, `system:indexer` or `system:registrar`.
-    pub act: String,
-    pub assertion_jti: Uuid,
-    pub assertion_iss: String,
 }
 
 // ─── Tool usage logging ────────────────────────────────────────

@@ -1672,8 +1672,7 @@ mod tests {
             MemoryRemote, RemotePolicyFact, RemoteStub, TeachingItem, TeachingPacket,
         };
         use crate::storage::{
-            ClusterInfo, EdgeCountSnapshot, SessionCountScan, SessionPartitionScan, TextScan,
-            TextScanBudget,
+            ClusterInfo, EdgeCountSnapshot, SessionPartitionScan, TextScan, TextScanBudget,
         };
         use crate::types::{
             AliasEntry, ApplicationRevision, ApplicationRevisionAppend,
@@ -1727,10 +1726,6 @@ mod tests {
         }
 
         impl Storage for GatedStorage {
-            fn note_share_persistence_enabled(&self) -> bool {
-                self.inner.note_share_persistence_enabled()
-            }
-
             async fn edge_co_occurs(
                 &self,
                 ctx: &TenantContext,
@@ -1800,7 +1795,6 @@ mod tests {
                 entity_find_phonetic(ctx: &TenantContext, session_id: Uuid, name: &str) -> anyhow::Result<Vec<EntityEntry>>;
                 entity_find_content_fts(ctx: &TenantContext, session_id: Uuid, query: &str, k: usize) -> anyhow::Result<Vec<EntityEntry>>;
                 entity_text_scan_bounded(ctx: &TenantContext, session_id: Uuid, query: &str, cap: usize, budget: TextScanBudget) -> anyhow::Result<TextScan>;
-                entity_session_counts(ctx: &TenantContext, budget: TextScanBudget) -> anyhow::Result<SessionCountScan>;
                 entity_session_partitions(ctx: &TenantContext, budget: TextScanBudget, progress_every: usize, progress: &mut (dyn FnMut(&SessionPartitionScan) + Send)) -> anyhow::Result<SessionPartitionScan>;
                 entity_find_by_exact_name(ctx: &TenantContext, session_id: Uuid, name: &str, entity_type: &str) -> anyhow::Result<Option<EntityEntry>>;
                 entity_find_by_exact_name_any_session(ctx: &TenantContext, name: &str, entity_type: &str) -> anyhow::Result<Option<EntityEntry>>;
@@ -1979,15 +1973,10 @@ mod tests {
                 consolidation_request_stream_pending(ctx: TenantContext, tx: tokio::sync::mpsc::Sender<anyhow::Result<Uuid>>) -> ();
                 consolidation_run_insert(ctx: &TenantContext, run: &ConsolidationRun) -> anyhow::Result<()>;
                 consolidation_run_get_latest(ctx: &TenantContext, session_id: Uuid) -> anyhow::Result<Option<ConsolidationRun>>;
-                note_share_persist(_owner_account_id: Uuid, _share: &crate::note_share::NoteShare) -> anyhow::Result<()>;
-                note_share_load(_share_id: Uuid) -> anyhow::Result<Option<(Uuid, crate::note_share::NoteShare)>>;
-                note_share_audit_read(_share_id: Uuid, _recipient_account_id: Uuid, _result: &str) -> anyhow::Result<()>;
-                note_share_revoke_durable(_share_id: Uuid, _owner_account_id: Uuid) -> anyhow::Result<bool>;
                 tenant_registry_insert_if_absent(entry: &crate::tenant_registry::TenantRegistration) -> anyhow::Result<crate::tenant_registry::RegistryInsert>;
                 tenant_registry_get(tenant_id: Uuid) -> anyhow::Result<Option<crate::tenant_registry::TenantRegistration>>;
                 tenant_registry_list() -> anyhow::Result<Vec<crate::tenant_registry::TenantRegistration>>;
                 tenant_registry_page(_cursor: Option<crate::tenant_registry::RegistryCursor>, _page_size: usize) -> anyhow::Result<crate::tenant_registry::RegistryPage>;
-                tenant_registry_promote_legacy(tenant_id: Uuid, to: crate::tenant_registry::TenantKind) -> anyhow::Result<bool>;
                 tenant_registry_mark_adoption(adoption: &str, tenants_seen: usize, now: jiff::Timestamp) -> anyhow::Result<()>;
             }
         }

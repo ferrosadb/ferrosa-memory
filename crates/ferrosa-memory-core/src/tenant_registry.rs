@@ -1,7 +1,7 @@
 //! The memory server's tenant registry.
 //!
 //! Last revised: 2026-10-15
-//! Last changed: Introduced (enterprise memory tenants, phase M1).
+//! Last changed: Introduced (tenants as rows, not only auth-file entries).
 //!
 //! Before this module a tenant was implicit: "the auth principals ARE the
 //! tenant list", and a consolidation worker started only for a tenant some
@@ -21,8 +21,8 @@
 //!
 //! Every tenant an auth-file principal names is registered as
 //! [`TenantKind::Legacy`] / [`TenantStatus::Active`] with `INSERT … IF NOT
-//! EXISTS`, so adoption never overwrites a registration made by the control
-//! plane (a later `kind`, or an `archived` status). Adoption runs on every
+//! EXISTS`, so adoption never overwrites a registration made any other way (its
+//! `kind`, or an `archived` status). Adoption runs on every
 //! replica, on every start and after every auth-file reload, and is idempotent;
 //! the `tenant_registry_adoption` marker row records that it ran. Nothing is
 //! moved or re-keyed: a tenant's data is found by `tenant_id` exactly as before.
@@ -78,10 +78,10 @@ pub enum RegistryError {
 
 /// What kind of tenant a registration is.
 ///
-/// The control plane owns the kind (`personal | org | group | security_domain`).
-/// [`TenantKind::Legacy`] marks a tenant adopted from the auth file, whose kind
-/// the memory server cannot know; a later registration may replace it with a
-/// real kind, and nothing else may change a kind.
+/// Whoever registers a tenant states its kind (`personal | org | group |
+/// security_domain`). [`TenantKind::Legacy`] marks a tenant adopted from the auth
+/// file, whose kind the memory server cannot know. The server never changes a
+/// kind once a row exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TenantKind {
     Personal,
@@ -203,7 +203,7 @@ pub struct AdoptionReport {
 /// adoption marker.
 ///
 /// Idempotent and safe to run on two replicas at once: each registration is an
-/// insert-if-absent, so a tenant registered by the control plane, or archived,
+/// insert-if-absent, so a tenant already registered with its own kind, or archived,
 /// keeps its row.
 pub async fn adopt_auth_file_tenants<S: Storage + ?Sized>(
     storage: &S,
@@ -388,7 +388,7 @@ impl RegistrySync {
                         error = %format_args!("{error:#}"),
                         auth_file_tenants = auth_tenants.len(),
                         "tenant registry unreadable: only auth-file tenants get consolidation \
-                         workers until it recovers; tenants registered by the gateway are NOT \
+                         workers until it recovers; tenants registered any other way are NOT \
                          being consolidated on this replica"
                     );
                 }
@@ -658,26 +658,6 @@ impl CqlTenantRegistry {
         Ok(RegistryInsert { applied, current })
     }
 
-    /// `UPDATE … SET kind = ? IF kind = 'legacy'`: the only kind change the
-    /// registry allows, conditional so it cannot race another registration.
-    pub async fn promote_legacy(&self, tenant_id: Uuid, to: TenantKind) -> anyhow::Result<bool> {
-        let query = format!(
-            "UPDATE {}.tenant_registry SET kind = ? WHERE tenant_id = ? IF kind = 'legacy'",
-            self.keyspace
-        );
-        #[allow(deprecated)]
-        let result = self
-            .session
-            .query_unpaged(query, (to.as_str().to_string(), tenant_id))
-            .await?;
-        let col_map = build_col_map(result.col_specs());
-        let rows = result.rows_or_empty();
-        let row = rows.first().ok_or_else(|| {
-            anyhow::anyhow!("tenant_registry promotion of {tenant_id} returned no [applied] row")
-        })?;
-        cql_get(row, &col_map, "[applied]")
-    }
-
     pub async fn get(&self, tenant_id: Uuid) -> anyhow::Result<Option<TenantRegistration>> {
         let query = format!(
             "SELECT {COLUMNS} FROM {}.tenant_registry WHERE tenant_id = ?",
@@ -822,7 +802,7 @@ mod tests {
     }
 
     /// The CQL insert must be conditional: an unconditional upsert would let
-    /// adoption overwrite the control plane's kind or an archived status.
+    /// adoption overwrite a registered kind or an archived status.
     #[test]
     fn the_cql_registration_insert_never_overwrites() {
         let query = insert_if_absent_query("agent_memory");
@@ -908,8 +888,8 @@ mod tests {
         assert_eq!(marker.tenants_seen, 2);
     }
 
-    /// Adoption must never overwrite a registration it did not make: the
-    /// control plane's kind and an archived status both survive it.
+    /// Adoption must never overwrite a registration it did not make: its
+    /// kind and an archived status both survive.
     #[tokio::test]
     async fn adoption_leaves_an_existing_registration_untouched() {
         let storage = MockStorage::new();
@@ -925,7 +905,7 @@ mod tests {
                     kind,
                     status,
                     registered_at: at(0),
-                    registered_by: "gateway:registrar".into(),
+                    registered_by: "test:registrar".into(),
                 })
                 .await
                 .unwrap();
@@ -984,7 +964,7 @@ mod tests {
                     kind: TenantKind::Personal,
                     status,
                     registered_at: at(0),
-                    registered_by: "gateway:registrar".into(),
+                    registered_by: "test:registrar".into(),
                 })
                 .await
                 .unwrap();
@@ -1022,7 +1002,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adoption_marker_denial_does_not_hide_readable_gateway_registrations() {
+    async fn adoption_marker_denial_does_not_hide_readable_registrations() {
         let storage = MockStorage::new();
         let auth = Uuid::new_v4();
         let registered = Uuid::new_v4();
@@ -1032,7 +1012,7 @@ mod tests {
                 kind: TenantKind::Org,
                 status: TenantStatus::Active,
                 registered_at: at(0),
-                registered_by: "gateway:registrar".into(),
+                registered_by: "test:registrar".into(),
             })
             .await
             .unwrap();
@@ -1055,7 +1035,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .registered_by,
-            "gateway:registrar"
+            "test:registrar"
         );
     }
 
@@ -1278,7 +1258,7 @@ mod tests {
                 kind: TenantKind::Org,
                 status: TenantStatus::Active,
                 registered_at: at(0),
-                registered_by: "gateway:registrar".into(),
+                registered_by: "test:registrar".into(),
             })
             .await
             .unwrap();

@@ -124,7 +124,7 @@
   },
   {
     "name": "describe",
-    "description": "Read-only, management-safe self-description of this ferrosa-memory server (contract ferrosa-memory.system.describe.v1): identity, runtime health, redacted effective config, dependent-store health, live ferrosa cluster info (queried from the CQL system tables), summary memory statistics, schema drift, binary/release state, capabilities, and allowed management actions.\n\nCALL WHEN: A management client (e.g. Ferrosa Workbench) discovers or is pointed at this endpoint and needs the authoritative cluster descriptor instead of inferring it from local files. Secrets are never returned; their key paths appear under configuration.redactedKeys.\nCost: ~10-3000ms (bounded dependency probes).",
+    "description": "Read-only, management-safe self-description of this ferrosa-memory server (contract ferrosa-memory.system.describe.v1): identity, runtime health, redacted effective config, dependent-store health, live ferrosa cluster info (queried from the CQL system tables), summary memory statistics, schema drift, binary/release state, capabilities, and allowed management actions.\n\nCALL WHEN: A management client discovers or is pointed at this endpoint and needs the authoritative cluster descriptor instead of inferring it from local files. Secrets are never returned; their key paths appear under configuration.redactedKeys.\nCost: ~10-3000ms (bounded dependency probes).",
     "inputSchema": {
       "properties": {
         "caller": {

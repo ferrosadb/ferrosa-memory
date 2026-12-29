@@ -62,18 +62,17 @@ pub struct ReloadOutcome {
 struct AuthFile {
     #[serde(default)]
     principal: Vec<AuthPrincipal>,
-    /// A `[gateway_assertion]` section is coordinator configuration. It is
-    /// parsed only so that [`FileAuthValidator::load`] can refuse the file
-    /// loudly by name; nothing here verifies an assertion.
-    #[serde(default)]
-    gateway_assertion: Option<toml::Value>,
+    /// Every other top-level key. Nothing here reads one, so
+    /// [`FileAuthValidator::load`] names them in a warning instead of dropping
+    /// them unseen.
+    #[serde(flatten)]
+    unread: std::collections::BTreeMap<String, toml::Value>,
 }
 
 /// One `[[principal]]`.
 ///
-/// `kind` absent or `"tenant"`: a tenant principal, bound to `tenant_id` —
-/// every pre-existing auth file, unchanged. `kind = "gateway"` is coordinator
-/// configuration, refused by name in [`FileAuthValidator::load`].
+/// `kind` absent or `"tenant"`: a tenant principal, bound to `tenant_id`. Any
+/// other kind is refused by name in [`FileAuthValidator::load`].
 #[derive(Debug, Deserialize)]
 struct AuthPrincipal {
     username: String,
@@ -120,7 +119,7 @@ fn auth_file_mode(path: &str) -> AuthFileMode {
 /// Warn, once per load, when the auth file is open to other users.
 ///
 /// Warned rather than refused: installs made before provisioning created it
-/// 0600 (t_d57b3a65) have a 0644 file, and refusing would stop their server
+/// 0600 have a 0644 file, and refusing would stop their server
 /// from starting. `ferrosa-memory provision-tenant` tightens it.
 #[cfg(unix)]
 fn warn_if_readable_by_others(path: &str) {
@@ -157,18 +156,17 @@ struct LoadedAuth {
 #[derive(Debug, Clone)]
 struct PrincipalRecord {
     password_sha256: String,
-    /// Every principal that survives loading is a tenant principal: a
-    /// `kind = "gateway"` entry is refused by [`FileAuthValidator::load`].
+    /// Every principal that survives loading is a tenant principal: any other
+    /// kind is refused by [`FileAuthValidator::load`].
     tenant: Uuid,
 }
 
 impl FileAuthValidator {
     /// Every distinct tenant this server is configured to serve, sorted.
     ///
-    /// These are the tenant principals' tenants. A gateway principal names no
-    /// tenant; the tenants it reaches come from the tenant registry
-    /// ([`crate::tenant_registry`]). Background work that needs a tenant has to
-    /// ask here or there rather than invent one.
+    /// These are the tenants the auth file names. The tenant registry
+    /// ([`crate::tenant_registry`]) can hold more. Background work that needs a
+    /// tenant has to ask here or there rather than invent one.
     pub fn tenants(&self) -> Vec<Uuid> {
         let guard = self.read_state();
         Self::tenant_ids(&guard.principals)
@@ -264,15 +262,14 @@ impl FileAuthValidator {
         let parsed: AuthFile =
             toml::from_str(&raw).map_err(|e| AuthError::AuthFileLoad(e.to_string()))?;
 
-        // The public server serves local principals: a gateway credential is
-        // coordinator territory, and an auth file that names one is refused
-        // loudly rather than silently dropping the principal it describes.
-        if parsed.gateway_assertion.is_some() {
-            return Err(AuthError::AuthFileLoad(
-                "this server serves local principals only; a [gateway_assertion] section is \
-                 coordinator configuration and is not accepted here"
-                    .into(),
-            ));
+        let unread = unread_keys(&parsed);
+        if !unread.is_empty() {
+            tracing::warn!(
+                path,
+                keys = ?unread,
+                "auth file has top-level keys this server does not read; only its \
+                 [[principal]] entries decide who may call"
+            );
         }
         let mut principals = HashMap::new();
         for principal in parsed.principal {
@@ -319,14 +316,15 @@ fn principal_tenant(principal: &AuthPrincipal) -> Result<Uuid, String> {
                 .ok_or_else(|| format!("principal {name:?} has no tenant_id"))?;
             Uuid::parse_str(raw).map_err(|e| format!("principal {name:?} tenant_id: {e}"))
         }
-        Some("gateway") => Err(format!(
-            "this server serves local principals only; a kind = \"gateway\" principal \
-             ({name:?}) is coordinator configuration and is not accepted here"
-        )),
         Some(other) => Err(format!(
-            "principal {name:?} has unknown principal kind {other:?} (expected tenant or gateway)"
+            "principal {name:?} has unknown principal kind {other:?} (expected tenant)"
         )),
     }
+}
+
+/// The top-level keys of an auth file that nothing reads.
+fn unread_keys(file: &AuthFile) -> Vec<&str> {
+    file.unread.keys().map(String::as_str).collect()
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -527,57 +525,54 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// A gateway credential is coordinator configuration: the file is refused
-    /// by name, never loaded with the principal silently dropped. Dropping it
-    /// would leave an operator's file describing a principal that no request
-    /// can ever authenticate as, and nothing in the logs to say so.
+    /// A principal of a kind this server does not serve is refused by name,
+    /// never loaded with the principal silently dropped. Dropping it would
+    /// leave an operator's file describing a principal that no request can ever
+    /// authenticate as, and nothing in the logs to say so.
     #[test]
-    fn a_gateway_principal_in_the_auth_file_is_refused_by_name() {
+    fn a_principal_of_an_unknown_kind_is_refused_by_name() {
         let path = std::env::temp_dir().join(format!("fmem-auth-{}.toml", Uuid::new_v4()));
         std::fs::write(
             &path,
-            "[[principal]]\nusername = \"gw\"\npassword_sha256 = \"00\"\n\
-             kind = \"gateway\"\n",
+            "[[principal]]\nusername = \"svc\"\npassword_sha256 = \"00\"\n\
+             kind = \"service\"\n",
         )
         .unwrap();
         let error = FileAuthValidator::from_path(path.to_str().unwrap())
-            .expect_err("a gateway principal must be refused");
+            .expect_err("a principal of an unknown kind must be refused");
         let message = error.to_string();
         assert!(
-            message.contains("local principals only") && message.contains("gateway"),
-            "the refusal must name the shape it refused: {message}"
+            message.contains("svc")
+                && message.contains("service")
+                && message.contains("expected tenant"),
+            "the refusal must name the principal, its kind and the kind accepted: {message}"
         );
         std::fs::remove_file(&path).ok();
     }
 
-    /// A `[gateway_assertion]` section is refused even beside otherwise valid
-    /// tenant principals: a server that ignored it would accept the credentials
-    /// and then have no way to verify the assertions the file describes.
+    /// An auth file with a section this server does not read still serves its
+    /// principals, and the section is named rather than dropped unseen.
     #[test]
-    fn a_gateway_assertion_section_is_refused_even_with_valid_tenants() {
-        let path = std::env::temp_dir().join(format!("fmem-auth-{}.toml", Uuid::new_v4()));
-        std::fs::write(
-            &path,
-            format!(
-                "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"00\"\n\
-                 tenant_id = \"{}\"\n\n\
-                 [gateway_assertion]\nissuer = \"gateway:e\"\naudience = \"memory:c\"\n",
-                Uuid::new_v4()
-            ),
-        )
-        .unwrap();
-        let error = FileAuthValidator::from_path(path.to_str().unwrap())
-            .expect_err("a [gateway_assertion] section must be refused");
-        let message = error.to_string();
-        assert!(
-            message.contains("gateway_assertion") && message.contains("local principals only"),
-            "the refusal must name the section and the reason: {message}"
+    fn an_unread_section_is_named_and_the_principals_still_load() {
+        let tenant = Uuid::new_v4();
+        let body = format!(
+            "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"{}\"\n\
+             tenant_id = \"{tenant}\"\n\n\
+             [delegation]\nissuer = \"x\"\n",
+            sha256_hex("s3cret")
         );
+        let parsed: AuthFile = toml::from_str(&body).unwrap();
+        assert_eq!(unread_keys(&parsed), ["delegation"]);
+
+        let path = std::env::temp_dir().join(format!("fmem-auth-{}.toml", Uuid::new_v4()));
+        std::fs::write(&path, body).unwrap();
+        let v = FileAuthValidator::from_path(path.to_str().unwrap()).unwrap();
+        assert_eq!(v.validate("alice", "s3cret"), Some(tenant));
+        assert_eq!(v.validate("alice", "wrong"), None);
         std::fs::remove_file(&path).ok();
     }
 
-    /// A tenant principal is served as its tenant and nothing else: the
-    /// kind = "gateway" path used to be a second, un-tenant'd identity here.
+    /// A tenant principal is served as its tenant and nothing else.
     #[test]
     fn a_tenant_principal_validates_to_its_tenant() {
         let tenant = Uuid::new_v4();

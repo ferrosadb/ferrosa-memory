@@ -19,7 +19,7 @@
 //! but it is not a safe one to do automatically: `entity_put` stamps
 //! `created_at` with the current time, `entity_by_tag` and the other
 //! projections are keyed by session, typed edges live in the old partition,
-//! and the sync listener replicates rows by their full key. A read-side
+//! and a replica of these rows is keyed by their full key. A read-side
 //! adoption changes no stored byte, is recomputed (so idempotent) on every
 //! process start, and can be removed without leaving anything behind.
 //!
@@ -75,14 +75,6 @@ use uuid::Uuid;
 
 use crate::storage::{SessionPartitionScan, Storage, TextScanBudget, TextScanStop};
 use crate::types::TenantContext;
-
-/// Most entity rows a request-path discovery ([`tenant_wide_filter`]) reads
-/// for one tenant.
-pub const DISCOVERY_MAX_ROWS: usize = 500_000;
-
-/// Wall-clock allowance for a request-path discovery ([`tenant_wide_filter`])
-/// in one tenant.
-pub const DISCOVERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Most stranded partitions one search reads. Each adds one round trip per
 /// enabled search leg, so this bounds the extra fan-out; the partitions with
@@ -686,115 +678,6 @@ fn log_discovery_finished(registry: &LegacySessionRegistry, tenant_id: Uuid, att
     );
 }
 
-/// Most tenant partitions one desktop-app retrieval reads.
-///
-/// The desktop app and its local AI speak for the tenant's owner, not for one
-/// MCP client, so they read every partition the tenant has, not just one
-/// session's. Each partition adds a round trip per search leg, so the fan-out
-/// is bounded; the partitions with the most entities are kept and the cut is
-/// logged.
-pub const MAX_TENANT_SESSIONS: usize = 32;
-
-/// Choose the partitions a tenant-wide read covers from `(session_id, entity
-/// count)` pairs, excluding the two the search scope already reads (the tenant
-/// global sentinel and nil). Pure so the policy is testable without a store.
-pub fn select_tenant_sessions(
-    counts: &BTreeMap<Uuid, usize>,
-    tenant_id: Uuid,
-) -> (Vec<Uuid>, usize) {
-    let global = crate::scope::tenant_global_session_uuid(tenant_id);
-    let mut sessions: Vec<(Uuid, usize)> = counts
-        .iter()
-        .filter(|(sid, _)| **sid != global && !sid.is_nil())
-        .map(|(sid, n)| (*sid, *n))
-        .collect();
-    sessions.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let omitted = sessions.len().saturating_sub(MAX_TENANT_SESSIONS);
-    sessions.truncate(MAX_TENANT_SESSIONS);
-    (sessions.into_iter().map(|(sid, _)| sid).collect(), omitted)
-}
-
-/// A search filter that reads the whole tenant: the caller's session, the
-/// tenant global partition and nil (scope `Both`), plus every other partition
-/// the tenant has, up to [`MAX_TENANT_SESSIONS`].
-///
-/// This is for callers that are the tenant owner's own surface (the desktop
-/// app's local AI). It is bounded by the tenant: every partition comes from
-/// [`Storage::entity_session_counts`], which is scoped to `ctx.tenant_id`, and
-/// every read that follows is keyed by `(tenant_id, session_id)`. Another
-/// tenant's partitions are never discovered and cannot be read.
-///
-/// The scan is bounded by [`DISCOVERY_MAX_ROWS`] and [`DISCOVERY_DEADLINE`];
-/// hitting either, or the session cap, is logged at WARN and returned as a
-/// note. A storage failure is returned to the caller, which must say so.
-pub async fn tenant_wide_filter(
-    storage: &(impl Storage + ?Sized),
-    ctx: &TenantContext,
-) -> anyhow::Result<(crate::hybrid_search::SearchFilter, Option<String>)> {
-    let budget = TextScanBudget {
-        max_rows: DISCOVERY_MAX_ROWS,
-        deadline: tokio::time::Instant::now() + DISCOVERY_DEADLINE,
-    };
-    let scan = storage.entity_session_counts(ctx, budget).await?;
-    let (sessions, omitted) = select_tenant_sessions(&scan.counts, ctx.tenant_id);
-    let mut limits = Vec::new();
-    if omitted > 0 {
-        limits.push(format!(
-            "{omitted} session(s) beyond the first {MAX_TENANT_SESSIONS} were not searched"
-        ));
-    }
-    if let Some(stop) = scan.stopped {
-        limits.push(format!("session discovery stopped early ({stop:?})"));
-    }
-    let note = (!limits.is_empty()).then(|| limits.join("; "));
-    if let Some(note) = &note {
-        tracing::warn!(tenant_id = %ctx.tenant_id, "tenant-wide search limited: {note}");
-    }
-    tracing::info!(
-        tenant_id = %ctx.tenant_id,
-        sessions = sessions.len(),
-        rows_scanned = scan.rows_scanned,
-        "tenant-wide search: partitions discovered"
-    );
-    let filter = crate::hybrid_search::SearchFilter {
-        scope: crate::hybrid_search::SearchScope::Both,
-        adopted_sessions: sessions,
-        ..Default::default()
-    };
-    Ok((filter, note))
-}
-
-/// Fetch the entities a search returned, from whichever partition of the
-/// filter's scope holds each one.
-///
-/// Search results carry an entity id but not its session, and
-/// [`Storage::entity_get_batch`] is keyed by session. Hydrating from the caller's
-/// session alone returned nothing for an entity found in another partition,
-/// which the tag rules then treated as absent (DT-31). Ids already found are
-/// not asked for again, so the common case (one or two partitions hold
-/// everything) stops early. A storage failure is returned, not skipped.
-pub async fn hydrate_across_partitions(
-    storage: &(impl Storage + ?Sized),
-    ctx: &TenantContext,
-    caller_session: Uuid,
-    filter: &crate::hybrid_search::SearchFilter,
-    ids: &[Uuid],
-) -> anyhow::Result<Vec<crate::types::EntityEntry>> {
-    let mut remaining: Vec<Uuid> = ids.to_vec();
-    let mut found = Vec::with_capacity(ids.len());
-    for session in
-        crate::hybrid_search::sessions_for_filter(caller_session, ctx.tenant_id, Some(filter))
-    {
-        if remaining.is_empty() {
-            break;
-        }
-        let batch = storage.entity_get_batch(ctx, session, &remaining).await?;
-        remaining.retain(|id| !batch.iter().any(|entry| entry.entity_id == *id));
-        found.extend(batch);
-    }
-    Ok(found)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,26 +1023,6 @@ mod tests {
         assert_eq!(complete(LegacySessionAdoption::default()).note(), None);
     }
 
-    #[test]
-    fn tenant_sessions_skip_the_two_the_scope_already_reads_and_are_capped() {
-        let tenant = Uuid::new_v4();
-        let mut counts = BTreeMap::new();
-        counts.insert(Uuid::nil(), 1);
-        counts.insert(crate::scope::tenant_global_session_uuid(tenant), 1);
-        let agent = v5("agent-session");
-        counts.insert(agent, 2);
-        let (sessions, omitted) = select_tenant_sessions(&counts, tenant);
-        assert_eq!(sessions, vec![agent]);
-        assert_eq!(omitted, 0);
-        for i in 0..MAX_TENANT_SESSIONS + 3 {
-            counts.insert(v5(&format!("s{i}")), 1);
-        }
-        let (sessions, omitted) = select_tenant_sessions(&counts, tenant);
-        assert_eq!(sessions.len(), MAX_TENANT_SESSIONS);
-        assert_eq!(sessions[0], agent, "largest partition first");
-        assert_eq!(omitted, 4);
-    }
-
     fn entity(tenant: Uuid, session: Uuid, name: &str, content: &str) -> crate::types::EntityEntry {
         crate::types::EntityEntry {
             tenant_id: tenant,
@@ -1173,113 +1036,5 @@ mod tests {
             created_at: jiff::Timestamp::now(),
             ..Default::default()
         }
-    }
-
-    /// DT-28 / DT-31: what the desktop app's local AI asks. The listener has no
-    /// session of its own (it searches as nil), so an entry an MCP client stored
-    /// in the server's session, and a note the app stored in the tenant-global
-    /// partition, were both outside `SessionOnly`. Content words must find
-    /// both, and another tenant's entry with the same words must not appear.
-    #[tokio::test]
-    async fn the_tenant_wide_filter_finds_mcp_entries_and_app_notes_by_content_only_within_the_tenant()
-     {
-        use crate::hybrid_search::{FusionConfig, hybrid_search};
-        use crate::storage::mock::MockStorage;
-
-        let store = MockStorage::new();
-        let ctx = TenantContext {
-            tenant_id: Uuid::new_v4(),
-            session_origin: "test".into(),
-        };
-        let other = TenantContext {
-            tenant_id: Uuid::new_v4(),
-            session_origin: "test".into(),
-        };
-        let mcp_session = crate::scope::server_owned_session_uuid("");
-        let global = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
-        store
-            .entity_put(
-                &ctx,
-                &entity(
-                    ctx.tenant_id,
-                    mcp_session,
-                    "Kitchen chores",
-                    "Remember to descale the kettle monthly",
-                ),
-            )
-            .await
-            .unwrap();
-        store
-            .entity_put(
-                &ctx,
-                &entity(
-                    ctx.tenant_id,
-                    global,
-                    "fern watering",
-                    "fern needs water on sundays",
-                ),
-            )
-            .await
-            .unwrap();
-        store
-            .entity_put(
-                &other,
-                &entity(
-                    other.tenant_id,
-                    crate::scope::server_owned_session_uuid(""),
-                    "Their chores",
-                    "descale the kettle, water the fern (other tenant)",
-                ),
-            )
-            .await
-            .unwrap();
-
-        let fusion = FusionConfig::profile("auto").unwrap();
-        let ask = |query: &'static str, filter: Option<crate::hybrid_search::SearchFilter>| {
-            let (store, ctx, fusion) = (&store, &ctx, &fusion);
-            async move {
-                hybrid_search(
-                    store,
-                    ctx,
-                    Uuid::nil(),
-                    query,
-                    None,
-                    5,
-                    None,
-                    None,
-                    None,
-                    fusion,
-                    filter.as_ref(),
-                )
-                .await
-                .unwrap()
-            }
-        };
-
-        // Red: today's listener call (no filter) sees neither.
-        assert!(ask("descale the kettle", None).await.is_empty());
-        assert!(ask("fern", None).await.is_empty());
-
-        let (filter, note) = tenant_wide_filter(&store, &ctx).await.unwrap();
-        assert_eq!(note, None);
-        let kettle = ask("descale the kettle", Some(filter.clone())).await;
-        assert_eq!(kettle.len(), 1, "{kettle:?}");
-        assert!(
-            kettle[0].content.contains("descale the kettle monthly"),
-            "{kettle:?}"
-        );
-        assert!(!kettle[0].content.contains("other tenant"), "{kettle:?}");
-        // The hits carry no session; hydrating them must still reach every
-        // partition, and only this tenant's.
-        let ids: Vec<Uuid> = kettle.iter().map(|hit| hit.id).collect();
-        let hydrated = hydrate_across_partitions(&store, &ctx, Uuid::nil(), &filter, &ids)
-            .await
-            .unwrap();
-        assert_eq!(hydrated.len(), 1);
-        assert_eq!(hydrated[0].session_id, mcp_session);
-        let fern = ask("fern", Some(filter)).await;
-        assert_eq!(fern.len(), 1, "{fern:?}");
-        assert!(fern[0].content.contains("fern needs water"), "{fern:?}");
-        assert!(!fern[0].content.contains("other tenant"), "{fern:?}");
     }
 }

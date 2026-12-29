@@ -144,27 +144,6 @@ const FROZEN: &[(&str, &str, &str, bool, bool)] = &[
     ("manage_rules", "rules", "governance", false, true),
     ("memory_metrics", "metrics", "operations", false, false),
     ("migration_status", "migrations", "operations", false, false),
-    (
-        "note_share_create",
-        "note_share_create",
-        "entities",
-        false,
-        true,
-    ),
-    (
-        "note_share_read",
-        "note_share_read",
-        "entities",
-        true,
-        false,
-    ),
-    (
-        "note_share_revoke",
-        "note_share_revoke",
-        "entities",
-        false,
-        true,
-    ),
     ("predict_needed", "predict", "retrieval", false, false),
     ("promote_memory", "promote", "lifecycle", false, true),
     (

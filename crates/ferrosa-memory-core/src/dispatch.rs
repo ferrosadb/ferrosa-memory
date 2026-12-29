@@ -49,8 +49,8 @@ pub const LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
 pub const HEADER_MISMATCH: i32 = -32020;
 pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
-/// An approval arrived through an agent tool call. Only a person on the
-/// control channel approves rules and claims (t_1e3244f0).
+/// An approval arrived through an agent tool call. Only a person
+/// approves rules and claims.
 pub const HUMAN_APPROVAL_REQUIRED: i32 = -32030;
 const MODERN_RESULT_TTL_MS: u64 = 300_000;
 const MODERN_CACHE_SCOPE: &str = "private";
@@ -287,19 +287,19 @@ pub struct SessionState {
     pub judge_config: Arc<Mutex<crate::config::JudgeConfig>>,
     /// Runtime default ranked-result count for retrieval tools when omitted by the caller.
     pub retrieval_default_limit: Arc<AtomicUsize>,
-    /// Runtime search & rerank tunables (`[search]` section), editable via the workbench.
+    /// Runtime search & rerank tunables (`[search]` section), editable with `fmem tune`.
     pub search: Arc<Mutex<crate::config::SearchConfig>>,
-    /// Serializes CLI and workbench persistence so concurrent edits cannot lose settings.
+    /// Serializes persistence of tuned settings so concurrent edits cannot lose settings.
     pub config_edits: Arc<Mutex<()>>,
     /// Immutable startup snapshot used by the `system_describe` management tool.
     pub system_info: Arc<crate::system_describe::SystemInfo>,
     /// Forget-feature configuration (`[forget]` section): purge window,
-    /// candidate caps, token TTL, high-impact threshold. Editable via the workbench.
+    /// candidate caps, token TTL, high-impact threshold.
     pub forget: Arc<Mutex<crate::config::ForgetConfig>>,
     /// Secret key for signing/verifying stateless `forget` tokens. Keyed-SHA256
     /// over the token payload; rotating it invalidates outstanding tokens.
     pub forget_token_key: Vec<u8>,
-    /// Path to the config file used for workbench persistence (managed block).
+    /// Path to the config file tuned settings are saved to (managed block).
     /// `None` when no config file was resolved at startup; persistence is then
     /// skipped and reported to the operator rather than silently faked.
     pub config_path: Option<std::path::PathBuf>,
@@ -1327,9 +1327,6 @@ async fn dispatch_tool<S: crate::storage::Storage>(
             Box::pin(handle_promote_entity_scope(args, storage, ctx, session))
         }
         "retrieve_entities" => Box::pin(handle_retrieve_entities(args, storage, ctx, session)),
-        "note_share_create" => Box::pin(handle_note_share_create(args, storage, ctx)),
-        "note_share_read" => Box::pin(handle_note_share_read(args, storage, ctx, session)),
-        "note_share_revoke" => Box::pin(handle_note_share_revoke(args, storage, ctx)),
         "application_revision_get" => Box::pin(handle_application_revision_get(args, storage, ctx)),
         "application_revision_append" => {
             Box::pin(handle_application_revision_append(args, storage, ctx))
@@ -4977,7 +4974,7 @@ async fn handle_retrieve_entities<S: crate::storage::Storage>(
     }
     // `find` reads the same partitions `search` does. It used to read the
     // caller's session alone, so an entry in the tenant-global partition (every
-    // note captured in the desktop app is written there) could be searched but
+    // global-scope note is written there) could be searched but
     // never found by name (DT-37). Scope defaults to Both, exactly as for
     // `search`; `scope: "session"` opts back into the caller's session only.
     let scope = parse_hybrid_search_scope(&args)?;
@@ -5123,15 +5120,6 @@ async fn handle_retrieve_entities<S: crate::storage::Storage>(
     serde_json::to_value(&slim).map_err(|e| (INTERNAL_ERROR, e.to_string()))
 }
 
-#[derive(Debug, Deserialize)]
-struct NoteShareCreateArgs {
-    note_id: uuid::Uuid,
-    recipient_account_id: uuid::Uuid,
-    expires_at: Option<jiff::Timestamp>,
-    successful_read_limit: Option<u32>,
-    frozen_summary: Option<String>,
-}
-
 async fn handle_application_revision_get<S: crate::storage::Storage>(
     args: Value,
     storage: &S,
@@ -5224,185 +5212,6 @@ async fn handle_application_revision_append<S: crate::storage::Storage>(
             format!("serialize application revision result: {error}"),
         )
     })
-}
-
-async fn handle_note_share_create<S: crate::storage::Storage>(
-    args: Value,
-    storage: &S,
-    ctx: &crate::types::TenantContext,
-) -> Result<Value, (i32, String)> {
-    let request: NoteShareCreateArgs = serde_json::from_value(args)
-        .map_err(|e| (INVALID_PARAMS, format!("invalid note share: {e}")))?;
-    let expires_at = request.expires_at.unwrap_or_else(|| {
-        jiff::Timestamp::now()
-            .checked_add(jiff::Span::new().hours(7 * 24))
-            .expect("timestamp arithmetic stays in range")
-    });
-    if expires_at <= jiff::Timestamp::now() {
-        return Err((INVALID_PARAMS, "expires_at must be in the future".into()));
-    }
-    let content = request
-        .frozen_summary
-        .map(crate::note_share::NoteShareContent::FrozenSummary)
-        .unwrap_or(crate::note_share::NoteShareContent::LiveNote);
-    let share_id = uuid::Uuid::new_v4();
-    let share = crate::note_share::NoteShare::new(
-        share_id,
-        request.note_id,
-        request.recipient_account_id,
-        content,
-        match request.successful_read_limit {
-            Some(limit) => crate::note_share::NoteSharePolicy::with_read_limit(expires_at, limit),
-            None => crate::note_share::NoteSharePolicy::expires_at(expires_at),
-        },
-    );
-    if storage.note_share_persistence_enabled() {
-        storage
-            .note_share_persist(ctx.tenant_id, &share)
-            .await
-            .map_err(|error| (INTERNAL_ERROR, format!("persist note share: {error}")))?;
-    }
-    crate::note_share::global_ledger()
-        .lock()
-        .map_err(|_| (INTERNAL_ERROR, "note share ledger unavailable".into()))?
-        .insert(ctx.tenant_id, share)
-        .map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
-    Ok(serde_json::json!({
-        "share_id": share_id,
-        "note_id": request.note_id,
-        "recipient_account_id": request.recipient_account_id,
-        "expires_at": expires_at,
-        "read_only": true,
-        "re_share_allowed": false,
-    }))
-}
-
-async fn handle_note_share_read<S: crate::storage::Storage>(
-    args: Value,
-    storage: &S,
-    ctx: &crate::types::TenantContext,
-    session: &SessionState,
-) -> Result<Value, (i32, String)> {
-    let share_id = require_uuid(&args, "share_id")?;
-    let now = jiff::Timestamp::now();
-    if storage.note_share_persistence_enabled()
-        && let Some((owner, share)) = storage
-            .note_share_load(share_id)
-            .await
-            .map_err(|error| (INTERNAL_ERROR, format!("load note share: {error}")))?
-    {
-        let mut ledger = crate::note_share::global_ledger()
-            .lock()
-            .map_err(|_| (INTERNAL_ERROR, "note share ledger unavailable".into()))?;
-        ledger.replace(owner, share);
-    }
-    let (content, attempt, owner_account_id, note_id) = {
-        let mut ledger = crate::note_share::global_ledger()
-            .lock()
-            .map_err(|_| (INTERNAL_ERROR, "note share ledger unavailable".into()))?;
-        let record = ledger
-            .record(share_id)
-            .ok_or((INVALID_PARAMS, "unknown note share".into()))?;
-        let owner = record.owner_account_id;
-        let note_id = record.share.note_id;
-        let (content, attempt) = if let Some(entitlement_value) = args.get("entitlement") {
-            let entitlement: crate::remote_identity::SignedEnvelope<
-                crate::note_share::NoteShareEntitlement,
-            > = serde_json::from_value(entitlement_value.clone())
-                .map_err(|e| (INVALID_PARAMS, format!("invalid signed entitlement: {e}")))?;
-            let public_identity: crate::remote_identity::InstancePublicIdentity = args
-                .get("owner_public_identity")
-                .ok_or((
-                    INVALID_PARAMS,
-                    "owner_public_identity is required with entitlement".into(),
-                ))
-                .and_then(|value| {
-                    serde_json::from_value(value.clone()).map_err(|e| {
-                        (
-                            INVALID_PARAMS,
-                            format!("invalid owner public identity: {e}"),
-                        )
-                    })
-                })?;
-            ledger
-                .begin_read_with_entitlement(
-                    share_id,
-                    &entitlement,
-                    &public_identity,
-                    ctx.tenant_id,
-                    now,
-                )
-                .map_err(|e| (INVALID_PARAMS, e.to_string()))?
-        } else {
-            ledger
-                .begin_read(share_id, ctx.tenant_id, now)
-                .map_err(|e| (INVALID_PARAMS, e.to_string()))?
-        };
-        (content, attempt, owner, note_id)
-    };
-
-    let result = match content {
-        crate::note_share::NoteShareContent::FrozenSummary(summary) => {
-            serde_json::json!({"note_id": note_id, "content": summary, "content_type": "summary"})
-        }
-        crate::note_share::NoteShareContent::LiveNote => {
-            let session_id = optional_uuid(&args, "session_id")?
-                .or(session.effective_default_session_id())
-                .unwrap_or(uuid::Uuid::nil());
-            let owner_ctx = crate::types::TenantContext {
-                tenant_id: owner_account_id,
-                session_origin: ctx.session_origin.clone(),
-            };
-            let entity = storage
-                .entity_get_by_id(&owner_ctx, session_id, note_id)
-                .await
-                .map_err(|e| (INTERNAL_ERROR, e.to_string()))?
-                .ok_or((INVALID_PARAMS, "shared note not found".into()))?;
-            serde_json::json!({
-                "note_id": note_id,
-                "content_type": "live",
-                "title": entity.entity_name,
-                "content": entity.context_snippet,
-                "entity_type": entity.entity_type,
-            })
-        }
-    };
-    let completed = crate::note_share::global_ledger()
-        .lock()
-        .map_err(|_| (INTERNAL_ERROR, "note share ledger unavailable".into()))?
-        .complete_read(share_id, attempt, jiff::Timestamp::now());
-    if let Err(error) = completed {
-        return Err((INVALID_PARAMS, error.to_string()));
-    }
-    if storage.note_share_persistence_enabled() {
-        storage
-            .note_share_audit_read(share_id, ctx.tenant_id, "success")
-            .await
-            .map_err(|error| (INTERNAL_ERROR, format!("audit note-share read: {error}")))?;
-    }
-    Ok(result)
-}
-
-async fn handle_note_share_revoke(
-    args: Value,
-    storage: &impl crate::storage::Storage,
-    ctx: &crate::types::TenantContext,
-) -> Result<Value, (i32, String)> {
-    let share_id = require_uuid(&args, "share_id")?;
-    if storage.note_share_persistence_enabled()
-        && !storage
-            .note_share_revoke_durable(share_id, ctx.tenant_id)
-            .await
-            .map_err(|error| (INTERNAL_ERROR, format!("revoke note share: {error}")))?
-    {
-        return Err((INVALID_PARAMS, "note share not found".into()));
-    }
-    crate::note_share::global_ledger()
-        .lock()
-        .map_err(|_| (INTERNAL_ERROR, "note share ledger unavailable".into()))?
-        .revoke(share_id, ctx.tenant_id)
-        .map_err(|e| (INVALID_PARAMS, e.to_string()))?;
-    Ok(serde_json::json!({"share_id": share_id, "revoked": true}))
 }
 
 fn parse_entity_list_scope(args: &Value) -> Result<crate::types::EntityListScope, (i32, String)> {
@@ -16110,7 +15919,7 @@ mod tests {
         );
         // 26 since `context`: reading native source context is part of the
         // search loop, alongside `get`, without a discovery call first.
-        assert_eq!(tools.len(), 26, "tier-1 tool surface should stay compact");
+        assert_eq!(tools.len(), 25, "tier-1 tool surface should stay compact");
         assert!(
             tools.iter().any(|t| t["name"].as_str() == Some("forget")),
             "forget is a tier-1 tool"
@@ -19072,9 +18881,9 @@ mod tests {
         assert_eq!(slowest_search_step(&Default::default()), None);
     }
 
-    /// A note as the desktop app writes it: `entity_type` "note", named by its
+    /// A note as another program writes it: `entity_type` "note", named by its
     /// first line, in the tenant-global partition (`CqlStorage::write_note`).
-    fn app_note(ctx: &TenantContext, body: &str) -> crate::types::EntityEntry {
+    fn global_note(ctx: &TenantContext, body: &str) -> crate::types::EntityEntry {
         crate::types::EntityEntry {
             tenant_id: ctx.tenant_id,
             entity_id: Uuid::new_v4(),
@@ -19106,21 +18915,21 @@ mod tests {
     /// caller's session. Another tenant's note with the same name must stay
     /// invisible.
     #[tokio::test]
-    async fn find_returns_an_app_note_by_its_leading_word_and_not_another_tenants() {
+    async fn find_returns_a_global_note_by_its_leading_word_and_not_another_tenants() {
         let store = MockStorage::new();
         let ctx = test_ctx();
         let stranger = test_ctx();
         store
             .entity_put(
                 &ctx,
-                &app_note(&ctx, "Quillmarrow is the plan for the harbour"),
+                &global_note(&ctx, "Quillmarrow is the plan for the harbour"),
             )
             .await
             .unwrap();
         store
             .entity_put(
                 &stranger,
-                &app_note(&stranger, "Quillmarrow belongs to somebody else"),
+                &global_note(&stranger, "Quillmarrow belongs to somebody else"),
             )
             .await
             .unwrap();
@@ -19172,7 +18981,7 @@ mod tests {
         let store = MockStorage::new();
         let ctx = test_ctx();
         store
-            .entity_put(&ctx, &app_note(&ctx, "Quillmarrow is the plan"))
+            .entity_put(&ctx, &global_note(&ctx, "Quillmarrow is the plan"))
             .await
             .unwrap();
         let found = unwrap_tool_result(
