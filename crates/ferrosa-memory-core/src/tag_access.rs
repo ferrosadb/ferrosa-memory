@@ -35,8 +35,6 @@
 //!
 //! `sharing.rs` makes this same argument for its tier floor and generates the
 //! same rule shape. This is that shape, keyed on tags.
-//!
-//! Decisions in `ferrosa-suite/specs/knowledge-assist/adr-011-tag-based-subgraph-authorization.md`.
 
 use std::collections::BTreeSet;
 

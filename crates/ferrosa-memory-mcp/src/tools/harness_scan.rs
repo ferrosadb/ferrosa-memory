@@ -316,8 +316,8 @@ pub fn standard_locations(
 /// Read one already-loaded configuration body for its MCP server keys.
 ///
 /// Takes the CONTENTS, not a path: the caller owns filesystem access, and
-/// keeping this pure is what lets the same code answer for a local Mac, a
-/// remote host over the control channel, and a fixture in a test.
+/// keeping this pure is what lets the same code answer for a local file and
+/// a fixture in a test.
 #[must_use]
 pub fn parse_servers(format: SnippetFormat, body: &str) -> LocationState {
     match format {

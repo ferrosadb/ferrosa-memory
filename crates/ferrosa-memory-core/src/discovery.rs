@@ -1015,8 +1015,8 @@ mod tests {
         // Right prefix, names no config: a node-only job with no environment.
         fleet.write(
             fleet.agents.path(),
-            "com.ferrosa.coordinator.plist",
-            &plist("com.ferrosa.coordinator", &[], "/usr/local/bin/coordinator"),
+            "com.ferrosa.other.plist",
+            &plist("com.ferrosa.other", &[], "/usr/local/bin/other"),
         );
         // Right shape, wrong publisher.
         fleet.write(

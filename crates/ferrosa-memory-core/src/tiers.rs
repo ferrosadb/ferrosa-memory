@@ -18,8 +18,6 @@
 //! with an agent's spec is not their form but their status: asserted by a
 //! machine, not yet confirmed by anyone. Its exit is adjudication.
 //!
-//! Decisions in `ferrosa-suite/specs/knowledge-tiers/decisions.md`.
-//!
 //! # Why roots are normalised here and not matched in a rule
 //!
 //! The tier of a file is decided by which root it lives under, and the obvious
@@ -50,7 +48,7 @@ pub enum Tier {
     Knowledge,
     /// Hand-curated by a person. NOT adjudicated: one person's curation is an
     /// endorsement, and a Wisdom floor on a share means "someone vouched for
-    /// this", never "this was verified". See specs/knowledge-tiers D13.
+    /// this", never "this was verified".
     Wisdom,
 }
 

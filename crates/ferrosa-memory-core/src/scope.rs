@@ -38,7 +38,7 @@ pub fn tenant_global_session_uuid(tenant_id: Uuid) -> Uuid {
 ///
 /// Used when there is no `[server] session_id`, no
 /// `FERROSA_MEMORY_SESSION_ID` and no agent session in the environment — the
-/// installed desktop service, `fmem`, and any MCP client without a
+/// installed background service, `fmem`, and any MCP client without a
 /// session-start hook. It used to be `Uuid::new_v4()` per process start, which
 /// stranded every session-scoped entity at each restart (DT-44): an upgrade,
 /// a reboot or a crash moved the server to a new, empty partition while the
