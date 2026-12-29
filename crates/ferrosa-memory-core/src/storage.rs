@@ -695,6 +695,9 @@ pub trait Storage: Send + Sync {
     /// by-name writers like `ingest_skill`: a substring/fuzzy scan cannot
     /// distinguish a skill from a like-named tag and must not be used to
     /// decide create-vs-update.
+    ///
+    /// A forgotten entry is returned only when no other has the name; check its
+    /// state before writing to it.
     fn entity_find_by_exact_name(
         &self,
         ctx: &TenantContext,
@@ -704,7 +707,8 @@ pub trait Storage: Send + Sync {
     ) -> impl std::future::Future<Output = anyhow::Result<Option<EntityEntry>>> + Send;
 
     /// Exact `(entity_name, entity_type)` lookup across every session in the
-    /// tenant. Used for conservative cross-session duplicate suppression.
+    /// tenant. Used for conservative cross-session duplicate suppression. A
+    /// forgotten entry is returned only when no other has the name.
     fn entity_find_by_exact_name_any_session(
         &self,
         ctx: &TenantContext,
@@ -712,11 +716,16 @@ pub trait Storage: Send + Sync {
         entity_type: &str,
     ) -> impl std::future::Future<Output = anyhow::Result<Option<EntityEntry>>> + Send {
         async move {
-            Ok(self.entity_list_all(ctx).await?.into_iter().find(|entry| {
-                entry.tenant_id == ctx.tenant_id
-                    && entry.entity_name == name
-                    && entry.entity_type == entity_type
-            }))
+            Ok(self
+                .entity_list_all(ctx)
+                .await?
+                .into_iter()
+                .filter(|entry| {
+                    entry.tenant_id == ctx.tenant_id
+                        && entry.entity_name == name
+                        && entry.entity_type == entity_type
+                })
+                .min_by_key(|entry| !entry.state.is_retrievable()))
         }
     }
 
@@ -4036,11 +4045,12 @@ pub mod mock {
             let entities = self.entities.lock().await;
             Ok(entities
                 .iter()
-                .find(|e| {
+                .filter(|e| {
                     e.session_id == session_id
                         && e.entity_name == name
                         && e.entity_type == entity_type
                 })
+                .min_by_key(|e| !e.state.is_retrievable())
                 .cloned())
         }
 

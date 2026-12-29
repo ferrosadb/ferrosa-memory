@@ -201,10 +201,13 @@ pub async fn ingest_skill(
     // bug-ingest-skill-swallows-lookup-errors (a transient CQL error was
     // treated as "skill doesn't exist", which created duplicates on retry
     // and falsely populated `missing_prerequisites`).
+    // A forgotten skill is not updated: its row stays hidden, and is deleted
+    // with the new text when its time to be restored is over.
     let existing = storage
         .entity_find_by_exact_name(ctx, storage_session, &params.name, "skill")
         .await
-        .map_err(|e| anyhow::anyhow!("skill name lookup failed for {:?}: {e}", params.name))?;
+        .map_err(|e| anyhow::anyhow!("skill name lookup failed for {:?}: {e}", params.name))?
+        .filter(|skill| skill.state.is_retrievable());
 
     // Idempotent skip: same content_hash → no work.
     if let (Some(existing), Some(new_hash)) = (existing.as_ref(), params.content_hash.as_ref())
@@ -406,6 +409,7 @@ pub async fn ingest_skill(
             .entity_find_by_exact_name(ctx, storage_session, prereq_name, "skill")
             .await
             .map_err(|e| anyhow::anyhow!("prereq lookup failed for {prereq_name:?}: {e}"))?
+            .filter(|prereq| prereq.state.is_retrievable())
         else {
             tracing::info!(
                 skill = %params.name,
@@ -1817,6 +1821,37 @@ mod tests {
             .filter(|e| e.edge_type == "REQUIRES" && e.src_id == tdd.entity_id())
             .collect();
         assert_eq!(requires.len(), 1);
+    }
+
+    /// A forgotten skill's row is hidden and will be purged, so neither a new
+    /// text nor a link of another skill may land in it.
+    #[tokio::test]
+    async fn a_forgotten_skill_is_stored_anew_and_is_no_prerequisite() {
+        let storage = MockStorage::new();
+        let ctx = test_ctx();
+        let mut params = base_params("unit-testing");
+        params.content_hash = Some("same".into());
+        let ingest = |params| ingest_skill(&storage, &ctx, params, None, None);
+        let forgotten = ingest(params.clone()).await.unwrap().entity_id();
+        let global = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
+        storage
+            .entity_update_state(
+                &ctx,
+                global,
+                forgotten,
+                crate::types::MemoryState::Unavailable,
+            )
+            .await
+            .unwrap();
+
+        let mut child = base_params("tdd");
+        child.prerequisites = vec!["unit-testing".into()];
+        let action = ingest(child).await.unwrap();
+        assert_eq!(action.missing_prerequisites(), ["unit-testing"]);
+
+        let again = ingest(params).await.unwrap();
+        assert!(matches!(again, SkillIngestAction::Created { .. }));
+        assert_ne!(again.entity_id(), forgotten);
     }
 
     #[tokio::test]

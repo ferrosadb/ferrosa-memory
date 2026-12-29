@@ -223,6 +223,17 @@ pub(super) async fn left_forgotten(
     Ok(scores(storage, ctx, entity_id).await? == (FORGOTTEN, 0.0))
 }
 
+/// Whether a forget left `entity_id` with the score that hides an entry from
+/// search. A hard forget leaves it when nothing else of the entry is left.
+pub(super) async fn is_hidden(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    entity_id: Uuid,
+) -> anyhow::Result<bool> {
+    let (reputation, _) = scores(storage, ctx, entity_id).await?;
+    Ok(reputation <= FORGOTTEN)
+}
+
 /// What the journal of `forget_id` recorded for `entity_id`. `None` when there
 /// is no journal or it is from a release that recorded no scores.
 async fn recorded_prior(

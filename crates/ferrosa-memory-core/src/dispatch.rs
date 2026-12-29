@@ -533,7 +533,7 @@ SESSION START: (1) `check` with current context, (2) `search` for what you're wo
 
 SEARCHING: `search` first. If it returns what you need, you're done — no need to grep or read files. For document_chunk hits, call `chunk_ctx` when adjacent chunks or split list items could contain the rest of the answer. If the first page is irrelevant, send compact +1/-1 item feedback with `feedback`, then request the next page before falling back to grep/find/read.
 
-STORING: Use ingest for new knowledge. It decides CREATE/UPDATE/SUPERSEDE/SKIP; to change an entry, ingest under its exact entity_name. Store insights, decisions, relationships, and facts — not raw file contents.
+STORING: Use ingest for new knowledge. It decides CREATE/UPDATE/SUPERSEDE/SKIP; to change an entry, ingest under its exact entity_name and entity_type. Store insights, decisions, relationships, and facts — not raw file contents.
 
 CONNECTING: After learning 2+ related facts, use `edge` to link them. Types: depends_on, contains, part_of, related_to, calls, implements, uses, references. Connected facts are knowledge; isolated facts are just data.
 
@@ -6134,9 +6134,7 @@ async fn handle_smart_ingest<S: crate::storage::Storage>(
         false
     };
 
-    let similar_name = decision_json["similar"]["entity_name"]
-        .as_str()
-        .map(ToOwned::to_owned);
+    let created = created_hint(&decision_json["similar"]);
 
     // Add rotating hint to encourage continued memory formation
     let mut result = decision_json;
@@ -6150,10 +6148,7 @@ async fn handle_smart_ingest<S: crate::storage::Storage>(
         // Progressive disclosure hints
         match action.as_str() {
             "Created" => {
-                obj.insert(
-                    "_hint".into(),
-                    Value::String(created_hint(similar_name.as_deref())),
-                );
+                obj.insert("_hint".into(), Value::String(created));
                 obj.insert(
                     "auto_consolidation_queued".into(),
                     Value::Bool(auto_consolidation_queued),
@@ -6170,15 +6165,19 @@ async fn handle_smart_ingest<S: crate::storage::Storage>(
     Ok(result)
 }
 
-/// What to tell the caller of a new entry; `similar` is the entry that reads
-/// almost the same, if there is one.
-fn created_hint(similar: Option<&str>) -> String {
-    match similar {
-        Some(name) => format!(
-            "Stored as a new entry. {name:?} reads almost the same and was left as it was. If one \
-             of them is outdated, forget it; to change an entry, ingest under its exact name."
+/// What to tell the caller of a new entry; `similar` is the entry that may be
+/// about the same thing, or null.
+fn created_hint(similar: &Value) -> String {
+    match (
+        similar["entity_name"].as_str(),
+        similar["entity_type"].as_str(),
+    ) {
+        (Some(name), Some(entity_type)) => format!(
+            "Stored as a new entry. {name:?} (type {entity_type}) may be about the same thing and \
+             was left as it was. If one of them is outdated, forget it; to change an entry, ingest \
+             under its exact name and type."
         ),
-        None => "Entity created. Use the edge tool for known relationships; the server \
+        _ => "Entity created. Use the edge tool for known relationships; the server \
                  automatically queues consolidation after enough new entities."
             .to_owned(),
     }

@@ -5,10 +5,13 @@
 //! compare against existing memories to decide: CREATE new, UPDATE existing,
 //! SUPERSEDE outdated, or SKIP what is already stored.
 //!
-//! The same name means the same thing, so it is updated. Under another name
-//! nothing is overwritten: a moderately similar entry is superseded (its own row
-//! stays), one that reads almost the same is kept beside the new entry and
-//! named in the answer, and only a text that is already stored is skipped.
+//! The same name and type mean the same thing, so it is updated. Under another
+//! name nothing is overwritten. Only another spelling of the same name, such as
+//! "Retry Policy" for "retry-policy", can supersede an entry (its own row
+//! stays); texts that read alike say nothing about whether two names mean one
+//! thing. Any other entry that reads alike is kept beside the new one and named
+//! in the answer, and only a text that is already stored is skipped. A forgotten
+//! entry counts as not there: its name is free, and it stays forgotten.
 //!
 //! What is reported is what was written: every outcome but `Skipped` follows a
 //! write, and `Skipped` says that nothing was written.
@@ -23,17 +26,18 @@ use crate::types::TenantContext;
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "action")]
 pub enum IngestDecision {
-    /// Stored as a new entry. `similar` names an entry with much the same
-    /// text under another name; it was left as it was.
+    /// Stored as a new entry. `similar` is another entry that may be about the
+    /// same thing; it was left as it was.
     Created {
         entity_id: Uuid,
         #[serde(skip_serializing_if = "Option::is_none")]
         similar: Option<SimilarEntry>,
     },
-    /// An entry with this exact name exists — its text was replaced.
+    /// An entry with this exact name and type exists — its text was replaced.
     Updated { entity_id: Uuid, similarity: f64 },
-    /// Stored as a new entry that replaces a similar one. The old entry's row
-    /// stays; its links are removed.
+    /// Stored as a new entry that replaces one with a similar text and another
+    /// spelling of the same name. The old entry's row stays; the links in its
+    /// session are removed.
     Superseded {
         new_entity_id: Uuid,
         old_entity_id: Uuid,
@@ -53,6 +57,7 @@ pub enum IngestDecision {
 pub struct SimilarEntry {
     pub entity_id: Uuid,
     pub entity_name: String,
+    pub entity_type: String,
     pub similarity: f64,
 }
 
@@ -62,8 +67,9 @@ pub struct IngestConfig {
     pub create_threshold: f64,
     /// Above this similarity, skip if the text is in fact the same.
     pub skip_threshold: f64,
-    /// From create up to this similarity, supersede. Above it, a correction and
-    /// a second thing described in the same words look alike: keep both.
+    /// From create up to this similarity, supersede another spelling of the
+    /// name. Above it, a correction and a second thing described in the same
+    /// words look alike: keep both.
     pub update_threshold: f64,
 }
 
@@ -76,6 +82,11 @@ impl Default for IngestConfig {
         }
     }
 }
+
+/// How many of the nearest entries by meaning an ingest looks at. The index is
+/// approximate: asked for three, it can leave out the nearest one, and the entry
+/// of the same name with it.
+const NEAREST: usize = 20;
 
 /// NER configuration for LLM-based entity extraction.
 pub struct NerConfig {
@@ -155,8 +166,7 @@ pub async fn smart_ingest(
             .entity_find_by_exact_name(ctx, storage_session, &resolved_name, &resolved_type)
             .await
         {
-            Ok(Some(entry)) => vec![entry],
-            Ok(None) => Vec::new(),
+            Ok(found) => found.into_iter().filter(is_live).collect(),
             Err(err) => {
                 tracing::warn!(
                     error = %err,
@@ -179,8 +189,7 @@ pub async fn smart_ingest(
             .entity_find_by_exact_name_any_session(ctx, &resolved_name, &resolved_type)
             .await
         {
-            Ok(Some(entry)) => existing.push(entry),
-            Ok(None) => {}
+            Ok(found) => existing.extend(found.into_iter().filter(is_live)),
             Err(err) => {
                 tracing::warn!(
                     error = %err,
@@ -198,7 +207,7 @@ pub async fn smart_ingest(
     if existing.is_empty() {
         existing = if let Some(emb) = embedding {
             match storage
-                .entity_search_ann(ctx, storage_session, emb, 3)
+                .entity_search_ann(ctx, storage_session, emb, NEAREST)
                 .await
             {
                 Ok(matches) => matches,
@@ -224,10 +233,7 @@ pub async fn smart_ingest(
                 .entity_find_phonetic(ctx, storage_session, &name_hint)
                 .await
             {
-                Ok(mut matches) => {
-                    matches.truncate(3);
-                    matches
-                }
+                Ok(matches) => matches,
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
@@ -260,27 +266,28 @@ pub async fn smart_ingest(
         ..Default::default()
     };
 
-    if existing.is_empty() {
+    let Some(closest) = closest(existing, &resolved_name, &resolved_type) else {
         // No similar memories — create new
         return create(storage, ctx, &entry, None).await;
-    }
+    };
 
     // Compare with most similar existing memory.
     // Phonetic matches are lightweight (no context), so fetch full entity for comparison.
-    let best_match = if existing[0].context_snippet.is_empty() {
+    let best_match = if closest.context_snippet.is_empty() {
         // Lightweight match — fetch full entity for similarity comparison
         storage
-            .entity_get_by_id(ctx, existing[0].session_id, existing[0].entity_id)
+            .entity_get_by_id(ctx, closest.session_id, closest.entity_id)
             .await?
-            .unwrap_or_else(|| existing[0].clone())
+            .unwrap_or(closest)
     } else {
-        existing[0].clone()
+        closest
     };
+    let same_type = best_match.entity_type == resolved_type;
 
     // Exact name match → always update, regardless of content similarity.
     // This handles the case where the same entity is being updated with new info
     // (e.g., marking a bug as resolved).
-    if best_match.entity_name == resolved_name {
+    if same_type && best_match.entity_name == resolved_name {
         let updated = crate::types::EntityEntry {
             context_snippet: content.to_string(),
             entity_embedding: embedding.map(|e| e.to_vec()),
@@ -301,12 +308,13 @@ pub async fn smart_ingest(
         });
     }
 
-    // From here on the names differ, so this may be another thing that happens
-    // to read alike. Its entry is never overwritten, and the new text is only
-    // left out when that entry already holds it.
+    // From here on the name or the type differs, so this may be another thing
+    // that happens to read alike. Its entry is never overwritten, and the new
+    // text is only left out when that entry already holds it.
     let similarity = compute_text_similarity(content, &best_match.context_snippet);
 
-    if similarity > config.skip_threshold
+    if same_type
+        && similarity > config.skip_threshold
         && same_words(content, &best_match.context_snippet)
         && is_name_variant(&resolved_name, &best_match.entity_name)
     {
@@ -325,12 +333,13 @@ pub async fn smart_ingest(
         });
     }
 
-    if similarity > config.create_threshold
+    if same_type
+        && similarity > config.create_threshold
         && similarity <= config.update_threshold
-        && name_markers(&resolved_name) == name_markers(&best_match.entity_name)
+        && same_spelling(&resolved_name, &best_match.entity_name)
     {
         // Moderately similar but different — supersede
-        let new_id = replacement_id(ctx.tenant_id, best_match.entity_id, &resolved_name);
+        let new_id = replacement_id(storage, ctx, best_match.entity_id, &resolved_name).await?;
         let entry = crate::types::EntityEntry {
             entity_id: new_id,
             ..entry
@@ -343,14 +352,47 @@ pub async fn smart_ingest(
         });
     }
 
-    // Very different, or too alike to tell a correction from a second thing:
-    // keep both, and name the one that reads alike so the caller can decide.
-    let similar = (similarity > config.update_threshold).then(|| SimilarEntry {
+    // Different, or not to be told from a second thing: keep both, and name the
+    // other one where the caller may have meant it.
+    let may_be_meant = same_spelling(&resolved_name, &best_match.entity_name)
+        || similarity > config.update_threshold
+        || (similarity > config.create_threshold
+            && is_name_variant(&resolved_name, &best_match.entity_name));
+    let similar = may_be_meant.then(|| SimilarEntry {
         entity_id: best_match.entity_id,
         entity_name: best_match.entity_name.clone(),
+        entity_type: best_match.entity_type.clone(),
         similarity,
     });
     create(storage, ctx, &entry, similar).await
+}
+
+/// Whether an entry a lookup found is there for an ingest. A forgotten one can
+/// still be restored, and until then its row must not take a new text: nobody
+/// could find it, and it is deleted when its time to restore is over.
+fn is_live(entry: &crate::types::EntityEntry) -> bool {
+    entry.state.is_retrievable()
+}
+
+/// The match to compare an ingest with. Matches come nearest first, but one that
+/// shares the name is the likelier one meant than one that only reads alike.
+fn closest(
+    matches: Vec<crate::types::EntityEntry>,
+    name: &str,
+    entity_type: &str,
+) -> Option<crate::types::EntityEntry> {
+    matches.into_iter().min_by_key(|entry| {
+        let same_type = entry.entity_type == entity_type;
+        if same_type && entry.entity_name == name {
+            0
+        } else if same_type && same_spelling(&entry.entity_name, name) {
+            1
+        } else if is_name_variant(&entry.entity_name, name) {
+            2
+        } else {
+            3
+        }
+    })
 }
 
 /// Store `entry` as a new entry.
@@ -391,18 +433,47 @@ fn is_name_variant(a: &str, b: &str) -> bool {
     name_markers(a) == name_markers(b) && (contains(a, b) || contains(b, a))
 }
 
+/// Whether two names are one name spelled in two ways: the same words, apart
+/// from case and whether spaces, hyphens or underscores divide them.
+fn same_spelling(a: &str, b: &str) -> bool {
+    let divides = |c: char| c.is_whitespace() || c == '-' || c == '_';
+    a.to_lowercase()
+        .split(divides)
+        .eq(b.to_lowercase().split(divides))
+}
+
 /// Namespace of [`replacement_id`].
 const REPLACEMENT_NS: Uuid = Uuid::from_u128(0x6c1f_0f5e_84d3_4b6a_9a57_2e0c_d1b8_73f4);
 
+/// How many times one name can replace one entry and be forgotten again before
+/// its id stops being derived.
+const MAX_REPLACEMENTS: u32 = 8;
+
 /// The id of the entry named `name` that replaces `old_id`. Derived rather than
 /// random, so an ingest repeated after a partial failure continues the same
-/// replacement instead of starting a second one.
-fn replacement_id(tenant_id: Uuid, old_id: Uuid, name: &str) -> Uuid {
-    let mut key = Vec::with_capacity(32 + name.len());
-    key.extend_from_slice(tenant_id.as_bytes());
-    key.extend_from_slice(old_id.as_bytes());
-    key.extend_from_slice(name.as_bytes());
-    Uuid::new_v5(&REPLACEMENT_NS, &key)
+/// replacement instead of starting a second one, and two at once are one.
+///
+/// An id that was forgotten is not used again: what the forget left under it
+/// would hide the new entry from search, or delete it with the old one.
+async fn replacement_id<S: Storage + ?Sized>(
+    storage: &S,
+    ctx: &TenantContext,
+    old_id: Uuid,
+    name: &str,
+) -> anyhow::Result<Uuid> {
+    for round in 0..MAX_REPLACEMENTS {
+        let mut key = Vec::with_capacity(36 + name.len());
+        key.extend_from_slice(ctx.tenant_id.as_bytes());
+        key.extend_from_slice(old_id.as_bytes());
+        key.extend_from_slice(&round.to_be_bytes());
+        key.extend_from_slice(name.as_bytes());
+        let id = Uuid::new_v5(&REPLACEMENT_NS, &key);
+        if !crate::forget::was_forgotten(storage, ctx, id).await? {
+            return Ok(id);
+        }
+    }
+    tracing::warn!(%old_id, "smart_ingest: every derived replacement id was forgotten; using a random one");
+    Ok(Uuid::new_v4())
 }
 
 /// Store `new` as the replacement of `old`: the history that links them, then
@@ -1261,7 +1332,7 @@ mod tests {
                     tenant_id: ctx.tenant_id,
                     entity_id: old_entity_id,
                     session_id: storage_session,
-                    entity_name: "Old Topic".into(),
+                    entity_name: "Retry Policy".into(),
                     entity_type: "concept".into(),
                     context_snippet: "alpha beta gamma".into(),
                     created_at: jiff::Timestamp::now(),
@@ -1303,7 +1374,7 @@ mod tests {
             Some(&[0.1, 0.2]),
             None,
             &IngestConfig::default(),
-            Some("New Topic"),
+            Some("retry-policy"),
             None,
         )
         .await
@@ -1363,7 +1434,7 @@ mod tests {
                     tenant_id: ctx.tenant_id,
                     entity_id: old_entity_id,
                     session_id: storage_session,
-                    entity_name: "Old Topic".into(),
+                    entity_name: "Retry Policy".into(),
                     entity_type: "concept".into(),
                     context_snippet: "alpha beta gamma".into(),
                     created_at: jiff::Timestamp::now(),
@@ -1382,7 +1453,7 @@ mod tests {
             Some(&[0.1, 0.2]),
             None,
             &IngestConfig::default(),
-            Some("New Topic"),
+            Some("retry-policy"),
             None,
         )
         .await
