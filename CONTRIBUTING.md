@@ -7,6 +7,8 @@ LLM agents, exposed over the Model Context Protocol (MCP). It builds on
 We welcome contributions of all sizes — bug reports, documentation,
 performance improvements, new tools, and additional MCP transports.
 
+Our tests do not run the commands on this page.
+
 ## Code of Conduct
 
 This project follows the [Contributor Covenant 2.1](CODE_OF_CONDUCT.md).
