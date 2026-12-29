@@ -15,8 +15,9 @@
 //!   200 when requests are accepted and 503 while the model loads.
 //! - Logs never hold request text, panic messages (which can quote it) or the
 //!   token. Error details go to the caller only.
-//! - Connections are limited in number, and in the time they may take to send a
-//!   request. A stop waits for the running request and for nothing else.
+//! - Connections are limited in number. Each carries one request, and callers
+//!   have a limited time to send it and to receive the reply. A stop waits for the
+//!   running request, and two seconds at most for callers.
 //!
 //! Requests must be `application/json`. A web page cannot send that to a
 //! loopback server without a CORS preflight, and this server grants none. A page

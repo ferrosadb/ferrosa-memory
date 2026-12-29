@@ -2,7 +2,7 @@
 use crate::worker::{Job, Phase};
 use crate::{Failure, Service, Token};
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -37,7 +37,11 @@ pub(crate) fn router<S: Service>(shared: Shared<S>) -> Router {
         .with_state(Arc::new(shared))
 }
 
-async fn health<S: Service>(State(shared): State<Arc<Shared<S>>>) -> Response {
+async fn health<S: Service>(
+    State(shared): State<Arc<Shared<S>>>,
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
+    allowed_name(&shared, &headers)?;
     let phase = shared.phase.borrow().clone();
     let (code, status, identity) = match phase {
         Phase::Ready(identity) => (StatusCode::OK, "ready", Some(identity)),
@@ -50,7 +54,7 @@ async fn health<S: Service>(State(shared): State<Arc<Shared<S>>>) -> Response {
         "backend": identity.as_ref().map(|i| &i.backend),
         "revision": identity.as_ref().map(|i| &i.revision),
     });
-    reply(code, body.to_string().into())
+    Ok(reply(code, body.to_string().into()))
 }
 
 fn reply(status: StatusCode, body: Bytes) -> Response {
@@ -63,9 +67,7 @@ async fn answer<S: Service>(
     request: Request,
 ) -> Result<Response, Failure> {
     let (parts, body) = request.into_parts();
-    if shared.token.is_none() && !names_this_machine(&parts.headers) {
-        return Err(Failure::other_host());
-    }
+    allowed_name(&shared, &parts.headers)?;
     if let Some(token) = &shared.token
         && !token.authorizes(&parts.headers)
     {
@@ -75,10 +77,10 @@ async fn answer<S: Service>(
     if !is_json(&parts.headers) {
         return Err(Failure::not_json());
     }
-    let body = tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, S::BODY_BYTES))
-        .await
-        .map_err(|_| Failure::slow_body(BODY_TIMEOUT.as_secs()))?
-        .map_err(|error| unreadable(&error, S::BODY_BYTES))?;
+    let body = tokio::select! {
+        body = arrived(body, S::BODY_BYTES) => body?,
+        failure = stopping(shared.phase.clone()) => return Err(failure),
+    };
     let request: S::Request = serde_json::from_slice(&body)
         .map_err(|error| Failure::invalid(format!("the body is not a request: {error}")))?;
     let name = shared.service.name();
@@ -96,11 +98,27 @@ fn ready(phase: &Phase) -> Result<(), Failure> {
     match phase {
         Phase::Ready(_) => Ok(()),
         Phase::Loading => Err(Failure::unavailable("loading", "the model is loading")),
-        Phase::Stopping => Err(Failure::unavailable(
-            "stopping",
-            "the server is shutting down",
-        )),
+        Phase::Stopping => Err(shutting_down()),
     }
+}
+
+fn shutting_down() -> Failure {
+    Failure::unavailable("stopping", "the server is shutting down")
+}
+
+/// Completes when the server stops, or is gone.
+async fn stopping(mut phase: watch::Receiver<Phase>) -> Failure {
+    match phase.wait_for(|now| *now == Phase::Stopping).await {
+        Ok(_) => shutting_down(),
+        Err(_) => Failure::unavailable("stopping", "the server is gone"),
+    }
+}
+
+async fn arrived(body: Body, limit: usize) -> Result<Bytes, Failure> {
+    tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, limit))
+        .await
+        .map_err(|_| Failure::slow_body(BODY_TIMEOUT.as_secs()))?
+        .map_err(|error| unreadable(&error, limit))
 }
 
 fn unreadable(error: &axum::Error, limit: usize) -> Failure {
@@ -112,6 +130,14 @@ fn unreadable(error: &axum::Error, limit: usize) -> Failure {
     } else {
         Failure::invalid("the body is cut off or not encoded as its headers say")
     }
+}
+
+/// Without a token, only requests for this machine's own names are answered.
+fn allowed_name<S: Service>(shared: &Shared<S>, headers: &HeaderMap) -> Result<(), Failure> {
+    if shared.token.is_none() && !names_this_machine(headers) {
+        return Err(Failure::other_host());
+    }
+    Ok(())
 }
 
 /// Whether the caller asked for this machine and not for some other name that

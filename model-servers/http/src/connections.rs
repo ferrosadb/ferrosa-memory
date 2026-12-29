@@ -1,7 +1,9 @@
 //! Accepting connections and closing them.
 //!
-//! A caller that sends slowly, or nothing at all, cannot keep a connection, take
-//! them all, or hold up a stop.
+//! A connection carries one request. Everything the caller does for it has a time
+//! limit, so one that sends slowly or never reads cannot keep a connection or hold
+//! up a stop. One that opens new connections all the time can still take the
+//! places of others.
 use axum::Router;
 use axum::body::Body;
 use hyper::server::conn::http1;
@@ -24,9 +26,10 @@ const NO_ROOM: Duration = Duration::from_secs(1);
 pub(crate) struct Limits {
     /// Connections that may be open. A further one is closed at once.
     pub open: usize,
-    /// How long a request line with its headers may take, and how long a
-    /// connection may stay open without a request.
+    /// How long a request line with its headers may take.
     pub header: Duration,
+    /// How long a caller may take to receive its reply.
+    pub reply: Duration,
     /// How long callers have after a stop to receive a finished reply.
     pub linger: Duration,
 }
@@ -122,19 +125,27 @@ impl Refusing {
     }
 }
 
+/// How far the one request of a connection is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Arriving,
+    Running,
+    Answered,
+}
+
 async fn connection(
     stream: TcpStream,
     router: Router,
     limits: Limits,
     mut stopping: watch::Receiver<bool>,
 ) {
-    let answering = &watch::Sender::new(false);
+    let progress = &watch::Sender::new(Progress::Arriving);
     let service = service_fn(|request: hyper::Request<_>| {
-        answering.send_replace(true);
+        progress.send_replace(Progress::Running);
         let answer = router.clone().call(request.map(Body::new));
         async move {
             let answer = answer.await;
-            answering.send_replace(false);
+            progress.send_replace(Progress::Answered);
             answer
         }
     });
@@ -142,17 +153,26 @@ async fn connection(
         http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(limits.header)
+            .keep_alive(false)
             .serve_connection(TokioIo::new(stream), service)
     );
+    let (mut now, mut then) = (progress.subscribe(), progress.subscribe());
+    let not_read = async {
+        until(&mut now, |now| *now == Progress::Answered).await;
+        tokio::time::sleep(limits.reply).await;
+    };
     let ended = tokio::select! {
         ended = &mut http => ended,
-        () = until(&mut stopping, true) => {
-            // This closes the connection after the running request. One that has
-            // sent half a request would stay open without the second limit.
+        () = not_read => {
+            tracing::debug!("a caller did not take its reply in time");
+            Ok(())
+        }
+        () = until(&mut stopping, |stop| *stop) => {
+            // This closes a connection that has sent nothing. One that has sent
+            // half a request would stay open without the second limit.
             http.as_mut().graceful_shutdown();
-            let mut answering = answering.subscribe();
             let done = async {
-                until(&mut answering, false).await;
+                until(&mut then, |now| *now != Progress::Running).await;
                 tokio::time::sleep(limits.linger).await;
             };
             tokio::select! {
@@ -168,8 +188,8 @@ async fn connection(
 }
 
 /// Wait for a value. A sender that is gone counts as having sent it.
-async fn until(value: &mut watch::Receiver<bool>, wanted: bool) {
-    if value.wait_for(|now| *now == wanted).await.is_err() {
+async fn until<T>(value: &mut watch::Receiver<T>, wanted: impl FnMut(&T) -> bool) {
+    if value.wait_for(wanted).await.is_err() {
         tracing::debug!("the other side is gone");
     }
 }
@@ -177,6 +197,7 @@ async fn until(value: &mut watch::Receiver<bool>, wanted: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
     use axum::routing::get;
     use std::io::Write;
     use std::net::SocketAddr;
@@ -187,10 +208,12 @@ mod tests {
 
     /// Long enough that a test which waits for it fails.
     const NEVER: Duration = Duration::from_secs(3600);
-    const TEST_ENDS: Duration = Duration::from_secs(60);
+    /// Shorter than the 30 s that hyper allows for a header when it is not told.
+    const TEST_ENDS: Duration = Duration::from_secs(20);
     const LIMITS: Limits = Limits {
         open: 4,
         header: NEVER,
+        reply: NEVER,
         linger: Duration::from_millis(10),
     };
 
@@ -200,6 +223,23 @@ mod tests {
         server: JoinHandle<()>,
         /// `/slow` reports on the first and waits for the second.
         slow: Arc<(Notify, Notify)>,
+        /// `/big` sends more than the system buffers, and reports here when the
+        /// server has let go of it.
+        dropped: Arc<Notify>,
+    }
+
+    struct Big(Vec<u8>, Arc<Notify>);
+
+    impl AsRef<[u8]> for Big {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for Big {
+        fn drop(&mut self) {
+            self.1.notify_one();
+        }
     }
 
     impl Running {
@@ -211,8 +251,12 @@ mod tests {
                 gates.1.notified().await;
                 "slow"
             };
+            let dropped = Arc::new(Notify::new());
+            let reports = dropped.clone();
+            let big = || async { Bytes::from_owner(Big(vec![b'x'; 64 << 20], reports)) };
             let router = Router::new()
                 .route("/", get(|| async { "fast" }))
+                .route("/big", get(big))
                 .route("/slow", get(answer));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -224,6 +268,7 @@ mod tests {
                 stop,
                 server,
                 slow,
+                dropped,
             }
         }
 
@@ -260,6 +305,27 @@ mod tests {
         }
         let answered = rest(server.send("GET / HTTP/1.1\r\n\r\n").await).await;
         assert!(answered.ends_with("fast"), "{answered}");
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_nobody_reads_ends_a_connection() {
+        let reply = Duration::from_millis(50);
+        let server = Running::start(Limits { reply, ..LIMITS }).await;
+        let deaf = server.send("GET /big HTTP/1.1\r\n\r\n").await;
+        let dropped = tokio::time::timeout(TEST_ENDS, server.dropped.notified()).await;
+        dropped.expect("the server gives up");
+        drop(deaf);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_carries_one_request() {
+        let server = Running::start(LIMITS).await;
+        let two = "GET / HTTP/1.1\r\n\r\n".repeat(2);
+        let answered = rest(server.send(&two).await).await;
+        assert_eq!(answered.matches("fast").count(), 1, "{answered}");
+        assert!(answered.contains("connection: close"), "{answered}");
         server.stop().await;
     }
 

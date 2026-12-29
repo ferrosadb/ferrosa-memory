@@ -11,8 +11,10 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-/// How long a caller may take to send a header, and stay without a request.
+/// How long a caller may take to send a header.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a caller may take to receive its reply. The longest have megabytes.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long callers have after a stop to receive a finished reply.
 const LINGER: Duration = Duration::from_secs(2);
 /// Connections beside the ones whose requests wait in the queue.
@@ -84,6 +86,7 @@ impl Server {
         let limits = Limits {
             open: self.config.queue + SPARE_CONNECTIONS,
             header: HEADER_TIMEOUT,
+            reply: REPLY_TIMEOUT,
             linger: LINGER,
         };
         let stopped = stopping(watching);
