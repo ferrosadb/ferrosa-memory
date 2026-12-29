@@ -13,6 +13,9 @@
 //!
 //! Empty rows from before this module are left where they are. No read prefers
 //! one to the entity's real row.
+//!
+//! The graph reaches an edge through its source. For one whose source is gone,
+//! deleting writes the source's key back for as long as the graph needs it.
 
 use super::*;
 use crate::graph::{EdgeEnd, GraphClient};
@@ -32,8 +35,8 @@ impl CqlStorage {
             .await
     }
 
-    /// Delete one typed edge. `false` when there is no such edge, or when its
-    /// source is stored nowhere: the graph reaches an edge through its source.
+    /// Delete one typed edge, whether or not its ends are still stored. `false`
+    /// when there is no such edge.
     pub async fn delete_typed_edge_through(
         &self,
         graph: &GraphClient,
@@ -51,15 +54,67 @@ impl CqlStorage {
         if !exists {
             return Ok(false);
         }
-        let Some(src) = self.edge_end(ctx, session_id, src_id).await? else {
-            tracing::warn!(%session_id, %src_id, %dst_id, edge_type,
-                "typed edge not deleted: its source entity is not stored");
-            return Ok(false);
+        // Before the lookup, so that an entity stored after it is newer.
+        let now = jiff::Timestamp::now().as_microsecond();
+        if let Some(src) = self.edge_end(ctx, session_id, src_id).await? {
+            graph
+                .delete_typed_edge(ctx.tenant_id, session_id, src, edge_type, dst_id)
+                .await?;
+            return Ok(true);
+        }
+        let src = EdgeEnd {
+            session_id,
+            entity_id: src_id,
         };
-        graph
+        self.write_empty_row(ctx, src, now).await?;
+        let deleted = graph
             .delete_typed_edge(ctx.tenant_id, session_id, src, edge_type, dst_id)
-            .await?;
+            .await;
+        self.delete_empty_row(ctx, src, now).await?;
+        deleted?;
         Ok(true)
+    }
+
+    /// Write a row with nothing but its key for an entity that is not stored,
+    /// as of `at` (microseconds).
+    async fn write_empty_row(
+        &self,
+        ctx: &TenantContext,
+        end: EdgeEnd,
+        at: i64,
+    ) -> anyhow::Result<()> {
+        self.typed_session()
+            .query_unpaged(
+                format!(
+                    "INSERT INTO {}.entity_store (tenant_id, session_id, entity_id) \
+                     VALUES (?, ?, ?) USING TIMESTAMP {at}",
+                    self.keyspace
+                ),
+                (ctx.tenant_id, end.session_id, end.entity_id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Delete what [`Self::write_empty_row`] wrote with the same `at`. An
+    /// entity stored under that key since then is newer, and stays.
+    async fn delete_empty_row(
+        &self,
+        ctx: &TenantContext,
+        end: EdgeEnd,
+        at: i64,
+    ) -> anyhow::Result<()> {
+        self.typed_session()
+            .query_unpaged(
+                format!(
+                    "DELETE FROM {}.entity_store USING TIMESTAMP {at} \
+                     WHERE tenant_id = ? AND session_id = ? AND entity_id = ?",
+                    self.keyspace
+                ),
+                (ctx.tenant_id, end.session_id, end.entity_id),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Mark or unmark every edge of an entity in its own session, including

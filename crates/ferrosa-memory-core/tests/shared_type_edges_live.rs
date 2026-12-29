@@ -331,4 +331,35 @@ mod needs_cluster {
         assert!(!live.unlink(decision, project).await, "already gone");
         assert!(!live.has_row(live.session, decision).await);
     }
+
+    /// Deleting an entity for good leaves a link that another session has to
+    /// it. That link can still be deleted, and leaves no empty row behind.
+    #[tokio::test]
+    async fn an_edge_whose_source_is_gone_is_deleted() {
+        let live = Live::new("shared_type_edges_orphan").await;
+        let project = live
+            .entity(live.session, "project", "Crane telemetry")
+            .await;
+        let decision = live.entity(live.global(), "decision", "Use MQTT").await;
+        live.link(decision, project).await;
+        live.storage
+            .delete_entity_node(&live.ctx, live.global(), decision)
+            .await
+            .expect("delete the node");
+        live.storage
+            .entity_delete(&live.ctx, live.global(), decision)
+            .await
+            .expect("delete the row");
+        assert_eq!(live.links_from(decision).await, 1, "the orphan");
+
+        assert!(live.unlink(decision, project).await);
+        assert_eq!(live.links_from(decision).await, 0);
+        for session in [live.session, live.global()] {
+            assert!(!live.has_row(session, decision).await);
+        }
+        assert_eq!(
+            live.name_seen_from_session(project).await,
+            "Crane telemetry"
+        );
+    }
 }

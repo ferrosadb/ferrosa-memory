@@ -1909,7 +1909,7 @@ pub async fn integrity_sweep(
         }
         report.dangling_edges += 1;
         if repair {
-            storage
+            let deleted = storage
                 .typed_edge_delete(
                     ctx,
                     edge.session_id,
@@ -1918,7 +1918,7 @@ pub async fn integrity_sweep(
                     edge.dst_id,
                 )
                 .await?;
-            report.repaired += 1;
+            report.repaired += usize::from(deleted);
         }
     }
 
