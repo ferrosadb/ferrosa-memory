@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::cql_storage::cql_ts_value;
 use crate::storage::Storage;
-use crate::types::{ItemKind, ItemLocation, TenantContext};
+use crate::types::{EntityEntry, ItemKind, ItemLocation, TenantContext};
 
 /// The locator insert, bound as `(tenant_id, item_id, session_id, item_kind,
 /// located_at)`. Every writer of a located table — the storage layer, the sync
@@ -67,6 +67,24 @@ pub async fn resolve_session<S: Storage + ?Sized>(
 ) -> anyhow::Result<Option<Uuid>> {
     let locations = storage.item_locate(ctx, item_id).await?;
     Ok(preferred_location(ctx.tenant_id, &locations, Some(kind)).map(|loc| loc.session_id))
+}
+
+/// The entity `entity_id`, read from `session_id` if it is there and otherwise
+/// from wherever it is stored. An edge names its ends by id alone, and an entity
+/// of a shared type is not in the edge's session.
+pub async fn find_entity<S: Storage + ?Sized>(
+    storage: &S,
+    ctx: &TenantContext,
+    session_id: Uuid,
+    entity_id: Uuid,
+) -> anyhow::Result<Option<EntityEntry>> {
+    if let Some(entity) = storage.entity_get_by_id(ctx, session_id, entity_id).await? {
+        return Ok(Some(entity));
+    }
+    match storage.entity_find_session(ctx, entity_id).await? {
+        Some(owner) => storage.entity_get_by_id(ctx, owner, entity_id).await,
+        None => Ok(None),
+    }
 }
 
 /// Where a located table's item id comes from.

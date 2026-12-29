@@ -12,6 +12,7 @@
 // we migrate to the new generic deserialization API in a follow-up.
 #![allow(deprecated)]
 
+mod edge_ends;
 mod folder_rows;
 pub(crate) use folder_rows::telling_words;
 
@@ -6322,24 +6323,32 @@ impl Storage for CqlStorage {
         ctx: &TenantContext,
         entity_id: Uuid,
     ) -> anyhow::Result<Option<Uuid>> {
-        // A scan, because `entity_id` is not the partition key. Bounded to one
-        // row: the caller wants which partition, not the contents.
-        let query = format!(
-            "SELECT session_id FROM {}.entity_store \
-             WHERE tenant_id = ? AND entity_id = ? LIMIT 1 ALLOW FILTERING",
-            self.keyspace
-        );
-        #[allow(deprecated)]
-        let result = self
-            .session
-            .query_unpaged(query, (ctx.tenant_id, entity_id))
-            .await?;
-        let col_map = build_col_map(result.col_specs());
-        let rows = result.rows_or_empty();
-        let Some(row) = rows.first() else {
-            return Ok(None);
-        };
-        Ok(Some(cql_get::<Uuid>(row, &col_map, "session_id")?))
+        if let Some(session_id) = self.entity_located_session(ctx, entity_id).await? {
+            return Ok(Some(session_id));
+        }
+        // Not in the locator, so a scan: `entity_id` is not the partition key.
+        // A nameless row is either the placeholder of an edge end or damaged, so
+        // it is the answer only when there is no other.
+        let mut rows = self
+            .typed_session()
+            .query_iter(
+                format!(
+                    "SELECT session_id, entity_name FROM {}.entity_store \
+                     WHERE tenant_id = ? AND entity_id = ? ALLOW FILTERING",
+                    self.keyspace
+                ),
+                (ctx.tenant_id, entity_id),
+            )
+            .await?
+            .rows_stream::<(Uuid, Option<String>)>()?;
+        let mut nameless = None;
+        while let Some(row) = rows.next().await {
+            match row? {
+                (session_id, Some(_)) => return Ok(Some(session_id)),
+                (session_id, None) => nameless = nameless.or(Some(session_id)),
+            }
+        }
+        Ok(nameless)
     }
 
     async fn entity_update_state(
@@ -6544,8 +6553,8 @@ impl Storage for CqlStorage {
         entity_id: Uuid,
         mark: Option<Uuid>,
     ) -> anyhow::Result<()> {
-        self.forget_graph("entity_edges_set_retracted")?
-            .set_entity_edges_retracted(ctx.tenant_id, session_id, entity_id, mark)
+        let graph = self.forget_graph("entity_edges_set_retracted")?;
+        self.set_entity_edges_retracted_through(graph, ctx, session_id, entity_id, mark)
             .await
     }
 

@@ -592,6 +592,13 @@ impl ReconnectingStorage {
         self.inner.read().await.as_ref().cloned()
     }
 
+    /// The CQL backend, or the error every storage call gives without one.
+    async fn connected_cql(&self) -> anyhow::Result<Arc<CqlStorage>> {
+        self.current_cql()
+            .await
+            .ok_or_else(|| anyhow::anyhow!(NOT_CONNECTED_MSG))
+    }
+
     /// Mark as disconnected and signal the reconnect watcher, but only if the
     /// generation hasn't changed since the caller observed the error. This
     /// prevents a stale error from a pre-reconnect query from killing a fresh
@@ -2912,16 +2919,10 @@ impl Storage for ReconnectingStorage {
     // --- Typed edge operations ---
 
     async fn typed_edge_put(&self, ctx: &TenantContext, edge: &TypedEdge) -> anyhow::Result<()> {
-        self.graph_client()?
-            .put_typed_edge(
-                ctx.tenant_id,
-                edge.session_id,
-                edge.src_id,
-                &edge.edge_type,
-                edge.dst_id,
-                edge.weight,
-                edge.metadata.as_deref(),
-            )
+        // Not `delegate!`: a graph failure must not tear down the CQL session.
+        self.connected_cql()
+            .await?
+            .put_typed_edge_through(self.graph_client()?, ctx, edge)
             .await
     }
 
@@ -2980,18 +2981,17 @@ impl Storage for ReconnectingStorage {
         edge_type: &str,
         dst_id: uuid::Uuid,
     ) -> anyhow::Result<bool> {
-        let exists = self
-            .typed_edge_list_from(ctx, session_id, src_id)
+        self.connected_cql()
             .await?
-            .into_iter()
-            .any(|edge| edge.dst_id == dst_id && edge.edge_type == edge_type);
-        if !exists {
-            return Ok(false);
-        }
-        self.graph_client()?
-            .delete_typed_edge(ctx.tenant_id, session_id, src_id, edge_type, dst_id)
-            .await?;
-        Ok(true)
+            .delete_typed_edge_through(
+                self.graph_client()?,
+                ctx,
+                session_id,
+                src_id,
+                edge_type,
+                dst_id,
+            )
+            .await
     }
 
     async fn delete_entity_node(
@@ -3012,8 +3012,15 @@ impl Storage for ReconnectingStorage {
         entity_id: uuid::Uuid,
         mark: Option<uuid::Uuid>,
     ) -> anyhow::Result<()> {
-        self.graph_client()?
-            .set_entity_edges_retracted(ctx.tenant_id, session_id, entity_id, mark)
+        self.connected_cql()
+            .await?
+            .set_entity_edges_retracted_through(
+                self.graph_client()?,
+                ctx,
+                session_id,
+                entity_id,
+                mark,
+            )
             .await
     }
 

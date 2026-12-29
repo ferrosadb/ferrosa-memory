@@ -472,14 +472,8 @@ pub async fn propose(
         // useless: the caller has no session to name, the default resolves to
         // one nothing is stored under, and every hit was dropped — leaving a
         // signed token proposing nothing.
-        let resolved = match storage.entity_get_by_id(ctx, session_id, r.id).await? {
-            Some(entity) => Some(entity),
-            None => match storage.entity_find_session(ctx, r.id).await? {
-                Some(owner) => storage.entity_get_by_id(ctx, owner, r.id).await?,
-                None => None,
-            },
-        };
-        let Some(entity) = resolved else {
+        let Some(entity) = crate::item_locator::find_entity(storage, ctx, session_id, r.id).await?
+        else {
             // Genuinely gone between the search and this read.
             warnings.push(format!("candidate {} not resolvable in session", r.id));
             continue;
@@ -1827,8 +1821,8 @@ pub struct IntegrityReport {
 /// surface a forgotten/absent fact through graph traversal.
 ///
 /// When `repair` is true, each dangling edge is deleted via
-/// [`Storage::typed_edge_delete`]. The endpoint lookup uses the edge's own
-/// `session_id`, matching how the edge was stored.
+/// [`Storage::typed_edge_delete`]. An endpoint is looked up in the edge's own
+/// session first, then wherever it is stored.
 ///
 /// Read-only when `repair` is false. Returns counts in an [`IntegrityReport`].
 pub async fn integrity_sweep(
@@ -1866,7 +1860,7 @@ pub async fn integrity_sweep(
     Ok(report)
 }
 
-/// Whether `entity_id` resolves, in `session_id`, to an entity that both exists
+/// Whether `entity_id` resolves, from `session_id`, to an entity that both exists
 /// and is currently retrievable (not retracted/`Unavailable`).
 async fn endpoint_retrievable(
     storage: &(impl Storage + ?Sized),
@@ -1874,10 +1868,8 @@ async fn endpoint_retrievable(
     session_id: Uuid,
     entity_id: Uuid,
 ) -> anyhow::Result<bool> {
-    match storage.entity_get_by_id(ctx, session_id, entity_id).await? {
-        Some(entity) => Ok(entity.state.is_retrievable()),
-        None => Ok(false),
-    }
+    let entity = crate::item_locator::find_entity(storage, ctx, session_id, entity_id).await?;
+    Ok(entity.is_some_and(|entity| entity.state.is_retrievable()))
 }
 
 #[cfg(test)]

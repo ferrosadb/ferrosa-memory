@@ -2658,7 +2658,15 @@ async fn handle_get_item<S: crate::storage::Storage>(
         .map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
     let loc = crate::item_locator::preferred_location(ctx.tenant_id, &locations, None)
         .ok_or((INVALID_PARAMS, format!("no item with id {id}")))?;
-    let sid = loc.session_id;
+    let mut sid = loc.session_id;
+    if loc.kind == ItemKind::Entity && locations.len() > 1 {
+        // One of them can be the empty row an edge once left in its session.
+        sid = storage
+            .entity_find_session(ctx, id)
+            .await
+            .map_err(|e| (INTERNAL_ERROR, e.to_string()))?
+            .unwrap_or(sid);
+    }
     let read = match loc.kind {
         ItemKind::Entity => item_json(storage.entity_get_by_id(ctx, sid, id).await),
         ItemKind::DocumentChunk => {
@@ -2699,9 +2707,8 @@ async fn handle_get_item<S: crate::storage::Storage>(
         (
             INTERNAL_ERROR,
             format!(
-                "item locator places {} {id} in session {}, but no row is there",
+                "item locator places {} {id} in session {sid}, but no row is there",
                 loc.kind.as_str(),
-                loc.session_id
             ),
         )
     })?;
@@ -6850,11 +6857,9 @@ async fn handle_explore_connections<S: crate::storage::Storage>(
                 edges.dedup();
                 let mut results: Vec<String> = Vec::new();
                 for (other_id, edge_type) in edges.into_iter().take(limit) {
-                    let name = storage
-                        .entity_get_by_id(ctx, session_id, other_id)
+                    let name = crate::item_locator::find_entity(storage, ctx, session_id, other_id)
                         .await
-                        .ok()
-                        .flatten()
+                        .map_err(|e| (INTERNAL_ERROR, e.to_string()))?
                         .map(|e| e.entity_name)
                         .unwrap_or_else(|| other_id.to_string());
                     results.push(

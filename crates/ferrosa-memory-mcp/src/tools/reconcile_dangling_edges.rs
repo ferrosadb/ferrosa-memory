@@ -23,11 +23,11 @@
 //! `co_occurs_with` backing table, if maintained, is not scanned here — but the
 //! viz layer defends against any dangling row regardless of its source table.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ferrosa_memory_core::config::load_config;
 use ferrosa_memory_core::cql_storage::CqlStorage;
-use ferrosa_memory_core::graph::{GraphClient, GraphConfig};
+use ferrosa_memory_core::graph::{EdgeEnd, GraphClient, GraphConfig};
 use ferrosa_memory_core::reconcile::edge_is_dangling;
 use ferrosa_memory_core::storage::Storage;
 use ferrosa_memory_core::types::TenantContext;
@@ -111,11 +111,21 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let graph = graph.expect("graph client is constructed for non-dry-run");
+    // The graph reaches an edge through its source, whose row may be in another
+    // session than the edge.
+    let stored_in: HashMap<uuid::Uuid, uuid::Uuid> = entities
+        .iter()
+        .map(|e| (e.entity_id, e.session_id))
+        .collect();
     let mut deleted = 0usize;
     let mut failed = 0usize;
     for e in &dangling {
+        let src = EdgeEnd {
+            session_id: *stored_in.get(&e.src_id).unwrap_or(&e.session_id),
+            entity_id: e.src_id,
+        };
         match graph
-            .delete_typed_edge(tenant_id, e.session_id, e.src_id, &e.edge_type, e.dst_id)
+            .delete_typed_edge(tenant_id, e.session_id, src, &e.edge_type, e.dst_id)
             .await
         {
             Ok(_) => deleted += 1,
