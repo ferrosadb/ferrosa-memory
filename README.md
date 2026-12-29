@@ -285,8 +285,13 @@ and the config template points at `localhost:9042`. The installer does not
 install it. To run one locally:
 
 ```sh
-curl -fsSL https://www.ferrosa.ai/install.sh | bash
+curl -fsSL https://www.ferrosa.ai/install.sh | bash -s -- --service --no-password
 ```
+
+`--service` starts the database now and at every login. Without it the installer
+asks, and pressing Enter leaves no database running. `--no-password` keeps the
+default `ferrosa_admin` password, which the memory config also uses. To change it,
+change both.
 
 That installer has no Intel macOS build; on an Intel Mac, point
 `contact_points` at a Ferrosa instance on another machine.
@@ -348,6 +353,33 @@ start begins with an empty memory. To choose the id yourself, set
 `tenant_id` under `[server]`. A server that uses HTTP takes the tenant from
 each user's entry in the auth file instead, so to keep existing memories when you
 move to HTTP, use the saved id there.
+
+**Models are optional.** The installer does not install one. Without a model,
+search matches by words, sound and graph links. An embedding server adds search by
+meaning, and a judge model reorders the results. The template expects both from
+[Ollama](https://ollama.com) on this machine:
+
+```sh
+ollama pull nomic-embed-text-v2-moe    # search by meaning
+ollama pull qwen2.5-coder:7b           # reordering
+```
+
+To use other servers, change `[embeddings]` and `[judge]` in the config. To turn
+reordering off, set `enabled = false` under `[judge]`.
+
+**Logs** go to `~/.ferrosa-memory/logs/`. Set `FERROSA_MEMORY_DEBUG_LOG_DIR` to
+move them.
+
+### Uninstall
+
+1. Remove the `ferrosa-memory` entry from your agent: `mcpServers` in
+   `~/.claude.json` or `.mcp.json`, and `[mcp_servers.ferrosa-memory]` in
+   `~/.codex/config.toml`.
+2. Delete `~/.ferrosa-memory`. If you may come back, keep
+   `~/.ferrosa-memory/config/`: it holds the tenant id your memories are stored
+   under.
+
+Your memories stay in the database, in the `agent_memory` keyspace.
 
 For an auth-protected shared HTTP deployment, the installer puts the published
 templates in `~/.ferrosa-memory/share/`, so no source checkout is needed. It

@@ -20837,13 +20837,9 @@ mod tests {
             .unwrap();
         let result = unwrap_tool_result(result);
         assert_eq!(result["count"], 0);
-        assert!(
-            result["_hint"]
-                .as_str()
-                .unwrap()
-                .contains("rebuild embeddings"),
-            "expected _hint to explain how to restore indexed recall"
-        );
+        // This session has embeddings off, so that is what the hint must say.
+        let hint = result["_hint"].as_str().unwrap();
+        assert!(hint.contains("[embeddings]"), "{hint}");
     }
 
     // One bounded guidance contract: synthetic lexical search only; no providers.

@@ -1448,6 +1448,16 @@ fn prefix_config_path(binary: &Path) -> Option<PathBuf> {
     (bin.file_name()? == "bin").then(|| bin.with_file_name("config").join("ferrosa-memory.toml"))
 }
 
+/// The installation `binary` belongs to: the directory above its `bin/`, when a
+/// memory config is installed there too.
+pub(crate) fn install_prefix(binary: &Path) -> Option<PathBuf> {
+    let config = prefix_config_path(binary)?;
+    config
+        .is_file()
+        .then(|| config.parent()?.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
 /// Locate the config from the real process environment.
 pub fn locate_config_path() -> Result<PathBuf, ConfigLocateError> {
     let env = std::env::var_os("FERROSA_MEMORY_CONFIG");

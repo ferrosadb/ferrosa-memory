@@ -25,7 +25,7 @@
 //! error event leaves the machine and costs quota. Sending debug to Sentry
 //! would bury the errors and empty the quota on noise.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod bounded_log;
 
@@ -70,15 +70,42 @@ pub struct TelemetryPlan {
     pub debug_log_dir: Option<PathBuf>,
 }
 
-/// Where a testing build writes its debug log when nobody named a directory.
+/// Where a testing build writes its debug log when nobody named a directory:
+/// under the folder it was started in.
 pub const DEFAULT_DEBUG_LOG_DIR: &str = "logs";
+
+/// How many processes of one service can each have a log in one directory.
+const MAX_WRITERS: usize = 16;
+
+/// The log directory when nobody named one.
+///
+/// An agent starts its server in the project it is working on, so a path
+/// relative to that folder leaves a `logs/` in every project. An installed
+/// binary logs to its installation's `logs/`, and any other release build to
+/// `~/.ferrosa-memory/logs`. `binary` and `home` are parameters so the rule can
+/// be tested without either.
+fn default_log_dir(binary: Option<&Path>, home: Option<&Path>, testing_build: bool) -> PathBuf {
+    if let Some(prefix) = binary.and_then(crate::config::install_prefix) {
+        return prefix.join("logs");
+    }
+    match home {
+        Some(home) if !testing_build => home.join(".ferrosa-memory/logs"),
+        _ => PathBuf::from(DEFAULT_DEBUG_LOG_DIR),
+    }
+}
 
 impl TelemetryPlan {
     /// Work out the plan from configuration and the kind of build.
     ///
     /// `testing_build` is passed in rather than read from `cfg!(debug_assertions)`
     /// here, so the rule can be tested for both kinds of build from one place.
-    pub fn resolve(dsn: Option<&str>, debug_log_dir: Option<&str>, testing_build: bool) -> Self {
+    /// `default_dir` is used when a log is needed and no directory was named.
+    pub fn resolve(
+        dsn: Option<&str>,
+        debug_log_dir: Option<&str>,
+        testing_build: bool,
+        default_dir: &Path,
+    ) -> Self {
         // A DSN that is empty or not a URL cannot work. Starting the SDK with
         // it would report a configuration error on every launch about a side
         // channel nobody asked for, so it is treated as absent.
@@ -103,8 +130,7 @@ impl TelemetryPlan {
         //   user's to configure, not ours to assume; a user who has not set one
         //   up must still end up with something to send when they report a bug.
         let needs_local_record = testing_build || sentry_dsn.is_none();
-        let debug_log_dir =
-            named.or_else(|| needs_local_record.then(|| PathBuf::from(DEFAULT_DEBUG_LOG_DIR)));
+        let debug_log_dir = named.or_else(|| needs_local_record.then(|| default_dir.to_path_buf()));
 
         Self {
             sentry_dsn,
@@ -197,6 +223,10 @@ pub fn plan_from_env() -> TelemetryPlan {
 /// shared name would send every component's errors to whichever project the
 /// installer happened to configure last.
 pub fn plan_from_env_prefixed(prefix: &str) -> TelemetryPlan {
+    // Unknown only means the next default applies, and `init` prints which.
+    let binary = std::env::current_exe().ok();
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    let testing_build = cfg!(debug_assertions);
     TelemetryPlan::resolve(
         std::env::var(format!("{prefix}_SENTRY_DSN"))
             .ok()
@@ -204,8 +234,35 @@ pub fn plan_from_env_prefixed(prefix: &str) -> TelemetryPlan {
         std::env::var(format!("{prefix}_DEBUG_LOG_DIR"))
             .ok()
             .as_deref(),
-        cfg!(debug_assertions),
+        testing_build,
+        &default_log_dir(
+            binary.as_deref(),
+            home.as_deref().map(Path::new),
+            testing_build,
+        ),
     )
+}
+
+/// Open `<service>.log`, or `<service>-2.log` and so on when another process of
+/// this service is writing it. Returns the log and its name.
+///
+/// One log has one writer, and two agents open at once are two servers sharing one
+/// installation. The second must not lose its log to the first.
+fn open_free_log(
+    dir: &Path,
+    service: &str,
+    policy: bounded_log::Retention,
+) -> std::io::Result<(bounded_log::BoundedLog, String)> {
+    let mut name = service.to_owned();
+    for next in 2..=MAX_WRITERS {
+        match bounded_log::BoundedLog::open(dir, &name, policy) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                name = format!("{service}-{next}");
+            }
+            opened => return opened.map(|log| (log, name)),
+        }
+    }
+    bounded_log::BoundedLog::open(dir, &name, policy).map(|log| (log, name))
 }
 
 /// Start diagnostics for one binary, and say on stderr where they are going.
@@ -233,6 +290,7 @@ pub fn init(service: &str, plan: &TelemetryPlan, default_filter: &str) -> Teleme
         sentry::init((dsn.as_str(), options))
     });
 
+    let mut log_name = service.to_owned();
     let (debug_writer, debug_guard) = match plan.debug_log_dir.as_ref() {
         Some(dir) => {
             // Created here rather than assumed: a log directory that does not
@@ -245,9 +303,10 @@ pub fn init(service: &str, plan: &TelemetryPlan, default_filter: &str) -> Teleme
                 (None, None)
             } else {
                 match bounded_log::Retention::from_env()
-                    .and_then(|policy| bounded_log::BoundedLog::open(dir, service, policy))
+                    .and_then(|policy| open_free_log(dir, service, policy))
                 {
-                    Ok(appender) => {
+                    Ok((appender, name)) => {
+                        log_name = name;
                         let (writer, guard) = tracing_appender::non_blocking(appender);
                         (Some(writer), Some(guard))
                     }
@@ -310,12 +369,12 @@ pub fn init(service: &str, plan: &TelemetryPlan, default_filter: &str) -> Teleme
     // channel that is silently off is how a fortnight of errors goes missing.
     match (&plan.sentry_dsn, &plan.debug_log_dir) {
         (Some(_), Some(dir)) => eprintln!(
-            "ferrosa: errors report to Sentry; debug log at {}/{service}.log",
+            "ferrosa: errors report to Sentry; debug log at {}/{log_name}.log",
             dir.display()
         ),
         (Some(_), None) => eprintln!("ferrosa: errors report to Sentry"),
         (None, Some(dir)) => eprintln!(
-            "ferrosa: no Sentry DSN configured; logging to {}/{service}.log",
+            "ferrosa: no Sentry DSN configured; logging to {}/{log_name}.log",
             dir.display()
         ),
         (None, None) => eprintln!("ferrosa: diagnostics are off"),
@@ -330,6 +389,39 @@ pub fn init(service: &str, plan: &TelemetryPlan, default_filter: &str) -> Teleme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_never_lands_in_the_project_an_agent_is_working_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let installed = dir.path().join("prefix/bin/ferrosa-memory-mcp");
+        let for_home = home.join(".ferrosa-memory/logs");
+        // `/usr/local/bin` is not an installation: nothing says it has a config.
+        assert_eq!(
+            default_log_dir(Some(&installed), Some(&home), false),
+            for_home
+        );
+        std::fs::create_dir_all(dir.path().join("prefix/config")).unwrap();
+        std::fs::write(dir.path().join("prefix/config/ferrosa-memory.toml"), "").unwrap();
+        assert_eq!(
+            default_log_dir(Some(&installed), Some(&home), false),
+            dir.path().join("prefix/logs")
+        );
+        assert_eq!(default_log_dir(None, Some(&home), true), Path::new("logs"));
+    }
+
+    #[test]
+    fn servers_sharing_a_directory_each_keep_a_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = bounded_log::Retention::from_env().unwrap();
+        let open = || open_free_log(dir.path(), "memory-mcp", policy);
+        let (first, name) = open().unwrap();
+        assert_eq!(name, "memory-mcp");
+        let (_second, name) = open().unwrap();
+        assert_eq!(name, "memory-mcp-2");
+        drop(first);
+        assert_eq!(open().unwrap().1, "memory-mcp", "a freed log is used again");
+    }
 
     /// The identifier a report is traced back to.
     #[test]
@@ -386,7 +478,7 @@ mod tests {
     /// reporting a problem needs something to send.
     #[test]
     fn a_release_build_without_sentry_still_writes_to_disk() {
-        let plan = TelemetryPlan::resolve(None, None, false);
+        let plan = TelemetryPlan::resolve(None, None, false, Path::new("logs"));
         assert!(!plan.reports_errors(), "nothing leaves the machine");
         assert!(plan.writes_debug_log(), "but it is written down somewhere");
     }
@@ -396,7 +488,12 @@ mod tests {
     /// every deployment is a cost nobody asked for.
     #[test]
     fn sentry_on_a_release_build_replaces_the_disk_fallback() {
-        let plan = TelemetryPlan::resolve(Some("https://k@o1.ingest.us.sentry.io/2"), None, false);
+        let plan = TelemetryPlan::resolve(
+            Some("https://k@o1.ingest.us.sentry.io/2"),
+            None,
+            false,
+            Path::new("logs"),
+        );
         assert!(plan.reports_errors());
         assert!(!plan.writes_debug_log());
     }
@@ -404,7 +501,12 @@ mod tests {
     /// A testing build writes one regardless, even with Sentry configured.
     #[test]
     fn a_testing_build_writes_a_log_even_with_sentry() {
-        let plan = TelemetryPlan::resolve(Some("https://k@o1.ingest.us.sentry.io/2"), None, true);
+        let plan = TelemetryPlan::resolve(
+            Some("https://k@o1.ingest.us.sentry.io/2"),
+            None,
+            true,
+            Path::new("logs"),
+        );
         assert!(plan.reports_errors() && plan.writes_debug_log());
     }
 
@@ -412,7 +514,7 @@ mod tests {
     /// asked, because the failures worth catching are the unwatched ones.
     #[test]
     fn a_testing_build_writes_a_debug_log_by_default() {
-        let plan = TelemetryPlan::resolve(None, None, true);
+        let plan = TelemetryPlan::resolve(None, None, true, Path::new("logs"));
         assert_eq!(
             plan.debug_log_dir,
             Some(PathBuf::from(DEFAULT_DEBUG_LOG_DIR))
@@ -423,21 +525,26 @@ mod tests {
     /// honoured.
     #[test]
     fn a_named_directory_wins_on_a_release_build() {
-        let plan = TelemetryPlan::resolve(None, Some("/var/log/ferrosa"), false);
+        let plan = TelemetryPlan::resolve(None, Some("/var/log/ferrosa"), false, Path::new("logs"));
         assert_eq!(plan.debug_log_dir, Some(PathBuf::from("/var/log/ferrosa")));
     }
 
     /// ...and overrides the testing default rather than being ignored.
     #[test]
     fn a_named_directory_overrides_the_testing_default() {
-        let plan = TelemetryPlan::resolve(None, Some("/tmp/here"), true);
+        let plan = TelemetryPlan::resolve(None, Some("/tmp/here"), true, Path::new("logs"));
         assert_eq!(plan.debug_log_dir, Some(PathBuf::from("/tmp/here")));
     }
 
     /// A usable DSN turns error reporting on.
     #[test]
     fn a_usable_dsn_enables_error_reporting() {
-        let plan = TelemetryPlan::resolve(Some("https://k@o1.ingest.us.sentry.io/2"), None, false);
+        let plan = TelemetryPlan::resolve(
+            Some("https://k@o1.ingest.us.sentry.io/2"),
+            None,
+            false,
+            Path::new("logs"),
+        );
         assert!(plan.reports_errors());
     }
 
@@ -445,17 +552,28 @@ mod tests {
     /// takes in a shell script, and must not be treated as configuration.
     #[test]
     fn an_empty_dsn_is_absent_not_broken() {
-        assert!(!TelemetryPlan::resolve(Some(""), None, false).reports_errors());
-        assert!(!TelemetryPlan::resolve(Some("   "), None, false).reports_errors());
+        assert!(!TelemetryPlan::resolve(Some(""), None, false, Path::new("logs")).reports_errors());
+        assert!(
+            !TelemetryPlan::resolve(Some("   "), None, false, Path::new("logs")).reports_errors()
+        );
     }
 
     /// A value that is not a URL cannot work. Starting the SDK with it would
     /// complain on every launch about something nobody asked for.
     #[test]
     fn a_dsn_that_is_not_a_url_is_refused() {
-        assert!(!TelemetryPlan::resolve(Some("not-a-dsn"), None, false).reports_errors());
         assert!(
-            !TelemetryPlan::resolve(Some("http://k@example.com/1"), None, false).reports_errors(),
+            !TelemetryPlan::resolve(Some("not-a-dsn"), None, false, Path::new("logs"))
+                .reports_errors()
+        );
+        assert!(
+            !TelemetryPlan::resolve(
+                Some("http://k@example.com/1"),
+                None,
+                false,
+                Path::new("logs")
+            )
+            .reports_errors(),
             "plain http would send diagnostics in the clear"
         );
     }
@@ -464,11 +582,15 @@ mod tests {
     /// log, and a debug log written with nowhere to report errors.
     #[test]
     fn the_two_tiers_are_independent() {
-        let errors_only =
-            TelemetryPlan::resolve(Some("https://k@o1.ingest.us.sentry.io/2"), None, false);
+        let errors_only = TelemetryPlan::resolve(
+            Some("https://k@o1.ingest.us.sentry.io/2"),
+            None,
+            false,
+            Path::new("logs"),
+        );
         assert!(errors_only.reports_errors() && !errors_only.writes_debug_log());
 
-        let debug_only = TelemetryPlan::resolve(None, Some("/tmp/x"), false);
+        let debug_only = TelemetryPlan::resolve(None, Some("/tmp/x"), false, Path::new("logs"));
         assert!(!debug_only.reports_errors() && debug_only.writes_debug_log());
     }
 }
