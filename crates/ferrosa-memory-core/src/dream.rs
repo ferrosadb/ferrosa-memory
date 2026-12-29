@@ -1844,6 +1844,10 @@ mod tests {
                 forget_journal_claim(ctx: &TenantContext, created_at: jiff::Timestamp, forget_id: Uuid, observed: Option<i32>, next_version: i32, expires_at: jiff::Timestamp) -> anyhow::Result<bool>;
                 forget_journal_get(ctx: &TenantContext, forget_id: Uuid) -> anyhow::Result<Option<ForgetJournalEntry>>;
                 forget_journal_list_unfinished(ctx: &TenantContext) -> anyhow::Result<Vec<ForgetJournalEntry>>;
+                forget_journal_page(ctx: &TenantContext, cursor: Option<crate::shared_copies::PageCursor>) -> anyhow::Result<crate::shared_copies::Page<ForgetJournalEntry>>;
+                note_share_page(cursor: Option<crate::shared_copies::PageCursor>) -> anyhow::Result<crate::shared_copies::Page<crate::shared_copies::NoteShareRow>>;
+                note_share_delete(share_id: Uuid) -> anyhow::Result<()>;
+                entity_locator_complete() -> anyhow::Result<bool>;
                 temporal_put(ctx: &TenantContext, event: &TemporalEvent) -> anyhow::Result<()>;
                 temporal_get_current(ctx: &TenantContext, entity_id: Uuid) -> anyhow::Result<Option<TemporalEvent>>;
                 temporal_invalidate(ctx: &TenantContext, entity_id: Uuid, event_id: Uuid) -> anyhow::Result<()>;

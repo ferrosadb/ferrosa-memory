@@ -62,6 +62,10 @@
 //!   `DETACH DELETE` ([`crate::storage::Storage::delete_entity_node`]) for the
 //!   node and every incident edge, marked or not, then deletes the facts and
 //!   the `SUPERSEDES` edges between them.
+//! - **Hard also deletes shared copies.** The text that releases up to 0.59
+//!   stored when a note was shared goes with the note, before the journal is
+//!   completed (or, for a purge, before the retraction record is dropped). See
+//!   [`crate::shared_copies`].
 //!
 //! A release from before migration 78 neither writes nor reads the marks, so
 //! during a mixed-version deploy an old replica still shows what a new one
@@ -615,12 +619,16 @@ pub async fn confirm(
         lease.renew(storage, ctx, jiff::Timestamp::now()).await?;
         forgotten.push(dispose(storage, ctx, mode, target, &journal, restorable_until, now).await?);
     }
+    if mode == ForgetMode::Hard {
+        lease.renew(storage, ctx, jiff::Timestamp::now()).await?;
+        delete_shared_copies(storage, ctx, &targets).await?;
+    }
     storage
         .forget_journal_update_status(
             ctx,
             journal.forget_id,
             "completed",
-            r#"{"entity":"done","edges":"done","derived":"done"}"#,
+            &step_states(mode, "done"),
             now,
         )
         .await?;
@@ -772,6 +780,27 @@ async fn screen_candidate(
     }))
 }
 
+/// The journal's `step_states`, every step at `state`. Only a permanent forget
+/// has shared copies to delete.
+fn step_states(mode: ForgetMode, state: &str) -> String {
+    let mut steps = serde_json::json!({"entity": state, "edges": state, "derived": state});
+    if mode == ForgetMode::Hard {
+        steps["shared_copies"] = state.into();
+    }
+    steps.to_string()
+}
+
+/// Delete the shared copies of a hard forget's targets, once they are gone
+/// ([`crate::shared_copies::delete_copies_of`]).
+async fn delete_shared_copies(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    targets: &[ParsedTarget],
+) -> anyhow::Result<usize> {
+    let notes = targets.iter().map(|t| t.object_id).collect();
+    crate::shared_copies::delete_copies_of(storage, ctx, &notes).await
+}
+
 /// The unit's journal row, keyed by the token: `forget_id` is the token's
 /// nonce and `created_at` its propose second, so every confirm of one token
 /// addresses the same row. Each target carries its prior state: after a crash
@@ -794,7 +823,7 @@ fn journal_entry(
         forget_id: token.nonce,
         target_ids: serde_json::to_string(&journaled)?,
         mode: mode.as_str().to_string(),
-        step_states: r#"{"entity":"pending","edges":"pending","derived":"pending"}"#.to_string(),
+        step_states: step_states(mode, "pending"),
         status: "in_progress".to_string(),
         reason: reason.to_string(),
         actor: actor.to_string(),
@@ -1159,9 +1188,16 @@ async fn recover_journal(
         "retract" => ForgetMode::Retract,
         other => anyhow::bail!("unknown forget mode {other:?}"),
     };
-    for t in decode_targets(&entry.target_ids)? {
+    let targets = decode_targets(&entry.target_ids)?;
+    for t in &targets {
         lease.renew(storage, ctx, jiff::Timestamp::now()).await?;
-        recover_entity_target(storage, ctx, mode, &t, entry, purge_days, now).await?;
+        recover_entity_target(storage, ctx, mode, t, entry, purge_days, now).await?;
+    }
+    if mode == ForgetMode::Hard {
+        // For every target, gone already or not: the crash may have come
+        // after the note was deleted and before its shared copies were.
+        lease.renew(storage, ctx, jiff::Timestamp::now()).await?;
+        delete_shared_copies(storage, ctx, &targets).await?;
     }
     storage
         .forget_journal_update_status(
@@ -1175,16 +1211,16 @@ async fn recover_journal(
 }
 
 /// A journal target with its ids parsed.
-struct ParsedTarget {
-    object_id: Uuid,
-    session_id: Uuid,
+pub(crate) struct ParsedTarget {
+    pub(crate) object_id: Uuid,
+    pub(crate) session_id: Uuid,
     prior_state: Option<MemoryState>,
 }
 
 /// Decode a journal's `target_ids`. Any malformed part is an error: only
 /// entities are journaled in v1, so another object type means the row is not
 /// one this code wrote.
-fn decode_targets(target_ids: &str) -> anyhow::Result<Vec<ParsedTarget>> {
+pub(crate) fn decode_targets(target_ids: &str) -> anyhow::Result<Vec<ParsedTarget>> {
     let targets: Vec<JournalTarget> = serde_json::from_str(target_ids)
         .map_err(|e| anyhow::anyhow!("undecodable target_ids: {e}"))?;
     targets
@@ -1230,14 +1266,20 @@ async fn recover_entity_target(
             roll_retract_forward(storage, ctx, target, entry, restorable_until, now).await?;
         }
         ForgetMode::Hard => {
-            // Already gone → idempotent no-op.
-            if storage
+            let gone = storage
                 .entity_get_by_id(ctx, session_id, object_id)
                 .await?
-                .is_none()
-            {
+                .is_none();
+            if gone && crate::shared_copies::note_exists(storage, ctx, object_id).await? {
+                tracing::warn!(
+                    entity_id = %object_id,
+                    %session_id,
+                    "forget recovery: the item now lives in another session and is kept"
+                );
                 return Ok(());
             }
+            // With the row gone the rest still runs: the crash can have come
+            // between the row and its facts.
             hard_delete_entity(storage, ctx, session_id, object_id).await?;
         }
     }
@@ -1329,7 +1371,9 @@ fn recovery_prior_state(
 /// audit row for an expired retraction does not linger forever.
 ///
 /// Disposition by object type:
-/// - `"entity"` → `hard_delete_entity` (edges + entity + derived rows).
+/// - `"entity"` → `hard_delete_entity` (edges + entity + derived rows), then
+///   its shared copies, all of a sweep's in one pass over the stored shares.
+///   The record is deleted last, so a sweep that stops part way is redone.
 /// - anything else → **skipped with a logged warning** in v1 (no other object
 ///   type is retractable through the forget tool yet). The retraction record is
 ///   still deleted so the sweep is eventually consistent.
@@ -1350,19 +1394,44 @@ pub async fn purge_expired_retractions(
     let total = purgeable.len();
     let mut purged = 0usize;
     let mut failures = 0usize;
+    let mut record_failed = |rec: &RetractionRecord, e: anyhow::Error| {
+        failures += 1;
+        tracing::warn!(
+            object_id = %rec.object_id,
+            object_type = %rec.object_type,
+            error = %format!("{e:#}"),
+            "purge: record failed; continuing sweep"
+        );
+    };
 
+    let mut gone = Vec::with_capacity(total);
     for rec in purgeable {
-        match purge_one(storage, ctx, &rec).await {
-            Ok(()) => purged += 1,
-            Err(e) => {
-                failures += 1;
-                tracing::warn!(
-                    object_id = %rec.object_id,
-                    object_type = %rec.object_type,
-                    error = %e,
-                    "purge: record failed; continuing sweep"
-                );
+        match purge_object(storage, ctx, &rec).await {
+            Ok(()) => gone.push(rec),
+            Err(e) => record_failed(&rec, e),
+        }
+    }
+    let notes = gone
+        .iter()
+        .filter(|rec| rec.object_type == "entity")
+        .map(|rec| rec.object_id)
+        .collect();
+    let copies = crate::shared_copies::delete_copies_of(storage, ctx, &notes).await;
+    for rec in gone {
+        // Without its shared copies deleted, an entity is not purged yet.
+        let done = match &copies {
+            Err(e) if rec.object_type == "entity" => {
+                Err(anyhow::anyhow!("its shared copies were not deleted: {e:#}"))
             }
+            _ => {
+                storage
+                    .retraction_delete(ctx, rec.object_id, rec.retracted_at)
+                    .await
+            }
+        };
+        match done {
+            Ok(()) => purged += 1,
+            Err(e) => record_failed(&rec, e),
         }
     }
 
@@ -1374,9 +1443,9 @@ pub async fn purge_expired_retractions(
     Ok(purged)
 }
 
-/// Purge a single expired retraction: hard-delete the underlying object (when
-/// it is an entity), then delete the retraction record by its clustering key.
-async fn purge_one(
+/// Hard-delete the object of one expired retraction, when it is an entity. The
+/// caller drops the retraction record.
+async fn purge_object(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     rec: &crate::types::RetractionRecord,
@@ -1394,9 +1463,6 @@ async fn purge_one(
              dropping retraction record only"
         );
     }
-    storage
-        .retraction_delete(ctx, rec.object_id, rec.retracted_at)
-        .await?;
     Ok(())
 }
 
@@ -1418,10 +1484,16 @@ pub struct TenantSweepOutcome {
 pub struct RetentionSweepReport {
     pub swept: Vec<TenantSweepOutcome>,
     pub failed: Vec<(Uuid, String)>,
+    /// Shared copies left by permanent forgets of earlier releases.
+    pub shared_copies: crate::shared_copies::SharedCopySweep,
+    /// Why that part did not finish, if it did not.
+    pub shared_copies_error: Option<String>,
 }
 
 /// Run the retention sweep (purge expired retractions, then roll forward
-/// unfinished forgets) for every tenant in the tenant registry.
+/// unfinished forgets) for every tenant in the tenant registry, then delete the
+/// shared copies left by forgets of earlier releases
+/// ([`crate::shared_copies::sweep_forgotten_copies`]), in one pass for all.
 ///
 /// Every registered tenant is swept, archived ones included: an archived
 /// tenant's data still has to leave on time. A tenant whose sweep fails is
@@ -1466,6 +1538,13 @@ pub async fn sweep_registered_tenants(
                 );
                 report.failed.push((ctx.tenant_id, format!("{e:#}")));
             }
+        }
+    }
+    match crate::shared_copies::sweep_forgotten_copies(storage, origin).await {
+        Ok(swept) => report.shared_copies = swept,
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "retention sweep: shared copies failed");
+            report.shared_copies_error = Some(format!("{e:#}"));
         }
     }
     Ok(report)
@@ -3746,7 +3825,7 @@ mod tests {
                     purged: 1,
                     recovered: 1,
                 }],
-                failed: Vec::new(),
+                ..RetentionSweepReport::default()
             }
         );
         assert!(

@@ -191,6 +191,15 @@ pub async fn backfill(
     Ok(outcomes)
 }
 
+/// Whether every entity row is locatable: the backfill of rows older than the
+/// locator has completed. Until then an entity with no location may still exist.
+pub(crate) async fn entities_backfilled(
+    session: &crate::cql_storage::CqlSession,
+    keyspace: &str,
+) -> anyhow::Result<bool> {
+    backfill_marked_complete(session, keyspace, "entity_store").await
+}
+
 #[allow(deprecated)]
 async fn backfill_marked_complete(
     session: &crate::cql_storage::CqlSession,

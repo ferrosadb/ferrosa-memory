@@ -344,7 +344,8 @@ async fn rename_entities(config: &ferrosa_memory_core::config::Config) -> anyhow
 /// Run the forget retention sweep for every registered tenant, then the
 /// warmth decay pass for the configured tenant and session.
 ///
-/// The sweep (purge expired retractions, roll forward unfinished forgets)
+/// The sweep (purge expired retractions, roll forward unfinished forgets,
+/// delete shared copies of notes forgotten by an earlier release)
 /// used to run under a fresh random tenant, so it reached no real rows and
 /// logged `purged=0 recovered=0` as success. It now runs once per tenant in
 /// the tenant registry, and the job exits nonzero when any tenant failed.
@@ -378,6 +379,9 @@ async fn run_decay_and_forget(config: &ferrosa_memory_core::config::Config) -> a
             .collect::<Vec<_>>()
             .join("; ")
     );
+    if let Some(error) = report.shared_copies_error {
+        anyhow::bail!("retention sweep: shared copies of forgotten notes: {error}");
+    }
     decay
 }
 

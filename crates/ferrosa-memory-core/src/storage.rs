@@ -19,6 +19,7 @@ use crate::remotes::types::{
     ImportBatch, ImportState, MemoryConflict, MemoryFeedback, MemoryProvenance, MemoryRemote,
     RemotePolicyFact, RemoteStub, TeachingItem, TeachingPacket,
 };
+use crate::shared_copies::{NoteShareRow, Page, PageCursor};
 use crate::types::{
     AliasEntry, ApprovalEntry, AuditEntry, ConfidenceScore, ConsolidationRequest,
     ConsolidationResult, ConsolidationRun, DerivedFact, DocumentChunk, EntityEntry,
@@ -974,6 +975,13 @@ pub trait Storage: Send + Sync {
         item_id: Uuid,
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<ItemLocation>>> + Send;
 
+    /// Whether every entity row has its locator row, so that no location means
+    /// no entity. False until the backfill of rows older than the locator has
+    /// completed.
+    fn entity_locator_complete(
+        &self,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+
     // --- Document chunk retrieval plane ---
 
     /// Store one semantic document chunk plus its retrieval indexes.
@@ -1262,6 +1270,29 @@ pub trait Storage: Send + Sync {
         &self,
         ctx: &TenantContext,
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<ForgetJournalEntry>>> + Send;
+
+    /// One page of the tenant's whole journal, finished forgets included.
+    fn forget_journal_page(
+        &self,
+        ctx: &TenantContext,
+        cursor: Option<PageCursor>,
+    ) -> impl std::future::Future<Output = anyhow::Result<Page<ForgetJournalEntry>>> + Send;
+
+    // --- Stored note shares (the feature is gone, its rows are not) ---
+
+    /// One page of every tenant's stored note shares, ids only. A keyspace
+    /// without the table has none, which is an empty page; any other failure
+    /// is an error.
+    fn note_share_page(
+        &self,
+        cursor: Option<PageCursor>,
+    ) -> impl std::future::Future<Output = anyhow::Result<Page<NoteShareRow>>> + Send;
+
+    /// Delete one stored note share, and fail unless its text is gone.
+    fn note_share_delete(
+        &self,
+        share_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
     // --- Temporal event operations (Sprint 3) ---
 
@@ -2767,6 +2798,16 @@ pub mod mock {
         /// Retract marks (migration 78), by the row and side they are on.
         pub retract_marks: Mutex<std::collections::HashMap<MockMarkKey, Uuid>>,
         pub forget_journal: Mutex<Vec<ForgetJournalEntry>>,
+        /// `note_share_entitlements`, keyed by share id, with the stored text.
+        pub note_shares: Mutex<std::collections::BTreeMap<Uuid, MockNoteShare>>,
+        /// Pages read of `note_shares`.
+        pub note_share_pages: AtomicUsize,
+        /// Pages read of `forget_journal` by `forget_journal_page`.
+        pub forget_journal_pages: AtomicUsize,
+        /// Test hook: when Some, reading `note_shares` fails with this message.
+        pub force_note_share_error: Mutex<Option<String>>,
+        /// Test hook: the locator backfill has not completed yet.
+        pub entity_locator_incomplete: std::sync::atomic::AtomicBool,
         pub temporal_events: Mutex<Vec<TemporalEvent>>,
         pub feedback: Mutex<Vec<FeedbackOutcome>>,
         pub intentions: Mutex<Vec<crate::intention::Intention>>,
@@ -2905,6 +2946,17 @@ pub mod mock {
         pub force_consolidation_request_error: Mutex<Option<String>>,
     }
 
+    /// Cut `rows` to one page; `key` names a row, for the cursor to resume after.
+    fn mock_page<T>(mut rows: Vec<T>, key: impl Fn(&T) -> Uuid) -> Page<T> {
+        let more = rows.len() > MOCK_PAGE_ROWS;
+        rows.truncate(MOCK_PAGE_ROWS);
+        let next = rows
+            .last()
+            .filter(|_| more)
+            .map(|row| PageCursor(std::sync::Arc::from(key(row).as_bytes().as_slice())));
+        Page { rows, next }
+    }
+
     impl MockStorage {
         /// Crash the forget path before its `writes`-th write (0-based).
         pub fn arm_forget_crash(&self, writes: usize) {
@@ -2987,6 +3039,17 @@ pub mod mock {
         /// Whether a writer stopped here at all.
         pub fired: std::sync::atomic::AtomicBool,
     }
+
+    /// One `note_share_entitlements` row in mock storage.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MockNoteShare {
+        pub owner: Option<Uuid>,
+        pub note_id: Option<Uuid>,
+        pub entitlement_json: String,
+    }
+
+    /// Rows per page of the mock's paged forget reads: small, so tests page.
+    const MOCK_PAGE_ROWS: usize = 2;
 
     /// One `tenant_registry_adoption` row in mock storage.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4205,6 +4268,10 @@ pub mod mock {
             Ok(())
         }
 
+        async fn entity_locator_complete(&self) -> anyhow::Result<bool> {
+            Ok(!self.entity_locator_incomplete.load(Ordering::SeqCst))
+        }
+
         async fn item_locate(
             &self,
             ctx: &TenantContext,
@@ -4218,7 +4285,7 @@ pub mod mock {
                     .lock()
                     .await
                     .iter()
-                    .filter(|e| e.entity_id == item_id)
+                    .filter(|e| e.tenant_id == ctx.tenant_id && e.entity_id == item_id)
                     .map(|e| ItemLocation {
                         session_id: e.session_id,
                         kind: crate::types::ItemKind::Entity,
@@ -4542,6 +4609,7 @@ pub mod mock {
             object_id: Uuid,
             retracted_at: jiff::Timestamp,
         ) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
             let mut retractions = self.retractions.lock().await;
             retractions.retain(|(t, r)| {
                 !(*t == ctx.tenant_id && r.object_id == object_id && r.retracted_at == retracted_at)
@@ -4652,6 +4720,55 @@ pub mod mock {
                 .collect())
         }
 
+        async fn forget_journal_page(
+            &self,
+            ctx: &TenantContext,
+            cursor: Option<PageCursor>,
+        ) -> anyhow::Result<Page<ForgetJournalEntry>> {
+            self.forget_journal_pages.fetch_add(1, Ordering::SeqCst);
+            let after = cursor.map(|c| Uuid::from_slice(&c.0)).transpose()?;
+            let journal = self.forget_journal.lock().await;
+            let mut rows: Vec<ForgetJournalEntry> = journal
+                .iter()
+                .filter(|e| e.tenant_id == ctx.tenant_id && after.is_none_or(|a| e.forget_id > a))
+                .cloned()
+                .collect();
+            rows.sort_by_key(|e| e.forget_id);
+            Ok(mock_page(rows, |e| e.forget_id))
+        }
+
+        // --- Stored note shares ---
+
+        async fn note_share_page(
+            &self,
+            cursor: Option<PageCursor>,
+        ) -> anyhow::Result<Page<NoteShareRow>> {
+            self.note_share_pages.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = self.force_note_share_error.lock().await.as_ref() {
+                anyhow::bail!("{error}");
+            }
+            let after = cursor.map(|c| Uuid::from_slice(&c.0)).transpose()?;
+            let rows = self
+                .note_shares
+                .lock()
+                .await
+                .iter()
+                .filter(|(id, _)| after.is_none_or(|a| **id > a))
+                .map(|(id, share)| NoteShareRow {
+                    share_id: *id,
+                    owner: share.owner,
+                    note_id: share.note_id,
+                })
+                .collect();
+            Ok(mock_page(rows, |row| row.share_id))
+        }
+
+        async fn note_share_delete(&self, share_id: Uuid) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
+            self.note_shares.lock().await.remove(&share_id);
+            Ok(())
+        }
+
         // --- Temporal operations ---
 
         async fn temporal_put(
@@ -4702,6 +4819,7 @@ pub mod mock {
             session_id: Uuid,
             entity_id: Uuid,
         ) -> anyhow::Result<bool> {
+            self.forget_write_point().await?;
             let mut entities = self.entities.lock().await;
             let before = entities.len();
             entities.retain(|entry| {
@@ -5866,6 +5984,7 @@ pub mod mock {
             session_id: Uuid,
             entity_id: Uuid,
         ) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
             // Rows before marks, the order every mock reader takes them in.
             let mut typed = self.typed_edges.lock().await;
             let mut edges = self.edges.lock().await;
