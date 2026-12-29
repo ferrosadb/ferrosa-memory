@@ -161,7 +161,7 @@ fn print_help() {
 /// installer to thread into the hook env (the plaintext password is shown
 /// once here and is otherwise unrecoverable).
 fn provision_tenant(cli: &Cli) -> anyhow::Result<()> {
-    use ferrosa_memory_core::tenant_provision as tp;
+    use ferrosa_memory_core::{local_tenant, tenant_provision as tp};
     use uuid::Uuid;
 
     let config_path = cli
@@ -171,8 +171,6 @@ fn provision_tenant(cli: &Cli) -> anyhow::Result<()> {
     let config_doc = fs::read_to_string(config_path)
         .map_err(|e| anyhow::anyhow!("reading config {config_path}: {e}"))?;
 
-    // The ferrosa_user principal's tenant in an existing auth file is the
-    // authoritative existing identity; fall back to the config's [server].
     let auth_path = cli.auth_file.as_deref();
     // Absent is the only "no auth file". Any other read failure is an error:
     // read as absent, it generated fresh credentials and wrote them over the
@@ -185,11 +183,23 @@ fn provision_tenant(cli: &Cli) -> anyhow::Result<()> {
             Err(error) => anyhow::bail!("reading auth file {path}: {error}"),
         },
     };
-    let existing = existing_auth
-        .as_deref()
-        .and_then(first_principal_tenant)
-        .or_else(|| section_value(&config_doc, "server", "tenant_id"))
-        .and_then(|s| Uuid::parse_str(&s).ok());
+    // The first principal's tenant in an existing auth file is the authoritative
+    // identity, then the config's [server], then the one a stdio server saved
+    // beside the config. A template's placeholder is nobody's identity, so it
+    // must not hide a real one further down: that would orphan its memories.
+    let named = [
+        existing_auth.as_deref().and_then(first_principal_tenant),
+        section_value(&config_doc, "server", "tenant_id"),
+    ];
+    let existing = match named
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| Uuid::parse_str(&raw).ok())
+        .find(|id| !tp::is_placeholder_tenant(*id))
+    {
+        Some(id) => Some(id),
+        None => local_tenant::read_saved(&local_tenant::saved_path(Path::new(config_path)))?,
+    };
 
     let tenant = tp::resolve_tenant(existing, Uuid::new_v4());
 
@@ -1615,6 +1625,28 @@ mod tests {
             "existing credentials must not be overwritten"
         );
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Moving a stdio install to HTTP with the shipped auth template keeps the
+    /// tenant its memories are stored under, though the template names others.
+    #[cfg(unix)]
+    #[test]
+    fn provision_tenant_keeps_the_tenant_a_stdio_server_saved() {
+        let tenant = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        let template = "[[principal]]\nusername = \"ferrosa_user\"\npassword_sha256 = \"hash\"\ntenant_id = \"22222222-2222-2222-2222-222222222222\"\n";
+        for auth in [None, Some((template, 0o600))] {
+            let (directory, auth_path, cli) = provision_dir(auth);
+            let saved = directory.join("ferrosa-memory.tenant-id");
+            fs::write(&saved, format!("{tenant}\n")).unwrap();
+            provision_tenant(&cli).unwrap();
+            let doc = fs::read_to_string(&auth_path).unwrap();
+            assert_eq!(first_principal_tenant(&doc).as_deref(), Some(tenant));
+
+            fs::remove_file(&auth_path).unwrap();
+            fs::write(&saved, "damaged").unwrap();
+            provision_tenant(&cli).expect_err("a damaged id is not a reason for a new one");
+            fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     /// Without --auth-file there is no auth file to read or create: a stdio

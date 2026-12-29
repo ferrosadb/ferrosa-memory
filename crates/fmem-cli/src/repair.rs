@@ -1,11 +1,11 @@
-//! `fmem repair` -- doctor's findings, with the fix and its risk class.
+//! `fmem repair` -- what is wrong with this host's memory systems, with the fix
+//! and its risk class.
 //!
 //! ## Why this is a separate command from `doctor`
 //!
-//! `fmem doctor` answers "why is memory not reaching my harness" by walking the
-//! harness chain and writing nothing, so it can be run twice to confirm itself.
-//! Fixing what it finds is a different act with different consent: creating a
-//! table is not the same decision as turning off the access control on a
+//! `fmem doctor` answers "does memory reach my agent" and changes nothing. This
+//! looks at the systems behind it: tables, privileges, ports and services. Fixing
+//! those is a different act with different consent: creating a table is not the same decision as turning off the access control on a
 //! database. So the repair is its own command, and every action carries the class
 //! of change it makes.
 //!
@@ -93,8 +93,8 @@ pub fn run(options: &Options) -> Result<i32> {
     if systems.is_empty() {
         println!();
         println!(
-            "No memory system was found on this host, so there is nothing to repair. \
-             `fmem doctor` and `ferrosa-memory doctor` say where a system was looked for."
+            "No memory system was found on this host, so there is nothing to repair. If one \
+             is installed, name its config with --config <file>."
         );
         return Ok(0);
     }

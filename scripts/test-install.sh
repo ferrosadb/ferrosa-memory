@@ -114,6 +114,24 @@ for needle in "$config" "ferrosa-memory-mcp" "contact_points"; do
 done
 pass "configuration instructions name the config, the binary, and contact_points"
 
+# Every server entry they print carries the config: one that does not is a server
+# that cannot find its database.
+entries=$(grep -cE 'command"?[:=] *"|command = ' "$WORK/install.err")
+configured=$(grep -cE '"FERROSA_MEMORY_CONFIG": "|FERROSA_MEMORY_CONFIG = "' "$WORK/install.err")
+[ "$entries" -ge 2 ] && [ "$entries" = "$configured" ] \
+  || fail "$entries server entries are printed and $configured name the config"
+pass "every printed server entry names the config"
+
+# --- 6. the printed command connects an agent ---------------------------------------
+home="$WORK/home"
+mkdir -p "$home/.codex"
+"$prefix/bin/fmem" harness setup --yes --home "$home" > "$WORK/setup.out" 2>&1 \
+  || fail "fmem harness setup failed: $(cat "$WORK/setup.out")"
+for needle in "$prefix/bin/ferrosa-memory-mcp" "$config"; do
+  grep -qF -- "$needle" "$home/.codex/config.toml" || fail "the Codex entry does not name $needle"
+done
+pass "fmem harness setup connects Codex to the installed server and config"
+
 # The instructions describe the open-source build and nothing outside it.
 if grep -qiE "ferrosa-memory-private|trust_zone|cohort|connector" "$WORK/install.err"; then
   fail "instructions name something that is not in the open-source build"
