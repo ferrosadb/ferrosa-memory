@@ -28,15 +28,7 @@ impl CqlStorage {
         let src = self.end_or_placeholder(ctx, edge, edge.src_id).await?;
         let dst = self.end_or_placeholder(ctx, edge, edge.dst_id).await?;
         graph
-            .put_typed_edge_between(
-                ctx.tenant_id,
-                edge.session_id,
-                src,
-                &edge.edge_type,
-                dst,
-                edge.weight,
-                edge.metadata.as_deref(),
-            )
+            .put_typed_edge_between(ctx.tenant_id, edge, src, dst)
             .await
     }
 

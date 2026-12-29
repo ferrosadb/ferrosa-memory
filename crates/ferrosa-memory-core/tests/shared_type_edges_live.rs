@@ -1,5 +1,3 @@
-// Uses the scylla 0.15 LegacySession API, as every live test in this crate does.
-#![allow(deprecated)]
 //! Live coverage for typed edges between a session's entity and one of a shared
 //! type, which is stored under the tenant's global session.
 //!
@@ -16,7 +14,7 @@ mod needs_cluster {
     use std::sync::Arc;
 
     use ferrosa_memory_core::config::FerrosaCqlConfig;
-    use ferrosa_memory_core::cql_storage::CqlStorage;
+    use ferrosa_memory_core::cql_storage::{CqlStorage, connect_admin_session};
     use ferrosa_memory_core::graph::{GraphClient, GraphConfig};
     use ferrosa_memory_core::hybrid_search::{
         FusionConfig, SearchFilter, SearchScope, hybrid_search,
@@ -40,19 +38,15 @@ mod needs_cluster {
         /// A fresh keyspace migrated by the production runner, and both clients.
         async fn new(keyspace: &'static str) -> Self {
             let cfg = TestClusterConfig::from_env_or_panic();
-            let admin = SessionBuilder::new()
+            SessionBuilder::new()
                 .known_node(cfg.contact_point())
-                .build_legacy()
+                .build()
                 .await
-                .expect("connect to the test cluster");
-            admin
+                .expect("connect to the test cluster")
                 .query_unpaged(format!("DROP KEYSPACE IF EXISTS {keyspace}"), ())
                 .await
                 .expect("drop a leftover test keyspace");
-            ferrosa_memory_core::migration::run_migrations(&admin, keyspace)
-                .await
-                .expect("every migration applies to a fresh keyspace");
-            let storage = CqlStorage::connect(&FerrosaCqlConfig {
+            let config = FerrosaCqlConfig {
                 tls_ca_path: None,
                 tls_skip_hostname_verify: false,
                 contact_points: vec![cfg.contact_point()],
@@ -64,9 +58,16 @@ mod needs_cluster {
                 admin_username: None,
                 admin_password: None,
                 auth_enabled: None,
-            })
-            .await
-            .expect("CqlStorage connects to the migrated keyspace");
+            };
+            let admin = connect_admin_session(&config)
+                .await
+                .expect("connect as administrator");
+            ferrosa_memory_core::migration::run_migrations(&admin, keyspace)
+                .await
+                .expect("every migration applies to a fresh keyspace");
+            let storage = CqlStorage::connect(&config)
+                .await
+                .expect("CqlStorage connects to the migrated keyspace");
             let graph = Arc::new(
                 GraphClient::connect(&GraphConfig {
                     http_url: cfg.graph_url.clone(),
@@ -135,7 +136,7 @@ mod needs_cluster {
         /// The empty row an edge used to leave in its own session.
         async fn leave_placeholder(&self, entity_id: Uuid) {
             self.storage
-                .session()
+                .typed_session()
                 .query_unpaged(
                     format!(
                         "INSERT INTO {}.entity_store (tenant_id, session_id, entity_id) \
@@ -283,7 +284,7 @@ mod needs_cluster {
         let project = live.entity(elsewhere, "project", "Crane telemetry").await;
         live.leave_placeholder(project).await;
         live.storage
-            .session()
+            .typed_session()
             .query_unpaged(
                 format!(
                     "DELETE FROM {}.item_locator WHERE tenant_id = ? AND item_id = ?",
