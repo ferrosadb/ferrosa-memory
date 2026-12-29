@@ -102,6 +102,14 @@ impl GrantStore {
         self.dir.join(LOCK_FILE)
     }
 
+    /// Whether a process reads the folders at this moment.
+    #[must_use]
+    pub fn has_reader(&self) -> bool {
+        // A lock that cannot be opened is held by nobody we could wait for.
+        std::fs::File::open(self.lock_path())
+            .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    }
+
     /// Every grant, and a sentence for each file that is not a usable one.
     ///
     /// # Errors

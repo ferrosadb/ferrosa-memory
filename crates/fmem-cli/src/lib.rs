@@ -18,6 +18,7 @@ pub mod harness;
 pub mod helpers;
 pub mod hook;
 pub mod mcp;
+pub mod monitor;
 pub mod remote;
 pub mod remote_credential;
 pub mod repair;

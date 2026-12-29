@@ -137,6 +137,8 @@ pub struct FolderRow {
     /// Changes are found by a regular check only, not as they happen.
     #[serde(default)]
     pub polled: bool,
+    /// When the last check that ended began. A command that asked for a check
+    /// waits until this is later than its request.
     pub last_check: Option<Timestamp>,
     pub last_change: Option<Timestamp>,
     /// The folder's own inode, to tell it from another folder at its path.
