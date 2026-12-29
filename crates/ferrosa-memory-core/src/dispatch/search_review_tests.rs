@@ -197,6 +197,59 @@ async fn review_tuning_survives_restart_and_failed_writes_preserve_live_settings
     );
     assert_eq!(before, *session.search.lock().await);
 }
+/// What a server start does with the config file at `path`.
+fn session_from_config(path: &std::path::Path) -> SessionState {
+    let text = std::fs::read_to_string(path).unwrap();
+    let config = crate::config::parse_config(&text).unwrap();
+    SessionState {
+        config_path: Some(path.to_path_buf()),
+        judge_config: std::sync::Arc::new(tokio::sync::Mutex::new(config.judge)),
+        search: std::sync::Arc::new(tokio::sync::Mutex::new(config.search)),
+        forget: std::sync::Arc::new(tokio::sync::Mutex::new(config.forget)),
+        retrieval_default_limit: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+            config.retrieval.default_limit,
+        )),
+        ..session()
+    }
+}
+/// The managed block says its tables can be edited in place and picked up by a
+/// restart. Every one of them must then outlive the next save as well.
+#[tokio::test]
+async fn a_hand_edit_in_the_managed_block_survives_a_restart_and_a_later_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.toml");
+    std::fs::write(&path, "[ferrosa]\ncontact_points=[\"localhost:9042\"]\n").unwrap();
+    let running = session_from_config(&path);
+    crate::search_tuning::update(&running, &json!({"skill_limit":3}), true)
+        .await
+        .unwrap();
+
+    let mut edited = std::fs::read_to_string(&path).unwrap();
+    for (was, now) in [
+        ("\nenabled = true", "\nenabled = false"),
+        ("skill_limit = 3", "skill_limit = 5"),
+        ("default_limit = 10", "default_limit = 4"),
+        ("retract_purge_days = 7", "retract_purge_days = 90"),
+    ] {
+        assert_eq!(edited.matches(was).count(), 1, "{was} in {edited}");
+        edited = edited.replace(was, now);
+    }
+    std::fs::write(&path, &edited).unwrap();
+
+    let restarted = session_from_config(&path);
+    crate::search_tuning::update(&restarted, &json!({"skill_min_relevance":0.75}), true)
+        .await
+        .unwrap();
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let config = crate::config::parse_config(&saved).unwrap();
+    assert!(!config.judge.enabled);
+    assert_eq!(config.search.skill_limit, 5);
+    assert_eq!(config.search.skill_min_relevance, 0.75);
+    assert_eq!(config.retrieval.default_limit, 4);
+    assert_eq!(config.forget.retract_purge_days, 90);
+    assert!(!saved.contains("do not edit"), "{saved}");
+}
 #[tokio::test]
 async fn review_feedback_names_the_original_query_even_after_a_concurrent_search() {
     let store = MockStorage::new();

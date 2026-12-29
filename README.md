@@ -144,6 +144,14 @@ configuration file. A server without a writable config path refuses a persistent
 edit. Inside review, use `tune skill_limit=2` or another `NAME=VALUE` setting to
 save and rerun. Set a fusion weight to `null` to restore its profile default.
 
+The first save moves four tables, `[judge]`, `[search]`, `[retrieval]` and
+`[forget]`, into a block at the end of the file marked `ferrosa-memory managed`.
+From then on, edit those four tables inside that block and nowhere else in the
+file: a table that appears twice stops the server from starting. Stop the server
+before you edit them, or restart it right after, because a running server writes
+its own values back on the next save. Blocks written by earlier releases are
+marked `do not edit by hand`; you can edit those in the same way.
+
 Default searches reserve one skill whose relevance is strictly above 60%, with
 its description included. Both values are tunable; `skill_limit=0` disables the
 reservation. Relevance is a bounded heuristic, not a calibrated probability:
@@ -360,7 +368,9 @@ ollama pull qwen2.5-coder:7b           # reordering
 ```
 
 To use other servers, change `[embeddings]` and `[judge]` in the config. To turn
-reordering off, set `enabled = false` under `[judge]`.
+reordering off, set `enabled = false` under `[judge]`. If `fmem tune set` has
+saved the file, `[judge]` is in the [managed block](#search-review-and-tuning) at
+the end.
 
 **Logs** go to `~/.ferrosa-memory/logs/`. Set `FERROSA_MEMORY_DEBUG_LOG_DIR` to
 move them.
@@ -399,6 +409,10 @@ See [`examples/ferrosa-memory.toml`](examples/ferrosa-memory.toml) for all optio
 | `[embeddings]` | Provider (Ollama/OpenAI), model, dimensions |
 | `[security]` | Audit log, anomaly detection, sigma threshold |
 | `[routing]` | Guideline version, feedback export schedule |
+
+After `fmem tune set` has saved settings, `[judge]`, `[search]`, `[retrieval]`
+and `[forget]` are in the [managed block](#search-review-and-tuning) at the end
+of the file. Edit them there, then restart the server.
 
 Current local defaults:
 
