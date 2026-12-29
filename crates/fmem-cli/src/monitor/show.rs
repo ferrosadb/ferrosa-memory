@@ -70,10 +70,11 @@ pub fn before(grants: &[Grant], config: &Config) -> String {
          Read: text files in it and in its folders (notes, code, configuration, logs), now and\n\
          whenever they change. Skipped: hidden files, what .gitignore or .fmemignore names,\n\
          build output, backup copies of editors, and files whose names say they hold secrets.\n\n\
-         Passwords: one written after its name on the same line (`password: ...`, `token=...`)\n\
-         and keys of a known form are replaced before anything is stored or sent. ANY OTHER\n\
-         PASSWORD IS STORED AS IT IS, such as one on a line of its own or in a table. If files\n\
-         here hold such passwords, name them in a .fmemignore file first.\n\n\
+         Passwords: keys of a known form, and what is written on the same line after a name such\n\
+         as `password:` or `api key =`, are replaced before anything is stored or sent. ANY OTHER\n\
+         PASSWORD IS STORED AS IT IS, such as one on a line of its own, in a table, in a sentence\n\
+         or after another name (`pw:`, `pin:`). If files here hold such passwords, name them in a\n\
+         .fmemignore file first.\n\n\
          The text goes to:\n  \
          the memory database at {}\n",
         config.ferrosa.contact_points.join(", ")
