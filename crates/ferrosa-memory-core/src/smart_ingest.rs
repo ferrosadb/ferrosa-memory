@@ -746,45 +746,104 @@ pub(crate) async fn delete_typed_edges_referencing_entity_tenant_wide<S: Storage
 /// Finds capitalized multi-word phrases (2+ capital-letter words) which are
 /// likely named entities (people, places, orgs, technical concepts). Also
 /// captures standalone capitalized words that are not common English words.
-/// Uses [`infer_entity_type`] to classify each candidate.
+/// A name ends where its sentence or its place in a list ends, and before a
+/// pronoun. Uses [`infer_entity_type`] to classify each candidate.
 pub fn extract_entity_candidates(text: &str) -> Vec<(String, String)> {
     let mut candidates = Vec::new();
-
-    // Find capitalized multi-word phrases (words starting with uppercase)
-    // These are likely named entities (people, places, orgs, concepts)
-    let words: Vec<&str> = text.split_whitespace().collect();
-    let mut i = 0;
-    while i < words.len() {
-        let word = words[i];
-        // Skip common sentence starters and short words
-        if word.len() > 1
-            && word.chars().next().is_some_and(|c| c.is_uppercase())
-            && !is_common_word(word)
-        {
-            // Collect consecutive capitalized words
-            let start = i;
-            while i < words.len()
-                && words[i].chars().next().is_some_and(|c| c.is_uppercase())
-                && words[i].len() > 1
-            {
-                i += 1;
-            }
-            if i > start {
-                let phrase: String = words[start..i].join(" ");
-                // Clean trailing punctuation
-                let clean = phrase.trim_end_matches(|c: char| c.is_ascii_punctuation());
-                if clean.len() > 1 {
-                    let entity_type = infer_entity_type(clean);
-                    candidates.push((clean.to_string(), entity_type.to_string()));
-                }
-            }
-        } else {
-            i += 1;
+    let mut name: Vec<&str> = Vec::new();
+    let mut words = text.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let capitalized = word.len() > 1 && word.starts_with(char::is_uppercase);
+        let plain = bare_word(word);
+        let part = capitalized && !is_pronoun(plain) && !(name.is_empty() && is_common_word(plain));
+        if part {
+            name.push(word);
+        }
+        if !part || ends_name(word, words.peek().copied()) {
+            push_candidate(&mut candidates, &name);
+            name.clear();
         }
     }
-
+    push_candidate(&mut candidates, &name);
     candidates.dedup_by(|a, b| a.0 == b.0);
     candidates
+}
+
+fn push_candidate(candidates: &mut Vec<(String, String)>, name: &[&str]) {
+    let phrase = name.join(" ");
+    let clean = phrase.trim_end_matches(|c: char| c.is_ascii_punctuation());
+    if clean.len() > 1 {
+        candidates.push((clean.to_string(), infer_entity_type(clean).to_string()));
+    }
+}
+
+/// `word` without the punctuation after it and without a contracted ending:
+/// "Yes." is "Yes", "We're" and "It's" are "We" and "It".
+fn bare_word(word: &str) -> &str {
+    let word = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let Some(cut) = word.find(['\'', '\u{2019}']) else {
+        return word;
+    };
+    let ending = word[cut..].trim_start_matches(['\'', '\u{2019}']);
+    match ending {
+        "s" | "m" | "re" | "ve" | "ll" | "d" => &word[..cut],
+        "t" => word[..cut].trim_end_matches('n'),
+        _ => word,
+    }
+}
+
+/// Whether no word after `word` belongs to the same name. "Dr. Ada", "J. Smith"
+/// and "Acme, Inc." go on; "Lisbon. The" and "Lisbon, Porto" do not.
+fn ends_name(word: &str, next: Option<&str>) -> bool {
+    const TITLES: [&str; 20] = [
+        "Capt", "Col", "Dr", "Fr", "Ft", "Gen", "Gov", "Hon", "Lt", "Maj", "Mr", "Mrs", "Ms", "Mt",
+        "Prof", "Rep", "Rev", "Sen", "Sgt", "St",
+    ];
+    let word = word.trim_end_matches(['"', '\'', ')', ']', '\u{201d}', '\u{2019}']);
+    if word.ends_with(',') {
+        return !next.is_some_and(|next| {
+            let next = next.trim_end_matches(|c: char| !c.is_alphanumeric());
+            matches!(next, "Inc" | "Ltd" | "LLC" | "LLP" | "Corp" | "Jr" | "Sr")
+        });
+    }
+    let Some(stem) = word.strip_suffix('.') else {
+        return word.ends_with(['!', '?', ';', ':', '\u{2026}']);
+    };
+    let goes_on = stem.chars().count() == 1 || stem.contains('.') || TITLES.contains(&stem);
+    !goes_on || next.is_some_and(|next| is_common_word(bare_word(next)))
+}
+
+/// Words that stand for a name and are never part of one.
+fn is_pronoun(word: &str) -> bool {
+    matches!(
+        word,
+        "I" | "We"
+            | "He"
+            | "She"
+            | "It"
+            | "They"
+            | "You"
+            | "Me"
+            | "Him"
+            | "Her"
+            | "Them"
+            | "My"
+            | "Our"
+            | "His"
+            | "Its"
+            | "Their"
+            | "Your"
+            | "Mine"
+            | "Ours"
+            | "Yours"
+            | "Theirs"
+            | "Someone"
+            | "Everyone"
+            | "Nobody"
+            | "Something"
+            | "Everything"
+            | "Nothing"
+    )
 }
 
 /// Heuristic entity type inference from a capitalized phrase.
@@ -1100,6 +1159,70 @@ fn is_common_word(word: &str) -> bool {
             | "If"
             | "Or"
             | "So"
+            | "A"
+            | "An"
+            | "As"
+            | "At"
+            | "By"
+            | "In"
+            | "Of"
+            | "On"
+            | "To"
+            | "Who"
+            | "Whose"
+            | "Why"
+            | "Is"
+            | "Are"
+            | "Was"
+            | "Were"
+            | "Do"
+            | "Does"
+            | "Did"
+            | "Has"
+            | "Have"
+            | "Had"
+            | "Ca"
+            | "Can"
+            | "Could"
+            | "Should"
+            | "Would"
+            | "Wo"
+            | "Let"
+            | "Please"
+            | "Yes"
+            | "No"
+            | "Ok"
+            | "Okay"
+            | "Oh"
+            | "Hey"
+            | "Hi"
+            | "Hello"
+            | "Thanks"
+            | "Thank"
+            | "Sure"
+            | "Well"
+            | "Maybe"
+            | "Perhaps"
+            | "Even"
+            | "Today"
+            | "Yesterday"
+            | "Tomorrow"
+            | "Later"
+            | "Finally"
+            | "Meanwhile"
+            | "Instead"
+            | "Usually"
+            | "Sometimes"
+            | "Recently"
+            | "Many"
+            | "Much"
+            | "More"
+            | "Never"
+            | "Always"
+            | "Again"
+            | "Too"
+            | "Next"
+            | "Last"
     )
 }
 
@@ -1719,6 +1842,45 @@ mod tests {
     fn extract_entities_all_lowercase() {
         let candidates = extract_entity_candidates("everything is lowercase here");
         assert!(candidates.is_empty());
+    }
+
+    fn candidate_names(text: &str) -> Vec<String> {
+        let found = extract_entity_candidates(text);
+        found.into_iter().map(|(name, _)| name).collect()
+    }
+
+    #[test]
+    fn a_name_ends_with_its_sentence_or_list_item() {
+        for (text, names) in [
+            ("I met Quillon. It rained.", &["Quillon"][..]),
+            ("We flew to Lisbon. The hotel was old.", &["Lisbon"]),
+            ("She left Porto! Braga was next.", &["Porto", "Braga"]),
+            ("He said \"see Lisbon.\" Porto too.", &["Lisbon", "Porto"]),
+            ("uses Docker, Redis; Kafka", &["Docker", "Redis", "Kafka"]),
+            // A full stop that ends no sentence.
+            ("met Dr. Ada Lovelace", &["Dr. Ada Lovelace"]),
+            ("read J. R. Tolkien", &["J. R. Tolkien"]),
+            ("chose Plan B. The rest failed.", &["Plan B"]),
+            ("joined Acme, Inc. The pay is fine.", &["Acme, Inc"]),
+            ("saw Grace Hopper today", &["Grace Hopper"]),
+        ] {
+            assert_eq!(candidate_names(text), names, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_pronoun_or_a_plain_word_is_no_name() {
+        for text in [
+            "Yes. The rain stopped.",
+            "We sold it. Our boat was old.",
+            "She said so. They agreed.",
+            "It's late. We're off. Don't wait. I\u{2019}m tired.",
+            "My lantern broke. Thanks! Okay, sure.",
+        ] {
+            assert_eq!(candidate_names(text), [""; 0], "{text}");
+        }
+        assert_eq!(candidate_names("Yesterday We met Ada"), ["Ada"]);
+        assert_eq!(candidate_names("My Toyota broke"), ["Toyota"]);
     }
 
     // --- infer_entity_type tests ---
