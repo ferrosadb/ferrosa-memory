@@ -1,219 +1,149 @@
-# ferrosa-memory-mcp — default configuration (single-node, localhost).
+# The configuration of Ferrosa Memory, for a database on the same computer.
 #
-# scripts/install.sh copies this to <prefix>/config/ferrosa-memory.toml, where
-# the installed binaries find it. FERROSA_MEMORY_CONFIG or --config names another.
+# scripts/install.sh copies this file to ~/.ferrosa-memory/config/ferrosa-memory.toml
+# and never overwrites it again. Another file can be named with --config or with the
+# variable FERROSA_MEMORY_CONFIG. Restart the server, or the agent that starts it,
+# after a change.
 #
-# Assumes a Ferrosa instance is running at localhost:9042 — the default
-# from `curl -fsSL https://www.ferrosa.ai/install.sh | bash`. If your
-# Ferrosa is elsewhere, adjust contact_points + bolt_uri + http_url.
-#
-# Auth: run local first-use installs as ferrosa_admin so writes keep working
-# across ferrosa restarts even if GRANT persistence has not been provisioned.
-# Rotate via `ferrosa-ctl auth set-password` on your Ferrosa node, then update
-# the matching entries here.
+# A line such as "# request_timeout_seconds = 30" shows a setting that is not set, with its
+# default. Where there is no default, the comment says "Example".
+# docs/tutorials/configuration explains every setting.
 #
 # Tenant: with stdio the server creates a random tenant id on its first start and
 # saves it beside this file, as <name of this file>.tenant-id. Keep that file: your
-# memories are stored under its id. Set server.tenant_id to choose your own. With
-# HTTP the tenant comes from each principal in server.auth_file, so give yours the
-# saved id if you switch and want to keep your memories.
-# The http-auth*.toml examples hold placeholder tenants and passwords to replace.
+# memories are stored under its id. With HTTP the tenant comes from each principal
+# in server.auth_file.
 
 [server]
-transport = "stdio"          # "stdio" for Claude Code/Desktop, "http" for remote
-# http_port = 8765           # only used in http mode
-# request_timeout_seconds = 30 # increase for cold local judge/embedding model loads
-# log_level = "info"
+# "stdio": an agent starts the server. "http": the server runs by itself.
+transport = "stdio"
+# The next settings are for "http" only. The address needs HTTPS unless it is
+# 127.0.0.1, "localhost" or ::1.
+# bind_addr = "0.0.0.0"
+# http_port = 8765
+# true: serve HTTPS. Then cert_path and key_path are required.
+# require_tls = false
+# Example: the users, their password hashes and their tenants. Required for "http".
+# auth_file = "/home/you/.ferrosa-memory/config/http-auth.toml"
+# Example: the certificate and its private key, as PEM files.
+# cert_path = "/home/you/.ferrosa-memory/config/tls.crt"
+# key_path = "/home/you/.ferrosa-memory/config/tls.key"
+# request_timeout_seconds = 30
+# Connections a minute from one address: -1 is unlimited, 0 refuses all. Not set, it
+# is unlimited on this computer and 50 on an address that others can reach.
+# rate_limit_per_minute = 50
 
-# Connections allowed per minute from ONE client IP before HTTP 429.
-#   -1  unlimited
-#    0  blocked (refuse every connection from that address)
-#   >0  that many connections per minute
-# Unset derives from bind_addr: a loopback bind is unlimited, a network-exposed
-# bind gets 50. Loopback defaults to unlimited because every process on the
-# host shares the address 127.0.0.1, so a per-IP budget is divided among
-# co-operating local clients rather than applied to a remote caller.
-# rate_limit_per_minute = 600
-
-# Per-IP budgets overriding the value above: rate tiers, and blocking single
-# addresses. Same encoding. A key that is not an IP address is a startup error,
-# not a silently ignored entry.
+# Example: other limits for single addresses, with the same values.
 # [server.rate_limit_overrides]
-# "203.0.113.7" = -1           # uncapped
-# "198.51.100.4" = 100         # 100 per minute
-# "198.51.100.9" = 0           # blocked
+# "203.0.113.7" = -1
+# "198.51.100.9" = 0
 
 [ferrosa]
 contact_points = ["localhost:9042"]
 keyspace = "agent_memory"
-# replication_factor = 1     # single-node default
-# consistency = "ONE"
 username = "ferrosa_admin"
 password = "ferrosa_admin"
-# Admin credentials are used only for schema migrations (CREATE KEYSPACE /
-# CREATE TABLE / ALTER TABLE) on first start. The runtime session uses
-# `username`/`password` above.
+# The login that creates and changes the tables, at the first start and after an upgrade.
 admin_username = "ferrosa_admin"
 admin_password = "ferrosa_admin"
+# Example: the certificate authority of a database that requires TLS.
+# tls_ca_path = "/home/you/ferrosa-ca.pem"
 
-[memory]
-# default_ttl_days = 7
-# fold_ttl_days = 30
-# archive_after_days = 30
-# compression_threshold_tokens = 512
-# confidence_gate = 0.7
-# max_memo_results = 50
+# The graph part of the database. It stores the links between entries.
+[graph]
+bolt_uri = "bolt://localhost:7687"
+http_url = "http://localhost:7474"
+username = "ferrosa_admin"
+password = "ferrosa_admin"
 
-# Optional immutable ontology content. When set, the server validates
-# manifest.json, every resource digest, and every Datalog rule before startup.
-[ontology]
-# package_dir = "/usr/share/ferrosa/ontology/ferrosa.first-run"
+# Lets search match by meaning. Optional: with no embedding server, search still
+# matches by words, by sound and by links.
+[embeddings]
+# "ollama"             POST {base_url}/api/embed
+# "openai_compatible"  POST {base_url}/v1/embeddings, also: openai, lmstudio, llamacpp, vllm
+# "synthetic"          fixed vectors, for tests
+provider = "ollama"
+base_url = "http://127.0.0.1:11434"
+model = "nomic-embed-text-v2-moe"
+# The tables hold vectors of 768 numbers. The model must return the same.
+dimensions = 768
+# Example: a file that holds only the key of a server that asks for one.
+# api_key_file = "/home/you/.ferrosa-memory/config/embeddings.key"
+# request_timeout_seconds = 10
+# Example: text put before what is stored and before a question. Some models need it.
+# document_prefix = "search_document: "
+# query_prefix = "search_query: "
+
+# A chat model that sorts the search results again. Optional: if it does not answer,
+# search keeps its own order. Set enabled = false to stop asking.
+[judge]
+enabled = true
+provider = "ollama"
+base_url = "http://127.0.0.1:11434"
+model = "qwen2.5-coder:7b"
+timeout_seconds = 60
+# max_rerank_candidates = 8
 
 [retrieval]
-# Default ranked results returned by retrieval tools when k/limit is omitted.
-# Keep live agent defaults compact to control context size. Use the eval profile
-# below when measuring BRIGHT-Pro/MemoryBench recall before context packing.
+# Results of a search that names no limit, from 1 to 50.
 default_limit = 10
 
 [search]
-# Reserved skills in default search; relevance is a bounded heuristic, not probability.
-# Only skills strictly above the threshold appear. Zero skill_limit disables reservation.
+# How well a skill must fit to be shown first in a search, from 0 to 1, and how many
+# may be shown. 0 shows none.
 skill_min_relevance = 0.6
 skill_limit = 1
-# Change live and persist: fmem tune set skill_min_relevance=60% skill_limit=2
-# Rerank tunables — see SearchConfig in config.rs for details.
 # rerank_min_candidates = 2
 # rerank_max_candidates = 50
 # rerank_min_score_coverage = 5
 # rerank_batch_size = 5
 
+# How much each way of searching counts, from 0 (off) to 10. Not set, the server
+# chooses for each search. The values here are examples.
 [search.fusion]
-# Fusion weight overrides applied AFTER the auto profile selector picks a
-# profile (e.g. bm25-semantic, bm25-semantic-workspace) and BEFORE per-call
-# fusion_weights from the MCP args are merged. Each key is optional; when
-# unset, the selected profile's default weight is used.
-#
-# Setting workspace_weight = 2.0 here ensures workspace affinity is ALWAYS
-# active, even for profiles that would otherwise zero it (like the bare
-# "auto" and "bm25-semantic" profiles). This fixes cross-domain pollution
-# where e.g. a search from one repo returns entities from a different repo.
-#
-# Setting datalog_frontier_weight enables graph traversal recall using the
-# typed edges in the knowledge graph. Start at 2.0 for a moderate boost.
-#
-# All weights must be in [0.0, 10.0]. Set to 0.0 to disable a signal.
-# workspace_weight = 2.0
-# datalog_frontier_weight = 2.0
 # ann_weight = 1.0
-# fold_weight = 1.0
-# context_bm25_weight = 1.5
 # context_ann_weight = 1.0
-# document_bm25_weight = 2.5
+# context_bm25_weight = 1.5
+# datalog_frontier_weight = 2.0
 # document_ann_weight = 1.5
-# phonetic_weight = 1.0
+# document_bm25_weight = 2.5
 # document_phonetic_weight = 1.0
 # entity_content_fts_weight = 1.5
-# scene_weight = 1.8
-# profile_weight = 1.0
+# fold_weight = 1.0
 # foresight_weight = 1.6
-# warmth_weight = 1.0
 # pagerank_weight = 1.0
+# phonetic_weight = 1.0
+# profile_weight = 1.0
 # reputation_weight = 0.5
+# scene_weight = 1.8
+# warmth_weight = 1.0
+# workspace_weight = 2.0
 
-# The web view of the memory graph. It needs server.auth_file, so it is off here.
+[forget]
+# retract_purge_days = 7
+# candidate_limit = 10
+# candidate_max = 50
+# token_ttl_seconds = 600
+# high_impact_edge_threshold = 25
+
+# The background work that finds and links entries that belong together.
+[consolidation]
+# enabled = true
+# poll_seconds = 20
+
+# The model that the tool "enrich" asks, over the OpenAI chat interface.
+[enrich]
+# llm_base_url = "http://localhost:1234"
+# llm_model = "google/gemma-4-31b"
+
+# A web page that shows the entries and links. It needs server.auth_file, so it is
+# off here.
 [viz]
 enabled = false
-
-# Embeddings let search match by meaning. Optional: with no embedding server, search
-# still matches by words, sound and graph links.
-[embeddings]
-# provider selects the WIRE PROTOCOL, not a vendor:
-#   ollama                          -> POST {base_url}/api/embed        (Ollama only)
-#   openai | openai_compatible |
-#   lmstudio | llamacpp | vllm      -> POST {base_url}/v1/embeddings    (everyone else)
-#   synthetic                       -> deterministic vectors, for tests
-provider = "ollama"
-# base_url is the endpoint for ANY provider. ollama_base_url is still read when
-# base_url is unset, so configs written before multi-runtime support keep working.
-base_url = "http://127.0.0.1:11434"
-ollama_base_url = "http://127.0.0.1:11434"
-model = "nomic-embed-text-v2-moe"
-dimensions = 768
-
-# Example: llama.cpp serving the same model, no Ollama required.
-#   llama-server -m nomic-embed-text-v2-moe.Q4_K_M.gguf --embeddings --port 11435
-# [embeddings]
-# provider = "llamacpp"
-# base_url = "http://127.0.0.1:11435"
-# model = "nomic-embed-text-v2-moe"
-# dimensions = 768
-
-# Graph / typed-edge backend (create_edge, explore_connections, etc.).
-#
-# IMPORTANT: these endpoints are served by Ferrosa's GRAPH ENGINE, which is a
-# SEPARATE subsystem from the CQL/storage engine and must be enabled on the
-# Ferrosa side too — having CQL up on 19042 does NOT mean the graph engine is
-# running. If Ferrosa's graph engine is off (nothing listening on 7687/7474),
-# edge tools fail; the MCP reports the engine as unreachable rather than a
-# schema error, so you don't waste time chasing typed_edges DDL. Enable the
-# graph engine in Ferrosa's own config, then point bolt_uri/http_url here at it.
-[graph]
-bolt_uri = "bolt://localhost:7687"   # Bolt protocol endpoint (Ferrosa graph engine)
-username = "ferrosa_admin"
-password = "ferrosa_admin"
-http_url = "http://localhost:7474"   # HTTP health/transaction endpoint
+# port = 8766
+# Example: which memory to show. Required with "http".
+# tenant_id = "00000000-0000-4000-8000-000000000000"
 
 [security]
-# audit_log_enabled = true
-# anomaly_detection_enabled = true
-# anomaly_sigma_threshold = 3.0
-# anomaly_alerts_enabled = true    # emit AnomalyDetected events via EventBus/SSE
-
-[routing]
-# guideline_version = "v1"
-# feedback_export_cron = "0 2 * * *"
-
-[eval]
-# Ranked retrieval depth used by BRIGHT-Pro/MemoryBench fixture scoring.
-retrieval_k = 25
-# Current best-known BRIGHT-Pro support-doc-closed MCP slice profile:
-#   candidate_limit=50
-#   fusion_profile="all"
-#   query_decomposition="llm"
-#   query_task="bright_pro"
-#   query_variant_limit=5
-#   query_embed_variants=true
-#   chunk_expansion="none"
-#   rerank=false
-# This measured alpha_nDCG=0.816, NDCG=0.799, aspect_recall=0.940,
-# and recall=0.796 on the 200-doc biology support-closed slice.
-# Optional LLM-as-judge / synthetic-conversation provider. The eval harness
-# supports "mock" for CI, "ollama", "ollama.com", "lmstudio", and
-# "openai_compatible". Tokens are read from the named environment variable
-# instead of being stored in this file.
-judge_enabled = false
-judge_provider = "ollama"
-judge_url = "http://127.0.0.1:11434"
-judge_model = "qwen2.5-coder:7b"
-# judge_token_env = "FMEM_JUDGE_TOKEN"
-judge_timeout_seconds = 60
-judge_temperature = 0.0
-
-[judge]
-# Optional: search works without it. scripts/install.sh installs no model.
-# Live LLM reranker used by hybrid_search. Defaults to on for local installs
-# with Ollama qwen2.5-coder:7b available. On CI/offline hosts, set
-# enabled=false; if the model call fails, hybrid_search still falls back to
-# normal hybrid fusion order and reports the skipped rerank in diagnostics.
-enabled = true
-provider = "ollama"
-base_url = "http://127.0.0.1:11434"
-model = "qwen2.5-coder:7b"
-# token = ""
-timeout_seconds = 60
-
-[datalog]
-# ferrosa-memory owns Datalog evaluation locally; this section controls local inference limits.
-# max_iterations = 8
-# max_facts = 10000
-# cache_ttl_seconds = 300
+# true: two different people must approve a rule before it is used.
+# enhanced_security_mode = false
