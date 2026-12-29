@@ -121,16 +121,27 @@ for dir in "$tmp" "$tmp"/*; do
 done
 [ "$found" = "1" ] || die "the $VERSION tarball has no bin/ directory: that release predates this installer; install a newer one"
 
-# Config template: never overwrite an existing config.
+# Config template: never overwrite an existing config. It holds the database
+# password, so only its owner may read it. Earlier installers left it open to
+# every user, and so are the backups made of it since.
 config="$PREFIX/config/ferrosa-memory.toml"
 if [ -f "$config" ]; then
   log "keeping the existing $config"
+  for file in "$config" "$config".*.bak; do
+    [ -f "$file" ] || continue
+    [ -n "$(find -L "$file" \( -perm -040 -o -perm -020 -o -perm -004 -o -perm -002 \))" ] || continue
+    if chmod 600 "$file"; then
+      log "$file was readable by other users and can hold your database password; it is now readable by you only (mode 600)"
+    else
+      log "WARNING: $file is readable by other users and can hold your database password. Its mode could not be changed; run: chmod 600 $file"
+    fi
+  done
 else
   # Named, not globbed: share/ also holds ferrosa-memory-http.toml and the
   # cluster example, and a glob seeds the config from whichever sorts first.
   template="$PREFIX/share/ferrosa-memory.example.toml"
   [ -f "$template" ] || die "ferrosa-memory.example.toml missing from the tarball; cannot seed $config"
-  cp "$template" "$config"
+  install -m 600 "$template" "$config"
   log "wrote $config (EDIT IT — see below)"
 fi
 

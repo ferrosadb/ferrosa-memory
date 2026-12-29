@@ -99,14 +99,28 @@ cmp -s "$config" "$REPO_ROOT/config/ferrosa-memory.example.toml" \
   || fail "the config was not seeded from config/ferrosa-memory.example.toml"
 pass "config template written from ferrosa-memory.example.toml"
 
+# It holds the database password.
+owner_only() { [ -n "$(find "$1" -perm 600)" ]; }
+owner_only "$config" || fail "the config is open to other users: $(ls -l "$config")"
+pass "the config is readable by its owner only"
+
 echo "# my own config, do not touch" > "$config"
+# As earlier installers left it, with a backup made since.
+cp "$config" "$config.20250101-000000.bak"
+chmod 644 "$config" "$config.20250101-000000.bak"
 FERROSA_MEMORY_BASE_URL="file://$WORK" \
 FERROSA_MEMORY_PREFIX="$prefix" \
 FERROSA_MEMORY_VERSION="$version" \
-  bash "$REPO_ROOT/scripts/install.sh" > /dev/null 2>&1 \
-  || fail "second install (idempotent path) exited non-zero"
+  bash "$REPO_ROOT/scripts/install.sh" > /dev/null 2> "$WORK/upgrade.err" \
+  || { cat "$WORK/upgrade.err" >&2; fail "second install (idempotent path) exited non-zero"; }
 grep -q "my own config" "$config" || fail "the second install clobbered an existing config"
 pass "re-install keeps an existing config"
+for file in "$config" "$config.20250101-000000.bak"; do
+  owner_only "$file" || fail "re-install left $file open to other users: $(ls -l "$file")"
+  grep -qF "$file was readable by other users" "$WORK/upgrade.err" \
+    || fail "re-install did not say that it restricted $file"
+done
+pass "re-install restricts an open config and its backups, and says so"
 
 # --- 5. the instructions name real paths ------------------------------------------
 for needle in "$config" "ferrosa-memory-mcp" "contact_points"; do

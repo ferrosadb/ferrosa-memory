@@ -557,7 +557,7 @@ cargo build --release -p ferrosa-memory-mcp -p fmem-cli
 # in a bin/ directory, then ~/.ferrosa/config/ferrosa-memory.toml, then
 # ~/.config/ferrosa/memory.toml.
 mkdir -p ~/.config/ferrosa
-cp config/ferrosa-memory.example.toml ~/.config/ferrosa/memory.toml
+install -m 600 config/ferrosa-memory.example.toml ~/.config/ferrosa/memory.toml   # it holds a password
 $EDITOR ~/.config/ferrosa/memory.toml      # [ferrosa] contact_points
 
 target/release/ferrosa-memory-mcp --version
