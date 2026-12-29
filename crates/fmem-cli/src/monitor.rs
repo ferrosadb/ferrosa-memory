@@ -206,7 +206,7 @@ impl Memory {
     async fn folders(&self) -> Result<Vec<Folder>> {
         let (grants, problems) = self.grants.list()?;
         for problem in problems {
-            eprintln!("fmem: {problem}");
+            eprintln!("fmem: {}", show::printable(&problem));
         }
         let mut rows = Vec::new();
         for tenant in &self.tenants {
@@ -387,6 +387,13 @@ struct Folder {
     row: Option<FolderRow>,
 }
 
+impl Folder {
+    /// Whether a memory server on this computer reads it.
+    fn is_read(&self) -> bool {
+        self.granted && self.grant.wanted == Wanted::Active
+    }
+}
+
 fn position(folders: &[Folder], wanted: &str) -> Option<usize> {
     if let Ok(number) = wanted.parse::<usize>() {
         return number.checked_sub(1).filter(|at| *at < folders.len());
@@ -434,17 +441,18 @@ fn new_grants(memory: &Memory, root: &Path, args: &Monitor) -> Result<Vec<Grant>
     }
     let (mut all, problems) = memory.grants.list()?;
     for problem in problems {
-        eprintln!("fmem: {problem}");
+        eprintln!("fmem: {}", show::printable(&problem));
     }
     let mut added = Vec::new();
     for folder in &args.folders {
-        let path = grants::check_root(folder, home.as_deref(), &private).map_err(|e| anyhow!(e))?;
+        let path = grants::check_root(folder, home.as_deref(), &private)
+            .map_err(|e| anyhow!(show::printable(&e)))?;
         let id = memory.grants.folder_id(tenant, &path)?;
         let old = overlapping(&all, &path);
         if let Some(old) = old.filter(|old| old.id != id) {
             bail!(
                 "{} overlaps {}, which is monitored already",
-                path.display(),
+                show::printable(&path.display().to_string()),
                 show::name(old)
             );
         }
@@ -507,7 +515,7 @@ async fn list(memory: &Memory, json: bool) -> Result<()> {
             "stored": described.iter().filter_map(|d| d.get("folders")?.as_array()).flatten()
                 .collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&shown)?);
+        println!("{}", show::json(&shown)?);
         return Ok(());
     }
     if folders.is_empty() {
@@ -517,7 +525,11 @@ async fn list(memory: &Memory, json: bool) -> Result<()> {
     for (n, folder) in folders.iter().enumerate() {
         print!("{}", show::listed(n + 1, folder));
     }
-    memory.say_who_reads(memory.grants.has_reader());
+    if folders.iter().any(Folder::is_read) {
+        memory.say_who_reads(memory.grants.has_reader());
+    } else {
+        println!("None of them is read now.");
+    }
     Ok(())
 }
 
@@ -596,6 +608,18 @@ mod tests {
         for unknown in ["0", "3", "/srv", "b"] {
             assert_eq!(position(&folders, unknown), None, "{unknown}");
         }
+    }
+
+    #[test]
+    fn only_a_granted_folder_that_is_not_paused_is_read() {
+        let read = |wanted, granted| {
+            let mut folder = folder(1, "/srv/a", "a");
+            (folder.grant.wanted, folder.granted) = (wanted, granted);
+            folder.is_read()
+        };
+        assert!(read(Wanted::Active, true));
+        assert!(!read(Wanted::Paused, true));
+        assert!(!read(Wanted::Active, false));
     }
 
     #[test]

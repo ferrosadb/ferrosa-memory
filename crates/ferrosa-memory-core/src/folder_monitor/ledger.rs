@@ -45,8 +45,13 @@ pub struct Sealed {
     pub bytes: u64,
     pub lines: u32,
     /// Hash of the log's first bytes and of the last ones before `bytes`. When
-    /// it differs the log was rewritten, not appended to.
+    /// it differs the log was replaced, not appended to.
     pub seam: String,
+    /// Digest of everything in the finished parts.
+    pub digest: String,
+    /// The log grew since the finished parts were last compared with `digest`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
     /// Passages in the finished parts.
     pub passages: u64,
     /// Secrets removed from the finished parts.
@@ -59,7 +64,8 @@ pub struct Sealed {
 /// One file, or one part of a log.
 ///
 /// A log has a file row without passages and one row per part: `sealed.parts`
-/// finished ones, which are never read again, and one open part after them.
+/// finished ones, which an append does not read again, and one open part after
+/// them ([`super::logs`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRow {
     #[serde(skip)]
@@ -105,6 +111,9 @@ pub enum FolderState {
     Paused,
     /// The folder cannot be read. What is stored stays and is searched.
     Unavailable,
+    /// The last check failed and is tried again. What is stored stays and is
+    /// searched.
+    Failing,
     Removing,
 }
 
@@ -124,7 +133,7 @@ pub struct FolderRow {
     /// by their meaning.
     pub waiting_for_vectors: u64,
     pub redacted: u64,
-    /// Entries not read, by reason, as of the last full check.
+    /// Entries not read, by reason.
     #[serde(default)]
     pub skipped: BTreeMap<Skip, u64>,
     /// A few of them, for `folders` to show.

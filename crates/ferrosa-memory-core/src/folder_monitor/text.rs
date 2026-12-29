@@ -1,4 +1,5 @@
-//! From a file's bytes to passages: decode, remove secrets, cut.
+//! From a file's bytes to passages: decode and cut. Secrets are removed in
+//! between ([`super::secrets`]).
 //!
 //! Text is cut into units (a paragraph, a heading, a code block, a log line)
 //! and neighbouring units are packed into passages of at most [`MAX_PASSAGE`]
@@ -18,7 +19,6 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::select::Kind;
-use crate::secret_patterns;
 
 /// Raised when the same bytes would give other passages, so that files read by
 /// an older version are read again.
@@ -60,50 +60,6 @@ pub fn decode(bytes: &[u8]) -> Option<String> {
             .unwrap_or(text)
             .replace("\r\n", "\n"),
     )
-}
-
-/// Replace what looks like a secret with a placeholder, keeping the number of
-/// lines. Returns the text and how many were replaced.
-///
-/// Token shapes (cloud keys, private keys, passwords in URLs, ...) go
-/// everywhere. The value of a secret-sounding key goes everywhere in settings
-/// and logs. In prose and code it goes when it is written like a value: `let
-/// token = next_token();` and `Password: at least 12 characters` stay.
-#[must_use]
-pub fn redact(text: &str, kind: Kind) -> (String, u32) {
-    let every_value = matches!(kind, Kind::Settings | Kind::Log);
-    let mut out = String::with_capacity(text.len());
-    let (mut at, mut count) = (0, 0);
-    for found in secret_patterns::find(text) {
-        let value = &text[found.start..found.end];
-        if found.id == secret_patterns::ASSIGNED_VALUE
-            && !every_value
-            && !written_like_a_value(&text[..found.start], value)
-        {
-            continue;
-        }
-        out.push_str(&text[at..found.start]);
-        out.push_str(if found.id == secret_patterns::PRIVATE_KEY_BLOCK {
-            "[redacted private key]"
-        } else {
-            "[redacted]"
-        });
-        out.extend(value.chars().filter(|c| *c == '\n'));
-        (at, count) = (found.end, count + 1);
-    }
-    out.push_str(&text[at..]);
-    (out, count)
-}
-
-fn written_like_a_value(before: &str, value: &str) -> bool {
-    if before.ends_with(['"', '\'']) {
-        return value.len() >= 4;
-    }
-    let has = |class: fn(&char) -> bool| value.chars().any(|c| class(&c));
-    value.len() >= 8
-        && has(char::is_ascii_digit)
-        && has(char::is_ascii_alphabetic)
-        && !value.contains(|c: char| c.is_whitespace() || "()[]{}<>.$".contains(c))
 }
 
 #[derive(Debug)]
@@ -478,39 +434,5 @@ mod tests {
         assert_eq!(decode(b"\xff\xfea\0"), None);
         assert_eq!(decode(b"caf\xe9"), None);
         assert_eq!(decode(b"").as_deref(), Some(""));
-    }
-
-    #[test]
-    fn secrets_go_and_lines_stay() {
-        let key = [
-            "-----BEGIN RSA ",
-            "PRIVATE KEY-----\nMIIE\nabcd\n-----END RSA ",
-            "PRIVATE KEY-----",
-        ]
-        .concat();
-        let text = format!("one\n{key}\nlast");
-        let (clean, count) = redact(&text, Kind::Text);
-        assert_eq!(count, 1);
-        assert!(!clean.contains("MIIE"));
-        assert_eq!(clean.matches('\n').count(), text.matches('\n').count());
-        assert_eq!(redact(&clean, Kind::Text), (clean.clone(), 0));
-    }
-
-    #[test]
-    fn settings_lose_every_secret_value_and_code_only_literals() {
-        let gone = |text: &str, kind| redact(text, kind).1 == 1;
-        assert!(gone("password: hunter two", Kind::Settings));
-        assert!(gone("db_password=hunter", Kind::Log));
-        assert!(gone("let password = \"hunter\";", Kind::Text));
-        assert!(gone("export API_TOKEN=a1b2c3d4e5", Kind::Text));
-        for kept in [
-            "let token = next_token();",
-            "Password: must have at least 12 characters",
-            "secret = os.environ[\"SECRET\"]",
-            "token: &'a str,",
-        ] {
-            assert!(!gone(kept, Kind::Text), "{kept}");
-            assert!(!gone(kept, Kind::Markdown), "{kept}");
-        }
     }
 }

@@ -16,8 +16,11 @@ pub const MAX_DOCUMENT_BYTES: u64 = 2 * 1024 * 1024;
 pub enum Kind {
     /// Cut at headings and paragraphs.
     Markdown,
-    /// Prose or code, cut at blank lines.
+    /// Prose, cut at blank lines.
     Text,
+    /// Cut like prose. What is assigned to a secret-sounding name is mostly an
+    /// expression, not a secret.
+    Code,
     /// Settings: every value of a secret-sounding key is removed.
     Settings,
     /// Read in parts, and only from where the last read ended.
@@ -32,6 +35,7 @@ pub enum Skip {
     Ignored,
     BuildOutput,
     Generated,
+    Backup,
     SecretName,
     NotSelected,
     Format,
@@ -55,6 +59,7 @@ impl Skip {
             Self::Ignored => "ignored by .gitignore or .fmemignore",
             Self::BuildOutput => "build output or installed packages",
             Self::Generated => "generated files",
+            Self::Backup => "backup copies made by editors",
             Self::SecretName => "names that usually hold secrets",
             Self::NotSelected => "not matched by --files",
             Self::Format => "a format fmem does not read (PDF, Office, images, archives, ...)",
@@ -97,6 +102,27 @@ const SETTINGS: &[&str] = &[
     "plist",
     "tfvars",
     "xml",
+];
+const CODE: &[&str] = &[
+    "asm", "awk", "bash", "bat", "c", "cc", "cjs", "clj", "cljs", "cmake", "cmd", "cpp", "cs",
+    "css", "cxx", "dart", "el", "elm", "erl", "ex", "exs", "fish", "fs", "go", "gradle", "graphql",
+    "groovy", "h", "hcl", "hh", "hpp", "hrl", "hs", "htm", "html", "ipynb", "java", "jl", "js",
+    "jsx", "kt", "kts", "less", "lisp", "lua", "m", "mjs", "mk", "ml", "mm", "nim", "nix", "php",
+    "pl", "pm", "proto", "ps1", "py", "pyi", "r", "rb", "rs", "sass", "scala", "scm", "scss", "sh",
+    "sql", "sv", "svelte", "swift", "tcl", "tf", "ts", "tsx", "v", "vhd", "vim", "vue", "zig",
+    "zsh",
+];
+const CODE_NAMES: &[&str] = &[
+    "brewfile",
+    "cmakelists.txt",
+    "containerfile",
+    "dockerfile",
+    "gemfile",
+    "jenkinsfile",
+    "justfile",
+    "makefile",
+    "rakefile",
+    "vagrantfile",
 ];
 const LOGS: &[&str] = &["log", "jsonl", "ndjson"];
 
@@ -216,6 +242,14 @@ const GENERATED_NAMES: &[&str] = &[
 ];
 const GENERATED_ENDINGS: &[&str] = &[".min.js", ".min.css", ".map", ".svg", ".pb.go", ".snap"];
 
+/// What editors leave beside a file: its text before the last edit, which
+/// would be found beside the text after it.
+fn is_backup(name: &str) -> bool {
+    name.ends_with('~')
+        || (name.starts_with('#') && name.ends_with('#') && name.len() > 1)
+        || matches!(extension(name), "bak" | "orig" | "swo" | "swp")
+}
+
 const SECRET_EXTENSIONS: &[&str] = &[
     "pem", "p12", "pfx", "jks", "keystore", "kdbx", "ovpn", "ppk", "asc", "gpg", "tfstate", "age",
 ];
@@ -304,6 +338,9 @@ impl Selection {
         if !self.wants(path, &name) {
             return Err(Skip::NotSelected);
         }
+        if is_backup(&name) {
+            return Err(Skip::Backup);
+        }
         if is_log(&name) {
             return Ok(Kind::Log);
         }
@@ -321,6 +358,7 @@ impl Selection {
         Ok(match extension(&name) {
             ext if MARKDOWN.contains(&ext) => Kind::Markdown,
             ext if SETTINGS.contains(&ext) => Kind::Settings,
+            ext if CODE.contains(&ext) || CODE_NAMES.contains(&name.as_str()) => Kind::Code,
             _ => Kind::Text,
         })
     }
@@ -368,8 +406,9 @@ mod tests {
     fn names_decide_how_a_file_is_read() {
         for (path, want) in [
             ("docs/Guide.MD", Ok(Kind::Markdown)),
-            ("src/main.rs", Ok(Kind::Text)),
-            ("Makefile", Ok(Kind::Text)),
+            ("src/main.rs", Ok(Kind::Code)),
+            ("Makefile", Ok(Kind::Code)),
+            ("README", Ok(Kind::Text)),
             ("notes.txt", Ok(Kind::Text)),
             ("app/settings.yaml", Ok(Kind::Settings)),
             ("var/app.log", Ok(Kind::Log)),
@@ -380,6 +419,12 @@ mod tests {
             ("app.log.gz", Err(Skip::Format)),
             ("Cargo.lock", Err(Skip::Generated)),
             ("app.min.js", Err(Skip::Generated)),
+            ("notes.md~", Err(Skip::Backup)),
+            ("#notes.md#", Err(Skip::Backup)),
+            ("notes.md.BAK", Err(Skip::Backup)),
+            ("merge.rs.orig", Err(Skip::Backup)),
+            ("notes.swp", Err(Skip::Backup)),
+            ("app.log~", Err(Skip::Backup)),
             ("server.pem", Err(Skip::SecretName)),
             ("server.key", Err(Skip::SecretName)),
             ("prod.env", Err(Skip::SecretName)),
