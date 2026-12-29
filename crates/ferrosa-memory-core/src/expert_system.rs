@@ -15,16 +15,14 @@ pub const ALIAS_MIRROR_ENTITY_TYPE: &str = "tool_alias";
 
 /// A person, as an authenticated human channel identified them.
 ///
-/// Only a person approves rules and claims (t_1e3244f0). An agent reaches this
-/// server through MCP tool calls, and every one of those arrives with a
+/// Only a person approves rules and claims. An agent reaches this server
+/// through MCP tool calls, and every one of those arrives with a
 /// [`TenantContext`] whose origin names a transport (`stdio`, `http:<user>`),
-/// not a person: the same HTTP credentials serve agents and the workbench
-/// alike. So an approval is never derived from a `TenantContext`. It needs one
-/// of these, and the only place that builds one is the control-channel
-/// listener, from the controller device the gateway vouched for when the
-/// session was offered (`ControlBrokerSessionView::controller_device_id`).
-/// That device is a control-kind device a person approved on their account; it
-/// is never read from a request body.
+/// not a person: the same HTTP credentials serve agents and people alike. So an
+/// approval is never derived from a `TenantContext`. It needs one of these,
+/// built by a program that embeds this crate and has authenticated the person
+/// itself, from the device that person holds. The device id must come from that
+/// authentication, never from a request body.
 ///
 /// Nothing in `dispatch` constructs this, which is what keeps the MCP surface
 /// unable to approve.
@@ -34,9 +32,8 @@ pub struct HumanApprover {
 }
 
 impl HumanApprover {
-    /// The person holding the controller device of an authenticated control
-    /// session.
-    pub fn control_device(device_id: Uuid) -> Self {
+    /// The person holding `device_id`, which the caller has authenticated.
+    pub fn device(device_id: Uuid) -> Self {
         Self {
             id: format!("device:{device_id}"),
         }
@@ -80,8 +77,8 @@ impl ApprovalTarget<'_> {
 #[derive(Debug, thiserror::Error)]
 pub enum ApprovalRefused {
     #[error(
-        "human_approval_required: {kind} {artifact_ref} can only be approved by a person on the \
-         control channel, not through an agent tool call"
+        "human_approval_required: {kind} {artifact_ref} can only be approved by a person, not \
+         through an agent tool call"
     )]
     HumanChannelRequired {
         kind: ArtifactKind,
@@ -165,7 +162,7 @@ pub fn refuse_agent_approval(
         %kind,
         artifact_ref,
         reason = "human_approval_required",
-        "approval refused: only a person on the control channel can approve"
+        "approval refused: only a person can approve, not a tool call"
     );
     Err(ApprovalRefused::HumanChannelRequired {
         kind,
@@ -365,8 +362,8 @@ pub async fn record_human_approval(
         && enhanced
     {
         // The same device approving twice is refused. The approver's id is
-        // the gateway-vouched controller device, so equality here is the
-        // same device, not two people sharing a name.
+        // the authenticated device, so equality here is the same device, not
+        // two people sharing a name.
         let others = storage
             .approval_list(ctx, &kind.to_string(), artifact_ref)
             .await?;

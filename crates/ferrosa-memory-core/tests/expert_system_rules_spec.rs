@@ -52,7 +52,7 @@ fn active_rule(ctx: &TenantContext, rule_id: &str, family: &str, rule_body: &str
     }
 }
 
-/// Submit, then approve as a person on the control channel. The submission is
+/// Submit, then approve as a person. The submission is
 /// recorded from `ctx` (an agent); the approval can only come from a
 /// `HumanApprover` (t_1e3244f0).
 async fn approve_rule(store: &MockStorage, ctx: &TenantContext, rule_id: &str) {
@@ -79,7 +79,7 @@ async fn approve_rule(store: &MockStorage, ctx: &TenantContext, rule_id: &str) {
     expert_system::record_human_approval(
         store,
         ctx,
-        &expert_system::HumanApprover::control_device(Uuid::new_v4()),
+        &expert_system::HumanApprover::device(Uuid::new_v4()),
         expert_system::ApprovalTarget::Rule { rule_id, version },
         ApprovalDecision::Approved,
         "approved in test",
@@ -1181,7 +1181,7 @@ async fn approving_a_rule_that_would_make_the_set_unstratifiable_is_refused() {
     let error = expert_system::record_human_approval(
         &store,
         &ctx,
-        &expert_system::HumanApprover::control_device(Uuid::new_v4()),
+        &expert_system::HumanApprover::device(Uuid::new_v4()),
         expert_system::ApprovalTarget::Rule {
             rule_id: "custom-cycle",
             version: 1,

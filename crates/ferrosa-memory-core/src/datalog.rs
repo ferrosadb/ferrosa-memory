@@ -3081,10 +3081,9 @@ pub async fn load_effective_rule_entries(
 
 /// Refuse a rule write that would leave the tenant's rule set unstratifiable.
 ///
-/// Checked at WRITE time (rule put, the phone editor's save, and approval) so
+/// Checked at WRITE time (rule put and approval) so
 /// the refusal reaches the person who can fix the rule, with the cycle named,
-/// rather than surfacing later as an error in someone else's query
-/// (t_c16aac9a). The set checked is every effective rule — built-ins and every
+/// rather than surfacing later as an error in someone else's query. The set checked is every effective rule — built-ins and every
 /// approved registry rule, all families — with this `rule_id`'s current
 /// version replaced by `candidate`. A cycle can run across families, so a
 /// per-family check would miss one.
@@ -8183,7 +8182,7 @@ mod evaluation_invariants {
     }
 
     /// Store `body` as an active registry rule and approve it the way a
-    /// person on the control channel does, so the effective loader runs it.
+    /// person does, so the effective loader runs it.
     async fn approved_rule(store: &MockStorage, ctx: &TenantContext, rule_id: &str, body: &str) {
         // The server installed its mode at startup; approving reads it.
         crate::enhanced_security::install_single_approver_for_tests();
@@ -8223,7 +8222,7 @@ mod evaluation_invariants {
         crate::expert_system::record_human_approval(
             store,
             ctx,
-            &crate::expert_system::HumanApprover::control_device(Uuid::new_v4()),
+            &crate::expert_system::HumanApprover::device(Uuid::new_v4()),
             crate::expert_system::ApprovalTarget::Rule {
                 rule_id,
                 version: 1,

@@ -1,7 +1,7 @@
 # ferrosa-memory-core
 
 `ferrosa-memory-core` owns the Ferrosa Memory storage abstraction, MCP tool
-dispatch, CQL-backed application tables, and HTTP/workbench handlers. The MCP
+dispatch, CQL-backed application tables, and HTTP handlers. The MCP
 binary supplies transport and connection lifecycle around this crate.
 
 Optional retrieval judging reports the effective `enabled` state for each
@@ -91,12 +91,12 @@ serving-path type is added.
 ## Approval Authorization Contract
 
 Rules and claims authorize through the approval log
-(`approvals_by_target`), and the runtime loads only what a person approved
-from a controller device. Two modes, decided once at startup:
+(`approvals_by_target`), and the runtime loads only what a person approved,
+identified by a device the embedding program authenticated. No MCP tool can
+approve. Two modes, decided once at startup:
 
 - **Default (single-approver, never regressed).** The newest decision for the
-  artifact decides. One approval from a different controller device than the
-  submitter activates the artifact.
+  artifact decides. One approval from a person activates the artifact.
 - **Enhanced security mode** (`[security] enhanced_security_mode = true`, or
   `FERROSA_MEMORY_ENHANCED_SECURITY_MODE` in the environment; the env var
   wins). A rule or claim authorizes only after TWO distinct approvals of the
@@ -106,7 +106,7 @@ from a controller device. Two modes, decided once at startup:
   approval is pending the artifact stays unauthorized and its claim stays
   `proposed` — fail closed, matching the checked evaluator.
 
-Every decision is ledgered with the reviewer (the gateway-vouched controller
+Every decision is ledgered with the reviewer (the authenticated
 device), its review note, and — since migration 70 — the reviewed version.
 Legacy rows without a reviewed version authorize in default mode as they
 always did and never compose into a two-person approval. Disabling enhanced

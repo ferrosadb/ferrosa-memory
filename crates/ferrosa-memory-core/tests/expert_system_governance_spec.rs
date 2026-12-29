@@ -78,12 +78,12 @@ async fn tu007_claim_state_transitions_enforce_runtime_gating() {
     let default_list = unwrap_tool_result(default_list);
     assert_eq!(default_list["count"], 0);
 
-    // Approved by a person on the control channel. The MCP tool can no longer
+    // Approved by a person. The MCP tool can no longer
     // approve (t_1e3244f0); `human_only_approval_spec` pins that refusal.
     let approved = expert_system::record_human_approval(
         &store,
         &ctx,
-        &expert_system::HumanApprover::control_device(Uuid::new_v4()),
+        &expert_system::HumanApprover::device(Uuid::new_v4()),
         expert_system::ApprovalTarget::Claim {
             claim_id: "claim-1",
             session_id,
@@ -309,7 +309,7 @@ async fn tc003_approval_log_stays_authoritative_over_mirror() {
     expert_system::record_human_approval(
         &store,
         &ctx,
-        &expert_system::HumanApprover::control_device(Uuid::new_v4()),
+        &expert_system::HumanApprover::device(Uuid::new_v4()),
         expert_system::ApprovalTarget::Claim {
             claim_id: "claim-authority",
             session_id,
@@ -454,64 +454,6 @@ async fn tc004_exact_alias_lookup_owns_execution_semantics() {
     .unwrap();
     let resolved = unwrap_tool_result(resolved);
     assert_eq!(resolved["alias"]["canonical_tool"], "query_derived");
-}
-
-/// T-C-005
-/// Query-surface backend rejects writes and scope breaks consistently.
-// `expert_system::run_readonly_cql` was removed when workbench CQL moved to the
-// public passthrough surface (Sprint 8). Coverage of the write-rejection / scope
-// invariants now lives at the passthrough layer; this test is gated off until
-// it is rewritten against the new surface.
-#[cfg(any())]
-#[tokio::test]
-async fn tc005_query_surfaces_reject_writes_and_scope_breaks() {
-    let store = MockStorage::new();
-    let ctx = test_ctx();
-    let session_a = Uuid::new_v4();
-    let session_b = Uuid::new_v4();
-
-    let claim = expert_system::claim_entity(
-        &ctx,
-        "claim-qs-1",
-        session_a,
-        "Shared HTTP must stay read only",
-        "security",
-        ClaimStatus::Approved,
-        0.95,
-        None,
-        1,
-        None,
-    );
-    store.entity_put(&ctx, &claim).await.unwrap();
-
-    let write_err = expert_system::run_readonly_cql(
-        &store,
-        &ctx,
-        "UPDATE agent_memory.rules_by_id SET name='x' WHERE tenant_id = 1",
-        25,
-    )
-    .await
-    .expect_err("write query must be rejected");
-    assert!(
-        write_err
-            .to_string()
-            .contains("only SELECT queries are supported")
-            || write_err.to_string().contains("write CQL is not allowed")
-    );
-
-    let scoped = expert_system::run_readonly_cql(
-        &store,
-        &ctx,
-        &format!(
-            "SELECT * FROM entity_store WHERE session_id = '{}' LIMIT 25",
-            session_b
-        ),
-        25,
-    )
-    .await
-    .unwrap();
-    assert_eq!(scoped["count"], 0);
-    assert_eq!(scoped["rows"].as_array().unwrap().len(), 0);
 }
 
 /// A successful governed write must schedule the consolidation it makes due.

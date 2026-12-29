@@ -1,10 +1,10 @@
 //! Enhanced security mode for rule and claim authorization (U45, D10).
 //!
-//! Default mode is single-approver: one person on the control channel
+//! Default mode is single-approver: one person
 //! authorizes a rule or claim (PR #100's human-only flow, never regressed).
 //! When the operator enables `enhanced_security_mode`, a rule or claim
 //! authorizes only after TWO distinct approvals of the same artifact kind,
-//! reference and version, from two different approved controller devices,
+//! reference and version, from two different authenticated devices,
 //! each with its required review note. Both approvals are ledgered with
 //! principal and device fingerprint. While the second approval is pending the
 //! artifact stays unauthorized, matching PR #100's fail-closed evaluator.

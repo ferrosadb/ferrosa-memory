@@ -1,4 +1,4 @@
-//! Only a person approves rules and claims (t_1e3244f0).
+//! Only a person approves rules and claims.
 //!
 //! An agent reaches this server through MCP tool calls. Before this contract,
 //! `manage_approvals record` and `manage_claims put status=approved` were
@@ -246,7 +246,7 @@ async fn record_approval_refuses_an_approved_decision() {
     );
 }
 
-/// A person on the control channel approves; the approval records who and
+/// A person approves; the approval records who and
 /// why, and the runtime then loads the rule.
 #[tokio::test]
 async fn human_approval_is_recorded_with_who_and_why_and_the_rule_loads() {
@@ -256,7 +256,7 @@ async fn human_approval_is_recorded_with_who_and_why_and_the_rule_loads() {
     assert!(!registry_rule_loaded(&store, &ctx, "reviewed-rule").await);
 
     let device = Uuid::new_v4();
-    let approver = HumanApprover::control_device(device);
+    let approver = HumanApprover::device(device);
     let entry = expert_system::record_human_approval(
         &store,
         &ctx,
@@ -289,12 +289,12 @@ async fn human_may_approve_their_own_rule_in_default_mode() {
     ferrosa_memory_core::enhanced_security::install_single_approver_for_tests();
     let store = MockStorage::new();
     let device = Uuid::new_v4();
-    let approver = HumanApprover::control_device(device);
+    let approver = HumanApprover::device(device);
     // Submitted from the phone editor: the proposal is stamped with the
     // submitting device, exactly as the approver is.
     let submit_ctx = TenantContext {
         tenant_id: Uuid::new_v4(),
-        session_origin: format!("mobile-rule-editor:{}", approver.id()),
+        session_origin: format!("rule-editor:{}", approver.id()),
     };
     let version = agent_submits_rule(&store, &submit_ctx, "own-rule").await;
 
@@ -328,7 +328,7 @@ async fn human_approval_of_a_stale_rule_version_is_refused() {
     let error = expert_system::record_human_approval(
         &store,
         &ctx,
-        &HumanApprover::control_device(Uuid::new_v4()),
+        &HumanApprover::device(Uuid::new_v4()),
         ApprovalTarget::Rule {
             rule_id: "moving-rule",
             version: first,
@@ -365,7 +365,7 @@ async fn human_approval_of_a_claim_updates_the_claim() {
     let entry = expert_system::record_human_approval(
         &store,
         &ctx,
-        &HumanApprover::control_device(device),
+        &HumanApprover::device(device),
         ApprovalTarget::Claim {
             claim_id: "claim-h",
             session_id,
@@ -397,7 +397,7 @@ async fn human_approval_without_a_reason_is_refused() {
     let error = expert_system::record_human_approval(
         &store,
         &ctx,
-        &HumanApprover::control_device(Uuid::new_v4()),
+        &HumanApprover::device(Uuid::new_v4()),
         ApprovalTarget::Rule {
             rule_id: "why-rule",
             version,
@@ -421,7 +421,7 @@ async fn human_approval_needs_a_recorded_submission() {
     let error = expert_system::record_human_approval(
         &store,
         &ctx,
-        &HumanApprover::control_device(Uuid::new_v4()),
+        &HumanApprover::device(Uuid::new_v4()),
         ApprovalTarget::Rule {
             rule_id: "ghost",
             version: 1,

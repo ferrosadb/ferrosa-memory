@@ -1,16 +1,16 @@
-//! Two-person approval under enhanced security mode (U45, t_c2347ba2).
+//! Two-person approval under enhanced security mode (U45).
 //!
-//! D10 (specs/unacorn/decisions.md): single-approver authorization is the
+//! D10: single-approver authorization is the
 //! default mode and must not regress. When the operator enables
 //! `enhanced_security_mode` at startup, a rule or claim authorizes only after
 //! TWO distinct human approvals of the same artifact kind, reference and
-//! version, from two different approved controller devices, each with a
+//! version, from two different authenticated devices, each with a
 //! required review note. The same device approving twice is refused. Both
 //! approvals are ledgered. While the second approval is pending the artifact
 //! stays unauthorized — fail closed, matching PR #100's checked evaluator.
 //!
-//! These tests drive the real MockStorage and the real control-channel
-//! approval path. The mode is flipped with the crate's test-only settings
+//! These tests drive the real MockStorage and the real
+//! human approval path. The mode is flipped with the crate's test-only settings
 //! hook, which is what the server binaries replace with their once-read
 //! startup resolution (`config::install_enhanced_security_mode`).
 
@@ -78,7 +78,7 @@ async fn registry_rule_loaded(store: &MockStorage, ctx: &TenantContext, rule_id:
         .any(|rule| rule.entry.rule_id == rule_id)
 }
 
-/// Record a person's decision on the control-channel approval path.
+/// Record a person's decision on the human approval path.
 async fn record(
     store: &MockStorage,
     ctx: &TenantContext,
@@ -86,7 +86,7 @@ async fn record(
     target: ApprovalTarget<'_>,
     decision: ApprovalDecision,
 ) -> Result<(), String> {
-    let approver = HumanApprover::control_device(device);
+    let approver = HumanApprover::device(device);
     expert_system::record_human_approval(store, ctx, &approver, target, decision, "reviewed")
         .await
         .map(|_| ())
@@ -306,8 +306,8 @@ async fn claims_also_require_two_distinct_devices_in_enhanced_mode() {
     );
 }
 
-/// Negative control for t_209b0ad3. Default mode lets a solo user approve the
-/// rule they wrote in the phone editor; enhanced mode never counts the
+/// Negative control. Default mode lets a solo user approve the rule they wrote
+/// themselves; enhanced mode never counts the
 /// submitter (Approvals.lean `enhanced_excludes_submitter`), so the same
 /// device approving its own submission is refused and nothing activates.
 #[tokio::test]
@@ -319,10 +319,7 @@ async fn enhanced_mode_refuses_the_submitter_approving_their_own_rule() {
     let device = Uuid::new_v4();
     let editor = TenantContext {
         tenant_id: tenant,
-        session_origin: format!(
-            "mobile-rule-editor:{}",
-            HumanApprover::control_device(device).id()
-        ),
+        session_origin: format!("rule-editor:{}", HumanApprover::device(device).id()),
     };
     let version = agent_submits_rule(&store, &editor, "own-enhanced").await;
 
