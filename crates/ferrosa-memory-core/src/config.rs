@@ -1590,11 +1590,28 @@ pub fn write_managed_config_block(
     out.push_str(&block);
 
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, out.as_bytes())
+    write_with_mode_of(path, &tmp, out.as_bytes())
         .map_err(|e| anyhow::anyhow!("write temp config {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path)
         .map_err(|e| anyhow::anyhow!("commit config {}: {e}", path.display()))?;
     Ok(())
+}
+
+/// Write `content` to `tmp`, which is about to replace `path`, with the access
+/// `path` has. The config holds the database password, so `tmp` has that access
+/// before it has any content.
+fn write_with_mode_of(path: &Path, tmp: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp)?;
+    file.set_permissions(std::fs::metadata(path)?.permissions())?;
+    file.write_all(content)
 }
 
 pub fn validate_shared_http_config(config: &Config) -> anyhow::Result<()> {
@@ -2132,6 +2149,33 @@ mod tests {
         assert_eq!(after2.matches("[search]").count(), 1);
 
         std::fs::remove_file(&path).ok();
+    }
+
+    /// The config holds the database password. Saving settings replaces the
+    /// file, and must not open one that its owner had restricted, nor lock out
+    /// a group it was opened to.
+    #[cfg(unix)]
+    #[test]
+    fn managed_block_keeps_the_mode_of_the_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ferrosa-memory.toml");
+        std::fs::write(&path, "[ferrosa]\npassword = \"secret\"\n").unwrap();
+        for mode in [0o600, 0o640] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            // Left by a save that was cut short.
+            std::fs::write(path.with_extension("toml.tmp"), "").unwrap();
+            write_managed_config_block(
+                &path,
+                &JudgeConfig::default(),
+                &SearchConfig::default(),
+                &RetrievalConfig::default(),
+                &ForgetConfig::default(),
+            )
+            .unwrap();
+            let kept = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(kept, mode);
+        }
     }
 
     #[test]

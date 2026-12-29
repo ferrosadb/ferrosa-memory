@@ -219,12 +219,8 @@ fn provision_tenant(cli: &Cli) -> anyhow::Result<()> {
     let mut generated: Vec<tp::GeneratedCredential> = Vec::new();
     if let Some(path) = auth_path {
         if let Some(doc) = existing_auth {
-            // Tightened BEFORE anything is written or backed up, so an install
-            // whose auth file is still world-readable converges and its backup
-            // (a copy, which keeps the source's mode) is owner-only too.
-            restrict_to_owner(Path::new(path))?;
             let updated = tp::set_each_principal_tenant(&doc, &tenant.to_string());
-            write_if_changed(Path::new(path), &updated)?;
+            write_secret_if_changed(Path::new(path), &updated)?;
         } else {
             for username in ["ferrosa_admin", "ferrosa_user"] {
                 generated.push(tp::GeneratedCredential {
@@ -241,7 +237,7 @@ fn provision_tenant(cli: &Cli) -> anyhow::Result<()> {
         }
     }
 
-    write_if_changed(Path::new(config_path), &new_config)?;
+    write_secret_if_changed(Path::new(config_path), &new_config)?;
 
     // Machine-readable output for the installer.
     println!("FERROSA_MEMORY_TENANT_ID={tenant}");
@@ -339,7 +335,7 @@ fn setup(cli: &Cli) -> anyhow::Result<()> {
     }
 
     ensure_layout(&paths)?;
-    write_if_changed(&paths.config_file, config)?;
+    write_secret_if_changed(&paths.config_file, config)?;
     reconcile_shell_path(&paths.bin, cli.yes)?;
     println!();
     println!("Setup reconciled. Run `ferrosa-memory doctor` to verify the install.");
@@ -1261,12 +1257,44 @@ fn write_if_changed(path: &Path, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Make a credentials file readable and writable by its owner only.
+/// [`write_if_changed`] for a file that holds a password or its hash: created
+/// readable by its owner only, and an existing one made so.
+fn write_secret_if_changed(path: &Path, content: &str) -> anyhow::Result<()> {
+    if path.exists() {
+        // Tightened BEFORE anything is written or backed up, so an install
+        // whose file is still world-readable converges and its backup (a copy,
+        // which keeps the source's mode) is owner-only too.
+        restrict_to_owner(path)?;
+        return write_if_changed(path, content);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_owner_only(path, content)?;
+    println!("wrote {}", path.display());
+    Ok(())
+}
+
+/// Make a credentials file readable and writable by its owner only, and say so
+/// if others had access.
 #[cfg(unix)]
 fn restrict_to_owner(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| anyhow::anyhow!("restricting {} to its owner: {e}", path.display()))
+    let restrict = || -> io::Result<u32> {
+        let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(mode)
+    };
+    let mode = restrict()
+        .map_err(|e| anyhow::anyhow!("restricting {} to its owner: {e}", path.display()))?;
+    if mode & 0o077 != 0 {
+        eprintln!(
+            "{} was open to other users (mode {mode:o}); it holds credentials and is now \
+             readable by its owner only (mode 600)",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -1701,6 +1729,29 @@ mod tests {
             "no auth file may be created: {names:?}"
         );
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The config holds the database password. One that is open to other users
+    /// is restricted, with its backup, even when its content stays the same.
+    #[cfg(unix)]
+    #[test]
+    fn the_config_is_owner_only_when_written_rewritten_and_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config/ferrosa-memory.toml");
+        write_secret_if_changed(&path, "first\n").unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+
+        for content in ["first\n", "second\n"] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            write_secret_if_changed(&path, content).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+            for entry in fs::read_dir(path.parent().unwrap()).unwrap() {
+                let file = entry.unwrap().path();
+                assert_eq!(mode_of(&file), 0o600, "{}", file.display());
+            }
+        }
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
     }
 
     /// Replacing an existing credentials file leaves it owner-only even when
