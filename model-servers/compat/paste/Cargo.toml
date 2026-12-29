@@ -1,0 +1,11 @@
+# The package name must stay `paste`: Cargo replaces a crate by name.
+[package]
+name = "paste"
+description = "The paste! macro from its maintained successor, under the old name"
+version = "1.0.15"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+pastey = "0.2"
