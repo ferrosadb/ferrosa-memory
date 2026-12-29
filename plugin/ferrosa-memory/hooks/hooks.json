@@ -1,5 +1,5 @@
 {
-  "description": "Record each turn in Ferrosa Memory through fmem hook (harness-plugins D14).",
+  "description": "Record each turn in Ferrosa Memory through fmem hook.",
   "hooks": {
     "SessionStart": [
       {

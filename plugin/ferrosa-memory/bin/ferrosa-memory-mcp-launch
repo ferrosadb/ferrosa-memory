@@ -22,20 +22,6 @@
 # within FERROSA_MEMORY_READY_TIMEOUT seconds (default 15). The probe needs
 # `nc`; without it the launch is refused unless FERROSA_MEMORY_SKIP_READY_PROBE=1,
 # which is logged on every launch.
-#
-# Remote-upstream (mux) mode: when the plugin's `upstream_remote` option names a
-# remote registered with `fmem remote add` (FERROSA_MEMORY_PLUGIN_UPSTREAM), the
-# server still runs here over stdio, but its mux sends memory calls to that
-# remote and serves brokered local providers (the listener's tools) beside them.
-# Then, instead of the readiness probe:
-#   - `fmem remote credential <remote> --check-upstream` must pass: registered,
-#     the registry default, and a 0600 credential file this user owns;
-#   - the config must say [consolidation] enabled = false: consolidation runs
-#     where the memory is, not here against a node that is not;
-#   - FERROSA_MEMORY_HARNESS_ID is set (default: FERROSA_MEMORY_AGENT, else
-#     claude-code), which is what turns the mux on.
-# The config's tenant_id is still required by the server, but it does not choose
-# the remote's tenant: the remote's credential does.
 set -eu
 
 PLUGIN_ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -88,24 +74,6 @@ case "$tenant" in
 esac
 if plugin_usable "${FERROSA_MEMORY_PLUGIN_TENANT:-}" && [ "$FERROSA_MEMORY_PLUGIN_TENANT" != "$tenant" ]; then
   fail "the plugin's tenant option is $FERROSA_MEMORY_PLUGIN_TENANT but $config serves tenant $tenant. Fix one of them; nothing was started."
-fi
-
-# ── remote upstream (mux mode) ──────────────────────────────────────────────
-if plugin_usable "${FERROSA_MEMORY_PLUGIN_UPSTREAM:-}"; then
-  upstream=$FERROSA_MEMORY_PLUGIN_UPSTREAM
-  resolve_bin fmem || fail "remote-upstream mode needs fmem to check $upstream: $RESOLVE_ERROR"
-  fmem=$RESOLVED
-  # stdout of the check goes to stderr: stdout is the MCP channel.
-  if ! ready=$("$fmem" remote credential "$upstream" --check-upstream </dev/null 2>&1); then
-    fail "remote upstream $upstream is not ready: $ready"
-  fi
-  plugin_say "remote upstream: $ready"
-  consolidation=$(toml_value "$config" consolidation enabled)
-  [ "$consolidation" = false ] || fail "$config does not set [consolidation] enabled = false (found \"${consolidation:-<unset>}\"). With a remote upstream the memory lives on the remote, so a local consolidation worker would only run against a node that is not there."
-  FERROSA_MEMORY_HARNESS_ID=${FERROSA_MEMORY_HARNESS_ID:-${FERROSA_MEMORY_AGENT:-claude-code}}
-  export FERROSA_MEMORY_HARNESS_ID
-  plugin_say "mux on for harness $FERROSA_MEMORY_HARNESS_ID; no local-node readiness probe; tenant_id $tenant in $config does not choose the remote's tenant"
-  exec "$server" --config "$config"
 fi
 
 # ── readiness ───────────────────────────────────────────────────────────────
