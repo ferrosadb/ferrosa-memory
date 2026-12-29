@@ -781,7 +781,7 @@ pub struct WarmthEntry {
     pub warmth: f64,
     pub pagerank: f64,
     /// Reputation/trust score. Positive = verified/useful, negative = contradicted/missed.
-    /// Accumulated via supersede events (-0.2) and retrieval misses (-0.05).
+    /// Accumulated via retrieval misses (-0.05); at most -0.2 once superseded.
     #[serde(default)]
     pub reputation: f64,
     pub last_accessed_at: jiff::Timestamp,

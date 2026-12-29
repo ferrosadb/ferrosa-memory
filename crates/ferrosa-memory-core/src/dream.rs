@@ -1856,6 +1856,7 @@ mod tests {
                 entity_row_exists(ctx: &TenantContext, session_id: Uuid, entity_id: Uuid) -> anyhow::Result<bool>;
                 unfinished_hard_forget_tenants() -> anyhow::Result<std::collections::BTreeSet<Uuid>>;
                 temporal_put(ctx: &TenantContext, event: &TemporalEvent) -> anyhow::Result<()>;
+                temporal_put_if_absent(ctx: &TenantContext, event: &TemporalEvent) -> anyhow::Result<Option<jiff::Timestamp>>;
                 temporal_get_current(ctx: &TenantContext, entity_id: Uuid) -> anyhow::Result<Option<TemporalEvent>>;
                 temporal_invalidate(ctx: &TenantContext, entity_id: Uuid, event_id: Uuid) -> anyhow::Result<()>;
                 feedback_put(ctx: &TenantContext, outcome: &FeedbackOutcome) -> anyhow::Result<()>;

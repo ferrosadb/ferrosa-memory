@@ -2099,6 +2099,14 @@ impl Storage for ReconnectingStorage {
         delegate!(self, temporal_put, ctx, event)
     }
 
+    async fn temporal_put_if_absent(
+        &self,
+        ctx: &TenantContext,
+        event: &TemporalEvent,
+    ) -> anyhow::Result<Option<jiff::Timestamp>> {
+        delegate!(self, temporal_put_if_absent, ctx, event)
+    }
+
     async fn temporal_get_current(
         &self,
         ctx: &TenantContext,

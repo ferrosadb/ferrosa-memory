@@ -138,31 +138,57 @@ pub async fn update_reputation_scores(
     deltas: &HashMap<Uuid, f64>,
 ) -> anyhow::Result<()> {
     for (entity_id, delta) in deltas {
-        match storage.warmth_get(ctx, *entity_id).await? {
-            Some(mut entry) => {
-                entry.reputation = (entry.reputation + delta).clamp(-1.0, 1.0);
-                entry.updated_at = jiff::Timestamp::now();
-                storage.warmth_put(ctx, &entry).await?;
-            }
-            None => {
-                let entry = WarmthEntry {
-                    tenant_id: ctx.tenant_id,
-                    entity_id: *entity_id,
-                    session_id,
-                    warmth: 0.0,
-                    pagerank: 0.0,
-                    reputation: delta.clamp(-1.0, 1.0),
-                    last_accessed_at: jiff::Timestamp::now(),
-                    access_count: 0,
-                    decay_zone: DecayZone::Knowledge,
-                    updated_at: jiff::Timestamp::now(),
-                    decayed_at: None,
-                };
-                storage.warmth_put(ctx, &entry).await?;
-            }
-        }
+        set_reputation(storage, ctx, session_id, *entity_id, |now| now + delta).await?;
     }
     Ok(())
+}
+
+/// The highest reputation of an entry that another one replaced.
+pub const SUPERSEDED_REPUTATION: f64 = -0.2;
+
+/// Lower the reputation of an entry that another one replaced. Repeatable: a
+/// replacement reported twice, or by several servers at once, lowers it once.
+pub async fn lower_superseded(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    session_id: Uuid,
+    entity_id: Uuid,
+) -> anyhow::Result<()> {
+    set_reputation(storage, ctx, session_id, entity_id, |now| {
+        now.min(SUPERSEDED_REPUTATION)
+    })
+    .await
+}
+
+/// Store `change` of an entry's reputation, which is zero until something
+/// scores it, within [-1.0, 1.0].
+async fn set_reputation(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    session_id: Uuid,
+    entity_id: Uuid,
+    change: impl FnOnce(f64) -> f64,
+) -> anyhow::Result<()> {
+    let now = jiff::Timestamp::now();
+    let mut entry = storage
+        .warmth_get(ctx, entity_id)
+        .await?
+        .unwrap_or(WarmthEntry {
+            tenant_id: ctx.tenant_id,
+            entity_id,
+            session_id,
+            warmth: 0.0,
+            pagerank: 0.0,
+            reputation: 0.0,
+            last_accessed_at: now,
+            access_count: 0,
+            decay_zone: DecayZone::Knowledge,
+            updated_at: now,
+            decayed_at: None,
+        });
+    entry.reputation = change(entry.reputation).clamp(-1.0, 1.0);
+    entry.updated_at = now;
+    storage.warmth_put(ctx, &entry).await
 }
 
 #[cfg(test)]
@@ -174,6 +200,25 @@ mod tests {
         TenantContext {
             tenant_id: Uuid::new_v4(),
             session_origin: "test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replacement_reported_twice_lowers_the_reputation_once() {
+        let storage = MockStorage::new();
+        let ctx = test_ctx();
+        let session = Uuid::new_v4();
+        for (before, after) in [(0.0, -0.2), (0.4, -0.2), (-0.6, -0.6)] {
+            let id = Uuid::new_v4();
+            let deltas = HashMap::from([(id, before)]);
+            update_reputation_scores(&storage, &ctx, session, &deltas)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                lower_superseded(&storage, &ctx, session, id).await.unwrap();
+                let row = storage.warmth_get(&ctx, id).await.unwrap().unwrap();
+                assert_eq!(row.reputation, after, "from {before}");
+            }
         }
     }
 

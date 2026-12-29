@@ -6108,14 +6108,9 @@ async fn handle_smart_ingest<S: crate::storage::Storage>(
     if action == "Superseded"
         && let Some(old_id_str) = decision_json.get("old_entity_id").and_then(|v| v.as_str())
         && let Ok(old_id) = old_id_str.parse::<uuid::Uuid>()
+        && let Err(e) = crate::pagerank::lower_superseded(storage, ctx, session_id, old_id).await
     {
-        let mut deltas = std::collections::HashMap::new();
-        deltas.insert(old_id, -0.2);
-        if let Err(e) =
-            crate::pagerank::update_reputation_scores(storage, ctx, session_id, &deltas).await
-        {
-            tracing::warn!("failed to penalize superseded entity reputation: {e}");
-        }
+        tracing::warn!("failed to penalize superseded entity reputation: {e}");
     }
 
     let auto_consolidation_queued = if action == "Created" {

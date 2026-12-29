@@ -7033,6 +7033,59 @@ impl Storage for CqlStorage {
         Ok(())
     }
 
+    async fn temporal_put_if_absent(
+        &self,
+        ctx: &TenantContext,
+        event: &TemporalEvent,
+    ) -> anyhow::Result<Option<jiff::Timestamp>> {
+        let event_time = CqlTimestamp(event.event_time.as_millisecond());
+        let insert = format!(
+            "INSERT INTO {}.temporal_events \
+             (tenant_id, entity_id, event_time, event_id, fact_text, supersedes_id, \
+              valid_until, source_session, confidence) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) IF NOT EXISTS",
+            self.keyspace
+        );
+        self.session
+            .query_unpaged(
+                insert,
+                (
+                    ctx.tenant_id,
+                    event.entity_id,
+                    event_time,
+                    event.event_id,
+                    event.fact_text.as_str(),
+                    event.supersedes_id,
+                    cql_ts_value_opt(event.valid_until),
+                    event.source_session,
+                    event.confidence as f32,
+                ),
+            )
+            .await?;
+        // Read back in either case: what is stored has the column's precision.
+        let read = format!(
+            "SELECT valid_until FROM {}.temporal_events \
+             WHERE tenant_id = ? AND entity_id = ? AND event_time = ? AND event_id = ?",
+            self.keyspace
+        );
+        let result = self
+            .session
+            .query_unpaged(
+                read,
+                (ctx.tenant_id, event.entity_id, event_time, event.event_id),
+            )
+            .await?;
+        let col_map = build_col_map(result.col_specs());
+        let row = result.rows_or_empty().into_iter().next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "fact {} of entity {} is not there after it was stored",
+                event.event_id,
+                event.entity_id
+            )
+        })?;
+        cql_ts(&row, &col_map, "valid_until")
+    }
+
     async fn temporal_get_current(
         &self,
         ctx: &TenantContext,
