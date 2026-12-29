@@ -8,18 +8,17 @@
 //!
 //! # The identity
 //!
-//! §5.1: there is no join between an fmem session and an app session because there
-//! is no second identity. The session UUID is derived, not looked up:
+//! §5.1: there is no table joining an fmem session to a harness session, because
+//! there is no second identity. The session UUID is derived, not looked up:
 //!
 //! ```text
 //! uuid5(NAMESPACE_URL,
 //!       "ferrosa-memory:agent-session:v1:{harness}:{cwd}:{external}")
 //! ```
 //!
-//! `external` is the harness's own session id. The value computed here is the same
-//! one the memory surface already sends in `shell_memory_item`, which is what makes
-//! a Resume row and a memory row for one session agree rather than merely resemble
-//! each other.
+//! `external` is the harness's own session id. Anything that knows the harness, the
+//! directory and that id can compute the same UUID, so two records of one session
+//! agree rather than merely resemble each other.
 //!
 //! The Python implementation of this derivation is deleted in the change that lands
 //! the Rust one (§5.1, *Consequences*): while both exist, a divergence is one
@@ -32,13 +31,8 @@ use uuid::Uuid;
 
 use super::vocab::Harness;
 
-/// The namespace family both derivations share. Changing this string renames every
-/// session in the product, so it is a constant with the version inside it.
+/// The namespace of the derivation. Changing this string renames every session, so it is a constant with the version inside it.
 const SESSION_KEY_PREFIX: &str = "ferrosa-memory:agent-session:v1";
-
-/// The share-sheet family (§5.3 case 5), which keys on the machine and the capture
-/// rather than on a harness session.
-const CAPTURE_KEY_PREFIX: &str = "ferrosa-memory:captured-session:v1";
 
 /// The harness payload, as far as anything here reads it.
 ///
@@ -183,16 +177,6 @@ pub fn session_uuid(harness: Harness, cwd: &Path, external: &str) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes())
 }
 
-/// The fmem session UUID for a share-sheet capture (§5.3 case 5, D044).
-///
-/// Deterministic so a capture drained twice lands on one session without an
-/// allocation table.
-#[must_use]
-pub fn capture_session_uuid(machine_id: &str, capture_id: &str) -> Uuid {
-    let key = format!("{CAPTURE_KEY_PREFIX}:{machine_id}:{capture_id}");
-    Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes())
-}
-
 /// The cursor's per-session file key (§3.1): the first 32 hex characters of
 /// `sha256(<native session id>)`.
 ///
@@ -267,15 +251,6 @@ mod tests {
         let claude = session_uuid(Harness::ClaudeCode, Path::new("/w"), "same");
         let alter = session_uuid(Harness::AlterZero, Path::new("/w"), "same");
         assert_ne!(claude, alter);
-    }
-
-    #[test]
-    fn a_capture_session_is_deterministic_across_drains() {
-        let first = capture_session_uuid("m-1", "c-9");
-        let second = capture_session_uuid("m-1", "c-9");
-        assert_eq!(first, second, "D044: drained twice, one session");
-        assert_ne!(first, capture_session_uuid("m-2", "c-9"));
-        assert_ne!(first, capture_session_uuid("m-1", "c-8"));
     }
 
     #[test]

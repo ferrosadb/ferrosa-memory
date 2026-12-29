@@ -15,8 +15,8 @@
 //! ordinal would shift when the read window shifts, which is exactly the backfill
 //! case, and would write a second copy of every artifact.
 //!
-//! `NAMESPACE_OID` is the namespace `fmem-cli` already derives deterministic
-//! artifact ids with (`pack.rs`), so an id is checkable by the same rule everywhere.
+//! `NAMESPACE_OID` is a published namespace, so anyone holding the four parts can
+//! recompute an id and check it.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -38,7 +38,7 @@ pub struct Provenance {
     pub git_sha: Option<String>,
     pub transcript: Option<TranscriptProvenance>,
     /// `transcript` | `payload` | `reply-text` — what actually produced the artifact,
-    /// which is what the app uses to explain a degraded turn (§2.4).
+    /// which is what explains a degraded turn to a reader (§2.4).
     pub evidence: String,
 }
 
