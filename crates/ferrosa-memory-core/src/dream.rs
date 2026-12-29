@@ -1825,6 +1825,11 @@ mod tests {
                 document_chunk_search_phonetic(ctx: &TenantContext, session_id: Uuid, query: &str, k: usize) -> anyhow::Result<Vec<DocumentChunk>>;
                 document_chunk_search_ann(ctx: &TenantContext, session_id: Uuid, query_embedding: &[f32], k: usize) -> anyhow::Result<Vec<DocumentChunk>>;
                 document_chunk_count(ctx: &TenantContext, session_id: Option<Uuid>) -> anyhow::Result<usize>;
+                folder_row_put(ctx: &TenantContext, row: &DocumentChunk, locatable: bool) -> anyhow::Result<()>;
+                folder_row_delete(ctx: &TenantContext, session_id: Uuid, row_id: Uuid, locatable: bool) -> anyhow::Result<()>;
+                folder_rows_page(ctx: &TenantContext, session_id: Uuid, cursor: Option<crate::shared_copies::PageCursor>) -> anyhow::Result<crate::shared_copies::Page<DocumentChunk>>;
+                folder_text_search(ctx: &TenantContext, session_id: Uuid, query: &str, k: usize) -> anyhow::Result<Vec<DocumentChunk>>;
+                folder_vector_search(ctx: &TenantContext, session_id: Uuid, embedding: &[f32], k: usize) -> anyhow::Result<Vec<DocumentChunk>>;
                 entity_list_all(ctx: &TenantContext) -> anyhow::Result<Vec<EntityEntry>>;
                 entity_stream_all(ctx: TenantContext, chunk_size: usize, tx: tokio::sync::mpsc::Sender<anyhow::Result<Vec<EntityEntry>>>) -> ();
                 entity_stream_session(ctx: TenantContext, session_id: Uuid, chunk_size: usize, tx: tokio::sync::mpsc::Sender<anyhow::Result<Vec<EntityEntry>>>) -> ();

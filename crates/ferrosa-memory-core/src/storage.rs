@@ -1045,6 +1045,57 @@ pub trait Storage: Send + Sync {
         session_id: Option<Uuid>,
     ) -> impl std::future::Future<Output = anyhow::Result<usize>> + Send;
 
+    // --- Monitored folders (crate::folder_monitor) ---
+
+    /// Store one row of a monitored folder in `document_chunks`, replacing the
+    /// row with the same id. A vector already stored stays when `row` has none.
+    ///
+    /// `locatable` rows are items: `get` finds them by id. The folder's own
+    /// bookkeeping rows are not.
+    fn folder_row_put(
+        &self,
+        ctx: &TenantContext,
+        row: &DocumentChunk,
+        locatable: bool,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+
+    /// Delete one row of a monitored folder. Deleting an absent row succeeds.
+    fn folder_row_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        row_id: Uuid,
+        locatable: bool,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+
+    /// One page of a folder partition, without vectors.
+    fn folder_rows_page(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        cursor: Option<PageCursor>,
+    ) -> impl std::future::Future<Output = anyhow::Result<Page<DocumentChunk>>> + Send;
+
+    /// The `k` rows of a folder partition whose text best matches ANY telling
+    /// word of `query`, best first, without vectors.
+    fn folder_text_search(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        query: &str,
+        k: usize,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<DocumentChunk>>> + Send;
+
+    /// The `k` rows of a folder partition nearest to `embedding`, nearest
+    /// first, without vectors.
+    fn folder_vector_search(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        embedding: &[f32],
+        k: usize,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<DocumentChunk>>> + Send;
+
     /// List all entities for a tenant (for viz snapshot).
     fn entity_list_all(
         &self,
@@ -2898,6 +2949,9 @@ pub mod mock {
         /// message. Used to verify operator endpoints surface list-scan
         /// backpressure instead of converting it into empty successful state.
         pub force_entity_list_all_error: Mutex<Option<String>>,
+        /// Folder rows that may still be written or deleted before every
+        /// further write fails, as in a crash. `None` means no limit.
+        pub folder_writes_left: std::sync::Mutex<Option<usize>>,
         /// Test hook: when Some((entity_type, msg)), `entity_put` returns
         /// Err(msg) for any entry whose `entity_type` matches. Lets a
         /// test simulate transient CQL write failures targeting a
@@ -3078,6 +3132,17 @@ pub mod mock {
     }
 
     impl MockStorage {
+        /// Spend one folder write, or fail once none is left.
+        fn fail_folder_write(&self) -> anyhow::Result<()> {
+            let mut left = self.folder_writes_left.lock().expect("mock lock");
+            match left.as_mut() {
+                Some(0) => anyhow::bail!("the storage went away (mock)"),
+                Some(n) => *n -= 1,
+                None => {}
+            }
+            Ok(())
+        }
+
         async fn tenant_registry_fault(&self) -> anyhow::Result<()> {
             match self.force_tenant_registry_error.lock().await.as_ref() {
                 Some(message) => Err(anyhow::anyhow!("{message}")),
@@ -3135,6 +3200,43 @@ pub mod mock {
                 tokio::time::sleep(delay).await;
             }
             Ok(())
+        }
+
+        /// Chunks of one session holding any word of `query`, most words first.
+        async fn rank_chunks(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            query: &str,
+            k: usize,
+        ) -> Vec<DocumentChunk> {
+            let terms: Vec<String> = query
+                .split(|c: char| !c.is_alphanumeric())
+                .filter_map(|part| {
+                    let term = part.trim().to_ascii_lowercase();
+                    (term.len() >= 3).then_some(term)
+                })
+                .collect();
+            let chunks = self.document_chunks.lock().await;
+            let mut scored: Vec<(usize, DocumentChunk)> = chunks
+                .iter()
+                .filter(|chunk| chunk.tenant_id == ctx.tenant_id && chunk.session_id == session_id)
+                .filter_map(|chunk| {
+                    let text = chunk.bm25_text.to_ascii_lowercase();
+                    let score = terms
+                        .iter()
+                        .filter(|term| text.contains(term.as_str()))
+                        .count();
+                    (score > 0).then(|| (score, chunk.clone()))
+                })
+                .collect();
+            scored.sort_by(|left, right| {
+                right
+                    .0
+                    .cmp(&left.0)
+                    .then_with(|| left.1.ordinal.cmp(&right.1.ordinal))
+            });
+            scored.into_iter().take(k).map(|(_, chunk)| chunk).collect()
         }
 
         /// Calls made so far to one fulltext leg.
@@ -4425,33 +4527,7 @@ pub mod mock {
         ) -> anyhow::Result<Vec<DocumentChunk>> {
             self.simulate_fulltext_leg(crate::fulltext_guard::FulltextLeg::DocumentBm25)
                 .await?;
-            let terms: Vec<String> = query
-                .split(|c: char| !c.is_alphanumeric())
-                .filter_map(|part| {
-                    let term = part.trim().to_ascii_lowercase();
-                    (term.len() >= 3).then_some(term)
-                })
-                .collect();
-            let chunks = self.document_chunks.lock().await;
-            let mut scored: Vec<(usize, DocumentChunk)> = chunks
-                .iter()
-                .filter(|chunk| chunk.tenant_id == ctx.tenant_id && chunk.session_id == session_id)
-                .filter_map(|chunk| {
-                    let text = chunk.bm25_text.to_ascii_lowercase();
-                    let score = terms
-                        .iter()
-                        .filter(|term| text.contains(term.as_str()))
-                        .count();
-                    (score > 0).then(|| (score, chunk.clone()))
-                })
-                .collect();
-            scored.sort_by(|left, right| {
-                right
-                    .0
-                    .cmp(&left.0)
-                    .then_with(|| left.1.ordinal.cmp(&right.1.ordinal))
-            });
-            Ok(scored.into_iter().take(k).map(|(_, chunk)| chunk).collect())
+            Ok(self.rank_chunks(ctx, session_id, query, k).await)
         }
 
         async fn document_chunk_search_phonetic(
@@ -4499,6 +4575,92 @@ pub mod mock {
                         && session_id.is_none_or(|sid| chunk.session_id == sid)
                 })
                 .count())
+        }
+
+        async fn folder_row_put(
+            &self,
+            ctx: &TenantContext,
+            row: &DocumentChunk,
+            _locatable: bool,
+        ) -> anyhow::Result<()> {
+            self.fail_folder_write()?;
+            let mut rows = self.document_chunks.lock().await;
+            let mut row = row.clone();
+            row.tenant_id = ctx.tenant_id;
+            let same = |old: &DocumentChunk| {
+                old.chunk_id == row.chunk_id && old.session_id == row.session_id
+            };
+            match rows.iter().position(same) {
+                Some(at) => {
+                    if row.chunk_embedding.is_none() {
+                        row.chunk_embedding = rows[at].chunk_embedding.clone();
+                    }
+                    rows[at] = row;
+                }
+                None => rows.push(row),
+            }
+            Ok(())
+        }
+
+        async fn folder_row_delete(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            row_id: Uuid,
+            _locatable: bool,
+        ) -> anyhow::Result<()> {
+            self.fail_folder_write()?;
+            self.document_chunks.lock().await.retain(|row| {
+                (row.tenant_id, row.session_id, row.chunk_id) != (ctx.tenant_id, session_id, row_id)
+            });
+            Ok(())
+        }
+
+        async fn folder_rows_page(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            cursor: Option<PageCursor>,
+        ) -> anyhow::Result<Page<DocumentChunk>> {
+            let after = cursor
+                .map(|cursor| Uuid::from_slice(&cursor.0))
+                .transpose()?;
+            let mut rows: Vec<DocumentChunk> = self
+                .document_chunks
+                .lock()
+                .await
+                .iter()
+                .filter(|row| row.tenant_id == ctx.tenant_id && row.session_id == session_id)
+                .filter(|row| after.is_none_or(|after| row.chunk_id > after))
+                .map(|row| DocumentChunk {
+                    chunk_embedding: None,
+                    ..row.clone()
+                })
+                .collect();
+            rows.sort_by_key(|row| row.chunk_id);
+            Ok(mock_page(rows, |row| row.chunk_id))
+        }
+
+        async fn folder_text_search(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            query: &str,
+            k: usize,
+        ) -> anyhow::Result<Vec<DocumentChunk>> {
+            self.simulate_leg_delay("folder_text").await?;
+            Ok(self.rank_chunks(ctx, session_id, query, k).await)
+        }
+
+        async fn folder_vector_search(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            embedding: &[f32],
+            k: usize,
+        ) -> anyhow::Result<Vec<DocumentChunk>> {
+            self.document_chunk_search_ann(ctx, session_id, embedding, k)
+                .await
         }
 
         async fn entity_list_all(&self, _ctx: &TenantContext) -> anyhow::Result<Vec<EntityEntry>> {
