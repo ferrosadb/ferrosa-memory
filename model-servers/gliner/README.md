@@ -62,8 +62,8 @@ word:
   not read it, and the reply has a list of such runs, which is otherwise left
   out: `"unread": [{"start": 4, "end": 4004}]`.
 
-GLiNER2 reads the text at once and refuses more than 2048 tokens, labels
-included. That is around 7 KB of English.
+GLiNER2 reads the text at once and refuses more than 1536 tokens, labels
+included. That is around 5 KB of English.
 
 Time grows with the length of the text. `--threads` gives the model more than
 its two CPU threads.
@@ -76,7 +76,7 @@ its two CPU threads.
 | Export | Revision | Longest text | Memory |
 |---|---|---|---|
 | `jugaadsrl/gliner2.5-multi-v1-onnx` | `3de2c11f55853b7919f985a59bfc8df27b5ec991` | 32 KiB | up to 4 GB |
-| `jugaadsrl/gliner2-multi-v1-onnx` | `4241d7c66b648e618c89c150bf4cf418d2f83159` | 2048 tokens and 8 KiB | up to 6 GB |
+| `jugaadsrl/gliner2-multi-v1-onnx` | `4241d7c66b648e618c89c150bf4cf418d2f83159` | 1536 tokens and 8 KiB | up to 6 GB |
 
 The memory is what the whole server used on macOS when it was sent the largest
 requests it accepts, in many sizes and one after another. It was 3.6 GB and

@@ -29,8 +29,9 @@ const OVERLAP_WORDS: usize = 64;
 const RUN_TOKENS: usize = 256;
 
 /// GLiNER2 reads the text at once, and its memory also grows with the words.
-/// Both are bounded by this, since a word has at least one token.
-const WHOLE_TOKENS: usize = 2048;
+/// Both are bounded by this, since a word has at least one token. With 2048 the
+/// server passed 6 GB after two requests.
+const WHOLE_TOKENS: usize = 1536;
 
 /// The model's tokenizer, to count before inference.
 pub struct Reader {

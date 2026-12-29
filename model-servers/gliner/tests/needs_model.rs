@@ -122,7 +122,8 @@ mod needs_model {
         let run = data(4000);
         let unread = format!("Kim {run}");
         if !windows {
-            for text in [&words, &unread] {
+            let short_words = "q ".repeat(1600);
+            for text in [&words, &unread, &short_words] {
                 assert_eq!(server.send(text, &labels, json!([])).0, 413);
             }
             return;
