@@ -13,7 +13,8 @@ subscription-fixture = []
 scylla-driver = []
 
 [dependencies]
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
+regex = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true }
@@ -53,10 +54,11 @@ notify = { workspace = true }
 ignore = { workspace = true }
 globset = { workspace = true }
 rustix = { workspace = true }
-regex = { workspace = true }
 nom = "8"
 nom-supreme = "0.8"
 base64 = "0.23"
+# Bounded scratch space on disk for one Dream run.
+rusqlite = { version = "0.44", features = ["bundled", "collation", "uuid"] }
 
 # `getuid` and `kill`: the process facts a port check needs, with errno rather
 # than a parsed `kill(1)` message, so EPERM can be reported as unactionable.
