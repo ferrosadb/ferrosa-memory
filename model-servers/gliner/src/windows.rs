@@ -23,9 +23,9 @@ const REQUEST_TOKENS: usize = 64 << 10;
 const WINDOW_WORDS: usize = 384;
 const OVERLAP_WORDS: usize = 64;
 /// A longer run without a space or punctuation is no word. Scripts that are
-/// written without spaces are read token by token instead. A run of ASCII is
-/// data, such as a key or a dump, and the reply says that it was not read: by
-/// token, it is full of names that are not there.
+/// written without spaces are read token by token instead. That much ASCII, by
+/// itself or in such a run, is data, such as a key or a dump, and the reply says
+/// that it was not read: by token, it is full of names that are not there.
 const RUN_TOKENS: usize = 256;
 
 /// GLiNER2 reads the text at once, and its memory also grows with the words.
@@ -271,7 +271,7 @@ fn fitting<'a>(words: impl Iterator<Item = &'a Word>, most: usize, room: usize) 
 
 /// Where the tokens after the first begin in `run`. `tokens` are lower-cased,
 /// and some characters are rewritten in them. Characters that no token matches
-/// stand alone.
+/// stand alone. ASCII is not taken apart: it is a word, or data.
 fn token_starts(run: &str, tokens: impl Iterator<Item = String>) -> Vec<usize> {
     /// How far to look for a token when it is not the next one.
     const AHEAD: usize = 64;
@@ -301,7 +301,9 @@ fn token_starts(run: &str, tokens: impl Iterator<Item = String>) -> Vec<usize> {
     }
     starts.extend(next..chars.len());
     let inside = starts.into_iter().filter(|start| *start > 0);
-    inside.map(|start| chars[start].0).collect()
+    let inside = inside.map(|start| chars[start].0);
+    let ascii = |at: usize| run.as_bytes()[at].is_ascii();
+    inside.filter(|at| !(ascii(at - 1) && ascii(*at))).collect()
 }
 
 #[cfg(test)]
@@ -403,6 +405,18 @@ mod tests {
         let plan = reader().plan(&text, &labels(1)).unwrap();
         let slices: Vec<_> = plan.windows.iter().map(|w| w.chunk.slice(&text)).collect();
         assert_eq!(slices, ["é Kim", "Oslo"]);
+        assert_eq!(plan.unread.len(), 1);
+        assert_eq!(&text[plan.unread[0].start..plan.unread[0].end], data);
+    }
+
+    #[test]
+    fn data_next_to_another_script_is_unread_too() {
+        let data = "0f".repeat(400);
+        let text = format!("é{data}北京Kim2在上海");
+        let plan = reader().plan(&text, &labels(1)).unwrap();
+        let windows = plan.windows.iter();
+        let slices: Vec<_> = windows.map(|w| w.chunk.slice(&plan.text)).collect();
+        assert_eq!(slices, ["é", "北京 Kim2 在 上海"]);
         assert_eq!(plan.unread.len(), 1);
         assert_eq!(&text[plan.unread[0].start..plan.unread[0].end], data);
     }
