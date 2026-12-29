@@ -1,13 +1,13 @@
 //! Retrying transient CQL failures while a process starts.
 //!
-//! On 2026-10-10 the control listener crash-looped 91 times: its startup read
-//! of the mobile-control migration ledger failed with
+//! A process built on this crate once crash-looped 91 times: its startup read
+//! of the migration ledger failed with
 //! `read timeout: CL=LOCAL_QUORUM, received=1, required=2` while one of three
 //! nodes was down, and the `?` on that read exited the process. Each relaunch
 //! hit the same window. A read timeout, an unavailable replica set or a broken
 //! connection says the cluster is not ready YET; it says nothing about whether
 //! this process is configured correctly. Exiting on it turns a transient
-//! cluster condition into an outage of every session the listener serves.
+//! cluster condition into an outage of everything the process serves.
 //!
 //! [`retry_transient`] runs one startup step in a bounded backoff loop. Only
 //! errors [`is_transient_startup_error`] recognises are retried; anything else
@@ -234,8 +234,7 @@ mod tests {
 
     #[test]
     fn a_quorum_read_timeout_under_context_is_transient() {
-        let error = anyhow::Error::from(read_timeout())
-            .context("reading mobile-control schema migration ledger");
+        let error = anyhow::Error::from(read_timeout()).context("reading schema migration ledger");
         assert!(is_transient_startup_error(&error));
     }
 

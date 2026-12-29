@@ -134,7 +134,7 @@ pub struct RootPage {
     pub sources: Vec<EntitySource>,
     /// The cursor for the NEXT page, or `None` at the end of the root.
     ///
-    /// Opaque to the caller by intent: it is a `page_key`, and a device that
+    /// Opaque to the caller by intent: it is a `page_key`, and a client that
     /// treats it as one could construct a cursor the store never issued.
     pub next_cursor: Option<String>,
 }
@@ -246,7 +246,7 @@ pub trait TierStore: Send + Sync {
     /// reading it: `summarise` materialised up to 50,000 source rows and
     /// counted them in memory, which on a 69,683-row tenant took 15 s AND
     /// returned a truncated answer -- it could not see the last 19,683 rows,
-    /// so every tier count on the device was wrong. A partition-scoped
+    /// so every tier count shown was wrong. A partition-scoped
     /// COUNT(*) is exact and measured at 300 ms for the largest root.
     fn count_under_root(
         &self,
@@ -531,7 +531,7 @@ pub const PROMOTION_READ_LIMIT: usize = 10_000;
 /// This used to materialise up to `limit` source rows and count them in
 /// memory. On the tenant it was measured against that meant reading 50,000 of
 /// 69,683 rows -- 15 seconds, and a WRONG answer: the last 19,683 rows were
-/// invisible, so every count the device displayed was short and the only
+/// invisible, so every count displayed was short and the only
 /// signal was a `truncated` flag next to numbers that looked plausible.
 ///
 /// A tier is the union of its roots, and a root is a partition, so each root's
@@ -878,8 +878,8 @@ impl CqlTierStore {
     }
 
     /// The tier reader and a leaf-detail reader must use the same authenticated
-    /// CQL session. Exposing a clone, rather than a second connector, avoids a
-    /// cold-detail tap selecting a different coordinator or credentials.
+    /// CQL session. Exposing a clone, rather than opening a second session, avoids a
+    /// detail read selecting a different coordinator or credentials.
     pub fn query_session(&self) -> Arc<CqlSession> {
         self.session.clone()
     }

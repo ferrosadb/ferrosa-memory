@@ -218,7 +218,7 @@ pub fn plan_from_env() -> TelemetryPlan {
 
 /// The same, for a component with its own variables.
 ///
-/// `FERROSA_STREAMER_SENTRY_DSN`, `FERROSA_STREAMER_DEBUG_LOG_DIR`, and so on.
+/// With `EXAMPLE` as the prefix: `EXAMPLE_SENTRY_DSN` and `EXAMPLE_DEBUG_LOG_DIR`.
 /// One Sentry project per component means one variable per component: a single
 /// shared name would send every component's errors to whichever project the
 /// installer happened to configure last.

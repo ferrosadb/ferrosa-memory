@@ -16,7 +16,7 @@
 //! Cookies buy one thing a bearer token cannot: `HttpOnly`, so injected script
 //! cannot read the credential.
 //!
-//! Non-browser clients — curl, the Rust workbench — send no cookie and are
+//! Non-browser clients — curl, a script — send no cookie and are
 //! expected to present `Authorization` instead. Both paths check the same
 //! credentials, so this is the same authentication the other ports use rather
 //! than a parallel scheme.

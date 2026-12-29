@@ -250,7 +250,7 @@ pub fn review_key(
 
 /// Whether `raw` is a key [`review_key`] could have produced.
 ///
-/// A cursor arrives from a device. One that is not a review key would still
+/// A cursor arrives from a client. One that is not a review key would still
 /// compare against the clustering column and quietly start the list somewhere
 /// arbitrary, so it is refused instead.
 pub fn is_review_key(raw: &str) -> bool {

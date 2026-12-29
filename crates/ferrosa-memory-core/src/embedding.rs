@@ -468,7 +468,7 @@ openai_compatible, lmstudio, llamacpp, vllm, synthetic",
 }
 
 /// Read an explicit private local bearer file without exposing its path or
-/// contents in errors. Shared with the pool listener so caller and server
+/// contents in errors. Shared by whatever serves the endpoint, so caller and server
 /// enforce the same bounded token format. A trailing line ending is allowed.
 pub fn read_local_bearer_file(path: &std::path::Path) -> Result<String, EmbeddingError> {
     use std::io::Read;

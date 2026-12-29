@@ -1,8 +1,8 @@
 //! `GET /metrics` and `GET /version` through the real HTTP server.
 //!
-//! Live on ferrosa-ent (2026-10-15) `/metrics` answered 200 with a 0-byte
-//! body and `/version` was a 404, so the enterprise console's Memory page had
-//! a status and nothing else. These tests boot `serve_http` wired the way the
+//! A deployment once answered `/metrics` with 200 and a 0-byte body, and
+//! `/version` with a 404, so whatever monitored it had a status and nothing
+//! else. These tests boot `serve_http` wired the way the
 //! `ferrosa-memory-mcp` binary wires it — ONE `MemoryMetrics`, handed both to
 //! the server (which gathers it) and to the dispatch `SessionState` (which
 //! records into it) — drive real tool calls over HTTP, then scrape.
@@ -132,16 +132,16 @@ async fn tool_calls_over_http_are_visible_in_metrics_scrape() {
         "upsert_entity",
         serde_json::json!({
             "session_id": SESSION,
-            "entity_name": "Ferrosa console",
+            "entity_name": "Monitoring page",
             "entity_type": "concept",
-            "context_snippet": "the enterprise console reads /metrics",
+            "context_snippet": "the monitoring page reads /metrics",
         }),
     )
     .await;
     call_tool(
         port,
         "retrieve_entities",
-        serde_json::json!({ "session_id": SESSION, "query": "Ferrosa console" }),
+        serde_json::json!({ "session_id": SESSION, "query": "Monitoring page" }),
     )
     .await;
     call_tool(

@@ -194,8 +194,8 @@ fn public_bounded_writer_preserves_exact_filename_and_shared_retention() {
     use ferrosa_memory_core::telemetry::{DiagnosticLogRetention, bounded_file_writer};
     use std::io::Write as _;
     let directory = tempfile::tempdir().unwrap();
-    let file_name = "streamer.stderr.custom";
-    let unrelated = directory.path().join("streamer.stderr.custom.notes");
+    let file_name = "service.stderr.custom";
+    let unrelated = directory.path().join("service.stderr.custom.notes");
     let coordination = directory.path().join(format!("{file_name}.writer.lock"));
     std::fs::write(&unrelated, b"preserve unrelated file").unwrap();
     let policy = DiagnosticLogRetention {

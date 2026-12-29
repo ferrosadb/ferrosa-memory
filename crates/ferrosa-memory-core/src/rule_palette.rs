@@ -41,7 +41,7 @@ pub enum Slot {
 
 /// What kind of value fills a block's hole.
 ///
-/// Typed so the app can offer real choices for ontology terms while retaining a
+/// Typed so a client can offer real choices for ontology terms while retaining a
 /// text field for user-owned tag values. Filesystem folders and DIKW tiers are
 /// backend concerns, not the user's organizing vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +66,7 @@ pub enum Fill {
 /// One thing a person can put in a rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Block {
-    /// Stable across versions. The app posts this, never a label.
+    /// Stable across versions. A client posts this, never a label.
     pub id: String,
     /// What the block says on screen, with `{}` where the fill goes.
     pub label: String,
@@ -81,7 +81,7 @@ pub struct Block {
 ///
 /// These identifiers are canonical ontology terms, not UI labels. The initial
 /// catalog is small and stable; it is shaped so the versioned
-/// `ferrosa-ontology` package can replace it without changing the mobile API.
+/// `ferrosa-ontology` package can replace it without changing the API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VocabularyTerm {
     pub id: String,
@@ -1106,7 +1106,7 @@ mod tests {
         );
     }
 
-    /// Every block's label has exactly one hole, or the app cannot render it.
+    /// Every block's label has exactly one hole, or a client cannot render it.
     #[test]
     fn every_label_has_one_slot_marker() {
         for block in palette() {

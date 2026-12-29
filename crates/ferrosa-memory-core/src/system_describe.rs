@@ -1,9 +1,7 @@
 //! `system.describe` — management-safe self-description of a running
 //! `ferrosa-memory` server.
 //!
-//! Implements the contract in
-//! `specs/ferrosa-memory-management-introspection-tool.md`. Ferrosa Workbench
-//! (and any management client) calls this read-only MCP tool to discover a
+//! Any management client calls this read-only MCP tool to discover a
 //! cluster's identity, runtime health, redacted configuration, dependent-store
 //! health, schema drift, and the management actions it may offer — without
 //! guessing from config files, listener ports, or process tables.
@@ -568,7 +566,7 @@ fn management_actions() -> Vec<ManagementAction> {
         },
         ManagementAction {
             id: "migrate-standard-install",
-            label: "Migrate config to Workbench standard install",
+            label: "Migrate config to the standard install layout",
             mutation: true,
             requires_confirmation: true,
             preconditions: vec!["write-preview-approved"],
