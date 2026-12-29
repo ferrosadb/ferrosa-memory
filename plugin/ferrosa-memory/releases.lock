@@ -7,7 +7,7 @@
 # so every row is UNPINNED and setup refuses to download anything. Replace a
 # row's sha256 and url from the release's SHA256SUMS when it exists; setup
 # verifies every download against this file and installs nothing on a mismatch.
-version 0.59.2
+version 0.60.0
 darwin-arm64   fmem                UNPINNED  UNPUBLISHED
 darwin-arm64   ferrosa-memory-mcp  UNPINNED  UNPUBLISHED
 darwin-arm64   ferrosa             UNPINNED  UNPUBLISHED

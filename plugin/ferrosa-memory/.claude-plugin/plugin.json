@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "ferrosa-memory",
-  "version": "0.59.2",
+  "version": "0.60.0",
   "displayName": "Ferrosa Memory",
   "description": "Durable, typed agent memory on Ferrosa: the ferrosa-memory MCP server, lifecycle hooks that record each turn through fmem hook, and the memory skills.",
   "author": {
