@@ -1,135 +1,32 @@
-//! Which memory system a command is acting for.
+//! The memory systems configured on this host.
 //!
-//! One host can run several memory systems — that is the point of per-role
-//! keypairs (trust D15), and it is why every command here is scoped to one
-//! rather than to the machine.
+//! One host can run several memory systems. A system is named by its **MCP
+//! port**, because that is the thing that is already unique per instance,
+//! already in each instance's config, and already what an operator uses to tell
+//! two of them apart.
 //!
-//! A system is named by its **MCP port**, because that is the thing that is
-//! already unique per instance, already in each instance's config, and already
-//! what an operator uses to tell two of them apart.
-//!
-//! Correctness: Correct when an ambiguous host refuses rather than guesses, and
-//! when each system's identity lands in its own file.
-//! Last revised: 2026-10-15
-//! Last changed: Server ids, additional-enrollment paths; unreadable configs are reported.
+//! Correctness: Correct when every configured system is found once, and a config
+//! that cannot be read is reported rather than dropped.
 
 use std::path::{Path, PathBuf};
 
-/// Errors resolving which system to act for. All fail closed.
-#[derive(Debug, thiserror::Error)]
-pub enum SystemError {
-    /// Nothing to act for.
-    #[error(
-        "no memory system found under {root}. Start one, or name its MCP port \
-         explicitly with --system <port>."
-    )]
-    NoneFound { root: PathBuf },
-
-    /// Several, and no way to know which was meant.
-    ///
-    /// REFUSED rather than defaulted. Enrolling the wrong system binds an
-    /// immutable kind to the wrong keypair, and the only remedy is revoking the
-    /// device and starting again — so a wrong guess here is expensive in a way
-    /// that asking is not.
-    #[error(
-        "several memory systems found ({}). Name one with --system <port>.",
-        .ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
-    )]
-    Ambiguous { ports: Vec<u16> },
-
-    #[error("reading {path}: {source}")]
-    Io {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-}
+use anyhow::{Context, Result};
 
 /// One memory system on this host, identified by its MCP port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemorySystem {
     /// The MCP port the daemon serves on. The system's local name.
     pub port: u16,
-    /// Config file this was discovered from, for error messages that point at
-    /// something the operator can open.
-    pub config_path: Option<PathBuf>,
+    /// Config file this was discovered from, so a message can point at something
+    /// the operator can open.
+    pub config_path: PathBuf,
 }
 
 impl MemorySystem {
-    /// Where this system's device key lives.
-    ///
-    /// Per system, never per machine. The workbench keeps its own identity in
-    /// `config/device.json`; a memory system must not share it, because they
-    /// are different kinds with different keypairs and only one of them may be
-    /// offered a peer channel.
-    #[must_use]
-    pub fn key_path(&self, root: &Path) -> PathBuf {
-        root.join("config")
-            .join("devices")
-            .join(format!("{}.json", self.port))
-    }
-
-    /// Where this system's enrollment record lives.
-    ///
-    /// Beside the key rather than inside it: the key file keeps the shape
-    /// `memory-sync p2p-keygen` writes and `load_identity` reads, so the same
-    /// file still works for `control-listen` and friends. Widening that struct
-    /// would fork the format for no gain.
-    #[must_use]
-    ///
-    /// Falls back to the pre-rename `<port>.enrolment.json` when only that
-    /// exists, for the same reason the legacy contract is accepted: a record on
-    /// disk describes a live device, and ignoring it would enroll it twice.
-    pub fn enrollment_path(&self, root: &Path) -> PathBuf {
-        let current = root
-            .join("config")
-            .join("devices")
-            .join(format!("{}.enrollment.json", self.port));
-        if current.exists() {
-            return current;
-        }
-        let legacy = root
-            .join("config")
-            .join("devices")
-            .join(format!("{}.enrolment.json", self.port));
-        if legacy.exists() { legacy } else { current }
-    }
-
-    /// Where the primary enrollment record is written: always the current
-    /// spelling, even when a legacy-spelled one is what [`Self::enrollment_path`]
-    /// finds today.
-    #[must_use]
-    pub fn canonical_enrollment_path(&self, root: &Path) -> PathBuf {
-        root.join("config")
-            .join("devices")
-            .join(format!("{}.enrollment.json", self.port))
-    }
-
-    /// Where this system's enrollments with further consoles live.
-    ///
-    /// A subdirectory rather than more `*.enrollment.json` files beside the
-    /// primary one: ferrosa-coordinator counts those to find the host's single
-    /// enrollment, and would refuse a host that had several.
-    #[must_use]
-    pub fn additional_enrollments_dir(&self, root: &Path) -> PathBuf {
-        root.join("config")
-            .join("devices")
-            .join(format!("{}.enrollments", self.port))
-    }
-
     /// The stable id this system is listed and selected by: `local:<port>`.
     #[must_use]
     pub fn server_id(&self) -> String {
         format!("local:{}", self.port)
-    }
-
-    /// The label this system enrolls under when the operator does not choose.
-    ///
-    /// Host AND port, because several memory systems on one machine would
-    /// otherwise arrive in the device list with identical names, and the list
-    /// is exactly where an operator has to tell them apart.
-    #[must_use]
-    pub fn default_label(&self, hostname: &str) -> String {
-        format!("{hostname}:{}", self.port)
     }
 }
 
@@ -138,9 +35,13 @@ impl MemorySystem {
 /// Reads `config/*.toml` for a `[server] http_port`, which is what the daemon
 /// itself is configured by. Discovering from config rather than from listening
 /// sockets is deliberate: a system that is installed but stopped still needs to
-/// be enrollable, and a port that happens to be open is not evidence that a
-/// memory system owns it.
-pub fn discover(root: &Path) -> Result<Vec<MemorySystem>, SystemError> {
+/// be listed, and a port that happens to be open is not evidence that a memory
+/// system owns it.
+///
+/// # Errors
+///
+/// A config directory that exists and cannot be read.
+pub fn discover(root: &Path) -> Result<Vec<MemorySystem>> {
     let config_dir = root.join("config");
     let entries = match std::fs::read_dir(&config_dir) {
         Ok(e) => e,
@@ -148,10 +49,7 @@ pub fn discover(root: &Path) -> Result<Vec<MemorySystem>, SystemError> {
             return Ok(Vec::new());
         }
         Err(source) => {
-            return Err(SystemError::Io {
-                path: config_dir,
-                source,
-            });
+            return Err(source).with_context(|| format!("reading {}", config_dir.display()));
         }
     };
 
@@ -181,7 +79,7 @@ pub fn discover(root: &Path) -> Result<Vec<MemorySystem>, SystemError> {
         if let Some(port) = http_port_from_toml(&text) {
             found.push(MemorySystem {
                 port,
-                config_path: Some(path),
+                config_path: path,
             });
         }
     }
@@ -202,31 +100,6 @@ pub fn http_port_from_toml(text: &str) -> Option<u16> {
     u16::try_from(port).ok()
 }
 
-/// Decide which system a command acts for.
-///
-/// An explicit `--system` always wins and is never validated against discovery:
-/// an operator naming a port that is configured elsewhere, or not yet
-/// configured at all, is doing something reasonable, and refusing would make
-/// the flag useless in exactly the cases it exists for.
-pub fn resolve(root: &Path, requested: Option<u16>) -> Result<MemorySystem, SystemError> {
-    if let Some(port) = requested {
-        return Ok(MemorySystem {
-            port,
-            config_path: None,
-        });
-    }
-    let mut found = discover(root)?;
-    match found.len() {
-        0 => Err(SystemError::NoneFound {
-            root: root.to_path_buf(),
-        }),
-        1 => Ok(found.remove(0)),
-        _ => Err(SystemError::Ambiguous {
-            ports: found.into_iter().map(|s| s.port).collect(),
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,72 +113,40 @@ mod tests {
     }
 
     #[test]
-    fn a_single_configured_system_resolves_without_asking() {
+    fn a_configured_system_is_found_with_its_config() {
         let tmp = tempfile::tempdir().expect("tmp");
         let cfg = tmp.path().join("config");
         std::fs::create_dir_all(&cfg).expect("mkdir");
         write(&cfg, "ferrosa-memory.toml", &memory_config(43971));
 
-        let system = resolve(tmp.path(), None).expect("resolves");
-        assert_eq!(system.port, 43971);
+        let found = discover(tmp.path()).expect("discovers");
+        assert_eq!(
+            found,
+            [MemorySystem {
+                port: 43971,
+                config_path: cfg.join("ferrosa-memory.toml"),
+            }]
+        );
     }
 
-    /// The rule that matters. Guessing binds an IMMUTABLE kind to the wrong
-    /// keypair, and the only fix is revoke-and-re-enroll.
     #[test]
-    fn several_systems_refuse_rather_than_guess() {
+    fn several_systems_are_listed_in_port_order() {
         let tmp = tempfile::tempdir().expect("tmp");
         let cfg = tmp.path().join("config");
         std::fs::create_dir_all(&cfg).expect("mkdir");
-        write(&cfg, "one.toml", &memory_config(43971));
-        write(&cfg, "two.toml", &memory_config(43972));
+        write(&cfg, "one.toml", &memory_config(43972));
+        write(&cfg, "two.toml", &memory_config(43971));
 
-        match resolve(tmp.path(), None) {
-            Err(SystemError::Ambiguous { ports }) => assert_eq!(ports, vec![43971, 43972]),
-            other => panic!("expected a refusal, got {other:?}"),
-        }
-    }
-
-    /// The error has to name the ports, or the operator cannot act on it.
-    #[test]
-    fn the_ambiguous_error_names_what_it_found() {
-        let err = SystemError::Ambiguous {
-            ports: vec![43971, 43972],
-        };
-        let message = err.to_string();
-        assert!(message.contains("43971"), "{message}");
-        assert!(message.contains("43972"), "{message}");
-        assert!(message.contains("--system"), "{message}");
-    }
-
-    /// An empty host says so, and says what to do about it.
-    #[test]
-    fn no_system_is_an_actionable_error() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let err = resolve(tmp.path(), None).expect_err("nothing configured");
-        let message = err.to_string();
-        assert!(message.contains("--system"), "{message}");
-    }
-
-    /// An explicit port is taken at face value, including one that is not
-    /// configured here — that is the case the flag exists for.
-    #[test]
-    fn an_explicit_port_wins_over_discovery() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let cfg = tmp.path().join("config");
-        std::fs::create_dir_all(&cfg).expect("mkdir");
-        write(&cfg, "one.toml", &memory_config(43971));
-        write(&cfg, "two.toml", &memory_config(43972));
-
-        let system = resolve(tmp.path(), Some(5555)).expect("explicit wins");
-        assert_eq!(system.port, 5555);
+        let found = discover(tmp.path()).expect("discovers");
+        let ids: Vec<_> = found.iter().map(MemorySystem::server_id).collect();
+        assert_eq!(ids, ["local:43971", "local:43972"]);
     }
 
     /// Config files that are not memory systems must not be counted.
     ///
     /// The real config directory holds ferrosa node configs and http-auth
-    /// alongside ferrosa-memory.toml. Counting those would make every host look
-    /// ambiguous and refuse every command.
+    /// alongside ferrosa-memory.toml. Counting those would list servers that do
+    /// not exist.
     #[test]
     fn non_memory_configs_are_ignored() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -317,7 +158,7 @@ mod tests {
             "ferrosa-node1.toml",
             "[cluster]\nseed = \"127.0.0.1\"\n",
         );
-        write(&cfg, "http-auth.toml", "[users]\nben = \"x\"\n");
+        write(&cfg, "http-auth.toml", "[users]\nadmin = \"x\"\n");
         write(&cfg, "not-toml.json", "{}");
 
         let found = discover(tmp.path()).expect("discovers");
@@ -328,7 +169,7 @@ mod tests {
     /// A config that does not parse is skipped, not fatal.
     ///
     /// A half-written file in the config directory must not stop an operator
-    /// enrolling a system that is fine.
+    /// using a system that is fine.
     #[test]
     fn an_unparseable_config_is_skipped() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -347,45 +188,6 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let found = discover(&tmp.path().join("nope")).expect("no error");
         assert!(found.is_empty());
-    }
-
-    /// Each system gets its own files, and neither collides with the
-    /// workbench's `config/device.json`.
-    #[test]
-    fn each_system_has_its_own_paths() {
-        let root = Path::new("/root");
-        let a = MemorySystem {
-            port: 43971,
-            config_path: None,
-        };
-        let b = MemorySystem {
-            port: 43972,
-            config_path: None,
-        };
-
-        assert_ne!(a.key_path(root), b.key_path(root));
-        assert_ne!(a.key_path(root), a.enrollment_path(root));
-        assert_eq!(a.key_path(root), root.join("config/devices/43971.json"));
-        assert_ne!(a.key_path(root), root.join("config/device.json"));
-    }
-
-    /// Labels distinguish systems on one host, because the device list is
-    /// exactly where they have to be told apart.
-    #[test]
-    fn the_default_label_carries_host_and_port() {
-        let system = MemorySystem {
-            port: 43971,
-            config_path: None,
-        };
-        assert_eq!(system.default_label("studio"), "studio:43971");
-        assert_ne!(
-            system.default_label("studio"),
-            MemorySystem {
-                port: 43972,
-                config_path: None
-            }
-            .default_label("studio")
-        );
     }
 
     #[test]

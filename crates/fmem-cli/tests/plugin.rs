@@ -1,5 +1,4 @@
-//! `plugin/ferrosa-memory` ships with the binaries it launches
-//! (ferrosa-suite `specs/harness-plugins/decisions.md` D11-D14). These tests are
+//! `plugin/ferrosa-memory` ships with the binaries it launches. These tests are
 //! what keep it from drifting from them.
 //!
 //! - Its memory skills are byte copies of `skills/<name>`. `skills/` stays the

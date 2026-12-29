@@ -2,27 +2,25 @@
 //!
 //! # The model
 //!
-//! A memory server is one of three kinds, each with a STABLE id:
+//! A memory server is one of two kinds, each with a STABLE id:
 //!
-//! | kind       | id                          | where it comes from                                  |
-//! |------------|-----------------------------|------------------------------------------------------|
-//! | local      | `local:43971`               | a `[server] http_port` config, or a key/record under `config/devices` |
-//! | enrollment | `console.fmem.ai@43971`     | an enrollment record of that system with that console |
-//! | remote     | `remote:gpu.local:8080`     | `fmem remote add`                                    |
+//! | kind   | id                      | where it comes from             |
+//! |--------|-------------------------|---------------------------------|
+//! | local  | `local:43971`           | a config's `[server] http_port` |
+//! | remote | `remote:gpu.local:8080` | `fmem remote add`               |
 //!
-//! Local systems and enrollments are DISCOVERED from disk every time — the
-//! records stay the source of truth, so there is no second copy to drift. The
-//! registry `config/servers.toml` holds only what nothing else records:
+//! Local systems are DISCOVERED from their configs every time, so there is no
+//! second copy to drift. The registry `config/servers.toml` holds only what
+//! nothing else records:
 //!
 //! ```toml
 //! schema_version = 2
 //!
 //! [default]
-//! server = "console.fmem.ai@43971"
-//! tenant = "acme"            # optional; not yet validated against the server
+//! server = "remote:gpu-memory.local:8080"
 //!
 //! [names]
-//! "console.fmem.ai@43971" = "Studio (prod)"
+//! "remote:gpu-memory.local:8080" = "GPU box"
 //!
 //! [[remotes]]
 //! id = "remote:gpu-memory.local:8080"
@@ -33,24 +31,16 @@
 //! command that takes a server accepts either, and a name two servers share is
 //! REFUSED rather than resolved to whichever came first.
 //!
-//! `config/fmem.toml`'s `[console] url` is not a server: it is which console
-//! `fmem login` enrolls with when `--console` is not given. A console becomes a
-//! server here once a system is enrolled with it.
-//!
 //! # Versions and migration
 //!
 //! Schema 1 is the layout before this registry: HTTP remotes and their default
 //! in `config/remotes.toml`. Schema 2 is `servers.toml` above. Migration is an
 //! ordered chain (`1 -> 2`, and each later step after it), run on first load,
 //! announced on stderr, and data-preserving: the file it replaces is renamed to
-//! `remotes.toml.v1-migrated`, never deleted. Enrollment records are not
-//! migrated at all — see `enrollment` for why their shape is unchanged.
+//! `remotes.toml.v1-migrated`, never deleted.
 //!
-//! Correctness: Correct when every server on disk is listed (a broken one as a
-//! problem, never dropped), selection by id or name is exact or refused, and
-//! no migration loses a byte of what it replaces.
-//! Last revised: 2026-10-15
-//! Last changed: Created (t_982b7c43).
+//! Correctness: Correct when every server on disk is listed, selection by id or
+//! name is exact or refused, and no migration loses a byte of what it replaces.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -60,23 +50,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::enrollment::{self, EnrollmentRecord, GatewaySource};
 use crate::system::{self, MemorySystem};
 
 /// The registry schema this build writes.
 pub const SCHEMA_VERSION: u32 = 2;
 
-/// The default server, and optionally a tenant on it.
+/// The default server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefaultSelection {
     /// A server id.
     pub server: String,
-    /// A tenant on that server, by name or short id, exactly as given.
-    ///
-    /// Stored and shown, but NOT yet validated: the server-side tenant listing
-    /// it will be checked against does not exist yet. Output says so.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant: Option<String>,
 }
 
 /// One HTTP remote.
@@ -151,11 +134,28 @@ pub fn load(root: &Path) -> Result<Registry> {
                     registry.schema_version
                 );
             }
+            warn_dropped_tenant(&path, &text)?;
             Ok(registry)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => migrate(root, 1),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
+}
+
+/// Older versions stored a tenant beside the default server. It is no longer
+/// used, so the file still loads, and the setting is named instead of vanishing
+/// the next time the file is written.
+fn warn_dropped_tenant(path: &Path, text: &str) -> Result<()> {
+    let raw: toml::Value =
+        toml::from_str(text).with_context(|| format!("parse {}", path.display()))?;
+    if let Some(tenant) = raw.get("default").and_then(|d| d.get("tenant")) {
+        eprintln!(
+            "fmem: WARNING: {} sets [default] tenant = {tenant}, which fmem no longer uses. It \
+             is ignored, and dropped when fmem next writes this file.",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Run every migration step from `from` up to [`SCHEMA_VERSION`], in order.
@@ -242,7 +242,6 @@ fn migrate_v1_to_v2(root: &Path) -> Result<Registry> {
             Some((_, remote)) => {
                 registry.default = Some(DefaultSelection {
                     server: remote.id.clone(),
-                    tenant: None,
                 });
             }
             None => eprintln!(
@@ -374,19 +373,11 @@ pub fn remote_id(url: &reqwest::Url) -> String {
 pub enum Kind {
     Local {
         system: MemorySystem,
-        /// Whether a device key exists for it.
-        has_key: bool,
-        /// How many usable enrollments it has.
-        enrollments: usize,
-    },
-    Enrollment {
-        system: MemorySystem,
-        located: Box<enrollment::Located>,
     },
     Remote {
         url: String,
-        /// Whether a gateway credential is stored for it.
-        logged_in: bool,
+        /// Whether `fmem remote credential` stored a credential for it.
+        has_credential: bool,
     },
 }
 
@@ -403,170 +394,51 @@ impl Server {
     pub fn kind_name(&self) -> &'static str {
         match self.kind {
             Kind::Local { .. } => "local",
-            Kind::Enrollment { .. } => "enrollment",
             Kind::Remote { .. } => "remote",
         }
     }
 
-    /// One phrase for the login state, always including "logged in" or
-    /// "not logged in" (or PROBLEM) so it reads the same for every kind.
+    /// Where the server is, and for a remote whether a credential is stored.
     #[must_use]
     pub fn state(&self) -> String {
         match &self.kind {
-            Kind::Local {
-                system,
-                has_key,
-                enrollments,
-            } => {
-                let base = format!("MCP port {}", system.port);
-                match (has_key, enrollments) {
-                    (false, _) => format!("{base}; not logged in (no device key yet)"),
-                    (true, 0) => format!("{base}; not logged in"),
-                    (true, 1) => format!("{base}; logged in to 1 console"),
-                    (true, n) => format!("{base}; logged in to {n} consoles"),
-                }
-            }
-            Kind::Enrollment { located, .. } => enrollment_state(located),
-            Kind::Remote { url, logged_in } => {
-                if *logged_in {
-                    format!("{url}; logged in (credential stored)")
-                } else {
-                    format!("{url}; not logged in (no credential stored)")
-                }
-            }
+            Kind::Local { system } => format!("MCP port {}", system.port),
+            Kind::Remote {
+                url,
+                has_credential: true,
+            } => format!("{url}; credential stored"),
+            Kind::Remote {
+                url,
+                has_credential: false,
+            } => format!("{url}; no credential stored"),
         }
     }
-}
-
-fn enrollment_state(located: &enrollment::Located) -> String {
-    if let Some(problem) = &located.problem {
-        return format!("PROBLEM: {problem}");
-    }
-    let Some(record) = &located.record else {
-        return "PROBLEM: unreadable record".to_string();
-    };
-    let account = record
-        .enrollment
-        .email
-        .as_deref()
-        .map(|e| format!(" as {e}"))
-        .unwrap_or_default();
-    let gateway = match (&record.gateway_url, record.gateway_source) {
-        (Some(url), Some(source)) => format!("gateway {url} ({})", source.describe()),
-        (Some(url), None) => format!("gateway {url}"),
-        (None, _) => "gateway NOT RECORDED".to_string(),
-    };
-    format!(
-        "{}; logged in{account}; {gateway}",
-        record.enrollment.console_url
-    )
-}
-
-/// Every port that has a config, a key, or an enrollment record.
-///
-/// # Errors
-///
-/// A config or devices directory that exists and cannot be read.
-pub fn known_systems(root: &Path) -> Result<Vec<MemorySystem>> {
-    let mut systems = system::discover(root)?;
-    let devices = root.join("config").join("devices");
-    match fs::read_dir(&devices) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry.with_context(|| format!("read {}", devices.display()))?;
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                let Some((stem, rest)) = name.split_once('.') else {
-                    continue;
-                };
-                let recognised = matches!(
-                    rest,
-                    "json" | "enrollment.json" | "enrolment.json" | "enrollments"
-                );
-                if !recognised {
-                    continue;
-                }
-                let Ok(port) = stem.parse::<u16>() else {
-                    continue;
-                };
-                if !systems.iter().any(|s| s.port == port) {
-                    systems.push(MemorySystem {
-                        port,
-                        config_path: None,
-                    });
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("read {}", devices.display())),
-    }
-    systems.sort_by_key(|s| s.port);
-    Ok(systems)
 }
 
 /// Every memory server known on this host, default first.
 ///
 /// # Errors
 ///
-/// A directory that exists and cannot be read, or a credential store that
-/// cannot be read. A single broken record is NOT an error: it is listed.
+/// A config directory that exists and cannot be read.
 pub fn inventory(root: &Path, registry: &Registry) -> Result<Vec<Server>> {
     let mut servers = Vec::new();
-    for system in known_systems(root)? {
-        let key_path = system.key_path(root);
-        // The device key's fingerprint, computed from the key file with
-        // core's own loader (the p2p crate's peer_cli is private; the key
-        // file format lives in core::device_key for the public tree).
-        let fingerprint = if key_path.exists() {
-            let identity = ferrosa_memory_core::device_key::load_identity(&key_path)
-                .with_context(|| format!("reading {}", key_path.display()))?;
-            Some(identity.public_identity().public_key_fingerprint.0)
-        } else {
-            None
-        };
-        let located = enrollment::load_all(root, &system, fingerprint.as_deref())?;
-        let usable = located.iter().filter(|l| l.usable().is_some()).count();
+    for system in system::discover(root)? {
         servers.push(Server {
             id: system.server_id(),
             name: None,
-            kind: Kind::Local {
-                system: system.clone(),
-                has_key: fingerprint.is_some(),
-                enrollments: usable,
-            },
+            kind: Kind::Local { system },
         });
-        for found in located {
-            let id = match &found.record {
-                Some(record) => record.server_id(),
-                None => format!(
-                    "unreadable:{}",
-                    found
-                        .path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("?")
-                ),
-            };
-            servers.push(Server {
-                id,
-                name: None,
-                kind: Kind::Enrollment {
-                    system: system.clone(),
-                    located: Box::new(found),
-                },
-            });
-        }
     }
     let mut remotes: Vec<&Remote> = registry.remotes.iter().collect();
     remotes.sort_by(|a, b| a.id.cmp(&b.id));
     for remote in remotes {
-        let logged_in = crate::auth::token_for(root, &remote.url)?.is_some();
+        let has_credential = crate::remote_credential::path(root, &remote.id).exists();
         servers.push(Server {
             id: remote.id.clone(),
             name: None,
             kind: Kind::Remote {
                 url: remote.url.clone(),
-                logged_in,
+                has_credential,
             },
         });
     }
@@ -718,38 +590,39 @@ pub fn describe(server: &Server) -> String {
     }
 }
 
-/// `fmem set default <server> [--tenant <t>]`.
+/// Why the saved default cannot be used: it names no server this fmem knows. An
+/// older version could save an id of a kind this one does not have.
+#[must_use]
+pub fn unknown_default(default: &DefaultSelection, servers: &[Server]) -> String {
+    let known: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
+    format!(
+        "the default memory server is {}, which this fmem does not know. Known servers: {}. \
+         Choose another with `fmem set default <id|name>`; see `fmem list`.",
+        default.server,
+        known_list(&known)
+    )
+}
+
+/// `fmem set default <server>`.
 ///
 /// # Errors
 ///
 /// The selector does not name exactly one server, or the registry cannot be
 /// written.
-pub fn set_default(root: &Path, selector: &str, tenant: Option<&str>) -> Result<()> {
+pub fn set_default(root: &Path, selector: &str) -> Result<()> {
     let mut registry = load(root)?;
     let servers = inventory(root, &registry)?;
     let chosen = select(&servers, selector)?;
-    let tenant = tenant.map(str::trim).filter(|t| !t.is_empty());
-    if let Some(t) = tenant
-        && t.chars().any(char::is_control)
-    {
-        bail!("a tenant cannot contain control characters");
-    }
     registry.default = Some(DefaultSelection {
         server: chosen.id.clone(),
-        tenant: tenant.map(str::to_string),
     });
     let shown = describe(chosen);
     save(root, &registry)?;
     println!("Default memory server is {shown}.");
-    if let Some(t) = tenant {
-        println!(
-            "  tenant {t} (not validated against the server yet: tenant listing is not available)"
-        );
-    }
     Ok(())
 }
 
-/// `fmem get default`.
+/// `fmem config get default`.
 ///
 /// # Errors
 ///
@@ -765,11 +638,7 @@ pub fn get_default(root: &Path) -> Result<()> {
     };
     let servers = inventory(root, &registry)?;
     let Some(server) = servers.iter().find(|s| s.id == default.server) else {
-        bail!(
-            "the default is {}, which this host no longer knows. Choose another with \
-             `fmem set default <id|name>`; see `fmem list`.",
-            default.server
-        );
+        bail!(unknown_default(default, &servers));
     };
     println!(
         "{}\t{}\t{}",
@@ -777,9 +646,6 @@ pub fn get_default(root: &Path) -> Result<()> {
         server.name.as_deref().unwrap_or("-"),
         server.kind_name()
     );
-    if let Some(tenant) = &default.tenant {
-        println!("tenant {tenant} (not validated against the server yet)");
-    }
     Ok(())
 }
 
@@ -807,47 +673,6 @@ pub fn set_name(root: &Path, selector: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `fmem set gateway <enrollment> <url>`: record the memory gateway for an
-/// enrollment whose console did not report one (every enrollment made before
-/// fmem recorded gateways).
-///
-/// # Errors
-///
-/// The selector is not exactly one usable enrollment, or the URL is not a
-/// usable gateway URL, or the record cannot be written.
-pub fn set_gateway(root: &Path, selector: &str, url: &str) -> Result<()> {
-    let registry = load(root)?;
-    let servers = inventory(root, &registry)?;
-    let chosen = select(&servers, selector)?;
-    let Kind::Enrollment { located, .. } = &chosen.kind else {
-        bail!(
-            "{} is a {} server; only a console enrollment has a memory gateway",
-            chosen.id,
-            chosen.kind_name()
-        );
-    };
-    if let Some(problem) = &located.problem {
-        bail!("{} cannot be updated: {problem}", chosen.id);
-    }
-    let Some(record) = &located.record else {
-        bail!("{} has no readable record", chosen.id);
-    };
-    let normalized = enrollment::normalize_gateway(url).map_err(anyhow::Error::msg)?;
-    let updated = EnrollmentRecord {
-        gateway_url: Some(normalized.clone()),
-        gateway_source: Some(GatewaySource::Operator),
-        ..record.clone()
-    };
-    enrollment::save_record(&located.path, &updated)?;
-    println!("{} now uses memory gateway {normalized}.", chosen.id);
-    if let Some(previous) = &record.gateway_url
-        && previous != &normalized
-    {
-        println!("  (it was {previous})");
-    }
-    Ok(())
-}
-
 /// The server table `fmem list` prints, default first.
 #[must_use]
 pub fn render(servers: &[Server], registry: &Registry) -> String {
@@ -855,9 +680,11 @@ pub fn render(servers: &[Server], registry: &Registry) -> String {
     let mut out = String::new();
     if servers.is_empty() {
         out.push_str(
-            "No memory servers are known on this host. Enroll one with `fmem login`, or add one \
-             with `fmem remote add <host>`.\n",
+            "No memory servers are known on this host. Add one with `fmem remote add <host>`.\n",
         );
+        if let Some(default) = &registry.default {
+            let _ = writeln!(out, "\nWARNING: {}", unknown_default(default, servers));
+        }
         return out;
     }
     let id_width = servers.iter().map(|s| s.id.len()).max().unwrap_or(0);
@@ -881,26 +708,13 @@ pub fn render(servers: &[Server], registry: &Registry) -> String {
             server.kind_name(),
             server.state()
         );
-        if is_default
-            && let Some(tenant) = registry.default.as_ref().and_then(|d| d.tenant.as_deref())
-        {
-            let _ = writeln!(
-                out,
-                "    tenant {tenant} (not validated against the server yet)"
-            );
-        }
     }
     match &registry.default {
         None => {
             out.push_str("\nNo default is set. Choose one with `fmem set default <id|name>`.\n")
         }
         Some(d) if !servers.iter().any(|s| s.id == d.server) => {
-            let _ = writeln!(
-                out,
-                "\nWARNING: the default is {}, which this host no longer knows. Choose another \
-                 with `fmem set default <id|name>`.",
-                d.server
-            );
+            let _ = writeln!(out, "\nWARNING: {}", unknown_default(d, servers));
         }
         Some(_) => {}
     }
@@ -942,7 +756,6 @@ mod tests {
             registry.default,
             Some(DefaultSelection {
                 server: "remote:gpu.local:8080".into(),
-                tenant: None
             })
         );
         assert_eq!(
@@ -992,18 +805,26 @@ mod tests {
         assert!(!registry_path(tmp.path()).exists());
     }
 
-    /// The tenant round-trips through the file, and is absent when unset.
+    /// A default saved by a version that also stored a tenant still loads, and
+    /// the tenant is not written back.
     #[test]
-    fn the_default_tenant_round_trips() {
+    fn a_default_with_a_retired_tenant_loads_and_drops_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let registry = Registry {
-            default: Some(DefaultSelection {
-                server: "local:1".into(),
-                tenant: Some("acme".into()),
-            }),
-            ..Registry::default()
+        fs::create_dir_all(tmp.path().join("config")).unwrap();
+        let path = registry_path(tmp.path());
+        fs::write(
+            &path,
+            "schema_version = 2\n\n[default]\nserver = \"local:1\"\ntenant = \"acme\"\n",
+        )
+        .unwrap();
+
+        let registry = load(tmp.path()).unwrap();
+        let expected = DefaultSelection {
+            server: "local:1".into(),
         };
+        assert_eq!(registry.default, Some(expected));
         save(tmp.path(), &registry).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("tenant"));
         assert_eq!(load(tmp.path()).unwrap(), registry);
     }
 }

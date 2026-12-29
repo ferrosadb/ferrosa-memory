@@ -120,7 +120,7 @@ fn a_verified_credential_is_stored_0600_and_never_printed() {
         & 0o777;
     assert_eq!(mode, 0o600);
 
-    // Not yet the default: the mux would send memory calls elsewhere.
+    // Not yet the default: memory calls would go elsewhere.
     let check = fmem(
         root.path(),
         &["remote", "credential", "vm", "--check-upstream"],

@@ -412,7 +412,8 @@ fn the_top_level_help_lists_every_command() {
     let help = help_for(&["--help"]);
 
     for command in [
-        "login", "status", "devices", "logout", "list", "remote", "tools", "call", "search",
+        "status", "doctor", "repair", "harness", "hook", "list", "set", "get", "config", "remote",
+        "tools", "call", "tune", "search",
     ] {
         assert!(
             help.contains(command),
@@ -473,30 +474,11 @@ fn the_weight_names_can_be_listed() {
     }
 }
 
-/// `--help` must not advertise an enrollment flag as if it applied to a memory
-/// command. `--controller-events` and `--parent-host-id` are enrollment-only, and
-/// listing them under `search` was misleading.
+/// `--system` picks which memory system to talk to, so it applies to a search.
 #[test]
-fn search_help_does_not_offer_enrollment_only_flags() {
+fn search_help_offers_the_global_system_option() {
     let help = help_for(&["search", "--help"]);
-
-    for flag in ["--controller-events", "--parent-host-id"] {
-        assert!(
-            !help.contains(flag),
-            "{flag} is enrollment-only and must not appear under search: {help}"
-        );
-    }
-    // The genuinely global ones stay: --system picks which memory system to talk to.
     assert!(help.contains("--system"), "{help}");
-}
-
-/// ...but they must still be offered where they do something.
-#[test]
-fn login_help_offers_the_enrollment_flags() {
-    let help = help_for(&["login", "--help"]);
-
-    assert!(help.contains("--controller-events"), "{help}");
-    assert!(help.contains("--parent-host-id"), "{help}");
 }
 
 // ─── The help is organised by task, not by command tree ──────────────────────────
@@ -508,7 +490,7 @@ fn login_help_offers_the_enrollment_flags() {
 fn the_top_level_help_is_organised_into_named_sections() {
     let help = help_for(&["--help"]);
 
-    for section in ["SETUP", "SERVERS", "SEARCHING", "SHARING", "MEMORY"] {
+    for section in ["SETUP", "SERVERS", "SEARCHING", "MEMORY"] {
         assert!(
             help.contains(section),
             "the help has no {section} section: {help}"
@@ -521,8 +503,8 @@ fn the_top_level_help_is_organised_into_named_sections() {
 fn each_section_shows_its_commands_with_an_example() {
     let help = help_for(&["--help"]);
 
-    // setup: sign in and see what this host has
-    for needle in ["fmem login", "fmem status"] {
+    // setup: connect an agent and see what this host has
+    for needle in ["fmem harness setup", "fmem doctor", "fmem status"] {
         assert!(help.contains(needle), "setup is missing `{needle}`: {help}");
     }
     // servers: adding, listing and removing remotes
@@ -541,20 +523,14 @@ fn each_section_shows_its_commands_with_an_example() {
     }
 }
 
-/// The help must not promise a command that does not exist. Sections describing
-/// sharing and removal are exactly where that happens, because the obvious command name
-/// (`fmem share ...`) reads as though it should work.
+/// The help must not promise a command that does not exist.
 #[test]
 fn the_help_does_not_offer_a_command_that_does_not_exist() {
     let help = help_for(&["--help"]);
 
     // Every `fmem <verb>` the help prints must be a real subcommand.
     let known = [
-        "fmem login",
-        "fmem auth",
         "fmem status",
-        "fmem devices",
-        "fmem logout",
         "fmem list",
         "fmem set",
         "fmem get",
@@ -567,10 +543,7 @@ fn the_help_does_not_offer_a_command_that_does_not_exist() {
         // list for the same reason `fmem status` does -- it is a real subcommand,
         // not something the server advertises.
         "fmem doctor",
-        "fmem inference",
         "fmem search",
-        "fmem share",
-        "fmem pack",
         // Local harness configuration, not a server tool: it writes the harness's
         // own config files on this machine, so it never appears in the MCP tool
         // listing the rest of this list is cross-checked against.
@@ -596,31 +569,4 @@ fn the_help_does_not_offer_a_command_that_does_not_exist() {
             "the help shows `{trimmed}`, which is not a real subcommand"
         );
     }
-}
-
-/// Sharing a query result IS available, and the help must show it. An earlier version of
-/// this test asserted the opposite, on the belief -- from reading an incomplete tool
-/// listing -- that the server had no share-create tool. It does: `note_share_create`.
-#[test]
-fn the_sharing_section_shows_the_share_command() {
-    let help = help_for(&["--help"]);
-
-    let sharing = help
-        .split("SHARING")
-        .nth(1)
-        .expect("there is a SHARING section");
-    let sharing = sharing
-        .split("\n\n\n")
-        .next()
-        .unwrap_or(sharing)
-        .to_lowercase();
-
-    assert!(
-        sharing.contains("fmem share"),
-        "the sharing section must show how to share a query result: {sharing}"
-    );
-    assert!(
-        sharing.contains("--revoke"),
-        "and how to take a share back: {sharing}"
-    );
 }

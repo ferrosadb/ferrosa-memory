@@ -1,22 +1,20 @@
 //! The HTTP Basic credential for a registered remote memory server.
 //!
-//! The stdio mux uses a remote registered with `fmem remote add` as its upstream
-//! (`ferrosa-remote://<id>`, broker option C) and reads the credential for it from
-//! `<FERROSA_HOME>/config/remote-credentials/<id>.toml` on every call. This module
-//! owns that file: where it lives, how it is read (the mux's rules), and how
-//! `fmem remote credential` writes it.
+//! A remote registered with `fmem remote add` may ask for a username and password.
+//! They are kept in `<FERROSA_HOME>/config/remote-credentials/<id>.toml` and read on
+//! every call to that remote. This module owns that file: where it lives, which
+//! files are refused, and how `fmem remote credential` writes it.
 //!
 //! The password is never on a command line, in the environment, in a log line, in
 //! an error or on stdout. It arrives on stdin and leaves only in the file, which is
 //! this user's and mode 0600 inside a 0700 directory, written atomically.
 //!
-//! Correctness: Correct when a credential written here is exactly what the mux
-//! reads, a file the mux would refuse is refused here too, and no output path
-//! carries the password.
+//! Correctness: Correct when a credential written here is exactly what a later call
+//! reads, a file others could read or replace is refused, and no output path carries
+//! the password.
 
 /// This process's effective uid, and the private-directory check the credential
-/// store needs. Inlined from the broker's socket module (private) so the public
-/// CLI does not depend on it for two small filesystem facts.
+/// store needs.
 mod owner {
     use std::io;
     use std::path::Path;
@@ -321,9 +319,9 @@ pub async fn verify(url: &str, credential: &RemoteCredential) -> Result<(), Stri
     Ok(())
 }
 
-/// Everything the mux needs to use `remote_id` as its upstream, checked without
-/// a request: registered, the registry default, and a credential the mux will
-/// read. Returns a one-line description.
+/// Everything `fmem` needs to send memory calls to `remote_id`, checked without
+/// a request: registered, the registry default, and a credential file [`read`]
+/// accepts. Returns a one-line description.
 ///
 /// # Errors
 ///
@@ -341,7 +339,7 @@ pub fn check_upstream(root: &Path, remote_id: &str) -> Result<String, String> {
     if default != Some(remote_id) {
         return Err(format!(
             "remote memory `{remote_id}` is registered but the default memory server is {}; \
-             the mux sends memory calls to the default, so run `fmem set default {remote_id}`",
+             memory calls go to the default, so run `fmem set default {remote_id}`",
             default.unwrap_or("not set")
         ));
     }
@@ -368,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn the_path_is_the_one_the_mux_reads() {
+    fn the_path_keeps_only_filename_safe_characters_of_the_id() {
         let root = Path::new("/h");
         assert_eq!(
             path(root, "remote:127.0.0.1:18765/mcp"),
