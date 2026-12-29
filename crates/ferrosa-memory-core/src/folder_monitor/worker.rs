@@ -300,14 +300,19 @@ mod tests {
     #[tokio::test]
     async fn the_lock_is_taken_over_when_its_holder_ends() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("lock");
+        let grants = GrantStore::beside(&dir.path().join("memory.toml"));
+        grants.prepare().unwrap();
+        assert!(!grants.has_reader());
+        let path = grants.lock_path();
         let first = take_lock(&path).await.unwrap();
+        assert!(grants.has_reader());
         let mut second = Box::pin(take_lock(&path));
         assert!((&mut second).now_or_never().is_none());
         drop(first);
         let second = second.await.unwrap();
-        assert!(File::open(&path).unwrap().try_lock().is_err());
+        assert!(grants.has_reader());
         drop(second);
+        assert!(!grants.has_reader());
     }
 
     #[tokio::test]

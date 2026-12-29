@@ -548,6 +548,9 @@ fn the_help_does_not_offer_a_command_that_does_not_exist() {
         // own config files on this machine, so it never appears in the MCP tool
         // listing the rest of this list is cross-checked against.
         "fmem harness",
+        // Reads folders of this machine into the memory configured on it, straight
+        // through the database.
+        "fmem monitor",
         "fmem help",
     ];
     for line in help.lines() {

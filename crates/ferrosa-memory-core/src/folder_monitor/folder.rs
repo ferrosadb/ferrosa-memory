@@ -472,9 +472,10 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
 
     /// Bring everything at and below `places` up to date.
     async fn check(&mut self, places: BTreeSet<String>, inbox: &Inbox) -> anyhow::Result<()> {
+        let began = Timestamp::now();
         let root = match self.open_root().await? {
             Ok(root) => Arc::new(root),
-            Err(problem) => return self.unavailable(problem).await,
+            Err(problem) => return self.unavailable(problem, began).await,
         };
         let forgotten =
             Arc::new(suppress::load(&*self.storage, &self.ctx, &self.partitions).await?);
@@ -513,14 +514,13 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
                     .await?;
             }
         }
-        let now = Timestamp::now();
         if changed || removed {
-            self.row.last_change = Some(now);
+            self.row.last_change = Some(Timestamp::now());
         }
         let news = changed || removed || whole || self.row.interrupted;
         self.row.interrupted = was_interrupted && !whole;
         self.row.state = FolderState::UpToDate;
-        self.row.last_check = Some(now);
+        self.row.last_check = Some(began);
         if news { self.publish().await } else { Ok(()) }
     }
 
@@ -580,16 +580,17 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
         Ok(opened.await?)
     }
 
-    async fn unavailable(&mut self, problem: String) -> anyhow::Result<()> {
+    async fn unavailable(&mut self, problem: String, began: Timestamp) -> anyhow::Result<()> {
         self.watching = None;
-        if self.row.state == FolderState::Unavailable && self.row.problem.as_ref() == Some(&problem)
-        {
-            return Ok(());
+        let known = self.row.state == FolderState::Unavailable
+            && self.row.problem.as_ref() == Some(&problem);
+        if !known {
+            tracing::warn!(folder = %self.grant.label, %problem,
+                "a monitored folder is unavailable; what is stored is kept (logged once)");
         }
-        tracing::warn!(folder = %self.grant.label, %problem,
-            "a monitored folder is unavailable; what is stored is kept (logged once)");
         self.row.state = FolderState::Unavailable;
         self.row.problem = Some(problem);
+        self.row.last_check = Some(began);
         self.publish().await
     }
 

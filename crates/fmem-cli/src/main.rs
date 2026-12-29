@@ -51,6 +51,7 @@
 )]
 
 use fmem_cli::hook;
+use fmem_cli::monitor;
 use fmem_cli::review;
 use fmem_cli::{doctor, harness, helpers, mcp, remote, repair, search, servers, settings, system};
 
@@ -110,6 +111,13 @@ MEMORY
     fmem call forget --arg entity_name=X         candidate-confirmed forgetting
     fmem call stats                              what the store holds
     fmem call config                             read or set runtime defaults
+
+FOLDERS
+  Keep whole folders of notes, code and logs in memory.
+
+    fmem monitor ~/notes          add a folder; it is kept up to date from then on
+    fmem monitor list             what is monitored, how much is stored, what was skipped
+    fmem monitor remove <n>       forget a folder; its files stay
 
 Run `fmem <command> --help` for the options of any command, and
 `fmem search --help-weights` for the fusion weight names.";
@@ -345,6 +353,18 @@ Find out what a tool takes with `fmem tools --filter <name>`.")]
         endpoint: Option<String>,
     },
 
+    /// Keep whole folders in memory: text files are read now and when they change.
+    ///
+    /// Files that are edited, renamed or deleted are followed. Hidden and ignored
+    /// files, build output and files that hold secrets are skipped. Before anything is
+    /// read, the command shows where the text will be sent and asks.
+    #[command(after_help = "Examples:
+  fmem monitor ~/notes                     everything readable in the folder
+  fmem monitor ~/src/app --files '*.md'    only Markdown files
+  fmem monitor list                        state, counts, and what was skipped
+  fmem monitor pause 1                     keep what is stored, read no changes
+  fmem monitor remove 1                    delete what is stored; the files stay")]
+    Monitor(monitor::Monitor),
     /// Run a memory search and show what each retrieval leg contributed.
     ///
     /// Selecting a leg EXCLUDES the others, so `--bm25` runs bm25 alone. That is what
@@ -610,6 +630,15 @@ async fn main() -> Result<()> {
                 },
             )
             .await
+        }
+        Command::Monitor(args) => {
+            // The worker reports what it cannot do through the log.
+            tracing_subscriber::fmt()
+                .with_env_filter("ferrosa_memory_core::folder_monitor=warn")
+                .with_writer(std::io::stderr)
+                .without_time()
+                .init();
+            monitor::run(&root, cli.system, args).await
         }
         Command::List => list(&root),
         Command::Set { command } => set_command(&root, command),
