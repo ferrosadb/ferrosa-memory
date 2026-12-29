@@ -520,70 +520,6 @@ extensions:
         self.assertNotIn("cmd:", updated)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-class ElevationHookInstallTests(unittest.TestCase):
-    """The elevation hooks have to be INSTALLED, not just written in a repo.
-
-    Ben's requirement: they ship in source control so a VM image or an
-    installer carries them. A hook that only exists on the machine it was
-    authored on protects that machine and nothing else — and the agent on a
-    fresh guest quietly hangs on a password prompt instead.
-    """
-
-    def setUp(self):
-        self.module = load_installer()
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.install_dir = Path(self.tmp.name) / "hooks"
-
-    def test_both_elevation_hooks_are_installed_and_executable(self):
-        written = self.module.install_elevation_hooks(self.install_dir, dry_run=False)
-        self.assertTrue(written, "nothing was installed")
-        for name in ("elevation-required.sh", "elevation-admit.py"):
-            path = self.install_dir / name
-            self.assertTrue(path.is_file(), f"{name} was not installed")
-            self.assertTrue(
-                path.stat().st_mode & stat.S_IXUSR, f"{name} is not executable"
-            )
-
-    def test_a_second_run_changes_nothing(self):
-        """setup.sh runs on every deploy. An installer that reports a change
-        every time is one nobody reads."""
-        self.module.install_elevation_hooks(self.install_dir, dry_run=False)
-        again = self.module.install_elevation_hooks(self.install_dir, dry_run=False)
-        self.assertFalse(again, "a no-op install reported a change")
-
-    def test_a_dry_run_writes_nothing(self):
-        self.module.install_elevation_hooks(self.install_dir, dry_run=True)
-        self.assertFalse(
-            (self.install_dir / "elevation-required.sh").exists(),
-            "a dry run installed the hook anyway",
-        )
-
-    def test_claude_gets_both_events_registered(self):
-        """Stop admits the queue; PreToolUse on Bash catches the sudo. Only one
-        of the two and the flow is broken in a way that looks like nothing:
-        without PreToolUse the agent hangs, without Stop it asks into a void."""
-        settings: dict = {}
-        self.module.ensure_hook(
-            settings, "Stop", str(self.install_dir / "elevation-admit.py")
-        )
-        self.module.ensure_hook(
-            settings,
-            "PreToolUse",
-            str(self.install_dir / "elevation-required.sh"),
-            matcher="Bash",
-        )
-        events = set(settings["hooks"].keys())
-        self.assertIn("Stop", events)
-        self.assertIn("PreToolUse", events)
-        pre = settings["hooks"]["PreToolUse"][0]
-        self.assertEqual(pre.get("matcher"), "Bash", "the sudo hook is not scoped to Bash")
-
-
 class HermesExternalDirsTests(unittest.TestCase):
     """skills.external_dirs has to be a YAML LIST.
 
@@ -780,8 +716,8 @@ class HermesMcpRegistrationTests(unittest.TestCase):
 
     def test_credentials_are_redacted_in_messages(self):
         self.assertEqual(
-            self.module.redact_url_credentials("http://workbench:secret@127.0.0.1:43971/mcp"),
-            "http://***@127.0.0.1:43971/mcp",
+            self.module.redact_url_credentials("http://user:secret@127.0.0.1:18765/mcp"),
+            "http://***@127.0.0.1:18765/mcp",
         )
 
 
@@ -1238,3 +1174,7 @@ class PortableHookCommandTests(unittest.TestCase):
             ['"$HOME/.codex/hooks/forge-first.sh"'],
             "the PreToolUse entry did not survive the hooks.json write",
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

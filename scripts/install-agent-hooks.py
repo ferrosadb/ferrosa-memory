@@ -532,22 +532,6 @@ def configure_claude(
     hooks_changed |= ensure_hook(settings, "SubagentStop", ingest_turn)
     hooks_changed |= ensure_hook(settings, "PreCompact", ingest_turn)
 
-    # Elevation. Two events, and only one of them installed is a flow broken in
-    # a way that looks like nothing: without PreToolUse the agent hangs on a
-    # password prompt, without Stop it files requests into a void.
-    elevation_dir = Path(wrappers["ingest_turn"]).parent
-    if install_elevation_hooks(elevation_dir, dry_run=False):
-        hooks_changed = True
-    hooks_changed |= ensure_hook(
-        settings, "Stop", portable_hook_command(str(elevation_dir / "elevation-admit.py"))
-    )
-    hooks_changed |= ensure_hook(
-        settings,
-        "PreToolUse",
-        portable_hook_command(str(elevation_dir / "elevation-required.sh")),
-        matcher="Bash",
-    )
-
     mcp_changed = False
     mcp_result = registration_result("not_applicable", "Claude MCP registration was not requested")
     if mcp_url is not None:
@@ -691,46 +675,6 @@ def patch_codex(hooks_path: Path, wrappers: dict[str, str], dry_run: bool) -> st
     if backup_path:
         return f"{detail} at {hooks_path} (backup: {backup_path})"
     return f"{detail} at {hooks_path}"
-
-
-def install_elevation_hooks(install_dir: Path, dry_run: bool) -> bool:
-    """Install the two hooks that turn a needed sudo into a request a human sees.
-
-    They ship in this repo so an image or an installer carries them. A hook that
-    exists only on the machine it was authored on protects that machine and
-    nothing else -- and an agent on a fresh guest hangs on a password prompt
-    instead of asking.
-
-    `elevation-required.sh` (PreToolUse on Bash) blocks a sudo and tells the
-    agent how to ask. `elevation-admit.py` (Stop) admits the requests filed
-    during the turn and reports any it rejected.
-
-    `elevation.py` goes with them: the admit hook imports it, and a hook whose
-    module is missing fails on every turn end.
-
-    Returns True if anything changed, so a repeat run of setup.sh is quiet.
-    """
-    source = Path(__file__).resolve().parent
-    wanted = [
-        (source / "hooks" / "elevation-required.sh", True),
-        (source / "hooks" / "elevation-admit.py", True),
-        (source / "elevation.py", False),
-    ]
-    changed = False
-    for src, executable in wanted:
-        if not src.exists():
-            continue
-        dst = install_dir / src.name
-        if dst.exists() and dst.read_text() == src.read_text():
-            continue
-        changed = True
-        if not dry_run:
-            install_dir.mkdir(parents=True, exist_ok=True)
-            if executable:
-                write_executable(dst, src.read_text())
-            else:
-                dst.write_text(src.read_text())
-    return changed
 
 
 def install_forge_first_hook(
