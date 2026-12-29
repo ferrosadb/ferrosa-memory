@@ -57,6 +57,7 @@ pub mod entity;
 pub mod expert_system;
 pub mod feedback;
 pub mod fold;
+pub mod folder_monitor;
 pub mod forget;
 pub mod fulltext_guard;
 pub mod graph;
