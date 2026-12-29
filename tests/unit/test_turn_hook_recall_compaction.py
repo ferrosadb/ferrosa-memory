@@ -402,7 +402,7 @@ class RecallCompactionTests(unittest.TestCase):
             client,
             {
                 "prompt": "memory hook installer",
-                "cwd": "/Users/bkearns/src/ferrosa-suite",
+                "cwd": "/home/dev/src/workspace",
                 "session_id": "claude-marketing-session",
             },
             args,
@@ -411,7 +411,7 @@ class RecallCompactionTests(unittest.TestCase):
         configure_call = [call for call in client.calls if call[0] == "configure"][0]
         self.assertEqual(
             configure_call[1]["session_start"]["workspace"],
-            "/Users/bkearns/src/ferrosa-suite",
+            "/home/dev/src/workspace",
         )
         self.assertEqual(
             configure_call[1]["session_start"]["agent_session_id"],
@@ -522,7 +522,7 @@ class RecallCompactionTests(unittest.TestCase):
 
         context = self.module.recall_context(
             client,
-            {"prompt": "ferrosa memory hook installer", "cwd": "/Users/bkearns/src/ferrosa-suite"},
+            {"prompt": "ferrosa memory hook installer", "cwd": "/home/dev/src/workspace"},
             args,
         )
 
@@ -554,7 +554,7 @@ class RecallCompactionTests(unittest.TestCase):
                 client,
                 {
                     "prompt": "memory hook installer",
-                    "cwd": "/Users/bkearns/src/ferrosa-suite/ferrosa",
+                    "cwd": "/home/dev/src/workspace/ferrosa",
                 },
                 args,
             )
@@ -562,7 +562,7 @@ class RecallCompactionTests(unittest.TestCase):
         configure_call = [call for call in client.calls if call[0] == "configure"][0]
         self.assertEqual(
             configure_call[1]["session_start"]["agent_session_id"],
-            "workspace:/Users/bkearns/src/ferrosa-suite/ferrosa",
+            "workspace:/home/dev/src/workspace/ferrosa",
         )
         self.assertIn("session_id", configure_call[1]["session_start"])
 

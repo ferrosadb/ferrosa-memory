@@ -37,7 +37,7 @@ DEFAULT_URL = "http://127.0.0.1:18765/mcp"
 # FERROSA_MEMORY_TENANT_ID. The server derives a request's tenant from the
 # authenticated principal and rejects a mismatched client tenant, so a wrong
 # hardcoded default silently drops every ingest — hence the loud warning when
-# this fallback fires (idea + tests from bulghur's PR #112, reframed here as
+# this fallback fires (idea + tests from PR #112, reframed here as
 # per-install provisioning rather than a single shared tenant).
 DEFAULT_TENANT_ID = "9a5f8fbf-d842-4d30-8ea5-1aa931e618a8"
 DEFAULT_SESSION_ID = "00000000-0000-0000-0000-000000000000"

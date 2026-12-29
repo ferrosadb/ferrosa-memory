@@ -4,7 +4,7 @@ Phase 0 of the rich-entity backfill: re-embed every stored vector with a
 new embedding model. Schema stays at 768-d; only the vectors change.
 
 Usage:
-    FMEM_CONFIG=/Users/bkearns/.config/ferrosa-memory.toml \
+    FMEM_CONFIG=$HOME/.config/ferrosa-memory.toml \
     FMEM_TARGET_MODEL=nomic-embed-text-v2-moe \
     FMEM_OLLAMA_URL=http://localhost:11434 \
     python3 scripts/backfill-embeddings-v2.py

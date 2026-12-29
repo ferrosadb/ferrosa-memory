@@ -5,7 +5,7 @@ import os
 from locust import HttpUser, between, task
 
 
-class FerrosaWorkbenchUser(HttpUser):
+class FerrosaVizUser(HttpUser):
     wait_time = between(1, 3)
     host = os.environ.get("FERROSA_OPERATOR_BASE_URL", "http://127.0.0.1:8766")
 
@@ -16,12 +16,8 @@ class FerrosaWorkbenchUser(HttpUser):
             self.client.auth = (username, password)
 
     @task(1)
-    def workbench_home(self) -> None:
-        self.client.get("/", name="workbench-home")
-
-    @task(1)
-    def workbench_summary(self) -> None:
-        self.client.get("/workbench/api/summary", name="workbench-summary")
+    def viz_page(self) -> None:
+        self.client.get("/viz", name="viz-page")
 
     @task(3)
     def viz_snapshot(self) -> None:

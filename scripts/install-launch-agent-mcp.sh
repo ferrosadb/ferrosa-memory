@@ -62,9 +62,9 @@ echo "Installed LaunchAgent at ${TARGET}"
 echo "Using binary: ${BINARY_PATH}"
 echo "Using config: ${CONFIG_PATH}"
 if grep -q '^require_tls = true' "${CONFIG_PATH}"; then
-    WORKBENCH_URL="https://127.0.0.1:18765/"
+    MCP_URL="https://127.0.0.1:18765/mcp"
 else
-    WORKBENCH_URL="http://127.0.0.1:18765/"
+    MCP_URL="http://127.0.0.1:18765/mcp"
 fi
-echo "Managed MCP path: ${WORKBENCH_URL} and http://127.0.0.1:18766/viz"
+echo "MCP endpoint: ${MCP_URL}; viz: http://127.0.0.1:18766/viz"
 echo "Logs: /tmp/ferrosa-memory-mcp.log"

@@ -132,10 +132,10 @@ for needle in "$prefix/bin/ferrosa-memory-mcp" "$config"; do
 done
 pass "fmem harness setup connects Codex to the installed server and config"
 
-# The instructions describe the open-source build and nothing outside it.
-if grep -qiE "ferrosa-memory-private|trust_zone|cohort|connector" "$WORK/install.err"; then
-  fail "instructions name something that is not in the open-source build"
-fi
-pass "instructions describe the open-source build only"
+# Every ferrosadb repository the instructions name is this one.
+other=$(grep -oE 'github\.com/ferrosadb/[A-Za-z0-9._-]+' "$WORK/install.err" | sort -u \
+  | grep -vx 'github.com/ferrosadb/ferrosa-memory' || true)
+[ -z "$other" ] || fail "instructions name another repository: $other"
+pass "instructions name this repository only"
 
 echo "test-install: ALL CHECKS PASSED"
