@@ -686,18 +686,15 @@ mod tests {
         }
     }
 
-    /// The 105-definition characterization: the index is the whole catalog, in
-    /// catalog order, with unique keys, and independent of entity types.
-    ///
-    /// The packet (2026-08-12) says "all 95 current definitions". The registry
-    /// had 103 on v0.55.0; source-ordered conversation import and context add
-    /// two definitions. Pin the intentional total to keep future drift visible.
+    /// The 102-definition characterization: the index is the whole catalog, in
+    /// catalog order, with unique keys, and independent of entity types. The
+    /// total is pinned so an unintended addition or loss is visible.
     #[test]
     fn tool_catalog_full_characterization() {
         let index = index();
         let fresh = tool_definition_records(&[]).count();
         assert_eq!(index.len(), fresh, "the index covers every definition");
-        assert_eq!(index.len(), 105, "the pinned definition count changed");
+        assert_eq!(index.len(), 102, "the pinned definition count changed");
         let unique = index.keys().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(unique.len(), index.len(), "stable keys are unique");
         assert!(unique.contains("context"));

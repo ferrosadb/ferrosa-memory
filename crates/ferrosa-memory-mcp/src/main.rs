@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use ferrosa_memory_core::FromCqlTimestamp;
 use ferrosa_memory_core::auth;
 use ferrosa_memory_core::config::FerrosaCqlConfig;
 use ferrosa_memory_core::config::{Config, ConsolidationConfig, validate_shared_http_config};
@@ -34,13 +33,8 @@ use ferrosa_memory_core::remotes::types::{
 use ferrosa_memory_core::storage::Storage;
 use ferrosa_memory_core::transport;
 use ferrosa_memory_core::types::*;
-use futures_util::StreamExt;
-use scylla::frame::response::result::{CqlValue, Row};
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use tokio::sync::RwLock;
 use uuid::Uuid;
-
-const SPARQL_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Shared graph health gate for the tenant-scoped consolidation workers.
 ///
@@ -235,8 +229,8 @@ struct ReconnectingStorage {
     /// A CQL session comes up BEFORE migrations run, and a failed migration
     /// logs and lets the daemon keep serving. Without this, `/healthz/ready`
     /// answered 200 over an incomplete or half-applied schema, and anything
-    /// gating on that endpoint — the workbench installer does — treated a
-    /// broken install as a finished one.
+    /// gating on that endpoint — an installer waiting for the service, say —
+    /// treated a broken install as a finished one.
     migrations_complete: AtomicBool,
     /// Why the last migration run failed, one bounded line; `None` once a run
     /// succeeds. `/healthz/ready` names it (t_8056ef46). Lock-free: the
@@ -259,255 +253,12 @@ struct ReconnectingStorage {
     /// watcher so startup DDL is ordered and not duplicated.
     run_migrations_on_connect: bool,
     graph: Option<Arc<GraphClient>>,
-    sparql: Option<SparqlPassthrough>,
-}
-
-#[derive(Clone)]
-struct SparqlPassthrough {
-    http_url: String,
-    username: String,
-    password: String,
-    client: reqwest::Client,
-}
-
-impl SparqlPassthrough {
-    fn new(http_url: String, username: String, password: String) -> Self {
-        Self {
-            http_url,
-            username,
-            password,
-            client: reqwest::Client::new(),
-        }
-    }
-
-    fn query_url(&self) -> String {
-        if self.http_url.ends_with("/sparql") {
-            self.http_url.clone()
-        } else {
-            format!("{}/sparql", self.http_url.trim_end_matches('/'))
-        }
-    }
-}
-
-async fn read_sparql_response_body_bounded(
-    mut response: reqwest::Response,
-    max_bytes: usize,
-) -> anyhow::Result<String> {
-    let mut body = Vec::with_capacity(max_bytes.min(64 * 1024));
-
-    while let Some(chunk) = response.chunk().await? {
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            anyhow::bail!("SPARQL response exceeded {max_bytes} bytes");
-        }
-        body.extend_from_slice(&chunk);
-    }
-
-    String::from_utf8(body).map_err(|e| anyhow::anyhow!("SPARQL response is not UTF-8: {e}"))
-}
-
-struct LimitedSparqlResult {
-    columns: serde_json::Value,
-    rows: Vec<serde_json::Value>,
-    total_rows: usize,
-    truncated: bool,
-}
-
-fn parse_sparql_response_limited(body: &str, limit: usize) -> anyhow::Result<LimitedSparqlResult> {
-    let mut deserializer = serde_json::Deserializer::from_str(body);
-    SparqlResponseSeed { limit }
-        .deserialize(&mut deserializer)
-        .map_err(anyhow::Error::from)
-}
-
-struct SparqlResponseSeed {
-    limit: usize,
-}
-
-impl<'de> DeserializeSeed<'de> for SparqlResponseSeed {
-    type Value = LimitedSparqlResult;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_map(SparqlResponseVisitor { limit: self.limit })
-    }
-}
-
-struct SparqlResponseVisitor {
-    limit: usize,
-}
-
-impl<'de> Visitor<'de> for SparqlResponseVisitor {
-    type Value = LimitedSparqlResult;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a SPARQL JSON results object")
-    }
-
-    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-    where
-        M: MapAccess<'de>,
-    {
-        let mut columns = serde_json::Value::Array(Vec::new());
-        let mut rows = Vec::with_capacity(self.limit.min(1024));
-        let mut total_rows = 0usize;
-        let mut truncated = false;
-
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                "head" => {
-                    let head = map.next_value::<serde_json::Value>()?;
-                    columns = head
-                        .get("vars")
-                        .cloned()
-                        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
-                }
-                "results" => {
-                    let parsed = map.next_value_seed(SparqlResultsSeed { limit: self.limit })?;
-                    rows = parsed.rows;
-                    total_rows = parsed.total_rows;
-                    truncated = parsed.truncated;
-                }
-                _ => {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-
-        Ok(LimitedSparqlResult {
-            columns,
-            rows,
-            total_rows,
-            truncated,
-        })
-    }
-}
-
-struct ParsedBindings {
-    rows: Vec<serde_json::Value>,
-    total_rows: usize,
-    truncated: bool,
-}
-
-struct SparqlResultsSeed {
-    limit: usize,
-}
-
-impl<'de> DeserializeSeed<'de> for SparqlResultsSeed {
-    type Value = ParsedBindings;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_map(SparqlResultsVisitor { limit: self.limit })
-    }
-}
-
-struct SparqlResultsVisitor {
-    limit: usize,
-}
-
-impl<'de> Visitor<'de> for SparqlResultsVisitor {
-    type Value = ParsedBindings;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a SPARQL results object")
-    }
-
-    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-    where
-        M: MapAccess<'de>,
-    {
-        let mut parsed = ParsedBindings {
-            rows: Vec::with_capacity(self.limit.min(1024)),
-            total_rows: 0,
-            truncated: false,
-        };
-
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                "bindings" => {
-                    parsed = map.next_value_seed(SparqlBindingsSeed { limit: self.limit })?;
-                }
-                _ => {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-
-        Ok(parsed)
-    }
-}
-
-struct SparqlBindingsSeed {
-    limit: usize,
-}
-
-impl<'de> DeserializeSeed<'de> for SparqlBindingsSeed {
-    type Value = ParsedBindings;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_seq(SparqlBindingsVisitor { limit: self.limit })
-    }
-}
-
-struct SparqlBindingsVisitor {
-    limit: usize,
-}
-
-impl<'de> Visitor<'de> for SparqlBindingsVisitor {
-    type Value = ParsedBindings;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a SPARQL bindings array")
-    }
-
-    fn visit_seq<S>(self, mut seq: S) -> Result<Self::Value, S::Error>
-    where
-        S: SeqAccess<'de>,
-    {
-        let mut rows = Vec::with_capacity(self.limit.min(1024));
-        let mut total_rows = 0usize;
-
-        while rows.len() < self.limit {
-            let Some(row) = seq.next_element::<serde_json::Value>()? else {
-                return Ok(ParsedBindings {
-                    rows,
-                    total_rows,
-                    truncated: false,
-                });
-            };
-            rows.push(row);
-            total_rows += 1;
-        }
-
-        let mut truncated = false;
-        while seq.next_element::<IgnoredAny>()?.is_some() {
-            total_rows += 1;
-            truncated = true;
-        }
-
-        Ok(ParsedBindings {
-            rows,
-            total_rows,
-            truncated,
-        })
-    }
 }
 
 impl ReconnectingStorage {
     /// Create in "reconnecting" state — no backend available yet.
-    fn disconnected(
-        config: FerrosaCqlConfig,
-        graph: Option<Arc<GraphClient>>,
-        sparql: Option<SparqlPassthrough>,
-    ) -> Self {
-        Self::disconnected_with_migration_mode(config, graph, sparql, true)
+    fn disconnected(config: FerrosaCqlConfig, graph: Option<Arc<GraphClient>>) -> Self {
+        Self::disconnected_with_migration_mode(config, graph, true)
     }
 
     /// Create a reconnecting storage wrapper for an independent read path.
@@ -518,15 +269,13 @@ impl ReconnectingStorage {
     fn disconnected_secondary_reader(
         config: FerrosaCqlConfig,
         graph: Option<Arc<GraphClient>>,
-        sparql: Option<SparqlPassthrough>,
     ) -> Self {
-        Self::disconnected_with_migration_mode(config, graph, sparql, false)
+        Self::disconnected_with_migration_mode(config, graph, false)
     }
 
     fn disconnected_with_migration_mode(
         config: FerrosaCqlConfig,
         graph: Option<Arc<GraphClient>>,
-        sparql: Option<SparqlPassthrough>,
         run_migrations_on_connect: bool,
     ) -> Self {
         Self {
@@ -548,7 +297,6 @@ impl ReconnectingStorage {
             cql_config: config,
             run_migrations_on_connect,
             graph,
-            sparql,
         }
     }
 
@@ -901,88 +649,6 @@ fn is_connection_error(err: impl std::fmt::Display) -> bool {
         || msg.contains("column or udt property")
 }
 
-fn cql_cell_to_json(row: &Row, index: usize) -> serde_json::Value {
-    let cell = match row.columns.get(index) {
-        Some(c) => c,
-        None => return serde_json::Value::Null,
-    };
-    match cell {
-        None => serde_json::Value::Null,
-        Some(CqlValue::Text(s)) | Some(CqlValue::Ascii(s)) => serde_json::Value::String(s.clone()),
-        Some(CqlValue::BigInt(n)) => serde_json::Value::from(*n),
-        Some(CqlValue::Counter(c)) => serde_json::Value::from(c.0),
-        Some(CqlValue::Int(n)) => serde_json::Value::from(*n),
-        Some(CqlValue::SmallInt(n)) => serde_json::Value::from(*n),
-        Some(CqlValue::TinyInt(n)) => serde_json::Value::from(*n),
-        Some(CqlValue::Boolean(b)) => serde_json::Value::Bool(*b),
-        Some(CqlValue::Double(f)) => serde_json::Number::from_f64(*f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        Some(CqlValue::Float(f)) => serde_json::Number::from_f64(f64::from(*f))
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        Some(CqlValue::Uuid(u)) => serde_json::Value::String(u.to_string()),
-        Some(CqlValue::Timeuuid(u)) => serde_json::Value::String(u.to_string()),
-        Some(CqlValue::Timestamp(ts)) => {
-            // ts.0 is milliseconds since epoch (CqlTimestamp wraps i64)
-            let millis = ts.0;
-            serde_json::Value::String(
-                FromCqlTimestamp::from_cql_timestamp(Some(millis))
-                    .map(|at: jiff::Timestamp| at.to_string())
-                    .unwrap_or_else(|_| format!("<ts:{millis}>")),
-            )
-        }
-        Some(CqlValue::Blob(bytes)) => {
-            serde_json::Value::String(format!("<blob:{} bytes>", bytes.len()))
-        }
-        other => serde_json::Value::String(format!("<{}>", cql_value_type_name(other))),
-    }
-}
-
-fn cql_value_type_name(v: &Option<CqlValue>) -> &'static str {
-    match v {
-        None => "null",
-        Some(CqlValue::Ascii(_)) => "ascii",
-        Some(CqlValue::Boolean(_)) => "boolean",
-        Some(CqlValue::Blob(_)) => "blob",
-        Some(CqlValue::Counter(_)) => "counter",
-        Some(CqlValue::Decimal(_)) => "decimal",
-        Some(CqlValue::Double(_)) => "double",
-        Some(CqlValue::Float(_)) => "float",
-        Some(CqlValue::Int(_)) => "int",
-        Some(CqlValue::BigInt(_)) => "bigint",
-        Some(CqlValue::Text(_)) => "text",
-        Some(CqlValue::Timestamp(_)) => "timestamp",
-        Some(CqlValue::Uuid(_)) => "uuid",
-        Some(CqlValue::Varint(_)) => "varint",
-        Some(CqlValue::Timeuuid(_)) => "timeuuid",
-        Some(CqlValue::Inet(_)) => "inet",
-        Some(CqlValue::Date(_)) => "date",
-        Some(CqlValue::Time(_)) => "time",
-        Some(CqlValue::SmallInt(_)) => "smallint",
-        Some(CqlValue::TinyInt(_)) => "tinyint",
-        Some(CqlValue::Duration(_)) => "duration",
-        Some(CqlValue::List(_)) => "list",
-        Some(CqlValue::Map(_)) => "map",
-        Some(CqlValue::Set(_)) => "set",
-        Some(CqlValue::UserDefinedType { .. }) => "udt",
-        Some(CqlValue::Tuple(_)) => "tuple",
-        Some(CqlValue::Empty) => "empty",
-    }
-}
-
-fn normalize_public_query(query: &str) -> anyhow::Result<String> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("query must not be empty");
-    }
-    if trimmed.ends_with(';') {
-        Ok(trimmed.to_string())
-    } else {
-        Ok(format!("{trimmed};"))
-    }
-}
-
 /// The tenant this process serves, created and saved on the first start.
 ///
 /// An HTTP server has none of its own: each caller's credentials name theirs,
@@ -1215,10 +881,6 @@ impl Storage for ReconnectingStorage {
         delegate!(self, proposal_list_session, ctx, session_id, status, limit)
     }
 
-    fn note_share_persistence_enabled(&self) -> bool {
-        true
-    }
-
     async fn tenant_registry_insert_if_absent(
         &self,
         entry: &ferrosa_memory_core::tenant_registry::TenantRegistration,
@@ -1247,14 +909,6 @@ impl Storage for ReconnectingStorage {
         delegate!(self, tenant_registry_page, cursor, page_size)
     }
 
-    async fn tenant_registry_promote_legacy(
-        &self,
-        tenant_id: Uuid,
-        to: ferrosa_memory_core::tenant_registry::TenantKind,
-    ) -> anyhow::Result<bool> {
-        delegate!(self, tenant_registry_promote_legacy, tenant_id, to)
-    }
-
     async fn tenant_registry_mark_adoption(
         &self,
         adoption: &str,
@@ -1268,44 +922,6 @@ impl Storage for ReconnectingStorage {
             tenants_seen,
             now
         )
-    }
-
-    async fn note_share_persist(
-        &self,
-        owner_account_id: uuid::Uuid,
-        share: &ferrosa_memory_core::note_share::NoteShare,
-    ) -> anyhow::Result<()> {
-        delegate!(self, note_share_persist, owner_account_id, share)
-    }
-
-    async fn note_share_load(
-        &self,
-        share_id: uuid::Uuid,
-    ) -> anyhow::Result<Option<(uuid::Uuid, ferrosa_memory_core::note_share::NoteShare)>> {
-        delegate!(self, note_share_load, share_id)
-    }
-
-    async fn note_share_audit_read(
-        &self,
-        share_id: uuid::Uuid,
-        recipient_account_id: uuid::Uuid,
-        result: &str,
-    ) -> anyhow::Result<()> {
-        delegate!(
-            self,
-            note_share_audit_read,
-            share_id,
-            recipient_account_id,
-            result
-        )
-    }
-
-    async fn note_share_revoke_durable(
-        &self,
-        share_id: uuid::Uuid,
-        owner_account_id: uuid::Uuid,
-    ) -> anyhow::Result<bool> {
-        delegate!(self, note_share_revoke_durable, share_id, owner_account_id)
     }
 
     // Delegate to the live CQL session so schema status reflects the actual
@@ -1970,14 +1586,6 @@ impl Storage for ReconnectingStorage {
             cap,
             budget
         )
-    }
-
-    async fn entity_session_counts(
-        &self,
-        ctx: &TenantContext,
-        budget: ferrosa_memory_core::storage::TextScanBudget,
-    ) -> anyhow::Result<ferrosa_memory_core::storage::SessionCountScan> {
-        delegate!(self, entity_session_counts, ctx, budget)
     }
 
     async fn entity_session_partitions(
@@ -3389,124 +2997,6 @@ impl Storage for ReconnectingStorage {
     }
 }
 
-impl http::OperatorQuerySurface for ReconnectingStorage {
-    async fn cql_query_passthrough(
-        &self,
-        _ctx: &TenantContext,
-        query: &str,
-        limit: usize,
-    ) -> anyhow::Result<serde_json::Value> {
-        let conn_gen = self.current_generation();
-        let cql = self
-            .current_cql()
-            .await
-            .ok_or_else(|| anyhow::anyhow!(NOT_CONNECTED_MSG))?;
-
-        let normalized = normalize_public_query(query)?;
-        #[allow(deprecated)]
-        let iter = cql.session().query_iter(normalized.clone(), ()).await;
-        let mut iter = match iter {
-            Ok(iter) => iter,
-            Err(err) => {
-                if is_connection_error(&err) {
-                    self.mark_disconnected(conn_gen).await;
-                }
-                return Err(err.into());
-            }
-        };
-
-        let columns: Vec<String> = iter
-            .get_column_specs()
-            .iter()
-            .map(|spec| spec.name().to_string())
-            .collect();
-        let mut rendered_rows: Vec<serde_json::Value> = Vec::with_capacity(limit.min(1024));
-        let mut total_rows = 0usize;
-        let mut truncated = false;
-        while let Some(row) = iter.next().await {
-            let row = match row {
-                Ok(row) => row,
-                Err(err) => {
-                    if is_connection_error(&err) {
-                        self.mark_disconnected(conn_gen).await;
-                    }
-                    return Err(err.into());
-                }
-            };
-            total_rows += 1;
-            if rendered_rows.len() < limit {
-                let mut object = serde_json::Map::new();
-                for (index, name) in columns.iter().enumerate() {
-                    object.insert(name.clone(), cql_cell_to_json(&row, index));
-                }
-                rendered_rows.push(serde_json::Value::Object(object));
-            } else {
-                truncated = true;
-                break;
-            }
-        }
-
-        Ok(serde_json::json!({
-            "query": query,
-            "columns": columns,
-            "rows": rendered_rows,
-            "count": rendered_rows.len(),
-            "total_rows": total_rows,
-            "truncated": truncated,
-            "source": "ferrosa-cql",
-        }))
-    }
-
-    async fn sparql_query_passthrough(
-        &self,
-        _ctx: &TenantContext,
-        query: &str,
-        limit: usize,
-    ) -> anyhow::Result<serde_json::Value> {
-        let sparql = self
-            .sparql
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("SPARQL passthrough is not configured"))?;
-        let response = sparql
-            .client
-            .post(sparql.query_url())
-            .basic_auth(&sparql.username, Some(&sparql.password))
-            .header("Content-Type", "application/sparql-query")
-            .header("Accept", "application/sparql-results+json")
-            .body(query.to_string())
-            .send()
-            .await?;
-        let status = response.status();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let body = read_sparql_response_body_bounded(response, SPARQL_MAX_RESPONSE_BYTES).await?;
-        if !status.is_success() {
-            anyhow::bail!(
-                "SPARQL passthrough failed: {} {}",
-                status.as_u16(),
-                body.trim()
-            );
-        }
-
-        let parsed = parse_sparql_response_limited(&body, limit)?;
-
-        Ok(serde_json::json!({
-            "query": query,
-            "columns": parsed.columns,
-            "rows": parsed.rows,
-            "count": parsed.total_rows.min(limit),
-            "total_rows": parsed.total_rows,
-            "truncated": parsed.truncated,
-            "content_type": content_type,
-            "source": "ferrosa-sparql",
-        }))
-    }
-}
-
 /// Backoff schedule for CQL reconnection: 1s, 2s, 4s, 8s, 16s, then 30s.
 fn next_backoff(attempt: u32) -> Duration {
     if attempt < 5 {
@@ -3608,7 +3098,7 @@ async fn ensure_required_indexes(
 
 /// `Ok` when the schema is safe to serve, otherwise why not, for the 503 body.
 ///
-/// `Ok` also for the disabled case: an externally managed keyspace (DBaaS)
+/// `Ok` also for the disabled case: an externally managed keyspace
 /// is not this process's to vouch for, and reporting it permanently not-ready
 /// would be a different lie.
 async fn run_schema_migrations_if_enabled(config: &FerrosaCqlConfig) -> Result<(), String> {
@@ -3636,7 +3126,7 @@ async fn run_schema_migrations_if_enabled(config: &FerrosaCqlConfig) -> Result<(
     if !migrations_enabled() {
         tracing::info!(
             "FERROSA_MIGRATIONS_ENABLED is disabled; skipping schema migrations. \
-             Ensure the keyspace schema is managed externally (DBaaS mode) or manually applied."
+             Ensure the keyspace schema is managed externally or manually applied."
         );
         return Ok(());
     }
@@ -4879,7 +4369,7 @@ async fn start_registered_tenants<S: Storage>(
 /// auth-file tenants not yet in the registry.
 ///
 /// Runs with consolidation disabled too (`workers` is `None`): adoption is what
-/// puts the auth-file tenants into the registry the gateway path checks.
+/// puts the auth-file tenants into the registry every replica reads.
 async fn tenant_registry_loop(
     storage: Arc<ReconnectingStorage>,
     validator: Arc<auth::FileAuthValidator>,
@@ -5093,13 +4583,6 @@ async fn run() -> anyhow::Result<()> {
     ));
     let metrics = Arc::new(ferrosa_memory_core::metrics::MemoryMetrics::new()?);
     tracing::info!("metrics registered");
-    let sparql = config.sparql.enabled.then(|| {
-        SparqlPassthrough::new(
-            config.sparql.http_url.clone(),
-            config.ferrosa.username.clone(),
-            config.ferrosa.password.clone(),
-        )
-    });
 
     // Build the graph client without a startup health check. Graph operations
     // still fail loudly per request if Ferrosa's graph endpoint is unavailable,
@@ -5136,12 +4619,8 @@ async fn run() -> anyhow::Result<()> {
     // CQL connect in the background. This keeps MCP initialize independent of
     // CQL availability while preserving the migration-before-prepare invariant.
     let storage = Arc::new(
-        ReconnectingStorage::disconnected(
-            config.ferrosa.clone(),
-            graph_client.clone(),
-            sparql.clone(),
-        )
-        .with_registry_policy(registry_policy),
+        ReconnectingStorage::disconnected(config.ferrosa.clone(), graph_client.clone())
+            .with_registry_policy(registry_policy),
     );
 
     // Always spawn the reconnect watcher — it handles both initial failure
@@ -5311,7 +4790,6 @@ async fn run() -> anyhow::Result<()> {
         let viz_storage = Arc::new(ReconnectingStorage::disconnected_secondary_reader(
             config.ferrosa.clone(),
             graph_client.clone(),
-            sparql.clone(),
         ));
         spawn_critical(
             "cql_reconnect_watcher_viz",
@@ -5328,12 +4806,6 @@ async fn run() -> anyhow::Result<()> {
         let viz_ctx = Arc::new(auth::authenticate_stdio(viz_tenant_id));
         let viz_session_id = default_session_id;
         let shell_routes = http::ShellRouteConfig {
-            workbench_scheme: if config.server.require_tls {
-                "https".into()
-            } else {
-                "http".into()
-            },
-            workbench_port: config.server.public_port.unwrap_or(config.server.http_port),
             viz_scheme: "http".into(),
             viz_port: config.viz.public_port.unwrap_or(viz_port),
         };
@@ -5650,7 +5122,7 @@ async fn run() -> anyhow::Result<()> {
             // `TenantWorkers` the boot path used, never a second spawn loop — and a
             // reload that REMOVES one is refused, leaving the serving tenant set
             // untouched (`auth::reload_preserving_tenants`). This is what makes
-            // onboarding an enterprise tenant possible without a restart.
+            // onboarding a tenant possible without a restart.
             let sighup_validator = Arc::clone(&auth_validator);
             let sighup_workers = tenant_workers.clone();
             #[cfg(unix)]
@@ -5701,15 +5173,6 @@ async fn run() -> anyhow::Result<()> {
                         .expect("validated at startup by validate_shared_http_config"),
                     readiness_checker: Arc::new(move || readiness_storage.readiness()),
                     shell_routes: http::ShellRouteConfig {
-                        workbench_scheme: if config.server.require_tls {
-                            "https".into()
-                        } else {
-                            "http".into()
-                        },
-                        workbench_port: config
-                            .server
-                            .public_port
-                            .unwrap_or(config.server.http_port),
                         viz_scheme: "http".into(),
                         viz_port: config.viz.public_port.unwrap_or(config.viz.port),
                     },
@@ -5743,7 +5206,6 @@ mod tests {
             )
             .unwrap()
             .ferrosa,
-            None,
             None,
         ));
         let generation = storage.current_generation();
@@ -5800,7 +5262,6 @@ mod tests {
             )
             .unwrap()
             .ferrosa,
-            None,
             None,
         ));
         assert_eq!(storage.readiness_report().phase, ProbeStage::RuntimeSession);
@@ -6328,24 +5789,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_public_query_rejects_empty_input() {
-        let err = normalize_public_query("   ").unwrap_err();
-        assert!(err.to_string().contains("query must not be empty"));
-    }
-
-    #[test]
-    fn normalize_public_query_appends_semicolon_once() {
-        assert_eq!(
-            normalize_public_query("SELECT * FROM agent_memory.entity_store LIMIT 1").unwrap(),
-            "SELECT * FROM agent_memory.entity_store LIMIT 1;"
-        );
-        assert_eq!(
-            normalize_public_query("SELECT * FROM agent_memory.entity_store LIMIT 1;").unwrap(),
-            "SELECT * FROM agent_memory.entity_store LIMIT 1;"
-        );
-    }
-
-    #[test]
     fn is_connection_error_timed_out() {
         let err = anyhow::anyhow!("Request timed out");
         assert!(is_connection_error(&err));
@@ -6524,7 +5967,7 @@ enabled = false
         };
         TenantWorkers::new(
             std::sync::Arc::new(dispatch::SessionState::default()),
-            std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None, None)),
+            std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None)),
             ConsolidationConfig::default(),
             std::sync::Arc::new(ferrosa_memory_core::metrics::MemoryMetrics::new().unwrap()),
             std::sync::Arc::new(ConsolidationGraphGate {
@@ -6558,7 +6001,7 @@ enabled = false
         assert_eq!(boot_started, vec![serving]);
         assert_eq!(boot_spawned, vec![serving]);
 
-        // A new enterprise tenant is added to the file; the running server reloads.
+        // A new tenant is added to the file; the running server reloads.
         write_auth_file(
             &auth_path,
             &[
@@ -6702,7 +6145,7 @@ enabled = false
         assert_eq!(spawned_a, vec![auth_tenant]);
         assert_eq!(spawned_b, vec![auth_tenant]);
 
-        // The gateway registers a new tenant through replica A.
+        // A new tenant is registered through replica A.
         let registered = uuid::Uuid::new_v4();
         cluster
             .tenant_registry_insert_if_absent(&TenantRegistration {
@@ -6710,7 +6153,7 @@ enabled = false
                 kind: TenantKind::Personal,
                 status: TenantStatus::Active,
                 registered_at: jiff::Timestamp::now(),
-                registered_by: "gateway:system:registrar".into(),
+                registered_by: "test:registrar".into(),
             })
             .await
             .unwrap();
@@ -6753,43 +6196,26 @@ enabled = false
         assert_eq!(spawned_b, vec![auth_tenant, registered]);
     }
 
-    /// A gateway credential is coordinator configuration, so an auth file that
-    /// names one is refused at load with an error naming the repair -- never
-    /// silently dropped, which would leave the operator's file describing a
-    /// principal this server does not serve.
+    /// An auth file that names a principal of a kind this server does not serve
+    /// is refused at load -- never silently dropped, which would leave the
+    /// operator's file describing a principal nobody can authenticate as.
     #[test]
-    fn an_auth_file_with_a_gateway_principal_or_assertion_section_is_refused() {
-        let cases = [
-            (
-                "a kind = \"gateway\" principal",
-                format!(
-                    "[[principal]]\nusername = \"gw\"\npassword_sha256 = \"{}\"\n\
-                     kind = \"gateway\"\n",
-                    "0".repeat(64)
-                ),
-            ),
-            (
-                "a [gateway_assertion] section",
-                "[[principal]]\nusername = \"alice\"\npassword_sha256 = \"00\"\n\
-                 tenant_id = \"00000000-0000-0000-0000-000000000123\"\n\n\
-                 [gateway_assertion]\nissuer = \"gateway:e\"\naudience = \"memory:c\"\n"
-                    .to_string(),
-            ),
-        ];
-        for (what, body) in cases {
-            let auth_path =
-                std::env::temp_dir().join(format!("ferrosa-auth-{}.toml", uuid::Uuid::new_v4()));
-            fs::write(&auth_path, body).unwrap();
-            let error = auth::FileAuthValidator::from_path(auth_path.to_str().unwrap())
-                .err()
-                .unwrap_or_else(|| panic!("{what} must be refused, not served"));
-            let message = error.to_string();
-            assert!(
-                message.contains("local principals only"),
-                "{what}: the refusal must say this server serves local principals: {message}"
-            );
-            let _ = fs::remove_file(auth_path);
-        }
+    fn an_auth_file_with_a_principal_of_an_unknown_kind_is_refused() {
+        let auth_path =
+            std::env::temp_dir().join(format!("ferrosa-auth-{}.toml", uuid::Uuid::new_v4()));
+        let body = format!(
+            "[[principal]]\nusername = \"svc\"\npassword_sha256 = \"{}\"\nkind = \"service\"\n",
+            "0".repeat(64)
+        );
+        fs::write(&auth_path, body).unwrap();
+        let error = auth::FileAuthValidator::from_path(auth_path.to_str().unwrap())
+            .expect_err("an unknown principal kind must be refused, not served");
+        let message = error.to_string();
+        assert!(
+            message.contains("svc") && message.contains("service"),
+            "the refusal must name the principal and its kind: {message}"
+        );
+        fs::remove_file(auth_path).unwrap();
     }
 
     /// M1: an archived registration gets no worker on any replica.
@@ -6808,7 +6234,7 @@ enabled = false
                 kind: TenantKind::Group,
                 status: TenantStatus::Archived,
                 registered_at: jiff::Timestamp::now(),
-                registered_by: "gateway:system:registrar".into(),
+                registered_by: "test:registrar".into(),
             })
             .await
             .unwrap();
@@ -6981,7 +6407,7 @@ enabled = false
                     kind: TenantKind::Org,
                     status: TenantStatus::Active,
                     registered_at: jiff::Timestamp::now(),
-                    registered_by: "gateway:registrar".into(),
+                    registered_by: "test:registrar".into(),
                 })
                 .await
                 .unwrap();
@@ -6994,7 +6420,7 @@ enabled = false
             first.len()
         );
         let mut observed: std::collections::BTreeSet<_> = first.into_iter().collect();
-        // A coordinator restart repeats a page safely; already-started workers
+        // A server restart repeats a page safely; already-started workers
         // remain idempotent and later pages must still be reached.
         let mut restarted = RegistrySync::new();
         for _ in 0..5 {
@@ -7026,7 +6452,7 @@ enabled = false
             admin_password: None,
             auth_enabled: None,
         };
-        let storage = ReconnectingStorage::disconnected(cfg, None, None);
+        let storage = ReconnectingStorage::disconnected(cfg, None);
         assert!(!storage.is_ready());
         storage.set_cql_probe_ready(true);
         assert!(
@@ -7046,7 +6472,6 @@ enabled = false
             )
             .unwrap()
             .ferrosa,
-            None,
             None,
         ));
         let success = || ProbeOutcome {
@@ -7170,7 +6595,7 @@ enabled = false
             admin_password: None,
             auth_enabled: None,
         };
-        let storage = std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None, None));
+        let storage = std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None));
 
         let first = storage
             .begin_migration_run()
@@ -7207,7 +6632,7 @@ enabled = false
             admin_password: None,
             auth_enabled: None,
         };
-        let storage = std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None, None));
+        let storage = std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None));
 
         // AssertUnwindSafe: the guard's release is a Drop impl on an atomic, which
         // runs correctly while unwinding. Nothing here observes a
@@ -7235,10 +6660,9 @@ enabled = false
     /// allowed to fail without stopping the daemon. So `/healthz/ready` returned
     /// 200 over an incomplete or failed schema.
     ///
-    /// That is not theoretical. On a QA VM the workbench installer waits for
-    /// this endpoint, took the 200 as "install finished", recorded full setup
-    /// evidence, and handed the daemon to launchd — which restarted it
-    /// mid-migration. The restarted daemon then failed migration 35's
+    /// That is not theoretical. An installer that waited for this endpoint took
+    /// the 200 as "install finished" and handed the daemon to launchd — which
+    /// restarted it mid-migration. The restarted daemon then failed migration 35's
     /// postcondition 112 times and never became ready again. The installer had
     /// already reported success.
     ///
@@ -7259,7 +6683,7 @@ enabled = false
             admin_password: None,
             auth_enabled: None,
         };
-        let storage = ReconnectingStorage::disconnected(cfg, None, None);
+        let storage = ReconnectingStorage::disconnected(cfg, None);
 
         storage.set_cql_probe_ready(true);
         assert!(
@@ -7294,7 +6718,7 @@ enabled = false
             admin_password: None,
             auth_enabled: None,
         };
-        std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None, None))
+        std::sync::Arc::new(ReconnectingStorage::disconnected(cfg, None))
     }
 
     #[test]
@@ -7541,72 +6965,6 @@ enabled = false
         assert_eq!(readiness_edge(&mut last, &Ok(())), None);
     }
 
-    #[tokio::test]
-    async fn sparql_passthrough_bounds_large_result() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 1024];
-            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
-            let body = format!(
-                r#"{{"head":{{"vars":["s"]}},"results":{{"bindings":[{}]}}}}"#,
-                (0..128)
-                    .map(|i| format!(r#"{{"s":{{"type":"literal","value":"row-{i}"}}}}"#))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/sparql-results+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
-                .await
-                .unwrap();
-        });
-
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/sparql"))
-            .body("SELECT ?s WHERE { ?s ?p ?o }")
-            .send()
-            .await
-            .unwrap();
-
-        let err = read_sparql_response_body_bounded(response, 128)
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("SPARQL response exceeded 128 bytes"),
-            "error must name the response cap: {err}"
-        );
-        server.await.unwrap();
-    }
-
-    #[test]
-    fn sparql_result_parser_keeps_only_limit_bindings() {
-        let body = r#"{
-            "head": {"vars": ["s"]},
-            "results": {"bindings": [
-                {"s": {"type": "literal", "value": "row-1"}},
-                {"s": {"type": "literal", "value": "row-2"}},
-                {"s": {"type": "literal", "value": "row-3"}}
-            ]}
-        }"#;
-
-        let parsed = parse_sparql_response_limited(body, 1).unwrap();
-
-        assert_eq!(parsed.columns, serde_json::json!(["s"]));
-        assert_eq!(parsed.rows.len(), 1);
-        assert_eq!(parsed.total_rows, 3);
-        assert!(parsed.truncated);
-        assert_eq!(
-            parsed.rows[0]["s"]["value"],
-            serde_json::Value::String("row-1".into())
-        );
-    }
-
     #[test]
     fn reconnecting_storage_overrides_viz_stream_methods_with_cql_delegates() {
         let source = include_str!("main.rs");
@@ -7806,32 +7164,6 @@ enabled = false
         assert!(
             method_source.contains("tool usage logging failed"),
             "telemetry failures should collapse to a bounded local error"
-        );
-    }
-
-    #[test]
-    fn operator_cql_passthrough_does_not_hold_read_lock_while_streaming_rows() {
-        let source = include_str!("main.rs");
-        let impl_start = source
-            .find("impl http::OperatorQuerySurface for ReconnectingStorage")
-            .expect("operator query impl must exist");
-        let impl_source = &source[impl_start..];
-        let method_start = impl_source
-            .find("async fn cql_query_passthrough")
-            .expect("cql_query_passthrough must exist");
-        let tail = &impl_source[method_start..];
-        let method_end = tail
-            .find("async fn sparql_query_passthrough")
-            .unwrap_or(tail.len());
-        let method_source = &tail[..method_end];
-
-        assert!(
-            method_source.contains(".current_cql()"),
-            "operator passthrough must clone the CQL backend before query/row awaits"
-        );
-        assert!(
-            !method_source.contains("self.inner.read().await"),
-            "operator passthrough must not hold the reconnect RwLock read guard while streaming rows"
         );
     }
 

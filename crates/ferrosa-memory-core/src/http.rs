@@ -48,13 +48,9 @@ use crate::viz::{self, EventBus, VizEdge, VizEvent};
 
 /// Static HTML for the visualization dashboard.
 const VIZ_HTML: &str = include_str!("../assets/viz.html");
-/// Static HTML for the authenticated operator workbench.
-const WORKBENCH_HTML: &str = include_str!("../assets/workbench.html");
 
 #[derive(Clone, Debug)]
 pub struct ShellRouteConfig {
-    pub workbench_scheme: String,
-    pub workbench_port: u16,
     pub viz_scheme: String,
     pub viz_port: u16,
 }
@@ -62,8 +58,6 @@ pub struct ShellRouteConfig {
 impl Default for ShellRouteConfig {
     fn default() -> Self {
         Self {
-            workbench_scheme: "https".into(),
-            workbench_port: 18765,
             viz_scheme: "http".into(),
             viz_port: 18766,
         }
@@ -74,15 +68,6 @@ fn render_shell_html(template: &str, routes: &ShellRouteConfig) -> String {
     template
         .replace("@@FMEM_VIZ_SCHEME@@", &routes.viz_scheme)
         .replace("@@FMEM_VIZ_PORT@@", &routes.viz_port.to_string())
-        .replace("@@FMEM_WORKBENCH_SCHEME@@", &routes.workbench_scheme)
-        .replace(
-            "@@FMEM_WORKBENCH_PORT@@",
-            &routes.workbench_port.to_string(),
-        )
-}
-
-fn render_workbench_html(routes: &ShellRouteConfig) -> String {
-    render_shell_html(WORKBENCH_HTML, routes)
 }
 
 fn render_viz_html(routes: &ShellRouteConfig) -> String {
@@ -101,7 +86,7 @@ pub type CredentialValidator = dyn Fn(&str, &str) -> Option<uuid::Uuid> + Send +
 
 /// Answers `/healthz/ready`: `Ok(())` when ready, otherwise the unmet
 /// condition. The 503 body names it, so "not ready" for hours is diagnosable
-/// without the daemon's log (t_8056ef46).
+/// without the daemon's log.
 pub type ReadinessChecker = dyn Fn() -> Result<(), String> + Send + Sync;
 
 struct ConnectionContext<'a> {
@@ -336,27 +321,6 @@ pub struct HttpConfig {
     pub rate_limit_overrides: HashMap<IpAddr, Option<usize>>,
 }
 
-/// Public query surfaces available to the authenticated operator workbench.
-///
-/// CQL and SPARQL should forward to the public Ferrosa interfaces. Datalog
-/// remains ferrosa-memory-owned and is handled locally.
-#[allow(clippy::manual_async_fn)]
-pub trait OperatorQuerySurface: Send + Sync {
-    fn cql_query_passthrough(
-        &self,
-        ctx: &TenantContext,
-        query: &str,
-        limit: usize,
-    ) -> impl std::future::Future<Output = anyhow::Result<Value>> + Send;
-
-    fn sparql_query_passthrough(
-        &self,
-        ctx: &TenantContext,
-        query: &str,
-        limit: usize,
-    ) -> impl std::future::Future<Output = anyhow::Result<Value>> + Send;
-}
-
 /// Run the HTTP transport server.
 ///
 /// Each accepted TCP connection is handed to a `tokio::spawn`ed task
@@ -367,7 +331,7 @@ pub trait OperatorQuerySurface: Send + Sync {
 /// blocks other clients.
 ///
 /// All connections are rate-limited to 50 per IP per minute (FMEA F30).
-pub async fn serve_http<S: Storage + OperatorQuerySurface + 'static>(
+pub async fn serve_http<S: Storage + 'static>(
     config: HttpConfig,
     storage: Arc<S>,
     metrics: Arc<MemoryMetrics>,
@@ -378,7 +342,7 @@ pub async fn serve_http<S: Storage + OperatorQuerySurface + 'static>(
 
 /// Serve HTTP with an optional structured readiness snapshot. Existing callers
 /// retain the readiness callback and text responses through `serve_http`.
-pub async fn serve_http_with_readiness_report<S: Storage + OperatorQuerySurface + 'static>(
+pub async fn serve_http_with_readiness_report<S: Storage + 'static>(
     config: HttpConfig,
     storage: Arc<S>,
     metrics: Arc<MemoryMetrics>,
@@ -589,7 +553,7 @@ async fn serve_one_connection<S, T>(
     shell_routes: &ShellRouteConfig,
 ) -> anyhow::Result<()>
 where
-    S: Storage + OperatorQuerySurface,
+    S: Storage,
     T: AsyncReadExt + AsyncWriteExt + Unpin,
 {
     let session = dispatch::SessionState::default();
@@ -615,7 +579,7 @@ async fn serve_one_connection_with_session<S, T>(
     connection: ConnectionContext<'_>,
 ) -> anyhow::Result<()>
 where
-    S: Storage + OperatorQuerySurface,
+    S: Storage,
     T: AsyncReadExt + AsyncWriteExt + Unpin,
 {
     loop {
@@ -636,10 +600,7 @@ where
 ///
 /// Reads the HTTP request, extracts auth, dispatches MCP, returns response.
 /// Works with both plain TCP and TLS-wrapped streams.
-async fn handle_connection_rw<
-    S: Storage + OperatorQuerySurface,
-    T: AsyncReadExt + AsyncWriteExt + Unpin,
->(
+async fn handle_connection_rw<S: Storage, T: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut T,
     storage: &S,
     connection: &ConnectionContext<'_>,
@@ -1156,7 +1117,7 @@ async fn handle_long_running_operation_fixture_stream_if_requested<T: AsyncWrite
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-async fn handle_http_request<S: Storage + OperatorQuerySurface>(
+async fn handle_http_request<S: Storage>(
     method: &str,
     path: &str,
     headers: &[(String, String)],
@@ -1184,7 +1145,7 @@ async fn handle_http_request<S: Storage + OperatorQuerySurface>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_http_request_with_session<S: Storage + OperatorQuerySurface>(
+async fn handle_http_request_with_session<S: Storage>(
     method: &str,
     path: &str,
     headers: &[(String, String)],
@@ -1213,32 +1174,6 @@ async fn handle_http_request_with_session<S: Storage + OperatorQuerySurface>(
             "{}/viz",
             origin_for_host(&shell_routes.viz_scheme, host, shell_routes.viz_port)
         )));
-    }
-
-    if path == "/"
-        || path.starts_with("/?")
-        || path == "/workbench"
-        || path == "/workbench/"
-        || path.starts_with("/workbench/api/")
-    {
-        let ctx = match authenticate_from_headers(headers, credential_validator) {
-            Ok(ctx) => ctx,
-            Err(_) => return Ok(unauthorized_response()),
-        };
-        return match handle_operator_request(
-            method,
-            path,
-            body,
-            storage,
-            &ctx,
-            session,
-            &render_workbench_html(shell_routes),
-        )
-        .await
-        {
-            Ok(response) => Ok(response),
-            Err(error) => Ok(operator_error_response(&error)),
-        };
     }
 
     match (method, path) {
@@ -1291,17 +1226,11 @@ async fn handle_http_request_with_session<S: Storage + OperatorQuerySurface>(
                 &serde_json::json!({ "emitted": uri }).to_string(),
             ))
         }
-        ("POST", "/admin/tenants") => {
-            Ok(handle_register_tenant(headers, body, storage, session).await)
-        }
         ("POST", "/mcp") => {
-            // The public server serves local principals only: Basic auth
-            // names the tenant. The gateway-principal path (signed
-            // assertions, grant re-checks) is coordinator territory and is
-            // not part of this tree.
-            let ctx = match authenticate_tenant(headers, credential_validator) {
+            // The credentials name the tenant.
+            let ctx = match authenticate_from_headers(headers, credential_validator) {
                 Ok(ctx) => ctx,
-                Err(response) => return Ok(response),
+                Err(_) => return Ok(unauthorized_response()),
             };
 
             let rpc_request: serde_json::Value =
@@ -1383,9 +1312,8 @@ async fn handle_http_request_with_session<S: Storage + OperatorQuerySurface>(
             Ok(json_response(status, &body_str))
         }
         // Unauthenticated loopback introspection (same exposure tier as /health
-        // and /metrics). Lets a local controller (the Ferrosa workbench) map a
-        // running ferrosa-memory server to its ferrosa cluster without the MCP
-        // handshake. Reports config/identity from the startup snapshot plus live
+        // and /metrics). Lets a local tool map a running ferrosa-memory server
+        // to its ferrosa cluster without the MCP handshake. Reports config/identity from the startup snapshot plus live
         // reachability + cluster_info (best-effort). No secrets are included.
         ("GET", "/introspect") => {
             let info = &session.system_info;
@@ -1954,59 +1882,6 @@ fn unauthorized_response() -> String {
     )
 }
 
-fn html_response(status: &str, body: &str) -> String {
-    format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-cache, no-store, must-revalidate\r\nPragma: no-cache\r\nExpires: 0\r\nContent-Length: {}\r\n\r\n{}",
-        body.len(),
-        body
-    )
-}
-
-fn operator_error_response(error: &anyhow::Error) -> String {
-    let raw = error.to_string();
-    let lower = raw.to_lowercase();
-    let (status, message) = if lower.contains("no keyspace specified") {
-        (
-            "400 Bad Request",
-            format!(
-                "{raw}. Ferrosa CQL currently requires explicit keyspace qualification, e.g. agent_memory.entity_store."
-            ),
-        )
-    } else if lower.contains("requires filtering on non-indexed columns") {
-        (
-            "400 Bad Request",
-            format!(
-                "{raw}. This is a Ferrosa/Cassandra query-shape error; use a partition-key query or add ALLOW FILTERING only if that contract is intended."
-            ),
-        )
-    } else if lower.contains("unexpected token keyword(limit)")
-        || lower.contains("syntax")
-        || lower.contains("missing query")
-        || lower.contains("query must not be empty")
-        || lower.contains("limit must be")
-        || lower.contains("missing predicate")
-        || lower.contains("invalid json")
-        || lower.contains("did not return rows")
-    {
-        ("400 Bad Request", raw)
-    } else if lower.contains("not yet established")
-        || lower.contains("not configured")
-        || lower.contains("not ready")
-    {
-        ("503 Service Unavailable", raw)
-    } else {
-        ("502 Bad Gateway", raw)
-    };
-
-    json_response(
-        status,
-        &serde_json::json!({
-            "error": message,
-        })
-        .to_string(),
-    )
-}
-
 fn request_hostname(headers: &[(String, String)]) -> Option<&str> {
     headers
         .iter()
@@ -2070,1077 +1945,6 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
-    }
-}
-
-fn parse_limit(payload: &Value, default: usize, max: usize) -> anyhow::Result<usize> {
-    match payload.get("limit") {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::Number(number)) => {
-            let raw = number
-                .as_u64()
-                .ok_or_else(|| anyhow::anyhow!("limit must be a positive integer"))?;
-            anyhow::ensure!(raw > 0, "limit must be greater than zero");
-            anyhow::ensure!(raw <= max as u64, "limit must be <= {max}");
-            Ok(raw as usize)
-        }
-        Some(_) => anyhow::bail!("limit must be a positive integer"),
-    }
-}
-
-fn parse_json_body(body: &str) -> anyhow::Result<Value> {
-    if body.trim().is_empty() {
-        Ok(Value::Object(serde_json::Map::new()))
-    } else {
-        serde_json::from_str(body).map_err(|e| anyhow::anyhow!("invalid JSON body: {e}"))
-    }
-}
-
-async fn call_tool_http<S: Storage>(
-    storage: &S,
-    ctx: &TenantContext,
-    session: &dispatch::SessionState,
-    name: &str,
-    arguments: Value,
-) -> anyhow::Result<Value> {
-    let result = dispatch::dispatch(
-        "tools/call",
-        serde_json::json!({
-            "name": name,
-            "arguments": arguments,
-        }),
-        storage,
-        ctx,
-        session,
-    )
-    .await
-    .map_err(|(_, message)| anyhow::anyhow!(message))?;
-
-    let text = result["content"][0]["text"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing tool response payload"))?;
-    serde_json::from_str(text).map_err(|e| anyhow::anyhow!("invalid tool response JSON: {e}"))
-}
-
-/// Return one bounded operator catalog page. The workbench starts compact and
-/// requests a full schema only for the selected public name.
-async fn handle_tools_list(session: &dispatch::SessionState, path: &str) -> anyhow::Result<String> {
-    let mut params = serde_json::json!({ "detail": "compact" });
-    if let Some(query) = path.split_once('?').map(|(_, query)| query) {
-        for pair in query.split('&') {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let value = decode_query_component(value)?;
-            match key {
-                "cursor" | "detail" | "query" => params[key] = Value::String(value),
-                "names" | "categories" => {
-                    params[key] = Value::Array(
-                        value
-                            .split(',')
-                            .filter(|item| !item.is_empty())
-                            .map(|item| Value::String(item.to_string()))
-                            .collect(),
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-    let query = dispatch::tool_catalog::CatalogQuery::for_surface(
-        dispatch::tool_catalog::CatalogSurface::Operator,
-        dispatch::tool_catalog::CatalogVisibility::Operator,
-        params,
-    )
-    .map_err(|error| anyhow::anyhow!(error.data().to_string()))?;
-    let result = dispatch::tool_catalog::build_catalog_page(&session.entity_types, &query)
-        .map_err(|error| anyhow::anyhow!(error.data().to_string()))?;
-    Ok(json_response("200 OK", &result.to_string()))
-}
-
-/// Operator tool runner: invoke a single tool by name with caller-supplied
-/// arguments. Tool-level errors are surfaced inline (HTTP 200, `ok: false`) so
-/// the debugging UI can render them instead of failing the whole request.
-async fn handle_tool_call<S: Storage>(
-    storage: &S,
-    ctx: &TenantContext,
-    session: &dispatch::SessionState,
-    body: &str,
-) -> anyhow::Result<String> {
-    let payload = parse_json_body(body)?;
-    let name = payload
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("missing tool name"))?;
-    let arguments = match payload.get("arguments") {
-        None | Some(Value::Null) => serde_json::json!({}),
-        Some(value @ Value::Object(_)) => value.clone(),
-        Some(_) => anyhow::bail!("arguments must be a JSON object"),
-    };
-
-    let body = match dispatch::dispatch(
-        "tools/call",
-        serde_json::json!({ "name": name, "arguments": arguments }),
-        storage,
-        ctx,
-        session,
-    )
-    .await
-    {
-        Ok(result) => serde_json::json!({ "ok": true, "tool": name, "result": result }),
-        Err((code, message)) => {
-            serde_json::json!({ "ok": false, "tool": name, "code": code, "error": message })
-        }
-    };
-    Ok(json_response("200 OK", &body.to_string()))
-}
-
-fn redacted_judge_config(config: &crate::config::JudgeConfig) -> Value {
-    serde_json::json!({
-        "enabled": config.enabled,
-        "provider": &config.provider,
-        "base_url": &config.base_url,
-        "model": &config.model,
-        "timeout_seconds": config.timeout_seconds,
-        "max_rerank_candidates": config.max_rerank_candidates,
-        "token_configured": config.token.as_deref().is_some_and(|token| !token.is_empty()),
-    })
-}
-
-fn sanitized_config_string(
-    payload: &Value,
-    key: &str,
-    current: &str,
-    max_len: usize,
-) -> anyhow::Result<String> {
-    match payload.get(key) {
-        None | Some(Value::Null) => Ok(current.to_string()),
-        Some(Value::String(value)) => {
-            let value = value.trim();
-            anyhow::ensure!(!value.is_empty(), "{key} must not be empty");
-            anyhow::ensure!(value.len() <= max_len, "{key} is too long");
-            Ok(value.to_string())
-        }
-        Some(_) => anyhow::bail!("{key} must be a string"),
-    }
-}
-
-async fn handle_judge_config_get(session: &dispatch::SessionState) -> anyhow::Result<String> {
-    let config = session.judge_config.lock().await.clone();
-    Ok(json_response(
-        "200 OK",
-        &redacted_judge_config(&config).to_string(),
-    ))
-}
-
-/// Read an optional integer field within [min, max], keeping `current` when the
-/// field is absent or null. Out-of-range or non-integer values fail loudly.
-fn opt_u64_in_range(
-    payload: &Value,
-    key: &str,
-    current: u64,
-    min: u64,
-    max: u64,
-) -> anyhow::Result<u64> {
-    match payload.get(key) {
-        None | Some(Value::Null) => Ok(current),
-        Some(Value::Number(number)) => {
-            let raw = number
-                .as_u64()
-                .ok_or_else(|| anyhow::anyhow!("{key} must be a non-negative integer"))?;
-            anyhow::ensure!(raw >= min, "{key} must be >= {min}");
-            anyhow::ensure!(raw <= max, "{key} must be <= {max}");
-            Ok(raw)
-        }
-        Some(_) => anyhow::bail!("{key} must be an integer"),
-    }
-}
-
-/// Validate and apply a judge-config JSON payload onto `config` in place.
-/// Shared by the dedicated judge endpoint and the unified config editor.
-fn apply_judge_payload(
-    config: &mut crate::config::JudgeConfig,
-    payload: &Value,
-) -> anyhow::Result<()> {
-    let timeout_seconds =
-        opt_u64_in_range(payload, "timeout_seconds", config.timeout_seconds, 1, 300)?;
-    let provider = sanitized_config_string(payload, "provider", &config.provider, 64)?;
-    let base_url = sanitized_config_string(payload, "base_url", &config.base_url, 2048)?;
-    let model = sanitized_config_string(payload, "model", &config.model, 512)?;
-    let max_rerank_candidates = opt_u64_in_range(
-        payload,
-        "max_rerank_candidates",
-        config.max_rerank_candidates as u64,
-        2,
-        50,
-    )? as usize;
-    let enabled = payload
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(config.enabled);
-    let token = match payload.get("token") {
-        None => config.token.clone(),
-        Some(Value::Null) => None,
-        Some(Value::String(value)) if value.trim().is_empty() => None,
-        Some(Value::String(value)) => {
-            anyhow::ensure!(value.len() <= 8192, "token is too long");
-            Some(value.to_string())
-        }
-        Some(_) => anyhow::bail!("token must be a string or null"),
-    };
-
-    *config = crate::config::JudgeConfig {
-        enabled,
-        provider,
-        base_url,
-        model,
-        token,
-        timeout_seconds,
-        max_rerank_candidates,
-    };
-    Ok(())
-}
-
-async fn handle_judge_config_put(
-    session: &dispatch::SessionState,
-    body: &str,
-) -> anyhow::Result<String> {
-    let payload = parse_json_body(body)?;
-    let mut config = session.judge_config.lock().await;
-    apply_judge_payload(&mut config, &payload)?;
-    Ok(json_response(
-        "200 OK",
-        &serde_json::json!({
-            "saved": true,
-            "config": redacted_judge_config(&config),
-        })
-        .to_string(),
-    ))
-}
-
-/// Snapshot the workbench-editable tunables (search, retrieval, forget) for the
-/// config editor. Judge config is read via the dedicated judge endpoint.
-async fn handle_config_tunables_get(session: &dispatch::SessionState) -> anyhow::Result<String> {
-    let search = session.search.lock().await.clone();
-    let forget = session.forget.lock().await.clone();
-    let default_limit = session
-        .retrieval_default_limit
-        .load(std::sync::atomic::Ordering::Relaxed);
-    let body = serde_json::json!({
-        "search": serde_json::to_value(&search)?,
-        "retrieval": { "default_limit": default_limit },
-        "forget": serde_json::to_value(&forget)?,
-        "config_path": session.config_path.as_ref().map(|p| p.display().to_string()),
-    });
-    Ok(json_response("200 OK", &body.to_string()))
-}
-
-/// Apply judge + search + retrieval + forget edits to the running server, then
-/// persist them to the managed block of `ferrosa-memory.toml` when a config file
-/// was resolved at startup. Reports `persisted: false` (rather than faking it)
-/// when there is no config file to write to.
-async fn handle_config_tunables_put(
-    session: &dispatch::SessionState,
-    body: &str,
-) -> anyhow::Result<String> {
-    let payload = parse_json_body(body)?;
-    let _edit = session.config_edits.lock().await;
-
-    if let Some(judge_payload) = payload.get("judge").filter(|v| !v.is_null()) {
-        let mut judge = session.judge_config.lock().await;
-        apply_judge_payload(&mut judge, judge_payload)?;
-    }
-    if let Some(retrieval) = payload.get("retrieval").filter(|v| !v.is_null()) {
-        let current = session
-            .retrieval_default_limit
-            .load(std::sync::atomic::Ordering::Relaxed) as u64;
-        let limit = opt_u64_in_range(retrieval, "default_limit", current, 1, 50)? as usize;
-        session
-            .retrieval_default_limit
-            .store(limit, std::sync::atomic::Ordering::Relaxed);
-    }
-    if let Some(s) = payload.get("search").filter(|v| !v.is_null()) {
-        crate::search_tuning::update_locked(session, s, false).await?;
-    }
-    if let Some(f) = payload.get("forget").filter(|v| !v.is_null()) {
-        let mut forget = session.forget.lock().await;
-        forget.retract_purge_days = opt_u64_in_range(
-            f,
-            "retract_purge_days",
-            forget.retract_purge_days as u64,
-            0,
-            3650,
-        )? as u32;
-        forget.candidate_limit =
-            opt_u64_in_range(f, "candidate_limit", forget.candidate_limit as u64, 1, 200)? as usize;
-        forget.candidate_max = opt_u64_in_range(
-            f,
-            "candidate_max",
-            forget.candidate_max as u64,
-            forget.candidate_limit as u64,
-            1000,
-        )? as usize;
-        forget.token_ttl_seconds =
-            opt_u64_in_range(f, "token_ttl_seconds", forget.token_ttl_seconds, 1, 86400)?;
-        forget.high_impact_edge_threshold = opt_u64_in_range(
-            f,
-            "high_impact_edge_threshold",
-            forget.high_impact_edge_threshold as u64,
-            1,
-            1000,
-        )? as usize;
-    }
-
-    let judge = session.judge_config.lock().await.clone();
-    let search = session.search.lock().await.clone();
-    let forget = session.forget.lock().await.clone();
-    let retrieval = crate::config::RetrievalConfig {
-        default_limit: session
-            .retrieval_default_limit
-            .load(std::sync::atomic::Ordering::Relaxed),
-    };
-    let persisted = if let Some(path) = session.config_path.as_ref() {
-        crate::config::write_managed_config_block(path, &judge, &search, &retrieval, &forget)?;
-        true
-    } else {
-        false
-    };
-
-    let body = serde_json::json!({
-        "persisted": persisted,
-        "config_path": session.config_path.as_ref().map(|p| p.display().to_string()),
-        "judge": redacted_judge_config(&judge),
-        "search": serde_json::to_value(&search)?,
-        "retrieval": { "default_limit": retrieval.default_limit },
-        "forget": serde_json::to_value(&forget)?,
-    });
-    Ok(json_response("200 OK", &body.to_string()))
-}
-
-async fn handle_judge_models_get(
-    session: &dispatch::SessionState,
-    path: &str,
-) -> anyhow::Result<String> {
-    let mut config = session.judge_config.lock().await.clone();
-    if let Some(provider) = query_param(path, "provider") {
-        config.provider = provider;
-    }
-    if let Some(base_url) = query_param(path, "base_url") {
-        config.base_url = base_url;
-    }
-
-    let base_url = config.base_url.trim_end_matches('/');
-    anyhow::ensure!(!base_url.is_empty(), "base_url must not be empty");
-    let provider = config.provider.to_ascii_lowercase();
-    let ollama_like = provider == "ollama" || provider == "ollama.com";
-    let url = if ollama_like {
-        format!("{base_url}/api/tags")
-    } else {
-        format!("{base_url}/v1/models")
-    };
-
-    let timeout = std::time::Duration::from_secs(config.timeout_seconds.clamp(1, 300));
-    let client = reqwest::Client::builder().timeout(timeout).build()?;
-    let mut request = client.get(&url);
-    if let Some(token) = config.token.as_deref()
-        && !token.is_empty()
-    {
-        request = request.bearer_auth(token);
-    }
-
-    let response = request
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("model provider request failed: {e}"))?;
-    let status = response.status();
-    let value: Value = response
-        .json()
-        .await
-        .map_err(|e| anyhow::anyhow!("model provider returned non-JSON response: {e}"))?;
-    if !status.is_success() {
-        anyhow::bail!("model provider returned HTTP {status}");
-    }
-
-    let models = if ollama_like {
-        value
-            .get("models")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|model| {
-                model
-                    .get("name")
-                    .or_else(|| model.get("model"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .collect::<Vec<_>>()
-    } else {
-        value
-            .get("data")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|model| model.get("id").and_then(Value::as_str).map(str::to_string))
-            .collect::<Vec<_>>()
-    };
-
-    let count = models.len();
-    Ok(json_response(
-        "200 OK",
-        &serde_json::json!({
-            "provider": &config.provider,
-            "base_url": &config.base_url,
-            "endpoint": url,
-            "models": models,
-            "count": count,
-        })
-        .to_string(),
-    ))
-}
-
-async fn handle_workbench_summary_request<S: Storage + OperatorQuerySurface>(
-    storage: &S,
-    ctx: &TenantContext,
-    summary_path: &str,
-) -> anyhow::Result<String> {
-    let explicit_session_id =
-        query_param(summary_path, "session_id").and_then(|value| Uuid::parse_str(&value).ok());
-    let session_id = explicit_session_id.unwrap_or_else(Uuid::nil);
-
-    let entity_query = if explicit_session_id.is_some() {
-        None
-    } else {
-        Some(crate::types::EntityListQuery {
-            session_id,
-            entity_type: None,
-            filters: serde_json::Map::new(),
-            scope: crate::types::EntityListScope::All,
-            limit: 0,
-        })
-    };
-    let mut approval_filters = serde_json::Map::new();
-    approval_filters.insert(
-        "decision".into(),
-        Value::String(crate::types::ApprovalDecision::Proposed.to_string()),
-    );
-    let approval_query = crate::types::EntityListQuery {
-        session_id,
-        entity_type: Some(crate::expert_system::APPROVAL_MIRROR_ENTITY_TYPE.to_string()),
-        filters: approval_filters,
-        scope: if explicit_session_id.is_some() {
-            crate::types::EntityListScope::Session
-        } else {
-            crate::types::EntityListScope::All
-        },
-        limit: 0,
-    };
-
-    let effective_rules_fut = crate::datalog::load_effective_rule_entries(storage, ctx, None);
-    let entity_count_fut = async {
-        match entity_query {
-            Some(query) => storage.entity_count_matching(ctx, query).await,
-            None => storage.entity_count(ctx, session_id).await,
-        }
-    };
-    let edge_count_fut = storage.edge_count(ctx);
-    let derived_fact_count_fut = storage.derived_cache_count(ctx);
-    let pending_approvals_fut = storage.entity_count_matching(ctx, approval_query);
-    let (effective_rules, entity_count, edge_count, derived_fact_count, pending_approvals) = tokio::join!(
-        effective_rules_fut,
-        entity_count_fut,
-        edge_count_fut,
-        derived_fact_count_fut,
-        pending_approvals_fut
-    );
-
-    let summary_error = entity_count
-        .as_ref()
-        .err()
-        .or_else(|| edge_count.as_ref().err())
-        .or_else(|| derived_fact_count.as_ref().err())
-        .or_else(|| pending_approvals.as_ref().err())
-        .or_else(|| effective_rules.as_ref().err())
-        .map(|e| e.to_string());
-    let node_count = entity_count.unwrap_or(0);
-    let edge_count = edge_count.unwrap_or(0);
-    let derived_fact_count = derived_fact_count.unwrap_or(0);
-    let pending = pending_approvals.unwrap_or(0);
-    let session_id_text = if explicit_session_id.is_some() {
-        session_id.to_string()
-    } else {
-        "all".to_string()
-    };
-    Ok(json_response(
-        "200 OK",
-        &serde_json::json!({
-            "status": if summary_error.is_some() { "not_ready" } else { "ready" },
-            "session_id": session_id_text,
-            "node_count": node_count,
-            "node_count_scope": if explicit_session_id.is_some() { "session" } else { "all" },
-            "edge_count": edge_count,
-            "derived_fact_count": derived_fact_count,
-            "rule_count": effective_rules.unwrap_or_default().len(),
-            "pending_approvals": pending,
-            "query_rate_1m": 0,
-            "error": summary_error,
-        })
-        .to_string(),
-    ))
-}
-
-async fn handle_operator_request<S: Storage + OperatorQuerySurface>(
-    method: &str,
-    path: &str,
-    body: &str,
-    storage: &S,
-    ctx: &TenantContext,
-    session: &dispatch::SessionState,
-    workbench_html: &str,
-) -> anyhow::Result<String> {
-    match (method, path) {
-        ("GET", "/") => Ok(html_response("200 OK", workbench_html)),
-        ("GET", "/workbench") | ("GET", "/workbench/") => {
-            Ok(html_response("200 OK", workbench_html))
-        }
-        ("GET", "/workbench/api/auth/whoami") => {
-            let reviewer = crate::expert_system::reviewer_from_ctx(ctx);
-            Ok(json_response(
-                "200 OK",
-                &serde_json::json!({
-                    "tenant_id": ctx.tenant_id,
-                    "session_origin": ctx.session_origin,
-                    "reviewer": reviewer,
-                })
-                .to_string(),
-            ))
-        }
-        ("GET", "/workbench/api/summary") => {
-            handle_workbench_summary_request(storage, ctx, "/workbench/api/summary").await
-        }
-        ("GET", summary_path) if summary_path.starts_with("/workbench/api/summary?") => {
-            handle_workbench_summary_request(storage, ctx, summary_path).await
-        }
-        ("GET", "/workbench/api/judge/config") => handle_judge_config_get(session).await,
-        ("POST", "/workbench/api/judge/config") | ("PUT", "/workbench/api/judge/config") => {
-            handle_judge_config_put(session, body).await
-        }
-        ("GET", "/workbench/api/judge/models") => handle_judge_models_get(session, path).await,
-        ("GET", models_path) if models_path.starts_with("/workbench/api/judge/models?") => {
-            handle_judge_models_get(session, models_path).await
-        }
-        ("GET", tools_path)
-            if tools_path == "/workbench/api/tools/list"
-                || tools_path.starts_with("/workbench/api/tools/list?") =>
-        {
-            handle_tools_list(session, tools_path).await
-        }
-        ("POST", "/workbench/api/tools/call") => {
-            handle_tool_call(storage, ctx, session, body).await
-        }
-        ("GET", "/workbench/api/config/tunables") => handle_config_tunables_get(session).await,
-        ("POST", "/workbench/api/config/tunables") | ("PUT", "/workbench/api/config/tunables") => {
-            handle_config_tunables_put(session, body).await
-        }
-        ("POST", "/workbench/api/cql/query") => {
-            let payload = parse_json_body(body)?;
-            let query = payload
-                .get("query")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing query"))?;
-            let limit = parse_limit(&payload, 200, 1000)?;
-            let result = storage.cql_query_passthrough(ctx, query, limit).await?;
-            Ok(json_response("200 OK", &result.to_string()))
-        }
-        ("POST", "/workbench/api/sparql/query") => {
-            let payload = parse_json_body(body)?;
-            let query = payload
-                .get("query")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing query"))?;
-            let limit = parse_limit(&payload, 200, 1000)?;
-            let result = storage.sparql_query_passthrough(ctx, query, limit).await?;
-            Ok(json_response("200 OK", &result.to_string()))
-        }
-        ("POST", "/workbench/api/datalog/query") => {
-            let payload = parse_json_body(body)?;
-            let predicate = payload
-                .get("predicate")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing predicate"))?;
-            let session_id = payload
-                .get("session_id")
-                .and_then(|value| value.as_str())
-                .and_then(|value| Uuid::parse_str(value).ok())
-                .unwrap_or(Uuid::nil());
-            let mut query_args = serde_json::json!({
-                "predicate": predicate,
-                "session_id": session_id,
-            });
-            let derived =
-                call_tool_http(storage, ctx, session, "query_derived", query_args.clone()).await?;
-            let explain = call_tool_http(
-                storage,
-                ctx,
-                session,
-                "explain_derived",
-                serde_json::json!({
-                    "predicate": predicate,
-                    "session_id": session_id,
-                    "limit": 16,
-                }),
-            )
-            .await?;
-            query_args["derived_facts"] = derived["derived_facts"].clone();
-            query_args["count"] = derived["count"].clone();
-            query_args["explanations"] = explain["explanations"].clone();
-            query_args["latency_ms"] = explain["latency_ms"].clone();
-            Ok(json_response("200 OK", &query_args.to_string()))
-        }
-        ("GET", "/workbench/api/rules") => {
-            let source = query_param(path, "source").unwrap_or_else(|| "effective".to_string());
-            let family = query_param(path, "family").unwrap_or_else(|| "*".to_string());
-            let family_arg = if family == "*" {
-                Value::String("*".into())
-            } else {
-                Value::String(family.clone())
-            };
-            let result = call_tool_http(
-                storage,
-                ctx,
-                session,
-                "manage_rules",
-                serde_json::json!({
-                    "action": "list",
-                    "source": source,
-                    "family": family_arg,
-                }),
-            )
-            .await?;
-            let rows: Vec<Value> = result["rules"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|rule| {
-                    let rule_id = rule["rule_id"].as_str().unwrap_or_default().to_string();
-                    serde_json::json!({
-                        "id": rule_id.clone(),
-                        "rule_id": rule_id,
-                        "name": rule["name"].clone(),
-                        "source": rule["source"].clone(),
-                        "scope": rule["source"].clone(),
-                        "family": rule["family"].clone(),
-                        "priority": rule["version"].clone(),
-                        "version": rule["version"].clone(),
-                        "approval_state": rule.get("approval_state").cloned().unwrap_or(Value::Null),
-                        "condition": rule["rule_body"].clone(),
-                        "rule_body": rule["rule_body"].clone(),
-                        "rule_weight": rule.get("rule_weight").cloned().unwrap_or(Value::Null),
-                        "state": rule["state"].clone(),
-                        "updated_at": jiff::Timestamp::now(),
-                        "enabled": rule["state"].as_str().unwrap_or("active") == "active",
-                    })
-                })
-                .collect();
-            Ok(json_response(
-                "200 OK",
-                &serde_json::json!({ "rules": rows }).to_string(),
-            ))
-        }
-        ("GET", rules_path) if rules_path.starts_with("/workbench/api/rules?") => {
-            let source =
-                query_param(rules_path, "source").unwrap_or_else(|| "effective".to_string());
-            let family = query_param(rules_path, "family").unwrap_or_else(|| "*".to_string());
-            let family_arg = if family == "*" {
-                Value::String("*".into())
-            } else {
-                Value::String(family.clone())
-            };
-            let result = call_tool_http(
-                storage,
-                ctx,
-                session,
-                "manage_rules",
-                serde_json::json!({
-                    "action": "list",
-                    "source": source,
-                    "family": family_arg,
-                }),
-            )
-            .await?;
-            let rows: Vec<Value> = result["rules"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|rule| {
-                    let rule_id = rule["rule_id"].as_str().unwrap_or_default().to_string();
-                    serde_json::json!({
-                        "id": rule_id.clone(),
-                        "rule_id": rule_id,
-                        "name": rule["name"].clone(),
-                        "source": rule["source"].clone(),
-                        "scope": rule["source"].clone(),
-                        "family": rule["family"].clone(),
-                        "priority": rule["version"].clone(),
-                        "version": rule["version"].clone(),
-                        "approval_state": rule.get("approval_state").cloned().unwrap_or(Value::Null),
-                        "condition": rule["rule_body"].clone(),
-                        "rule_body": rule["rule_body"].clone(),
-                        "rule_weight": rule.get("rule_weight").cloned().unwrap_or(Value::Null),
-                        "state": rule["state"].clone(),
-                        "updated_at": jiff::Timestamp::now(),
-                        "enabled": rule["state"].as_str().unwrap_or("active") == "active",
-                    })
-                })
-                .collect();
-            Ok(json_response(
-                "200 OK",
-                &serde_json::json!({ "rules": rows }).to_string(),
-            ))
-        }
-        ("POST", "/workbench/api/rules") => {
-            let payload = parse_json_body(body)?;
-            let action = payload
-                .get("action")
-                .and_then(|value| value.as_str())
-                .unwrap_or("put");
-            let result = match action {
-                "put" => {
-                    let name = payload
-                        .get("name")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("workbench-rule");
-                    let condition = payload
-                        .get("condition")
-                        .and_then(|value| value.as_str())
-                        .ok_or_else(|| anyhow::anyhow!("missing condition"))?;
-                    let rule_body = if payload
-                        .get("rule_body")
-                        .and_then(|value| value.as_str())
-                        .is_some()
-                    {
-                        payload["rule_body"].as_str().unwrap().to_string()
-                    } else {
-                        let predicate = payload
-                            .get("predicate")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or_else(|| {
-                                payload
-                                    .get("family")
-                                    .and_then(|value| value.as_str())
-                                    .unwrap_or("derived_rule")
-                            });
-                        format!("{predicate} :- {condition}.")
-                    };
-                    let rule_id = payload
-                        .get("rule_id")
-                        .and_then(|value| value.as_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| name.to_ascii_lowercase().replace(' ', "-"));
-                    call_tool_http(
-                        storage,
-                        ctx,
-                        session,
-                        "manage_rules",
-                        serde_json::json!({
-                            "action": "put",
-                            "rule_id": rule_id,
-                            "name": name,
-                            "family": payload.get("family").and_then(|value| value.as_str()),
-                            "rule_weight": payload.get("rule_weight").and_then(|value| value.as_f64()).unwrap_or(1.0),
-                            "rule_body": rule_body,
-                        }),
-                    )
-                    .await?
-                }
-                "deprecate" => {
-                    let rule_id = payload
-                        .get("rule_id")
-                        .and_then(|value| value.as_str())
-                        .ok_or_else(|| anyhow::anyhow!("missing rule_id"))?;
-                    call_tool_http(
-                        storage,
-                        ctx,
-                        session,
-                        "manage_rules",
-                        serde_json::json!({
-                            "action": "deprecate",
-                            "rule_id": rule_id,
-                        }),
-                    )
-                    .await?
-                }
-                "approve" | "reject" => {
-                    let rule_id = payload
-                        .get("rule_id")
-                        .and_then(|value| value.as_str())
-                        .ok_or_else(|| anyhow::anyhow!("missing rule_id"))?;
-                    call_tool_http(
-                        storage,
-                        ctx,
-                        session,
-                        "manage_approvals",
-                        serde_json::json!({
-                            "action": "record",
-                            "artifact_kind": "rule",
-                            "artifact_ref": rule_id,
-                            "decision": if action == "approve" { "approved" } else { "rejected" },
-                            "review_note": payload.get("review_note").and_then(|value| value.as_str()),
-                        }),
-                    )
-                    .await?
-                }
-                other => return Err(anyhow::anyhow!("unsupported rules action: {other}")),
-            };
-            Ok(json_response("200 OK", &result.to_string()))
-        }
-        ("GET", "/workbench/api/approvals") => {
-            let approvals: Vec<Value> = storage
-                .entity_list_all(ctx)
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to list approval mirror entities: {e}"))?
-                .into_iter()
-                .filter(|entry| {
-                    entry.entity_type == crate::expert_system::APPROVAL_MIRROR_ENTITY_TYPE
-                })
-                .map(|entry| {
-                    let artifact_kind = entry
-                        .properties
-                        .get("artifact_kind")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("general");
-                    let artifact_ref = entry
-                        .properties
-                        .get("artifact_ref")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    let session_scope = entry
-                        .properties
-                        .get("session_scope")
-                        .map(|value| value.to_string())
-                        .unwrap_or_else(|| "null".to_string());
-                    serde_json::json!({
-                        "id": format!("{artifact_kind}|{artifact_ref}|{session_scope}"),
-                        "requester": entry.properties.get("reviewer").cloned().unwrap_or(Value::String("system".into())),
-                        "kind": artifact_kind,
-                        "target": artifact_ref,
-                        "state": entry.properties.get("decision").cloned().unwrap_or(Value::String("proposed".into())),
-                        "explanation": entry.properties.get("review_note").cloned().unwrap_or(Value::String("No explanation attached".into())),
-                    })
-                })
-                .collect();
-            Ok(json_response(
-                "200 OK",
-                &serde_json::json!({ "approvals": approvals }).to_string(),
-            ))
-        }
-        ("GET", "/workbench/api/aliases") => {
-            let aliases = if let Some(alias_name) = query_param(path, "alias_name") {
-                call_tool_http(
-                    storage,
-                    ctx,
-                    session,
-                    "manage_aliases",
-                    serde_json::json!({
-                        "action": "list",
-                        "alias_name": alias_name,
-                    }),
-                )
-                .await?
-                .get("aliases")
-                .and_then(|value| value.as_array())
-                .cloned()
-                .unwrap_or_default()
-            } else {
-                storage
-                    .entity_list_all(ctx)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("failed to list alias mirror entities: {e}"))?
-                    .into_iter()
-                    .filter(|entry| entry.entity_type == crate::expert_system::ALIAS_MIRROR_ENTITY_TYPE)
-                    .map(|entry| {
-                        serde_json::json!({
-                            "alias_id": entry.properties.get("alias_id").cloned().unwrap_or(Value::Null),
-                            "alias_name": entry.properties.get("alias_name").cloned().unwrap_or(Value::String(entry.entity_name)),
-                            "scope_kind": entry.properties.get("scope_kind").cloned().unwrap_or(Value::String("global".into())),
-                            "scope_ref": entry.properties.get("scope_ref").cloned().unwrap_or(Value::String("*".into())),
-                            "canonical_tool": entry.properties.get("canonical_tool").cloned().unwrap_or(Value::Null),
-                            "status": entry.properties.get("status").cloned().unwrap_or(Value::String("proposed".into())),
-                            "updated_at": entry.updated_at,
-                        })
-                    })
-                    .collect()
-            };
-            Ok(json_response(
-                "200 OK",
-                &serde_json::json!({ "aliases": aliases }).to_string(),
-            ))
-        }
-        ("GET", aliases_path) if aliases_path.starts_with("/workbench/api/aliases?") => {
-            let aliases = if let Some(alias_name) = query_param(aliases_path, "alias_name") {
-                call_tool_http(
-                    storage,
-                    ctx,
-                    session,
-                    "manage_aliases",
-                    serde_json::json!({
-                        "action": "list",
-                        "alias_name": alias_name,
-                    }),
-                )
-                .await?
-                .get("aliases")
-                .and_then(|value| value.as_array())
-                .cloned()
-                .unwrap_or_default()
-            } else {
-                storage
-                    .entity_list_all(ctx)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("failed to list alias mirror entities: {e}"))?
-                    .into_iter()
-                    .filter(|entry| entry.entity_type == crate::expert_system::ALIAS_MIRROR_ENTITY_TYPE)
-                    .map(|entry| {
-                        serde_json::json!({
-                            "alias_id": entry.properties.get("alias_id").cloned().unwrap_or(Value::Null),
-                            "alias_name": entry.properties.get("alias_name").cloned().unwrap_or(Value::String(entry.entity_name)),
-                            "scope_kind": entry.properties.get("scope_kind").cloned().unwrap_or(Value::String("global".into())),
-                            "scope_ref": entry.properties.get("scope_ref").cloned().unwrap_or(Value::String("*".into())),
-                            "canonical_tool": entry.properties.get("canonical_tool").cloned().unwrap_or(Value::Null),
-                            "status": entry.properties.get("status").cloned().unwrap_or(Value::String("proposed".into())),
-                            "updated_at": entry.updated_at,
-                        })
-                    })
-                    .collect()
-            };
-            Ok(json_response(
-                "200 OK",
-                &serde_json::json!({ "aliases": aliases }).to_string(),
-            ))
-        }
-        ("POST", "/workbench/api/aliases") => {
-            let payload = parse_json_body(body)?;
-            let alias_name = payload
-                .get("alias_name")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing alias_name"))?;
-            let canonical_tool = payload
-                .get("canonical_tool")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing canonical_tool"))?;
-            let scope_kind = payload
-                .get("scope_kind")
-                .and_then(|value| value.as_str())
-                .unwrap_or("global");
-            let mut args = serde_json::json!({
-                "action": "put",
-                "alias_name": alias_name,
-                "canonical_tool": canonical_tool,
-                "scope_kind": scope_kind,
-                "status": payload.get("status").and_then(|value| value.as_str()).unwrap_or("proposed"),
-                "parameter_map": payload.get("parameter_map").cloned().unwrap_or_else(|| serde_json::json!({})),
-                "fixed_arguments": payload.get("fixed_arguments").cloned().unwrap_or_else(|| serde_json::json!({})),
-                "args_templates": payload.get("args_templates").cloned().unwrap_or_else(|| serde_json::json!({})),
-            });
-            if let Some(workspace_scope) = payload
-                .get("workspace_scope")
-                .and_then(|value| value.as_str())
-            {
-                args["workspace_scope"] = Value::String(workspace_scope.to_string());
-            }
-            if let Some(scope_ref) = payload.get("scope_ref").and_then(|value| value.as_str()) {
-                args["scope_ref"] = Value::String(scope_ref.to_string());
-            }
-            if let Some(session_scope) = payload
-                .get("session_scope")
-                .and_then(|value| value.as_str())
-            {
-                args["session_scope"] = Value::String(session_scope.to_string());
-            }
-            let result = call_tool_http(storage, ctx, session, "manage_aliases", args).await?;
-            Ok(json_response("200 OK", &result.to_string()))
-        }
-        ("POST", "/workbench/api/explanations/query") => {
-            let payload = parse_json_body(body)?;
-            let predicate = payload
-                .get("predicate")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing predicate"))?;
-            let mut args = serde_json::json!({
-                "predicate": predicate,
-                "limit": payload.get("limit").and_then(|value| value.as_u64()).unwrap_or(16),
-            });
-            if let Some(session_id) = payload.get("session_id").and_then(|value| value.as_str()) {
-                args["session_id"] = Value::String(session_id.to_string());
-            }
-            if let Some(src_id) = payload.get("src_id").and_then(|value| value.as_str()) {
-                args["src_id"] = Value::String(src_id.to_string());
-            }
-            if let Some(dst_id) = payload.get("dst_id").and_then(|value| value.as_str()) {
-                args["dst_id"] = Value::String(dst_id.to_string());
-            }
-            let result = call_tool_http(storage, ctx, session, "explain_derived", args).await?;
-            Ok(json_response("200 OK", &result.to_string()))
-        }
-        ("POST", approval_path)
-            if approval_path.starts_with("/workbench/api/approvals/")
-                && (approval_path.ends_with("/approve") || approval_path.ends_with("/reject")) =>
-        {
-            let approve = approval_path.ends_with("/approve");
-            let artifact = approval_path
-                .trim_start_matches("/workbench/api/approvals/")
-                .trim_end_matches("/approve")
-                .trim_end_matches("/reject");
-            let artifact = decode_query_component(artifact)?;
-            let parts: Vec<&str> = artifact.split('|').collect();
-            anyhow::ensure!(parts.len() == 3, "invalid approval target id");
-            let session_scope = parts[2].trim_matches('"').parse::<Uuid>().ok();
-            let result = call_tool_http(
-                storage,
-                ctx,
-                session,
-                "manage_approvals",
-                serde_json::json!({
-                    "action": "record",
-                    "artifact_kind": parts[0],
-                    "artifact_ref": parts[1],
-                    "decision": if approve { "approved" } else { "rejected" },
-                    "session_scope": session_scope,
-                }),
-            )
-            .await?;
-            Ok(json_response("200 OK", &result.to_string()))
-        }
-        ("GET", viz_path) if viz_path.starts_with("/viz/snapshot") => {
-            Ok(snapshot_stream_required_response())
-        }
-        ("GET", viz_path) if viz_path.starts_with("/viz/api/derived_facts") => {
-            let session_id = query_param(viz_path, "session_id")
-                .and_then(|value| Uuid::parse_str(&value).ok())
-                .unwrap_or(Uuid::nil());
-            let predicate = query_param(viz_path, "predicate").unwrap_or_else(|| "related".into());
-            let facts = crate::datalog::query_predicate(
-                storage,
-                ctx,
-                session_id,
-                &predicate,
-                &crate::config::DatalogConfig::default(),
-            )
-            .await
-            .unwrap_or_default();
-            Ok(json_response(
-                "200 OK",
-                &serde_json::json!({
-                    "derived_facts": facts,
-                    "count": facts.len(),
-                    "total": facts.len(),
-                })
-                .to_string(),
-            ))
-        }
-        _ => Ok("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into()),
     }
 }
 
@@ -3384,8 +2188,8 @@ pub struct VizAuth {
 /// ports use, so this is not a parallel auth scheme:
 ///   - a live session cookie (browsers, which cannot set headers on a
 ///     WebSocket handshake);
-///   - `Authorization`, for everything that is not a browser (curl, the Rust
-///     workbench). Presenting it also mints a session, so a browser that was
+///   - `Authorization`, for everything that is not a browser (curl).
+///     Presenting it also mints a session, so a browser that was
 ///     prompted for Basic auth on `/viz` carries a cookie afterwards and never
 ///     needs to send credentials on the upgrade.
 fn viz_authorize(
@@ -3515,7 +2319,7 @@ async fn handle_viz_connection<S: crate::storage::Storage + 'static>(
             // validate_origin already guards the MCP surface (subscriptions and
             // requests). It was never applied here, which is the whole bug: a
             // non-loopback Origin is now rejected, and a same-origin or
-            // header-less client (curl, the Rust workbench) still connects.
+            // header-less client (curl) still connects.
             if let Err(message) = validate_origin(&headers) {
                 tracing::warn!(%message, "rejecting viz WebSocket upgrade with invalid Origin");
                 let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
@@ -5184,46 +3988,6 @@ fn credentials_from_headers(headers: &[(String, String)]) -> anyhow::Result<(Str
     Ok((username.to_string(), password.to_string()))
 }
 
-/// Authenticate the local tenant principal for `/mcp`.
-///
-/// The public server serves the local machine: Basic auth names the tenant.
-/// A signed gateway assertion is coordinator territory and is refused here —
-/// a caller that sends one is told so rather than having it ignored.
-fn authenticate_tenant(
-    headers: &[(String, String)],
-    validator: &CredentialValidator,
-) -> Result<TenantContext, String> {
-    if header_value(headers, "Fmem-Assertion").is_some() {
-        tracing::warn!("refused Fmem-Assertion: this server serves local principals only");
-        return Err(json_response(
-            "401 Unauthorized",
-            &serde_json::json!({
-                "error": {"code": "gateway_assertion_unsupported",
-                        "message": "Fmem-Assertion is a coordinator credential; this server serves local principals."}
-            }).to_string(),
-        ));
-    }
-    authenticate_from_headers(headers, validator).map_err(|_| unauthorized_response())
-}
-
-/// `POST /admin/tenants` — tenant registration is the coordinator's
-/// registrar's job. This server serves the local machine and does not accept
-/// registrations over HTTP; the refusal names where the credential lives.
-async fn handle_register_tenant<S: crate::storage::Storage>(
-    _headers: &[(String, String)],
-    _body: &str,
-    _storage: &S,
-    _session: &dispatch::SessionState,
-) -> String {
-    json_response(
-        "401 Unauthorized",
-        &serde_json::json!({
-            "error": {"code": "registration_not_served",
-                    "message": "Tenant registration is coordinator work; this server serves local principals only."}
-        }).to_string(),
-    )
-}
-
 /// Minimal base64 decode (standard alphabet, no padding required).
 fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -5374,8 +4138,6 @@ fn parse_http_request(raw: &str) -> anyhow::Result<ParsedRequest<'_>> {
 }
 
 #[cfg(test)]
-#[path = "http_gateway_tests.rs"]
-#[cfg(test)]
 mod tests {
     /// An unauthenticated viz request is refused by the gate in FRONT of the
     /// router, so the protection does not depend on each route remembering it.
@@ -5465,7 +4227,7 @@ mod tests {
     #[test]
     fn viz_upgrade_allows_the_dashboard_and_local_clients() {
         // The viz dashboard itself is served from loopback, and non-browser
-        // clients (curl, the Rust workbench) send no Origin at all. Both must
+        // clients (curl) send no Origin at all. Both must
         // still connect, or the guard breaks the feature it protects.
         for origin in ["http://127.0.0.1:8766", "http://localhost:8766"] {
             validate_origin(&upgrade_headers(Some(origin)))
@@ -5765,15 +4527,13 @@ mod tests {
     #[test]
     fn rendered_viz_html_points_websocket_at_public_viz_port() {
         let routes = ShellRouteConfig {
-            workbench_scheme: "http".into(),
-            workbench_port: 18765,
             viz_scheme: "http".into(),
             viz_port: 18766,
         };
         let html = render_viz_html(&routes);
         assert!(
             html.contains("window.__FMEM_VIZ_PORT__ = 18766;"),
-            "viz html must embed public viz port so pages served through the workbench port do not websocket to /viz/ws on 18765"
+            "viz html must embed public viz port so its websocket goes to the viz port, not the MCP port"
         );
         assert!(
             html.contains("new WebSocket(`${protocol}//${location.hostname}:${window.__FMEM_VIZ_PORT__}/viz/ws`)")
@@ -5814,28 +4574,11 @@ mod tests {
     #[test]
     fn viz_browser_paths_do_not_build_materialized_snapshots() {
         let source = include_str!("http.rs");
-        let workbench_snapshot_route = source
-            .split("viz_path.starts_with(\"/viz/snapshot\")")
-            .nth(1)
-            .and_then(|rest| {
-                rest.split("viz_path.starts_with(\"/viz/api/derived_facts\")")
-                    .next()
-            })
-            .expect("workbench /viz/snapshot route must exist");
-        assert!(
-            !workbench_snapshot_route.contains("build_snapshot"),
-            "workbench /viz/snapshot must not materialize a full VizEvent::Snapshot; use websocket streaming instead: {workbench_snapshot_route}"
-        );
-        assert!(
-            !workbench_snapshot_route.contains("serde_json::to_string(&snapshot"),
-            "workbench /viz/snapshot must not serialize a giant snapshot body: {workbench_snapshot_route}"
-        );
-
         let viz_snapshot_route = source
-            .split("path.starts_with(\"/viz/snapshot\")")
+            .split("route.starts_with(\"/viz/snapshot\")")
             .nth(1)
             .and_then(|rest| {
-                rest.split("path.starts_with(\"/viz/api/derived_facts\")")
+                rest.split("route.starts_with(\"/viz/api/derived_facts\")")
                     .next()
             })
             .expect("viz /viz/snapshot route must exist");
@@ -6584,69 +5327,6 @@ mod tests {
     }
 
     #[test]
-    fn workbench_html_is_embedded() {
-        assert!(WORKBENCH_HTML.contains("Operator Workbench"));
-        assert!(WORKBENCH_HTML.contains("/workbench/api"));
-    }
-
-    #[test]
-    fn workbench_query_limit_inputs_match_api_cap() {
-        assert!(WORKBENCH_HTML.contains(r#"id="cqlLimit" type="number" min="1" max="1000""#));
-        assert!(WORKBENCH_HTML.contains(r#"id="sparqlLimit" type="number" min="1" max="1000""#));
-    }
-
-    #[test]
-    fn workbench_html_includes_judge_config_tab() {
-        assert!(WORKBENCH_HTML.contains(r#"data-section="judge""#));
-        assert!(WORKBENCH_HTML.contains(r#"id="judgeForm""#));
-        assert!(WORKBENCH_HTML.contains(r#"id="judgeRerankCandidates""#));
-        assert!(WORKBENCH_HTML.contains("/workbench/api/judge/config"));
-        assert!(WORKBENCH_HTML.contains("/workbench/api/judge/models"));
-    }
-
-    #[test]
-    fn workbench_html_includes_tool_runner_config_and_forget_panels() {
-        // Panels
-        assert!(WORKBENCH_HTML.contains(r#"data-panel="tools""#));
-        assert!(WORKBENCH_HTML.contains(r#"data-panel="config""#));
-        assert!(WORKBENCH_HTML.contains(r#"data-panel="forget""#));
-        // Nav entries
-        assert!(WORKBENCH_HTML.contains(r#"data-section="tools""#));
-        assert!(WORKBENCH_HTML.contains(r#"data-section="config""#));
-        assert!(WORKBENCH_HTML.contains(r#"data-section="forget""#));
-        // Endpoints the panels call (request() prefixes /workbench/api)
-        assert!(WORKBENCH_HTML.contains("/tools/list"));
-        assert!(WORKBENCH_HTML.contains("detail=compact"));
-        assert!(WORKBENCH_HTML.contains("detail=schema&names="));
-        assert!(WORKBENCH_HTML.contains("payload.next_cursor"));
-        assert!(WORKBENCH_HTML.contains("/tools/call"));
-        assert!(WORKBENCH_HTML.contains("/config/tunables"));
-        // Brand tokens carry the published names: Core Blue is --primary and
-        // Electric Cyan is --accent, matching the site's site.css. This used to
-        // assert `--accent: #348cff`, which named Core Blue as the accent.
-        assert!(WORKBENCH_HTML.contains("--primary: #348cff;"));
-        assert!(WORKBENCH_HTML.contains("--accent: #7ee7ff;"));
-        assert!(!WORKBENCH_HTML.contains("#e2725b"));
-        // Topbar mark uses the brand logo-icon SVG art, not a text placeholder.
-        assert!(WORKBENCH_HTML.contains(r#"class="shell-brand-mark"><svg"#));
-        // The monogram is the COMPANY mark. Brand rules lock it to Fe/26:
-        // "products do not get element tiles of their own", and "don't swap
-        // element symbol or atomic number for products". This asset shipped an
-        // invented "Fm" tile with atomic number 100 (Fermium) until that was
-        // caught, so the absence is asserted, not just the presence.
-        assert!(WORKBENCH_HTML.contains(r#"aria-label="Ferrosa AI""#));
-        assert!(WORKBENCH_HTML.contains(">Fe</text>"));
-        assert!(
-            !WORKBENCH_HTML.contains(">Fm<"),
-            "the Fe monogram is company-only"
-        );
-        assert!(
-            !WORKBENCH_HTML.contains(">100</text>"),
-            "atomic number is 26, not a per-product one"
-        );
-    }
-
-    #[test]
     fn parse_viz_get_request() {
         let raw = "GET /viz HTTP/1.1\r\nHost: localhost:8766\r\n\r\n";
         let (method, path, _headers, _body) = parse_http_request(raw).unwrap();
@@ -6873,7 +5553,7 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 503 Service Unavailable"));
         // The "not ready" prefix stays: callers match on it.
         assert!(response.contains("not ready"));
-        // t_8056ef46: the body names the unmet condition.
+        // The body names the unmet condition.
         assert!(
             response
                 .ends_with("not ready: schema migrations incomplete (last failure: migration 75)"),
@@ -8069,171 +6749,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workbench_tool_catalog_pages_compact_then_fetches_named_schema() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = valid_basic_auth_headers();
-        let first = handle_http_request(
-            "GET",
-            "/workbench/api/tools/list?detail=compact",
-            &headers,
-            "",
-            &storage,
-            &metrics,
-            &valid_credentials,
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(first.starts_with("HTTP/1.1 200 OK"));
-        let first_body = response_json(&first);
-        assert!(first_body["hint"].is_object());
-        let first_names: std::collections::HashSet<_> = first_body["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap().to_string())
-            .collect();
-        for tool in first_body["tools"].as_array().unwrap() {
-            assert!(tool["schema_digest"].is_string());
-            assert!(tool["inputSchema"].is_null());
-        }
-        let cursor = first_body["next_cursor"].as_str().unwrap();
-        let second = handle_http_request(
-            "GET",
-            &format!("/workbench/api/tools/list?detail=compact&cursor={cursor}"),
-            &headers,
-            "",
-            &storage,
-            &metrics,
-            &valid_credentials,
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        let second_body = response_json(&second);
-        assert!(
-            second_body["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|tool| { !first_names.contains(tool["name"].as_str().unwrap()) })
-        );
-
-        let schema = handle_http_request(
-            "GET",
-            "/workbench/api/tools/list?detail=schema&names=search",
-            &headers,
-            "",
-            &storage,
-            &metrics,
-            &valid_credentials,
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        let schema_body = response_json(&schema);
-        assert_eq!(schema_body["tools"][0]["name"], "search");
-        assert!(schema_body["tools"][0]["inputSchema"].is_object());
-        assert!(schema_body.to_string().len() <= 16_384);
-    }
-
-    #[tokio::test]
-    async fn workbench_root_requires_auth() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let response = handle_http_request(
-            "GET",
-            "/",
-            &[],
-            "",
-            &storage,
-            &metrics,
-            &|_, _| None,
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 401 Unauthorized"));
-        assert!(response.contains("WWW-Authenticate: Basic realm=\"Ferrosa Memory\""));
-    }
-
-    #[tokio::test]
-    async fn workbench_root_serves_html_when_authenticated() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let response = handle_http_request(
-            "GET",
-            "/",
-            &headers,
-            "",
-            &storage,
-            &metrics,
-            &|u, p| {
-                if u == "user" && p == "pass" {
-                    Some(Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap())
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("Ferrosa Memory Operator Workbench"));
-    }
-
-    #[tokio::test]
-    async fn workbench_named_route_serves_html_when_authenticated() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let response = handle_http_request(
-            "GET",
-            "/workbench",
-            &headers,
-            "",
-            &storage,
-            &metrics,
-            &|u, p| {
-                if u == "user" && p == "pass" {
-                    Some(Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap())
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("Ferrosa Memory Operator Workbench"));
-    }
-
-    #[tokio::test]
-    async fn bearer_raw_credentials_are_accepted_for_workbench_requests() {
+    async fn bearer_raw_credentials_are_accepted_for_mcp_requests() {
         let metrics = MemoryMetrics::new().unwrap();
         let storage = MockStorage::new();
         let headers = vec![("Authorization".to_string(), "Bearer user:pass".to_string())];
         let response = handle_http_request(
-            "GET",
-            "/workbench/api/auth/whoami",
+            "POST",
+            "/mcp",
             &headers,
-            "",
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}"#,
             &storage,
             &metrics,
             &|u, p| {
@@ -8249,13 +6773,34 @@ mod tests {
         .await
         .unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("\"tenant_id\""));
+        assert!(response_json(&response)["result"]["tools"].is_array());
+    }
+
+    /// The MCP port serves no page of its own; the dashboard is on the viz port.
+    #[tokio::test]
+    async fn the_mcp_port_serves_no_page_at_the_root() {
+        let metrics = MemoryMetrics::new().unwrap();
+        let storage = MockStorage::new();
+        let response = handle_http_request(
+            "GET",
+            "/",
+            &valid_basic_auth_headers(),
+            "",
+            &storage,
+            &metrics,
+            &valid_credentials,
+            &|| Ok(()),
+            &ShellRouteConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 404 Not Found"));
     }
 
     #[test]
     fn query_param_decodes_percent_encoding_and_plus_space() {
         let value = query_param(
-            "/workbench/api/aliases?alias_name=graph%2Fstatus%3Aok+now",
+            "/viz/api/derived_facts?alias_name=graph%2Fstatus%3Aok+now",
             "alias_name",
         )
         .unwrap();
@@ -8296,828 +6841,6 @@ mod tests {
             assert!(response.starts_with("HTTP/1.1 302 Found"));
             assert!(response.contains("Location: http://localhost:18766/viz"));
         }
-    }
-
-    #[tokio::test]
-    async fn workbench_cql_query_proxies_passthrough_results() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let response = handle_http_request(
-            "POST",
-            "/workbench/api/cql/query",
-            &headers,
-            r#"{"query":"SELECT * FROM entity_store LIMIT 3","limit":3}"#,
-            &storage,
-            &metrics,
-            &|u, p| {
-                if u == "user" && p == "pass" {
-                    Some(Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap())
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("\"source\":\"mock-cql\""));
-        assert!(response.contains("\"query\":\"SELECT * FROM entity_store LIMIT 3\""));
-    }
-
-    #[tokio::test]
-    async fn workbench_cql_query_returns_json_error_for_bad_passthrough_input() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let response = handle_http_request(
-            "POST",
-            "/workbench/api/cql/query",
-            &headers,
-            r#"{"query":"   ","limit":3}"#,
-            &storage,
-            &metrics,
-            &|u, p| {
-                if u == "user" && p == "pass" {
-                    Some(Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap())
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 400 Bad Request"));
-        assert!(response.contains("\"error\":\"query must not be empty\""));
-    }
-
-    #[tokio::test]
-    async fn workbench_cql_query_rejects_excessive_limits() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let response = handle_http_request(
-            "POST",
-            "/workbench/api/cql/query",
-            &headers,
-            r#"{"query":"SELECT * FROM entity_store LIMIT 3","limit":1001}"#,
-            &storage,
-            &metrics,
-            &|u, p| {
-                if u == "user" && p == "pass" {
-                    Some(Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap())
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 400 Bad Request"));
-        assert!(response.contains("\"error\":\"limit must be <= 1000\""));
-    }
-
-    #[tokio::test]
-    async fn workbench_judge_config_updates_runtime_state_and_redacts_token() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let session = dispatch::SessionState::default();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let validator = |u: &str, p: &str| {
-            if u == "user" && p == "pass" {
-                Some(Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap())
-            } else {
-                None
-            }
-        };
-
-        let put_response = handle_http_request_with_session(
-            "POST",
-            "/workbench/api/judge/config",
-            &headers,
-            r#"{"enabled":true,"provider":"lmstudio","base_url":"http://127.0.0.1:1234","model":"local-judge","token":"super-secret","timeout_seconds":7,"max_rerank_candidates":25}"#,
-            &storage,
-            &metrics,
-            &validator,
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-            &session,
-        )
-        .await
-        .unwrap();
-        assert!(put_response.starts_with("HTTP/1.1 200 OK"));
-        assert!(put_response.contains("\"enabled\":true"));
-        assert!(put_response.contains("\"token_configured\":true"));
-        assert!(!put_response.contains("super-secret"));
-
-        let get_response = handle_http_request_with_session(
-            "GET",
-            "/workbench/api/judge/config",
-            &headers,
-            "",
-            &storage,
-            &metrics,
-            &validator,
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-            &session,
-        )
-        .await
-        .unwrap();
-        assert!(get_response.starts_with("HTTP/1.1 200 OK"));
-        assert!(get_response.contains("\"enabled\":true"));
-        assert!(get_response.contains("\"provider\":\"lmstudio\""));
-        assert!(get_response.contains("\"base_url\":\"http://127.0.0.1:1234\""));
-        assert!(get_response.contains("\"model\":\"local-judge\""));
-        assert!(get_response.contains("\"timeout_seconds\":7"));
-        assert!(get_response.contains("\"max_rerank_candidates\":25"));
-        assert!(get_response.contains("\"token_configured\":true"));
-        assert!(!get_response.contains("super-secret"));
-    }
-
-    #[tokio::test]
-    async fn workbench_sparql_query_proxies_passthrough_results() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let response = handle_http_request(
-            "POST",
-            "/workbench/api/sparql/query",
-            &headers,
-            r#"{"query":"SELECT * WHERE { ?s ?p ?o } LIMIT 5","limit":5}"#,
-            &storage,
-            &metrics,
-            &|u, p| {
-                if u == "user" && p == "pass" {
-                    Some(Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap())
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("\"source\":\"mock-sparql\""));
-        assert!(response.contains("\"query\":\"SELECT * WHERE { ?s ?p ?o } LIMIT 5\""));
-    }
-
-    #[tokio::test]
-    async fn workbench_datalog_query_returns_derived_and_explanations() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let ctx = TenantContext {
-            tenant_id: Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
-            session_origin: "test".into(),
-        };
-        let session_id = Uuid::new_v4();
-        let a = Uuid::new_v4();
-        let b = Uuid::new_v4();
-        let c = Uuid::new_v4();
-        for edge in [
-            TypedEdge {
-                tenant_id: ctx.tenant_id,
-                session_id,
-                src_id: a,
-                edge_type: "co_occurs".into(),
-                dst_id: b,
-                weight: 1.0,
-                metadata: None,
-                created_at: jiff::Timestamp::now(),
-            },
-            TypedEdge {
-                tenant_id: ctx.tenant_id,
-                session_id,
-                src_id: b,
-                edge_type: "co_occurs".into(),
-                dst_id: c,
-                weight: 1.0,
-                metadata: None,
-                created_at: jiff::Timestamp::now(),
-            },
-        ] {
-            storage.typed_edge_put(&ctx, &edge).await.unwrap();
-        }
-        let response = handle_http_request(
-            "POST",
-            "/workbench/api/datalog/query",
-            &headers,
-            &format!(r#"{{"predicate":"related","session_id":"{session_id}"}}"#),
-            &storage,
-            &metrics,
-            &move |u, p| {
-                if u == "user" && p == "pass" {
-                    Some(ctx.tenant_id)
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("\"derived_facts\""));
-        assert!(response.contains("\"explanations\""));
-    }
-
-    #[tokio::test]
-    async fn workbench_aliases_endpoints_list_and_put_aliases() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let tenant_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let ctx = TenantContext {
-            tenant_id,
-            session_origin: "http:alice".into(),
-        };
-
-        let seeded = crate::types::AliasEntry {
-            tenant_id,
-            alias_id: Uuid::new_v4(),
-            alias_name: "graph-status".into(),
-            scope_kind: crate::types::AliasScopeKind::Global,
-            scope_ref: "*".into(),
-            canonical_tool: "query_derived".into(),
-            parameter_map: serde_json::json!({}),
-            fixed_arguments: serde_json::json!({}),
-            args_templates: serde_json::json!({}),
-            status: crate::types::ClaimStatus::Approved,
-            created_at: jiff::Timestamp::now(),
-            updated_at: jiff::Timestamp::now(),
-        };
-        storage.alias_put(&ctx, &seeded).await.unwrap();
-        storage
-            .entity_put(
-                &ctx,
-                &crate::expert_system::alias_mirror_entity(&seeded, None),
-            )
-            .await
-            .unwrap();
-
-        let get_response = handle_http_request(
-            "GET",
-            "/workbench/api/aliases?alias_name=graph-status",
-            &headers,
-            "",
-            &storage,
-            &metrics,
-            &move |u, p| {
-                if u == "user" && p == "pass" {
-                    Some(tenant_id)
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(get_response.starts_with("HTTP/1.1 200 OK"));
-        assert!(get_response.contains("\"alias_name\":\"graph-status\""));
-
-        let post_response = handle_http_request(
-            "POST",
-            "/workbench/api/aliases",
-            &headers,
-            r#"{"alias_name":"status-check","canonical_tool":"query_derived","scope_kind":"global","status":"approved"}"#,
-            &storage,
-            &metrics,
-            &move |u, p| {
-                if u == "user" && p == "pass" {
-                    Some(tenant_id)
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(post_response.starts_with("HTTP/1.1 200 OK"));
-        assert!(post_response.contains("\"alias_name\":\"status-check\""));
-    }
-
-    #[tokio::test]
-    async fn workbench_rules_endpoints_support_source_filters_and_actions() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let tenant_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let ctx = TenantContext {
-            tenant_id,
-            session_origin: "http:alice".into(),
-        };
-        let rule = crate::types::RuleEntry {
-            tenant_id,
-            rule_id: "rule-http-test".into(),
-            version: 1,
-            name: "rule-http-test".into(),
-            family: "related".into(),
-            state: crate::types::RuleState::Active,
-            rule_body: r#"related(X, Z) :- edge(X, "shortcut", Z)."#.into(),
-            rule_weight: 1.0,
-            incremental: false,
-            created_at: jiff::Timestamp::now(),
-            updated_at: jiff::Timestamp::now(),
-        };
-        storage.rule_put(&ctx, &rule).await.unwrap();
-
-        let list_response = handle_http_request(
-            "GET",
-            "/workbench/api/rules?source=registry&family=related",
-            &headers,
-            "",
-            &storage,
-            &metrics,
-            &move |u, p| {
-                if u == "user" && p == "pass" {
-                    Some(tenant_id)
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(list_response.starts_with("HTTP/1.1 200 OK"));
-        assert!(list_response.contains("\"source\":\"registry\""));
-        assert!(list_response.contains("\"family\":\"related\""));
-
-        let approve_response = handle_http_request(
-            "POST",
-            "/workbench/api/rules",
-            &headers,
-            r#"{"action":"approve","rule_id":"rule-http-test","review_note":"approved in http test"}"#,
-            &storage,
-            &metrics,
-            &move |u, p| {
-                if u == "user" && p == "pass" {
-                    Some(tenant_id)
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        // The workbench authenticates with the same HTTP Basic credentials an
-        // agent uses, so it is not a person's channel and cannot approve
-        // (t_1e3244f0). The refusal is by name, never a 200.
-        assert!(
-            !approve_response.starts_with("HTTP/1.1 200 OK"),
-            "{approve_response}"
-        );
-        assert!(
-            approve_response.contains("human_approval_required"),
-            "{approve_response}"
-        );
-        assert!(
-            storage
-                .approval_latest(&ctx, "rule", "rule-http-test")
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        let deprecate_response = handle_http_request(
-            "POST",
-            "/workbench/api/rules",
-            &headers,
-            r#"{"action":"deprecate","rule_id":"rule-http-test"}"#,
-            &storage,
-            &metrics,
-            &move |u, p| {
-                if u == "user" && p == "pass" {
-                    Some(tenant_id)
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(deprecate_response.starts_with("HTTP/1.1 200 OK"));
-        assert!(deprecate_response.contains("\"deprecated\":true"));
-    }
-
-    #[tokio::test]
-    async fn workbench_rules_endpoint_supports_registry_wildcard_listing() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let tenant_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let ctx = TenantContext {
-            tenant_id,
-            session_origin: "http:alice".into(),
-        };
-        for (rule_id, family) in [("rule-related", "related"), ("rule-reachable", "reachable")] {
-            storage
-                .rule_put(
-                    &ctx,
-                    &crate::types::RuleEntry {
-                        tenant_id,
-                        rule_id: rule_id.into(),
-                        version: 1,
-                        name: rule_id.into(),
-                        family: family.into(),
-                        state: crate::types::RuleState::Active,
-                        rule_body: format!("{family}(X, Y) :- edge(X, \"{family}\", Y)."),
-                        rule_weight: 1.0,
-                        incremental: false,
-                        created_at: jiff::Timestamp::now(),
-                        updated_at: jiff::Timestamp::now(),
-                    },
-                )
-                .await
-                .unwrap();
-        }
-
-        let response = handle_http_request(
-            "GET",
-            "/workbench/api/rules?source=registry",
-            &headers,
-            "",
-            &storage,
-            &metrics,
-            &move |u, p| {
-                if u == "user" && p == "pass" {
-                    Some(tenant_id)
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("\"rule_id\":\"rule-related\""));
-        assert!(response.contains("\"rule_id\":\"rule-reachable\""));
-    }
-
-    #[tokio::test]
-    async fn workbench_summary_reports_ready_when_storage_queries_succeed() {
-        // A serving process installed its approval mode at startup; the
-        // summary's rule count reads it.
-        crate::enhanced_security::install_single_approver_for_tests();
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let tenant_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-        let ctx = TenantContext {
-            tenant_id,
-            session_origin: "http:alice".into(),
-        };
-        let summary_session_id = Uuid::new_v4();
-        storage
-            .entity_put(
-                &ctx,
-                &crate::types::EntityEntry {
-                    tenant_id,
-                    entity_id: Uuid::new_v4(),
-                    session_id: summary_session_id,
-                    entity_name: "summary-test".into(),
-                    entity_type: "concept".into(),
-                    source_fold_id: None,
-                    context_snippet: "summary".into(),
-                    entity_embedding: None,
-                    confidence: 1.0,
-                    created_at: jiff::Timestamp::now(),
-                    state: crate::types::MemoryState::Active,
-                    description: None,
-                    description_embedding: None,
-                    tags: Vec::new(),
-                    properties: serde_json::json!({}),
-                    content_hash: None,
-                    updated_at: None,
-                    scope: crate::types::EntityScope::Session,
-                    ingested_by_session: None,
-                },
-            )
-            .await
-            .unwrap();
-        storage
-            .rule_put(
-                &ctx,
-                &crate::types::RuleEntry {
-                    tenant_id,
-                    rule_id: "summary-rule".into(),
-                    version: 1,
-                    name: "summary-rule".into(),
-                    family: "related".into(),
-                    state: crate::types::RuleState::Active,
-                    rule_body: r#"related(X, Y) :- edge(X, "related", Y)."#.into(),
-                    rule_weight: 1.0,
-                    incremental: false,
-                    created_at: jiff::Timestamp::now(),
-                    updated_at: jiff::Timestamp::now(),
-                },
-            )
-            .await
-            .unwrap();
-        let derived_facts: Vec<crate::types::DerivedFact> = (0..1_005)
-            .map(|_| crate::types::DerivedFact {
-                src_id: Uuid::new_v4().to_string(),
-                pred: "related".into(),
-                dst_id: Uuid::new_v4().to_string(),
-                confidence: 1.0,
-                rule_id: "summary-rule".into(),
-                support_count: 1,
-                provenance: Vec::new(),
-            })
-            .collect();
-        storage
-            .derived_cache_put(&ctx, "summary-derived", &derived_facts)
-            .await
-            .unwrap();
-        storage
-            .entity_put(
-                &ctx,
-                &crate::types::EntityEntry {
-                    tenant_id,
-                    entity_id: Uuid::new_v4(),
-                    session_id: summary_session_id,
-                    entity_name: "pending-approval".into(),
-                    entity_type: crate::expert_system::APPROVAL_MIRROR_ENTITY_TYPE.into(),
-                    source_fold_id: None,
-                    context_snippet: "approval".into(),
-                    entity_embedding: None,
-                    confidence: 1.0,
-                    created_at: jiff::Timestamp::now(),
-                    state: crate::types::MemoryState::Active,
-                    description: None,
-                    description_embedding: None,
-                    tags: Vec::new(),
-                    properties: serde_json::json!({
-                        "decision": crate::types::ApprovalDecision::Proposed.to_string()
-                    }),
-                    content_hash: None,
-                    updated_at: None,
-                    scope: crate::types::EntityScope::Session,
-                    ingested_by_session: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        let response = handle_http_request(
-            "GET",
-            &format!("/workbench/api/summary?session_id={summary_session_id}"),
-            &headers,
-            "",
-            &storage,
-            &metrics,
-            &move |u, p| {
-                if u == "user" && p == "pass" {
-                    Some(tenant_id)
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("\"status\":\"ready\""));
-        assert!(response.contains("\"node_count\":2"));
-        assert!(response.contains("\"node_count_scope\":\"session\""));
-        assert!(response.contains("\"derived_fact_count\":1005"));
-        assert!(response.contains("\"pending_approvals\":1"));
-        assert!(response.contains(&format!(
-            "\"rule_count\":{}",
-            crate::datalog::builtin_rules().len()
-        )));
-
-        let degraded_response = handle_http_request(
-            "GET",
-            "/workbench/api/summary",
-            &headers,
-            "",
-            &storage,
-            &metrics,
-            &move |u, p| {
-                if u == "user" && p == "pass" {
-                    Some(tenant_id)
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(degraded_response.starts_with("HTTP/1.1 200 OK"));
-        assert!(degraded_response.contains("\"status\":\"ready\""));
-        assert!(degraded_response.contains("\"node_count\":2"));
-        assert!(degraded_response.contains("\"node_count_scope\":\"all\""));
-        assert!(degraded_response.contains("\"derived_fact_count\":1005"));
-        assert!(degraded_response.contains("\"pending_approvals\":1"));
-    }
-
-    #[test]
-    fn workbench_summary_avoids_broad_entity_and_derived_cache_scans() {
-        let source = include_str!("http.rs");
-        let helper_start = source
-            .find("async fn handle_workbench_summary_request")
-            .expect("workbench summary helper must exist");
-        let helper_tail = &source[helper_start..];
-        let helper_end = helper_tail
-            .find("async fn handle_operator_request")
-            .unwrap_or(helper_tail.len());
-        let route_source = &helper_tail[..helper_end];
-
-        assert!(
-            !route_source.contains("entity_list_all(ctx)"),
-            "workbench summary must not materialize all entities for counts or approval mirrors"
-        );
-        assert!(
-            !route_source.contains("derived_cache_list_all(ctx, 100_000)"),
-            "workbench summary must not materialize a huge derived-cache sample for a count"
-        );
-        assert!(
-            !route_source.contains("WORKBENCH_SUMMARY_"),
-            "workbench summary must not use capped samples for counts"
-        );
-        assert!(
-            route_source.contains("entity_count("),
-            "workbench summary should use an aggregate entity count path"
-        );
-        assert!(
-            route_source.contains("entity_count_matching("),
-            "workbench summary should count matching approval mirrors without materializing them"
-        );
-        assert!(
-            route_source.contains("derived_cache_count("),
-            "workbench summary should use the storage count path for derived-cache rows"
-        );
-        assert!(
-            route_source.contains("tokio::join!"),
-            "workbench summary should run independent exact counts concurrently"
-        );
-    }
-
-    #[tokio::test]
-    async fn workbench_list_endpoints_propagate_entity_scan_errors() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        *storage.force_entity_list_all_error.lock().await =
-            Some("entity list backpressure: row cap exceeded".to_string());
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let tenant_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-
-        for path in ["/workbench/api/approvals", "/workbench/api/aliases"] {
-            let response = handle_http_request(
-                "GET",
-                path,
-                &headers,
-                "",
-                &storage,
-                &metrics,
-                &move |u, p| {
-                    if u == "user" && p == "pass" {
-                        Some(tenant_id)
-                    } else {
-                        None
-                    }
-                },
-                &|| Ok(()),
-                &ShellRouteConfig::default(),
-            )
-            .await
-            .unwrap();
-
-            assert!(
-                response.starts_with("HTTP/1.1 502 Bad Gateway"),
-                "{path} must fail loudly on storage scan errors, got: {response}"
-            );
-            assert!(
-                response.contains("entity list backpressure"),
-                "{path} response must preserve the storage error, got: {response}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn workbench_explanations_endpoint_returns_explicit_drilldown() {
-        let metrics = MemoryMetrics::new().unwrap();
-        let storage = MockStorage::new();
-        let headers = vec![(
-            "Authorization".to_string(),
-            "Basic dXNlcjpwYXNz".to_string(),
-        )];
-        let ctx = TenantContext {
-            tenant_id: Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
-            session_origin: "test".into(),
-        };
-        let session_id = Uuid::new_v4();
-        let a = Uuid::new_v4();
-        let b = Uuid::new_v4();
-        let c = Uuid::new_v4();
-        for edge in [
-            TypedEdge {
-                tenant_id: ctx.tenant_id,
-                session_id,
-                src_id: a,
-                edge_type: "co_occurs".into(),
-                dst_id: b,
-                weight: 1.0,
-                metadata: None,
-                created_at: jiff::Timestamp::now(),
-            },
-            TypedEdge {
-                tenant_id: ctx.tenant_id,
-                session_id,
-                src_id: b,
-                edge_type: "co_occurs".into(),
-                dst_id: c,
-                weight: 1.0,
-                metadata: None,
-                created_at: jiff::Timestamp::now(),
-            },
-        ] {
-            storage.typed_edge_put(&ctx, &edge).await.unwrap();
-        }
-        let response = handle_http_request(
-            "POST",
-            "/workbench/api/explanations/query",
-            &headers,
-            &format!(
-                r#"{{"predicate":"related","session_id":"{session_id}","src_id":"{a}","dst_id":"{c}","limit":8}}"#
-            ),
-            &storage,
-            &metrics,
-            &move |u, p| {
-                if u == "user" && p == "pass" {
-                    Some(ctx.tenant_id)
-                } else {
-                    None
-                }
-            },
-            &|| Ok(()),
-            &ShellRouteConfig::default(),
-        )
-        .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("\"predicate\":\"related\""));
-        assert!(response.contains("\"explanations\""));
-        assert!(response.contains("\"support_chain\""));
     }
 
     #[tokio::test]

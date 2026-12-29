@@ -870,7 +870,6 @@ async fn audit_forget(
             .join(","),
         session_id: Uuid::nil(),
         created_at: now,
-        actor: None,
     };
     storage.audit_put(ctx, &audit).await
 }

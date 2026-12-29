@@ -3,7 +3,7 @@
 //! ferrosa-memory PoC for the multi-repo config-robustness initiative. Generates
 //! config TOML across the FULL value domain for the ENTIRE config surface —
 //! every `[section]` of `Config` (`[server]`, `[ferrosa]`, `[viz]`, `[memory]`,
-//! `[embeddings]`, `[security]`, `[routing]`, `[graph]`, `[sparql]`, `[rmh]`,
+//! `[embeddings]`, `[security]`, `[routing]`, `[graph]`, `[rmh]`,
 //! `[datalog]`, `[promotion]`, `[enrich]`, `[judge]`, `[retrieval]`, `[search]`,
 //! `[forget]`) — and asserts the **no-panic invariant**: `parse_config` and the
 //! validators must never panic, abort, or hang on any legal value — a clean
@@ -19,15 +19,13 @@
 //! NOTE: each per-section strategy is kept to ≤10 generated values, and the
 //! sections are batched into a few intermediate group strategies so no single
 //! tuple proptest constructs is wide (a ~28-value flat tuple overflowed the
-//! debug-build stack *during generation*). Even so, combining all 17 sections
+//! debug-build stack *during generation*). Even so, combining all 16 sections
 //! into one value tree is deep enough that the default test-thread stack
 //! overflows while building it, so the runner is driven explicitly on a
 //! dedicated thread with an enlarged stack (see `config_parse_and_validate_never_panic`).
 //! Both measures only buy generation headroom — neither narrows the value domain.
 
-use ferrosa_memory_core::config::{
-    parse_config, validate_shared_http_config, validate_tenant_connection_path,
-};
+use ferrosa_memory_core::config::{parse_config, validate_shared_http_config};
 use proptest::prelude::*;
 use toml::Value;
 
@@ -245,19 +243,6 @@ prop_compose! {
 }
 
 prop_compose! {
-    /// Full-domain `[sparql]` section.
-    fn sparql_section()(
-        enabled in any::<bool>(),
-        http_url in arb_str(),
-    ) -> toml::Table {
-        let mut t = toml::Table::new();
-        t.insert("enabled".into(), Value::Boolean(enabled));
-        t.insert("http_url".into(), Value::String(http_url));
-        t
-    }
-}
-
-prop_compose! {
     /// First half of the full-domain `[rmh]` section. `RmhConfig` has 12 fields;
     /// the per-block ≤10-param cap means we split it across two compose fns whose
     /// tables are merged in `rmh_section()`.
@@ -442,7 +427,7 @@ prop_compose! {
 }
 
 // Intermediate strategies grouping 3–4 sections each. proptest builds one tuple
-// per `proptest!` block; combining all ~17 sections in one flat tuple overflows
+// per `proptest!` block; combining all ~16 sections in one flat tuple overflows
 // the debug-build stack during generation, so we batch them into a handful of
 // `(String, Value)` vecs and merge those in the test body — keeping every
 // generated tuple narrow.
@@ -480,13 +465,11 @@ prop_compose! {
 
 prop_compose! {
     fn group_inference()(
-        sparql in sparql_section(),
         rmh in rmh_section(),
         datalog in datalog_section(),
         promotion in promotion_section(),
     ) -> Vec<(String, Value)> {
         vec![
-            ("sparql".into(), Value::Table(sparql)),
             ("rmh".into(), Value::Table(rmh)),
             ("datalog".into(), Value::Table(datalog)),
             ("promotion".into(), Value::Table(promotion)),
@@ -518,7 +501,7 @@ prop_compose! {
 fn run_no_panic_property() -> Result<(), String> {
     use proptest::test_runner::{Config as PtConfig, TestRunner};
 
-    // All 17 sections combined into one value tree. proptest builds the strategy
+    // All 16 sections combined into one value tree. proptest builds the strategy
     // value tree recursively; with this many sections the default test-thread
     // stack overflows *during generation* (uncatchable SIGABRT, no shrink). The
     // remedy is more stack, supplied by the spawned thread in the test below —
@@ -553,7 +536,6 @@ fn run_no_panic_property() -> Result<(), String> {
             // The invariant under test: none of these may panic on any legal value.
             if let Ok(cfg) = parse_config(&toml_str) {
                 let _ = validate_shared_http_config(&cfg);
-                let _ = validate_tenant_connection_path(&cfg);
             }
             Ok(())
         })

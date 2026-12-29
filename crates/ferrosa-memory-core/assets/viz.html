@@ -324,39 +324,6 @@
     min-width: 180px;
   }
 
-  .top-nav {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    flex: 1;
-  }
-
-  .top-nav a {
-    padding: 8px 12px;
-    border-radius: var(--radius-pill);
-    border: 1px solid transparent;
-    color: var(--muted);
-    text-decoration: none;
-    font-size: 0.9rem;
-    font-weight: 600;
-    transition: 0.18s ease;
-    white-space: nowrap;
-  }
-
-  .top-nav a:hover {
-    color: var(--text);
-    border-color: var(--divider);
-    background: var(--film);
-  }
-
-  .top-nav a.active {
-    color: var(--accent);
-    background: linear-gradient(110deg, var(--primary-soft), var(--accent-soft));
-    border-color: var(--accent);
-  }
-
   .topbar-chip {
     padding: 7px 12px;
     border-radius: var(--radius-pill);
@@ -1112,11 +1079,6 @@
 
     .shell-brand {
       min-width: 0;
-      width: 100%;
-    }
-
-    .top-nav {
-      justify-content: flex-start;
       width: 100%;
     }
 
@@ -1898,15 +1860,6 @@
         <span>Knowledge Graph Console</span>
       </div>
     </div>
-    <nav class="top-nav" aria-label="Primary">
-      <a data-shell-nav="home" href="/#home">Home</a>
-      <a data-shell-nav="viz" href="/viz" class="active">Viz</a>
-      <a data-shell-nav="cql" href="/#cql">CQL Explorer</a>
-      <a data-shell-nav="sparql" href="/#sparql">SPARQL Explorer</a>
-      <a data-shell-nav="datalog" href="/#datalog">Datalog Explorer</a>
-      <a data-shell-nav="rules" href="/#rules">Rules</a>
-      <a data-shell-nav="approvals" href="/#approvals">Approvals / Explanations</a>
-    </nav>
     <div class="topbar-meta">
       <span class="topbar-chip">Tenant graph, live operator view</span>
     </div>
@@ -2131,33 +2084,10 @@
 </div>
 
 <script>
-window.__FMEM_WORKBENCH_SCHEME__ = '@@FMEM_WORKBENCH_SCHEME@@';
-window.__FMEM_WORKBENCH_PORT__ = @@FMEM_WORKBENCH_PORT@@;
 window.__FMEM_VIZ_SCHEME__ = '@@FMEM_VIZ_SCHEME@@';
 window.__FMEM_VIZ_PORT__ = @@FMEM_VIZ_PORT@@;
 window._totalNodes = window._totalNodes || 0;
 window._totalEdges = window._totalEdges || 0;
-function configureShellNav() {
-  const workbenchScheme = window.__FMEM_WORKBENCH_SCHEME__ || location.protocol.replace(':', '');
-  const workbenchPort = Number(window.__FMEM_WORKBENCH_PORT__ || 0);
-  const workbenchOrigin = workbenchPort > 0
-    ? `${workbenchScheme}://${location.hostname}:${workbenchPort}`
-    : location.origin;
-  const routes = {
-    home: `${workbenchOrigin}/#home`,
-    viz: `${location.origin}/viz`,
-    cql: `${workbenchOrigin}/#cql`,
-    sparql: `${workbenchOrigin}/#sparql`,
-    datalog: `${workbenchOrigin}/#datalog`,
-    rules: `${workbenchOrigin}/#rules`,
-    approvals: `${workbenchOrigin}/#approvals`,
-  };
-  document.querySelectorAll('[data-shell-nav]').forEach((link) => {
-    const route = routes[link.dataset.shellNav];
-    if (route) link.href = route;
-  });
-}
-
 function syncShellMetrics() {
   const header = document.getElementById('header');
   if (!header) return;
@@ -4010,14 +3940,13 @@ document.getElementById('btn-enrich-run').addEventListener('click', () => {
   const status = document.getElementById('enrich-status');
   localStorage.setItem('fmem-llm-url', document.getElementById('llm-url').value.trim());
   localStorage.setItem('fmem-llm-model', document.getElementById('llm-model').value);
-  status.textContent = 'Saved current LLM settings for enrichment runs. Use the operator workbench while viz-side execution is pending.';
+  status.textContent = 'Saved current LLM settings for enrichment runs. This page cannot start a run yet; call the enrich tool from an MCP client.';
 });
 
 // === Initialize panels ===
 searchResultsEl.innerHTML = '<div class="search-empty">Type to search...</div>';
 
 // === Start ===
-configureShellNav();
 syncShellMetrics();
 window.addEventListener('resize', syncShellMetrics);
 connect();

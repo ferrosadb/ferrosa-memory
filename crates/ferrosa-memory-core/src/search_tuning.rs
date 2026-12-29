@@ -63,15 +63,6 @@ pub fn patched(current: &SearchConfig, patch: &Value) -> Result<SearchConfig> {
 /// settings on restart. The current search mutex also serializes concurrent edits.
 pub async fn update(session: &SessionState, patch: &Value, persist: bool) -> Result<SearchConfig> {
     let _edit = session.config_edits.lock().await;
-    update_locked(session, patch, persist).await
-}
-
-/// The workbench holds config_edits while changing judge/retrieval/forget too.
-pub(crate) async fn update_locked(
-    session: &SessionState,
-    patch: &Value,
-    persist: bool,
-) -> Result<SearchConfig> {
     let judge = session.judge_config.lock().await.clone();
     let forget = session.forget.lock().await.clone();
     let retrieval = crate::config::RetrievalConfig {

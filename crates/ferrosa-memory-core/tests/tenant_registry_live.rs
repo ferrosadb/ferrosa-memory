@@ -1,12 +1,12 @@
 // Intentionally uses the scylla LegacySession API, like the other live tests.
 #![allow(deprecated)]
-//! The tenant registry against a real Ferrosa node (enterprise memory tenants,
-//! M1).
+//! The tenant registry against a real Ferrosa node (migrations 73 and
+//! 74).
 //!
 //! The unit tests run the registry logic against MockStorage. This checks the
 //! part only Ferrosa can answer: that migration 73 applies, that
-//! `INSERT … IF NOT EXISTS` really refuses to overwrite (adoption and the
-//! gateway's registration both depend on it), and that a row this build cannot
+//! `INSERT … IF NOT EXISTS` really refuses to overwrite (adoption
+//! depends on it), and that a row this build cannot
 //! classify is an error rather than a default.
 //!
 //! Run:
@@ -78,7 +78,7 @@ mod needs_cluster {
         let tenant = Uuid::new_v4();
 
         let first = registry
-            .insert_if_absent(&registration(tenant, TenantKind::Org, "gateway:registrar"))
+            .insert_if_absent(&registration(tenant, TenantKind::Org, "test:registrar"))
             .await
             .unwrap();
         assert!(first.applied);
@@ -159,8 +159,8 @@ mod needs_cluster {
             "re-applying the additive migration must not touch existing rows"
         );
 
-        // M2: v73 -> v74 adds the audit actor columns; the gateway's actor audit
-        // insert then writes, and an old-shape row stays readable.
+        // v73 -> v74 adds the audit actor columns, and an old-shape row stays
+        // readable.
         session
             .query_unpaged(
                 format!(
@@ -188,26 +188,6 @@ mod needs_cluster {
             .await
             .expect("v73 -> v74 must apply");
         assert_eq!(applied, 1, "exactly migration 74 is pending at v73");
-        session
-            .query_unpaged(
-                ferrosa_memory_core::cql_storage::audit_put_with_actor_query(&keyspace),
-                (
-                    tenant,
-                    Uuid::new_v4(),
-                    "gateway:tools/call:ingest".to_string(),
-                    "mcp_request".to_string(),
-                    Uuid::new_v4().to_string(),
-                    Uuid::nil(),
-                    CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
-                    format!("account:{}", Uuid::new_v4()),
-                    Some("dev-1".to_string()),
-                    "user".to_string(),
-                    Uuid::new_v4(),
-                    "gateway:ent-1".to_string(),
-                ),
-            )
-            .await
-            .expect("the actor audit insert must match migration 74's columns");
         let rows = session
             .query_unpaged(
                 format!("SELECT actor_sub FROM {keyspace}.audit_log WHERE tenant_id = ?"),
@@ -218,57 +198,8 @@ mod needs_cluster {
             .rows_or_empty();
         assert_eq!(
             rows.len(),
-            2,
-            "both the old row and the actor row are there"
-        );
-    }
-
-    /// M2: the only kind change — `legacy` to the control plane's kind — is a
-    /// conditional update that cannot overwrite a real kind.
-    #[tokio::test]
-    async fn only_a_legacy_kind_is_promoted() {
-        let test = TestClusterConfig::from_env_or_panic();
-        let (session, keyspace) = fresh_keyspace(&test).await;
-        let registry = CqlTenantRegistry::new(session, keyspace);
-        let (adopted, org) = (Uuid::new_v4(), Uuid::new_v4());
-        registry
-            .insert_if_absent(&registration(
-                adopted,
-                TenantKind::Legacy,
-                "auth-file-adoption:v1",
-            ))
-            .await
-            .unwrap();
-        registry
-            .insert_if_absent(&registration(org, TenantKind::Org, "gateway"))
-            .await
-            .unwrap();
-
-        assert!(
-            registry
-                .promote_legacy(adopted, TenantKind::Org)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            registry.get(adopted).await.unwrap().unwrap().kind,
-            TenantKind::Org
-        );
-        assert!(
-            !registry
-                .promote_legacy(adopted, TenantKind::Group)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !registry
-                .promote_legacy(org, TenantKind::Personal)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            registry.get(org).await.unwrap().unwrap().kind,
-            TenantKind::Org
+            1,
+            "the row written before migration 74 is still there"
         );
     }
 

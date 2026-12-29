@@ -795,14 +795,6 @@ fn resolve_configuration(sources: &Sources, gaps: &mut Vec<String>) -> Configura
                 "http_url",
                 "http://localhost:7474",
             );
-            push(&mut memory, Some(doc), "sparql", "enabled", "false");
-            push(
-                &mut memory,
-                Some(doc),
-                "sparql",
-                "http_url",
-                crate::config::DEFAULT_FERROSA_SPARQL_HTTP_URL,
-            );
 
             // Credentials: presence and length, never content. There is no field
             // in `Presence` for a value, so a password cannot be printed here even

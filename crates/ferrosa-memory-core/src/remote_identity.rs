@@ -65,11 +65,10 @@ impl fmt::Display for ContentHash {
     }
 }
 
-/// Stable lowercase SHA-256 fingerprint for a device public signing key.
+/// Stable lowercase SHA-256 fingerprint for a public signing key.
 ///
-/// The full 64-character digest deliberately matches the gateway device-key
-/// registry. Truncating it would make a locally generated identity impossible
-/// to vouch through the live signaling service.
+/// The full 64-character digest, never truncated: a peer that stored the
+/// fingerprint compares it whole.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PublicKeyFingerprint(pub String);
@@ -122,22 +121,6 @@ impl InstanceSigningIdentity {
         }
     }
 
-    /// Rebuild an identity from its 32-byte Ed25519 secret (MAAS-T-36 device
-    /// key files). The caller owns secret-material hygiene; this type still
-    /// never serializes the secret itself.
-    pub fn from_secret_bytes(instance_id: InstanceId, secret: [u8; 32]) -> Self {
-        Self {
-            instance_id,
-            signing_key: SigningKey::from_bytes(&secret),
-        }
-    }
-
-    /// Export the 32-byte Ed25519 secret (for writing a device key file at
-    /// keygen time ONLY — never log or transmit this).
-    pub fn secret_bytes(&self) -> [u8; 32] {
-        self.signing_key.to_bytes()
-    }
-
     pub fn public_identity(&self) -> InstancePublicIdentity {
         let verifying_key = self.signing_key.verifying_key();
         InstancePublicIdentity {
@@ -164,14 +147,6 @@ impl InstanceSigningIdentity {
             signature: SignatureBytes(signature.to_bytes().to_vec()),
             received: None,
         })
-    }
-
-    /// Sign an externally specified byte contract without serializing it.
-    ///
-    /// Enrollment approval uses a gateway-owned, versioned UTF-8 message
-    /// rather than the canonical-JSON envelope used by memory payloads.
-    pub fn sign_bytes(&self, payload: &[u8]) -> SignatureBytes {
-        SignatureBytes(self.signing_key.sign(payload).to_bytes().to_vec())
     }
 }
 
@@ -440,24 +415,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn raw_byte_signature_verifies_against_public_identity() {
-        let identity = InstanceSigningIdentity::generate(InstanceId::new());
-        let message = b"maas-device-approval:v1:account:fingerprint";
-        let signature = identity.sign_bytes(message);
-        let public = identity.public_identity();
-        let verifying_key = VerifyingKey::from_bytes(
-            public
-                .public_key
-                .as_slice()
-                .try_into()
-                .expect("32-byte key"),
-        )
-        .expect("valid key");
-        let signature = Signature::from_slice(&signature.0).expect("64-byte signature");
-        assert!(verifying_key.verify(message, &signature).is_ok());
-    }
-
-    #[test]
     fn instance_id_serializes_and_deserializes() {
         let id = InstanceId::new();
         let encoded = serde_json::to_string(&id).unwrap();
@@ -477,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn device_fingerprint_matches_gateway_registry_shape() {
+    fn a_fingerprint_is_the_whole_digest_of_the_public_key() {
         let signer = InstanceSigningIdentity::generate(InstanceId::new());
         let public = signer.public_identity();
         let expected = ContentHash::sha256_bytes(&public.public_key);

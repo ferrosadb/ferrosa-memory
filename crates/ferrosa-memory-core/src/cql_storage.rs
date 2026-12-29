@@ -226,17 +226,6 @@ fn consolidation_renew_query(keyspace: &str) -> String {
     )
 }
 
-/// The audit insert for a gateway request, with the actor columns of
-/// migration 74.
-pub fn audit_put_with_actor_query(keyspace: &str) -> String {
-    format!(
-        "INSERT INTO {keyspace}.audit_log \
-         (tenant_id, audit_id, operation, target_table, target_id, session_id, created_at, \
-          actor_sub, actor_device, actor_act, assertion_jti, assertion_iss) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    )
-}
-
 /// Build a `ColMap` from a slice of `ColumnSpec`s.
 pub fn build_col_map(specs: &[scylla::frame::response::result::ColumnSpec<'_>]) -> ColMap {
     specs
@@ -562,7 +551,7 @@ const DEFAULT_ENTITY_TYPE_SEEDS: &[(&str, &str)] = &[
     ),
     (
         "note",
-        "A short free-form note captured on a device or agent, stored as a global-scope entity.",
+        "A short free-form note from a person or an agent, stored as a global-scope entity.",
     ),
     (
         "section",
@@ -2807,152 +2796,6 @@ impl CqlStorage {
         share_typed_session(&self.session)
     }
 
-    /// Persist an owner-authoritative note share without copying live note
-    /// content. The JSON envelope contains only the share policy and an owner
-    /// account id; frozen summaries are explicit content selected by the owner.
-    pub async fn note_share_put(
-        &self,
-        owner_account_id: Uuid,
-        share: &crate::note_share::NoteShare,
-    ) -> anyhow::Result<()> {
-        let mut share_json = serde_json::to_value(share)?;
-        // A transport reservation is process-local. Persisting it across a
-        // restart would strand a read budget forever, so durable recovery
-        // always starts with an empty in-flight set.
-        share_json["in_flight_reads"] = serde_json::json!([]);
-        let payload = serde_json::json!({
-            "owner_account_id": owner_account_id,
-            "share": share_json,
-        });
-        let query = format!(
-            "INSERT INTO {}.note_share_entitlements (share_id, owner_account_id, note_id, recipient_account_id, entitlement_json, expires_at, revoked) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            self.keyspace
-        );
-        self.session
-            .query_unpaged(
-                query,
-                (
-                    share.share_id,
-                    owner_account_id,
-                    share.note_id,
-                    share.recipient_account_id,
-                    serde_json::to_string(&payload)?,
-                    CqlTimestamp(share.policy.expires_at.as_millisecond()),
-                    false,
-                ),
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// Load one share policy from the owner server. Read counters are kept in
-    /// the dedicated counter table so Cassandra's counter restrictions cannot
-    /// mix with ordinary entitlement columns.
-    pub async fn note_share_get(
-        &self,
-        share_id: Uuid,
-    ) -> anyhow::Result<Option<(Uuid, crate::note_share::NoteShare)>> {
-        let query = format!(
-            "SELECT owner_account_id, entitlement_json, revoked FROM {}.note_share_entitlements WHERE share_id = ?",
-            self.keyspace
-        );
-        let result = self.session.query_unpaged(query, (share_id,)).await?;
-        let map = build_col_map(result.col_specs());
-        let rows = result.rows_or_empty();
-        let Some(row) = rows.first() else {
-            return Ok(None);
-        };
-        let owner = cql_get::<Uuid>(row, &map, "owner_account_id")?;
-        let encoded = cql_get::<String>(row, &map, "entitlement_json")?;
-        let revoked = cql_get::<bool>(row, &map, "revoked").unwrap_or(false);
-        let payload: serde_json::Value = serde_json::from_str(&encoded)?;
-        let share: crate::note_share::NoteShare = serde_json::from_value(
-            payload
-                .get("share")
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("note-share payload missing share"))?,
-        )?;
-        let counter_query = format!(
-            "SELECT successful_reads FROM {}.note_share_read_counters WHERE share_id = ?",
-            self.keyspace
-        );
-        let counter_result = self
-            .session
-            .query_unpaged(counter_query, (share_id,))
-            .await?;
-        let counter_map = build_col_map(counter_result.col_specs());
-        let successful_reads = counter_result
-            .rows_or_empty()
-            .first()
-            .and_then(|row| cql_get::<i64>(row, &counter_map, "successful_reads").ok())
-            .unwrap_or(0)
-            .clamp(0, u32::MAX as i64) as u32;
-        let mut share = share;
-        if revoked {
-            share.revoke();
-        }
-        share.restore_successful_reads(successful_reads);
-        Ok(Some((owner, share)))
-    }
-
-    /// Append an auditable read result and increment the durable success
-    /// counter only after content delivery succeeds.
-    pub async fn note_share_record_read(
-        &self,
-        share_id: Uuid,
-        recipient_account_id: Uuid,
-        result: &str,
-    ) -> anyhow::Result<()> {
-        let event_id = CqlTimeuuid::from(Uuid::new_v4());
-        let audit = format!(
-            "INSERT INTO {}.note_share_audit (share_id, occurred_at, event_id, recipient_account_id, result) VALUES (?, ?, ?, ?, ?)",
-            self.keyspace
-        );
-        self.session
-            .query_unpaged(
-                audit,
-                (
-                    share_id,
-                    CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
-                    event_id,
-                    recipient_account_id,
-                    result,
-                ),
-            )
-            .await?;
-        if result == "success" {
-            let counter = format!(
-                "UPDATE {}.note_share_read_counters SET successful_reads = successful_reads + 1 WHERE share_id = ?",
-                self.keyspace
-            );
-            self.session.query_unpaged(counter, (share_id,)).await?;
-        }
-        Ok(())
-    }
-
-    /// Mark a share revoked atomically on the owner server. A revoked share
-    /// remains in the table for audit/replay; reads fail closed in the ledger.
-    pub async fn note_share_revoke(
-        &self,
-        share_id: Uuid,
-        owner_account_id: Uuid,
-    ) -> anyhow::Result<bool> {
-        let query = format!(
-            "UPDATE {}.note_share_entitlements SET revoked = true WHERE share_id = ? IF owner_account_id = ? AND revoked = false",
-            self.keyspace
-        );
-        let result = self
-            .session
-            .query_unpaged(query, (share_id, owner_account_id))
-            .await?;
-        let map = build_col_map(result.col_specs());
-        let rows = result.rows_or_empty();
-        let Some(row) = rows.first() else {
-            return Ok(false);
-        };
-        Ok(cql_get::<bool>(row, &map, "[applied]").unwrap_or(false))
-    }
-
     /// Load entity types from the type registry table.
     /// Returns the default set if the table doesn't exist or is empty.
     pub async fn load_entity_types(&self) -> Vec<String> {
@@ -3477,10 +3320,6 @@ impl CqlStorage {
 }
 
 impl Storage for CqlStorage {
-    fn note_share_persistence_enabled(&self) -> bool {
-        true
-    }
-
     async fn application_revision_get(
         &self,
         ctx: &TenantContext,
@@ -3729,39 +3568,6 @@ impl Storage for CqlStorage {
         Ok(ApplicationRevisionAppendResult::Appended { revision })
     }
 
-    async fn note_share_persist(
-        &self,
-        owner_account_id: Uuid,
-        share: &crate::note_share::NoteShare,
-    ) -> anyhow::Result<()> {
-        self.note_share_put(owner_account_id, share).await
-    }
-
-    async fn note_share_load(
-        &self,
-        share_id: Uuid,
-    ) -> anyhow::Result<Option<(Uuid, crate::note_share::NoteShare)>> {
-        self.note_share_get(share_id).await
-    }
-
-    async fn note_share_audit_read(
-        &self,
-        share_id: Uuid,
-        recipient_account_id: Uuid,
-        result: &str,
-    ) -> anyhow::Result<()> {
-        self.note_share_record_read(share_id, recipient_account_id, result)
-            .await
-    }
-
-    async fn note_share_revoke_durable(
-        &self,
-        share_id: Uuid,
-        owner_account_id: Uuid,
-    ) -> anyhow::Result<bool> {
-        self.note_share_revoke(share_id, owner_account_id).await
-    }
-
     async fn tenant_registry_insert_if_absent(
         &self,
         entry: &crate::tenant_registry::TenantRegistration,
@@ -3788,14 +3594,6 @@ impl Storage for CqlStorage {
         page_size: usize,
     ) -> anyhow::Result<crate::tenant_registry::RegistryPage> {
         self.tenant_registry().page(cursor, page_size).await
-    }
-
-    async fn tenant_registry_promote_legacy(
-        &self,
-        tenant_id: Uuid,
-        to: crate::tenant_registry::TenantKind,
-    ) -> anyhow::Result<bool> {
-        self.tenant_registry().promote_legacy(tenant_id, to).await
     }
 
     async fn tenant_registry_mark_adoption(
@@ -5753,57 +5551,6 @@ impl Storage for CqlStorage {
             std::future::ready(entry)
         });
         crate::storage::scan_rows_for_text(rows, &tokens, cap, budget).await
-    }
-
-    async fn entity_session_counts(
-        &self,
-        ctx: &TenantContext,
-        budget: crate::storage::TextScanBudget,
-    ) -> anyhow::Result<crate::storage::SessionCountScan> {
-        use futures_util::StreamExt;
-        // One uuid column per row, paged: the discovery reads the tenant once
-        // per process and must not pull snippets or vectors to do it.
-        let cql = format!(
-            "SELECT session_id FROM {}.entity_store WHERE tenant_id = ? ALLOW FILTERING",
-            self.keyspace
-        );
-        let mut scan = crate::storage::SessionCountScan::default();
-        let mut iter = match tokio::time::timeout_at(
-            budget.deadline,
-            self.session.query_iter(cql, (ctx.tenant_id,)),
-        )
-        .await
-        {
-            Ok(iter) => iter?,
-            Err(_) => {
-                scan.stopped = Some(crate::storage::TextScanStop::Deadline);
-                return Ok(scan);
-            }
-        };
-        let col_map = build_col_map(iter.get_column_specs());
-        loop {
-            if scan.rows_scanned >= budget.max_rows {
-                scan.stopped = Some(crate::storage::TextScanStop::RowBudget);
-                break;
-            }
-            let next = match tokio::time::timeout_at(budget.deadline, iter.next()).await {
-                Ok(next) => next,
-                Err(_) => {
-                    scan.stopped = Some(crate::storage::TextScanStop::Deadline);
-                    break;
-                }
-            };
-            let Some(row) = next else {
-                break;
-            };
-            let row = row?;
-            scan.rows_scanned += 1;
-            let session_id = cql_get::<Uuid>(&row, &col_map, "session_id").map_err(|e| {
-                anyhow::anyhow!("entity_session_counts: row without a readable session_id: {e}")
-            })?;
-            *scan.counts.entry(session_id).or_insert(0) += 1;
-        }
-        Ok(scan)
     }
 
     async fn entity_session_partitions(
@@ -8217,32 +7964,6 @@ impl Storage for CqlStorage {
     // --- Audit log operations ---
 
     async fn audit_put(&self, ctx: &TenantContext, entry: &AuditEntry) -> anyhow::Result<()> {
-        // A gateway request's row carries its actor (migration 74). Unprepared,
-        // so the prepared-statement set every connection builds does not depend
-        // on columns a not-yet-migrated keyspace lacks.
-        if let Some(actor) = &entry.actor {
-            #[allow(deprecated)]
-            self.session
-                .query_unpaged(
-                    audit_put_with_actor_query(&self.keyspace),
-                    (
-                        ctx.tenant_id,
-                        entry.audit_id,
-                        entry.operation.clone(),
-                        entry.target_table.clone(),
-                        entry.target_id.clone(),
-                        entry.session_id,
-                        CqlTimestamp(entry.created_at.as_millisecond()),
-                        actor.sub.clone(),
-                        actor.device.clone(),
-                        actor.act.clone(),
-                        actor.assertion_jti,
-                        actor.assertion_iss.clone(),
-                    ),
-                )
-                .await?;
-            return Ok(());
-        }
         self.session
             .execute_unpaged(
                 &self.stmts.audit_put,

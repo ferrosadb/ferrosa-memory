@@ -1011,50 +1011,6 @@ fn entity_tools() -> &'static [ToolFactory] {
         },
         |_types: &Value| {
             ToolDef {
-                name: "note_share_create".into(),
-                description: "Create an owner-authoritative, read-only note share. The recipient account is bound at creation; shares default to seven days and cannot be re-shared. Only a frozen summary is copied; live notes stay on the owner server.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "note_id": { "type": "string" },
-                        "recipient_account_id": { "type": "string" },
-                        "expires_at": { "type": "string", "format": "date-time" },
-                        "successful_read_limit": { "type": "integer", "minimum": 1 },
-                        "frozen_summary": { "type": "string", "maxLength": 65536 }
-                    },
-                    "required": ["note_id", "recipient_account_id"]
-                }),
-            }
-        },
-        |_types: &Value| {
-            ToolDef {
-                name: "note_share_read".into(),
-                description: "Read a note through an accepted share. Authorization, expiry, revocation, and the successful-read budget are checked on the owner server; a budget is consumed only after the content is delivered.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "share_id": { "type": "string" },
-                        "session_id": { "type": "string" },
-                        "entitlement": { "type": "object", "description": "Owner-signed NoteShareEntitlement envelope returned after activation acceptance" },
-                        "owner_public_identity": { "type": "object", "description": "Owner instance public identity used to verify the entitlement" }
-                    },
-                    "required": ["share_id"]
-                }),
-            }
-        },
-        |_types: &Value| {
-            ToolDef {
-                name: "note_share_revoke".into(),
-                description: "Immediately revoke a note share. Only the account that created the share can revoke it.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": { "share_id": { "type": "string" } },
-                    "required": ["share_id"]
-                }),
-            }
-        },
-        |_types: &Value| {
-            ToolDef {
                 name: "list_entities".into(),
                 description: "List entities with structured equality predicates over entity fields and properties. Use this for kanban/task-style queries such as all task entities with status=ready and assignee=claude; use hybrid_search for semantic recall.".into(),
                 input_schema: serde_json::json!({
@@ -1818,7 +1774,7 @@ fn stats_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "describe".into(),
-                description: "Read-only, management-safe self-description of this ferrosa-memory server (contract ferrosa-memory.system.describe.v1): identity, runtime health, redacted effective config, dependent-store health, live ferrosa cluster info (queried from the CQL system tables), summary memory statistics, schema drift, binary/release state, capabilities, and allowed management actions.\n\nCALL WHEN: A management client (e.g. Ferrosa Workbench) discovers or is pointed at this endpoint and needs the authoritative cluster descriptor instead of inferring it from local files. Secrets are never returned; their key paths appear under configuration.redactedKeys.\nCost: ~10-3000ms (bounded dependency probes).".into(),
+                description: "Read-only, management-safe self-description of this ferrosa-memory server (contract ferrosa-memory.system.describe.v1): identity, runtime health, redacted effective config, dependent-store health, live ferrosa cluster info (queried from the CQL system tables), summary memory statistics, schema drift, binary/release state, capabilities, and allowed management actions.\n\nCALL WHEN: A management client discovers or is pointed at this endpoint and needs the authoritative cluster descriptor instead of inferring it from local files. Secrets are never returned; their key paths appear under configuration.redactedKeys.\nCost: ~10-3000ms (bounded dependency probes).".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {

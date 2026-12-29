@@ -43,8 +43,6 @@ pub struct Config {
     #[serde(default)]
     pub graph: GraphDbConfig,
     #[serde(default)]
-    pub sparql: SparqlConfig,
-    #[serde(default)]
     pub viz: VizConfig,
     #[serde(default)]
     pub rmh: RmhConfig,
@@ -64,48 +62,6 @@ pub struct Config {
     pub forget: ForgetConfig,
     #[serde(default)]
     pub consolidation: ConsolidationConfig,
-    /// Credentials for re-checking gateway assertions against the control
-    /// plane's grant rows (`memory-tenant-grants/v1`). Required when the auth
-    /// file has a `kind = "gateway"` principal.
-    #[serde(default)]
-    pub control_plane_grants: Option<ControlPlaneGrantsConfig>,
-}
-
-/// `[control_plane_grants]`: the login the memory server reads the control
-/// plane's tenant grant rows as. It must hold the `memory_grant_reader` role
-/// (ferrosa-dbaas migrations 44 and 45: SELECT on the nine contract tables,
-/// MODIFY on `audit.memory_access_events` only) and nothing else. It connects
-/// to the same cluster as `[ferrosa]`, with the same TLS settings, as its own
-/// session — never the runtime role's.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ControlPlaneGrantsConfig {
-    pub username: String,
-    /// The password inline. Prefer `password_env`.
-    #[serde(default)]
-    pub password: Option<String>,
-    /// The name of an environment variable holding the password.
-    #[serde(default)]
-    pub password_env: Option<String>,
-}
-
-impl ControlPlaneGrantsConfig {
-    /// The password, from exactly one of `password` or `password_env`.
-    /// Anything else is a configuration error naming the fix.
-    pub fn resolve_password(&self) -> anyhow::Result<String> {
-        if self.username.trim().is_empty() {
-            anyhow::bail!("[control_plane_grants] username is empty");
-        }
-        match (&self.password, &self.password_env) {
-            (Some(password), None) => Ok(password.clone()),
-            (None, Some(var)) => std::env::var(var).map_err(|_| {
-                anyhow::anyhow!("[control_plane_grants] password_env names {var}, which is not set")
-            }),
-            _ => anyhow::bail!(
-                "[control_plane_grants] needs exactly one of password or password_env"
-            ),
-        }
-    }
 }
 
 /// Cross-replica consolidation coordination settings.
@@ -211,30 +167,6 @@ impl Default for GraphDbConfig {
     }
 }
 
-/// Public Ferrosa SPARQL listener used by the operator passthrough.
-///
-/// This must track Ferrosa's default sparql bind; deployments that change
-/// that listener set sparql.http_url explicitly in their Memory config.
-pub const DEFAULT_FERROSA_SPARQL_HTTP_URL: &str = "http://localhost:8080";
-
-/// Public SPARQL endpoint configuration.
-#[derive(Debug, Deserialize, Clone)]
-pub struct SparqlConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "default_sparql_url")]
-    pub http_url: String,
-}
-
-impl Default for SparqlConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            http_url: default_sparql_url(),
-        }
-    }
-}
-
 /// Visualization dashboard configuration.
 #[derive(Debug, Deserialize, Clone)]
 pub struct VizConfig {
@@ -242,7 +174,7 @@ pub struct VizConfig {
     pub enabled: bool,
     #[serde(default = "default_viz_port")]
     pub port: u16,
-    /// Port to embed in rendered HTML for links pointing at viz (workbench → viz).
+    /// Port to embed in rendered HTML for links pointing at viz.
     /// Set when the viz listener sits behind a port mapping (e.g. podman 18766:8766).
     /// Defaults to `port` when unset.
     #[serde(default)]
@@ -497,7 +429,7 @@ fn default_retrieval_limit() -> usize {
 
 /// Search & rerank tunables (`[search]` section) that shape retrieval quality.
 /// Promoted from former dispatch-layer constants so operators can tune them at
-/// runtime via the workbench and persist them to the config file. Defaults
+/// runtime (`fmem tune`) and persist them to the config file. Defaults
 /// preserve the original hardcoded behaviour exactly.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 pub struct SearchConfig {
@@ -757,7 +689,7 @@ pub struct ServerConfig {
     pub bind_addr: String,
     #[serde(default = "default_http_port")]
     pub http_port: u16,
-    /// Port to embed in rendered HTML for cross-page links (workbench ⇄ viz).
+    /// Port to embed in rendered HTML for links pointing at this server.
     /// Set when the server sits behind a port mapping (e.g. podman 18765:8765):
     /// the process listens on `http_port` inside the container, but the browser
     /// needs `public_port` on the host. Defaults to `http_port` when unset.
@@ -865,11 +797,6 @@ pub struct FerrosaCqlConfig {
     pub replication_factor: u8,
     #[serde(default = "default_consistency")]
     pub consistency: String,
-    /// P0-11/W-02: In DBaaS mode, credentials come from `FERROSA_TENANT_ID` /
-    /// `FERROSA_API_KEY` via `apply_dbaas_env_overrides`. In local-dev mode
-    /// the TOML value is used as-is; the legacy default_ferrosa_user /
-    /// default_ferrosa_password fns are removed — local configs must now
-    /// set explicit values.
     #[serde(default = "default_cql_username")]
     pub username: String,
     #[serde(default = "default_cql_password")]
@@ -1215,18 +1142,11 @@ fn default_graph_pass() -> String {
 fn default_http_graph_url() -> String {
     "http://localhost:7474".into()
 }
-fn default_sparql_url() -> String {
-    DEFAULT_FERROSA_SPARQL_HTTP_URL.into()
-}
-/// P0-11/W-02: default CQL username for local-dev / non-DBaaS installs.
-/// In production (FERROSA_DBAAS_MODE=true) `apply_dbaas_env_overrides`
-/// overwrites this with the value from FERROSA_TENANT_ID.
+/// Default CQL username, for local installs that set none.
 fn default_cql_username() -> String {
     "ferrosa_user".into()
 }
-/// P0-11/W-02: default CQL password for local-dev / non-DBaaS installs.
-/// In production (FERROSA_DBAAS_MODE=true) `apply_dbaas_env_overrides`
-/// overwrites this with the value from FERROSA_API_KEY.
+/// Default CQL password, for local installs that set none.
 fn default_cql_password() -> String {
     "ferrosa_user".into()
 }
@@ -1504,11 +1424,25 @@ pub fn parse_config(toml_str: &str) -> Result<Config, toml::de::Error> {
     toml::from_str(toml_str)
 }
 
-/// Sentinels delimiting the workbench-managed config block.
-const MANAGED_BEGIN: &str = "# >>> ferrosa-memory workbench-managed (do not edit by hand) >>>";
-const MANAGED_END: &str = "# <<< ferrosa-memory workbench-managed <<<";
+/// Sentinels delimiting the managed config block.
+const MANAGED_BEGIN: &str = "# >>> ferrosa-memory managed (do not edit by hand) >>>";
+const MANAGED_END: &str = "# <<< ferrosa-memory managed <<<";
 
-/// Top-level TOML tables the workbench config editor owns and regenerates inside
+/// Whether `line` is `sentinel`, or the same sentinel as an earlier release
+/// wrote it: `managed` used to carry a prefix (`<editor>-managed`). A block in
+/// an existing file must still be found, or the next save would leave the old
+/// one's comments behind and add a second block beside it.
+fn is_managed_sentinel(line: &str, sentinel: &str) -> bool {
+    let Some((head, tail)) = sentinel.split_once(" managed ") else {
+        return line == sentinel;
+    };
+    line.strip_prefix(head)
+        .and_then(|rest| rest.strip_suffix(tail))
+        .and_then(|middle| middle.trim().strip_suffix("managed"))
+        .is_some_and(|editor| editor.is_empty() || (editor.ends_with('-') && !editor.contains(' ')))
+}
+
+/// Top-level TOML tables the runtime tuner owns and regenerates inside
 /// the managed block. Hand-edited copies of these tables are removed on save so
 /// the file stays valid (TOML forbids duplicate table headers).
 const MANAGED_TABLES: [&str; 4] = ["judge", "search", "retrieval", "forget"];
@@ -1532,11 +1466,11 @@ fn strip_managed_and_tables(input: &str) -> String {
     let mut skipping_table = false;
     for line in input.lines() {
         let trimmed = line.trim();
-        if trimmed == MANAGED_BEGIN {
+        if is_managed_sentinel(trimmed, MANAGED_BEGIN) {
             in_managed = true;
             continue;
         }
-        if trimmed == MANAGED_END {
+        if is_managed_sentinel(trimmed, MANAGED_END) {
             in_managed = false;
             continue;
         }
@@ -1566,7 +1500,7 @@ fn render_managed_table<T: Serialize>(name: &str, value: &T) -> anyhow::Result<S
     Ok(format!("\n{body}"))
 }
 
-/// Persist the workbench-managed config tables (`[judge]`, `[search]`,
+/// Persist the managed config tables (`[judge]`, `[search]`,
 /// `[retrieval]`, `[forget]`) to `path` inside a delimited managed block,
 /// preserving all other file content and comments. Writes atomically via a
 /// temp file + rename. Fails loudly if the file cannot be read or written.
@@ -1584,7 +1518,7 @@ pub fn write_managed_config_block(
     let mut block = String::new();
     block.push_str(MANAGED_BEGIN);
     block.push('\n');
-    block.push_str("# Generated by the Ferrosa Memory workbench config editor.\n");
+    block.push_str("# Generated by Ferrosa Memory when its tunables are saved.\n");
     block.push_str("# Edits inside this block are overwritten on the next save;\n");
     block.push_str("# hand-tune other sections above this block.\n");
     block.push_str(&render_managed_table("judge", judge)?);
@@ -1656,87 +1590,6 @@ pub fn validate_shared_http_config(config: &Config) -> anyhow::Result<()> {
             "HTTP-mode config has {} problem(s); fix all before restarting:\n  - {}",
             problems.len(),
             problems.join("\n  - ")
-        );
-    }
-    Ok(())
-}
-
-/// P0-11: process-wide counter of direct-loopback Ferrosa connections that
-/// fmem made instead of going through the DBaaS proxy. Non-zero values in
-/// production indicate the tenant connection path is bypassing the
-/// metering / rate-limit / auth surface. The validator below refuses to
-/// start with localhost contact points unless the operator has explicitly
-/// opted in via `FERROSA_MEMORY_ALLOW_LOCALHOST=true`.
-pub static LOOPBACK_CONNECTIONS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Snapshot of the loopback-connection counter for tests and metrics scrape.
-pub fn loopback_connection_count() -> u64 {
-    LOOPBACK_CONNECTIONS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Returns true when *every* host portion of `endpoints` is a loopback
-/// address (`localhost`, `127.0.0.1`, `::1`).
-fn all_loopback(endpoints: &[String]) -> bool {
-    !endpoints.is_empty()
-        && endpoints.iter().all(|ep| {
-            let host = ep.rsplit_once(':').map(|(h, _)| h).unwrap_or(ep.as_str());
-            matches!(host.trim(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
-        })
-}
-
-/// Returns true if any endpoint hostname looks like a loopback address.
-fn any_loopback(endpoints: &[String]) -> bool {
-    endpoints.iter().any(|ep| {
-        let host = ep.rsplit_once(':').map(|(h, _)| h).unwrap_or(ep.as_str());
-        matches!(host.trim(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
-    })
-}
-
-/// P0-11: refuse to load a config that points fmem at a localhost Ferrosa
-/// cluster unless the operator has explicitly opted in via
-/// `FERROSA_MEMORY_ALLOW_LOCALHOST=true`. The literal "true" wins (typo
-/// defense matching P0-04/P0-05/P0-01).
-///
-/// In production, fmem must connect through the DBaaS proxy (which
-/// enforces tenant auth, rate limiting, and metering), not directly to
-/// loopback. The counter `LOOPBACK_CONNECTIONS` is incremented every
-/// time we accept a loopback config so dashboards can observe drift.
-pub fn validate_tenant_connection_path(config: &Config) -> anyhow::Result<()> {
-    let endpoints = &config.ferrosa.contact_points;
-    if endpoints.is_empty() {
-        anyhow::bail!("ferrosa.contact_points is empty — cannot connect to any Ferrosa node");
-    }
-    if !any_loopback(endpoints) {
-        return Ok(());
-    }
-
-    let allow = std::env::var("FERROSA_MEMORY_ALLOW_LOCALHOST")
-        .ok()
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if !allow {
-        anyhow::bail!(
-            "ferrosa.contact_points contains loopback addresses ({:?}) and \
-             FERROSA_MEMORY_ALLOW_LOCALHOST is not set. Refusing to start: in production \
-             fmem must connect through the DBaaS proxy. Set FERROSA_MEMORY_ALLOW_LOCALHOST=true \
-             for local dev / CI.",
-            endpoints
-        );
-    }
-
-    LOOPBACK_CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if all_loopback(endpoints) {
-        tracing::warn!(
-            ?endpoints,
-            "FERROSA_MEMORY_ALLOW_LOCALHOST=true and ALL contact_points are loopback — \
-             fmem is bypassing the DBaaS proxy entirely. Local dev only."
-        );
-    } else {
-        tracing::warn!(
-            ?endpoints,
-            "FERROSA_MEMORY_ALLOW_LOCALHOST=true and SOME contact_points are loopback — \
-             a subset of connections will bypass the DBaaS proxy."
         );
     }
     Ok(())
@@ -1866,107 +1719,6 @@ fn is_loopback_bind_addr(bind_addr: &str) -> bool {
         bind_addr.trim(),
         "127.0.0.1" | "localhost" | "::1" | "[::1]"
     )
-}
-
-/// P0-11/W-02: returns true when FERROSA_DBAAS_MODE=true (exact match,
-/// case-insensitive). When true, `apply_dbaas_env_overrides` must succeed
-/// at startup or the process exits with a clear error.
-pub fn is_dbaas_mode() -> bool {
-    std::env::var("FERROSA_DBAAS_MODE")
-        .ok()
-        .as_deref()
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-/// P0-11/W-02: Overwrite the CQL contact-points, graph URL, and
-/// credentials from DBaaS-specific env vars. Called at startup when
-/// `is_dbaas_mode()` is true. Fails loud if any required variable is absent.
-///
-/// Required env vars (all must be set in DBaaS mode):
-/// - `FERROSA_CQL_PROXY_ADDR`  — comma-separated `host:port` list
-/// - `FERROSA_GRAPH_PROXY_ADDR` — full URL, e.g. `http://proxy.dbaas.io:7474`
-/// - `FERROSA_TENANT_ID`        — used as CQL username
-/// - `FERROSA_API_KEY`          — used as CQL password
-pub fn apply_dbaas_env_overrides(config: &mut Config) -> anyhow::Result<()> {
-    let cql_addr = std::env::var("FERROSA_CQL_PROXY_ADDR").map_err(|_| {
-        anyhow::anyhow!(
-            "FERROSA_DBAAS_MODE=true but FERROSA_CQL_PROXY_ADDR is not set. \
-             Set it to the CQL proxy address (e.g. 'proxy.dbaas.ferrosa.io:9042')."
-        )
-    })?;
-    if cql_addr.trim().is_empty() {
-        anyhow::bail!(
-            "FERROSA_CQL_PROXY_ADDR is set but empty — cannot connect to any Ferrosa node"
-        );
-    }
-
-    let graph_addr = std::env::var("FERROSA_GRAPH_PROXY_ADDR").map_err(|_| {
-        anyhow::anyhow!(
-            "FERROSA_DBAAS_MODE=true but FERROSA_GRAPH_PROXY_ADDR is not set. \
-             Set it to the graph proxy URL (e.g. 'http://proxy.dbaas.ferrosa.io:7474')."
-        )
-    })?;
-    if graph_addr.trim().is_empty() {
-        anyhow::bail!(
-            "FERROSA_GRAPH_PROXY_ADDR is set but empty — cannot connect to the graph proxy"
-        );
-    }
-
-    let tenant_id = std::env::var("FERROSA_TENANT_ID").map_err(|_| {
-        anyhow::anyhow!(
-            "FERROSA_DBAAS_MODE=true but FERROSA_TENANT_ID is not set. \
-             Set it to the tenant UUID issued by the DBaaS control plane."
-        )
-    })?;
-    if tenant_id.trim().is_empty() {
-        anyhow::bail!("FERROSA_TENANT_ID is set but empty");
-    }
-
-    let api_key = std::env::var("FERROSA_API_KEY").map_err(|_| {
-        anyhow::anyhow!(
-            "FERROSA_DBAAS_MODE=true but FERROSA_API_KEY is not set. \
-             Set it to the API key issued by the DBaaS control plane."
-        )
-    })?;
-    if api_key.trim().is_empty() {
-        anyhow::bail!("FERROSA_API_KEY is set but empty");
-    }
-
-    // Rewrite contact_points from the env var (comma-separated).
-    config.ferrosa.contact_points = cql_addr
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if config.ferrosa.contact_points.is_empty() {
-        anyhow::bail!("FERROSA_CQL_PROXY_ADDR contained no valid addresses after parsing");
-    }
-
-    // Rewrite graph URL.
-    config.graph.http_url = graph_addr;
-
-    // Replace credentials with tenant identity.
-    config.ferrosa.username = tenant_id;
-    config.ferrosa.password = api_key;
-
-    tracing::info!(
-        contact_points = ?config.ferrosa.contact_points,
-        graph_http_url = %config.graph.http_url,
-        "DBaaS mode: CQL and graph addresses set from environment"
-    );
-    Ok(())
-}
-
-/// P0-11/W-02: Load config and, when FERROSA_DBAAS_MODE=true, apply the
-/// DBaaS env overrides. Exits with a clear error if required vars are absent
-/// in DBaaS mode.
-pub fn load_config_with_dbaas() -> anyhow::Result<Config> {
-    let mut config = load_config()?;
-    if is_dbaas_mode() {
-        apply_dbaas_env_overrides(&mut config)?;
-    }
-    Ok(config)
 }
 
 /// Resolve and INSTALL the enhanced-security mode a server binary runs
@@ -2191,15 +1943,6 @@ mod locate_tests {
 mod tests {
     use super::*;
 
-    use serial_test::serial;
-
-    /// P0-11: tenant connection path counter must be exposed.
-    #[test]
-    fn loopback_connection_count_exposes_counter() {
-        let baseline = loopback_connection_count();
-        assert!(loopback_connection_count() >= baseline);
-    }
-
     #[test]
     fn search_config_defaults_match_legacy_rerank_constants() {
         let s = SearchConfig::default();
@@ -2207,6 +1950,41 @@ mod tests {
         assert_eq!(s.rerank_max_candidates, 50);
         assert_eq!(s.rerank_min_score_coverage, 5);
         assert_eq!(s.rerank_batch_size, 5);
+    }
+
+    /// A file saved by an earlier release has the block under the older
+    /// sentinels. Saving again replaces that block instead of adding a second.
+    #[test]
+    fn a_managed_block_under_the_older_sentinels_is_replaced() {
+        let old = MANAGED_BEGIN.replace(" managed ", " editor-managed ");
+        let old_end = MANAGED_END.replace(" managed ", " editor-managed ");
+        let input = format!(
+            "# mine\n[ferrosa]\nkeyspace = \"k\"\n\n{old}\n# stale note\n[judge]\n\
+             model = \"stale\"\n{old_end}\n# after\n"
+        );
+        assert_eq!(
+            strip_managed_and_tables(&input),
+            "# mine\n[ferrosa]\nkeyspace = \"k\"\n\n# after"
+        );
+        assert!(!is_managed_sentinel(
+            "# >>> ferrosa-memory is managed (do not edit by hand) >>>",
+            MANAGED_BEGIN
+        ));
+    }
+
+    /// Sections this server no longer reads stay harmless in an existing file:
+    /// the config still loads, and the sections it does read are unchanged.
+    #[test]
+    fn a_config_with_retired_sections_still_loads() {
+        let config = parse_config(
+            "[ferrosa]\ncontact_points = [\"h:9042\"]\n\n\
+             [sparql]\nenabled = true\nhttp_url = \"http://h:8080\"\n\n\
+             [control_plane_grants]\nusername = \"u\"\npassword_env = \"P\"\n\n\
+             [viz]\nenabled = false\n",
+        )
+        .expect("retired sections must not stop the server from loading its config");
+        assert_eq!(config.ferrosa.contact_points, ["h:9042"]);
+        assert!(!config.viz.enabled);
     }
 
     #[test]
@@ -2260,103 +2038,6 @@ mod tests {
         assert_eq!(after2.matches("[search]").count(), 1);
 
         std::fs::remove_file(&path).ok();
-    }
-
-    /// P0-11: localhost contact_points are refused without the explicit
-    /// dev opt-in.
-    #[test]
-    #[serial]
-    fn validate_tenant_path_refuses_localhost_without_opt_in() {
-        unsafe {
-            std::env::remove_var("FERROSA_MEMORY_ALLOW_LOCALHOST");
-        }
-        let toml = r#"
-[ferrosa]
-contact_points = ["localhost:19042"]
-"#;
-        let config = parse_config(toml).unwrap();
-        let res = validate_tenant_connection_path(&config);
-        assert!(
-            res.is_err(),
-            "loopback contact_points must refuse to start without opt-in: {res:?}"
-        );
-    }
-
-    /// P0-11: explicit dev opt-in lets localhost contact_points through
-    /// AND increments the counter.
-    #[test]
-    #[serial]
-    fn validate_tenant_path_dev_opt_in_increments_counter() {
-        unsafe {
-            std::env::set_var("FERROSA_MEMORY_ALLOW_LOCALHOST", "true");
-        }
-        let toml = r#"
-[ferrosa]
-contact_points = ["localhost:19042", "localhost:19043", "localhost:19044"]
-"#;
-        let config = parse_config(toml).unwrap();
-        let baseline = loopback_connection_count();
-        let res = validate_tenant_connection_path(&config);
-        unsafe {
-            std::env::remove_var("FERROSA_MEMORY_ALLOW_LOCALHOST");
-        }
-        assert!(res.is_ok(), "dev opt-in must allow localhost: {res:?}");
-        assert!(
-            loopback_connection_count() > baseline,
-            "loopback counter must advance when localhost is accepted"
-        );
-    }
-
-    /// P0-11: typo defense — non-"true" values must NOT trigger opt-in.
-    #[test]
-    #[serial]
-    fn validate_tenant_path_typo_does_not_opt_in() {
-        unsafe {
-            std::env::set_var("FERROSA_MEMORY_ALLOW_LOCALHOST", "yes");
-        }
-        let toml = r#"
-[ferrosa]
-contact_points = ["localhost:19042"]
-"#;
-        let config = parse_config(toml).unwrap();
-        let res = validate_tenant_connection_path(&config);
-        unsafe {
-            std::env::remove_var("FERROSA_MEMORY_ALLOW_LOCALHOST");
-        }
-        assert!(
-            res.is_err(),
-            "non-'true' values must not satisfy the opt-in: {res:?}"
-        );
-    }
-
-    /// P0-11: production-shape config (non-loopback contact_points) passes
-    /// validation regardless of the opt-in env.
-    #[test]
-    #[serial]
-    fn validate_tenant_path_proxy_config_passes() {
-        unsafe {
-            std::env::remove_var("FERROSA_MEMORY_ALLOW_LOCALHOST");
-        }
-        let toml = r#"
-[ferrosa]
-contact_points = ["proxy.dbaas.ferrosa.io:9042"]
-"#;
-        let config = parse_config(toml).unwrap();
-        let res = validate_tenant_connection_path(&config);
-        assert!(res.is_ok(), "proxy contact_points must pass: {res:?}");
-    }
-
-    /// P0-11: empty contact_points always fails.
-    #[test]
-    #[serial]
-    fn validate_tenant_path_empty_contact_points_fails() {
-        let toml = r#"
-[ferrosa]
-contact_points = []
-"#;
-        let config = parse_config(toml).unwrap();
-        let res = validate_tenant_connection_path(&config);
-        assert!(res.is_err(), "empty contact_points must fail: {res:?}");
     }
 
     #[test]
@@ -2477,43 +2158,6 @@ package_dir = "/usr/share/ferrosa/ontology/ferrosa.first-run"
         assert_eq!(
             config.ontology.package_dir.as_deref(),
             Some(Path::new("/usr/share/ferrosa/ontology/ferrosa.first-run"))
-        );
-    }
-
-    #[test]
-    fn release_sparql_config_uses_the_named_default_and_preserves_overrides() {
-        let release_toml = include_str!("../../../config/ferrosa-memory.example.toml");
-        let raw: toml::Value =
-            toml::from_str(release_toml).expect("release config must be valid TOML");
-        let release_sparql = raw
-            .get("sparql")
-            .and_then(toml::Value::as_table)
-            .expect("release config must include [sparql]");
-        assert!(
-            !release_sparql.contains_key("http_url"),
-            "release config must not duplicate the SPARQL default"
-        );
-
-        let release_config = parse_config(release_toml).expect("release config must parse");
-        assert!(release_config.sparql.enabled);
-        assert_eq!(
-            release_config.sparql.http_url,
-            DEFAULT_FERROSA_SPARQL_HTTP_URL
-        );
-
-        let override_config = parse_config(
-            r#"
-[ferrosa]
-contact_points = ["localhost:9042"]
-
-[sparql]
-http_url = "http://ferrosa.internal:18080"
-"#,
-        )
-        .expect("explicit SPARQL URL override must parse");
-        assert_eq!(
-            override_config.sparql.http_url,
-            "http://ferrosa.internal:18080"
         );
     }
 
@@ -3282,275 +2926,5 @@ reuse_factor = 1.5
         assert_eq!(config.promotion.size_budget_rows, 50000);
         assert_eq!(config.promotion.window_days, 14);
         assert!((config.promotion.reuse_factor - 1.5).abs() < f64::EPSILON);
-    }
-
-    // ── W-02 tests ───────────────────────────────────────────────────────────
-
-    /// P0-11/W-02: is_dbaas_mode returns true only on literal "true".
-    #[test]
-    #[serial]
-    fn dbaas_mode_requires_exact_true() {
-        unsafe { std::env::set_var("FERROSA_DBAAS_MODE", "true") }
-        assert!(
-            is_dbaas_mode(),
-            "FERROSA_DBAAS_MODE=true must enable DBaaS mode"
-        );
-
-        unsafe { std::env::set_var("FERROSA_DBAAS_MODE", "TRUE") }
-        assert!(
-            is_dbaas_mode(),
-            "case-insensitive TRUE must enable DBaaS mode"
-        );
-
-        unsafe { std::env::set_var("FERROSA_DBAAS_MODE", "yes") }
-        assert!(
-            !is_dbaas_mode(),
-            "non-'true' values must not enable DBaaS mode"
-        );
-
-        unsafe { std::env::remove_var("FERROSA_DBAAS_MODE") }
-        assert!(!is_dbaas_mode(), "absent var must not enable DBaaS mode");
-    }
-
-    /// The grant-reader credentials parse, and the password comes from
-    /// exactly one source.
-    #[test]
-    #[serial]
-    fn control_plane_grant_credentials_resolve_from_exactly_one_source() {
-        let parse = |section: &str| {
-            parse_config(&format!(
-                "[ferrosa]\ncontact_points = [\"127.0.0.1:9042\"]\n\n[control_plane_grants]\n{section}"
-            ))
-            .expect("config parses")
-            .control_plane_grants
-            .expect("section present")
-        };
-        let inline = parse("username = \"fmem_grants\"\npassword = \"p1\"\n");
-        assert_eq!(inline.username, "fmem_grants");
-        assert_eq!(inline.resolve_password().unwrap(), "p1");
-
-        unsafe { std::env::set_var("FMEM_TEST_GRANTS_PASSWORD", "p2") };
-        let from_env = parse("username = \"u\"\npassword_env = \"FMEM_TEST_GRANTS_PASSWORD\"\n");
-        assert_eq!(from_env.resolve_password().unwrap(), "p2");
-        unsafe { std::env::remove_var("FMEM_TEST_GRANTS_PASSWORD") };
-        let error = from_env.resolve_password().unwrap_err().to_string();
-        assert!(error.contains("FMEM_TEST_GRANTS_PASSWORD"), "{error}");
-
-        let both = parse("username = \"u\"\npassword = \"a\"\npassword_env = \"B\"\n");
-        assert!(
-            both.resolve_password()
-                .unwrap_err()
-                .to_string()
-                .contains("exactly one")
-        );
-        let neither = parse("username = \"u\"\n");
-        assert!(
-            neither
-                .resolve_password()
-                .unwrap_err()
-                .to_string()
-                .contains("exactly one")
-        );
-        let blank = parse("username = \" \"\npassword = \"a\"\n");
-        assert!(
-            blank
-                .resolve_password()
-                .unwrap_err()
-                .to_string()
-                .contains("username")
-        );
-
-        assert!(
-            parse_config(
-                "[ferrosa]\ncontact_points = [\"h:9042\"]\n\n[control_plane_grants]\nusername = \"u\"\npasword = \"typo\"\n"
-            )
-            .is_err(),
-            "an unknown key in the section is refused, not ignored"
-        );
-        assert!(
-            parse_config("[ferrosa]\ncontact_points = [\"h:9042\"]\n")
-                .unwrap()
-                .control_plane_grants
-                .is_none()
-        );
-    }
-
-    fn minimal_config_with_proxy() -> Config {
-        let toml = r#"
-[ferrosa]
-contact_points = ["proxy.dbaas.ferrosa.io:9042"]
-"#;
-        parse_config(toml).expect("minimal proxy config must parse")
-    }
-
-    /// P0-11/W-02: apply_dbaas_env_overrides populates config from env vars.
-    #[test]
-    #[serial]
-    fn dbaas_env_overrides_populate_config() {
-        unsafe {
-            std::env::set_var("FERROSA_CQL_PROXY_ADDR", "proxy.dbaas.ferrosa.io:9042");
-            std::env::set_var(
-                "FERROSA_GRAPH_PROXY_ADDR",
-                "http://graph.dbaas.ferrosa.io:7474",
-            );
-            std::env::set_var("FERROSA_TENANT_ID", "tenant-abc-123");
-            std::env::set_var("FERROSA_API_KEY", "sk-test-key");
-        }
-        let mut config = minimal_config_with_proxy();
-        apply_dbaas_env_overrides(&mut config)
-            .expect("env overrides must succeed when all vars set");
-        unsafe {
-            std::env::remove_var("FERROSA_CQL_PROXY_ADDR");
-            std::env::remove_var("FERROSA_GRAPH_PROXY_ADDR");
-            std::env::remove_var("FERROSA_TENANT_ID");
-            std::env::remove_var("FERROSA_API_KEY");
-        }
-        assert_eq!(
-            config.ferrosa.contact_points,
-            vec!["proxy.dbaas.ferrosa.io:9042"]
-        );
-        assert_eq!(config.graph.http_url, "http://graph.dbaas.ferrosa.io:7474");
-        assert_eq!(config.ferrosa.username, "tenant-abc-123");
-        assert_eq!(config.ferrosa.password, "sk-test-key");
-    }
-
-    /// P0-11/W-02: apply_dbaas_env_overrides parses comma-separated CQL addrs.
-    #[test]
-    #[serial]
-    fn dbaas_env_overrides_multi_contact_points() {
-        unsafe {
-            std::env::set_var(
-                "FERROSA_CQL_PROXY_ADDR",
-                "proxy1.dbaas.ferrosa.io:9042, proxy2.dbaas.ferrosa.io:9042",
-            );
-            std::env::set_var(
-                "FERROSA_GRAPH_PROXY_ADDR",
-                "http://graph.dbaas.ferrosa.io:7474",
-            );
-            std::env::set_var("FERROSA_TENANT_ID", "tenant-multi");
-            std::env::set_var("FERROSA_API_KEY", "sk-multi-key");
-        }
-        let mut config = minimal_config_with_proxy();
-        apply_dbaas_env_overrides(&mut config).expect("multi-addr must succeed");
-        unsafe {
-            std::env::remove_var("FERROSA_CQL_PROXY_ADDR");
-            std::env::remove_var("FERROSA_GRAPH_PROXY_ADDR");
-            std::env::remove_var("FERROSA_TENANT_ID");
-            std::env::remove_var("FERROSA_API_KEY");
-        }
-        assert_eq!(config.ferrosa.contact_points.len(), 2);
-        assert_eq!(
-            config.ferrosa.contact_points[0],
-            "proxy1.dbaas.ferrosa.io:9042"
-        );
-        assert_eq!(
-            config.ferrosa.contact_points[1],
-            "proxy2.dbaas.ferrosa.io:9042"
-        );
-    }
-
-    /// P0-11/W-02: missing FERROSA_CQL_PROXY_ADDR causes clear startup failure.
-    #[test]
-    #[serial]
-    fn dbaas_env_overrides_missing_cql_addr_fails() {
-        unsafe {
-            std::env::remove_var("FERROSA_CQL_PROXY_ADDR");
-            std::env::set_var(
-                "FERROSA_GRAPH_PROXY_ADDR",
-                "http://graph.dbaas.ferrosa.io:7474",
-            );
-            std::env::set_var("FERROSA_TENANT_ID", "tenant-xyz");
-            std::env::set_var("FERROSA_API_KEY", "sk-xyz");
-        }
-        let mut config = minimal_config_with_proxy();
-        let err = apply_dbaas_env_overrides(&mut config).expect_err("missing CQL addr must fail");
-        unsafe {
-            std::env::remove_var("FERROSA_GRAPH_PROXY_ADDR");
-            std::env::remove_var("FERROSA_TENANT_ID");
-            std::env::remove_var("FERROSA_API_KEY");
-        }
-        let msg = err.to_string();
-        assert!(
-            msg.contains("FERROSA_CQL_PROXY_ADDR"),
-            "error must name the missing variable, got: {msg}"
-        );
-    }
-
-    /// P0-11/W-02: missing FERROSA_GRAPH_PROXY_ADDR causes clear startup failure.
-    #[test]
-    #[serial]
-    fn dbaas_env_overrides_missing_graph_addr_fails() {
-        unsafe {
-            std::env::set_var("FERROSA_CQL_PROXY_ADDR", "proxy.dbaas.ferrosa.io:9042");
-            std::env::remove_var("FERROSA_GRAPH_PROXY_ADDR");
-            std::env::set_var("FERROSA_TENANT_ID", "tenant-xyz");
-            std::env::set_var("FERROSA_API_KEY", "sk-xyz");
-        }
-        let mut config = minimal_config_with_proxy();
-        let err = apply_dbaas_env_overrides(&mut config).expect_err("missing graph addr must fail");
-        unsafe {
-            std::env::remove_var("FERROSA_CQL_PROXY_ADDR");
-            std::env::remove_var("FERROSA_TENANT_ID");
-            std::env::remove_var("FERROSA_API_KEY");
-        }
-        let msg = err.to_string();
-        assert!(
-            msg.contains("FERROSA_GRAPH_PROXY_ADDR"),
-            "error must name the missing variable, got: {msg}"
-        );
-    }
-
-    /// P0-11/W-02: missing FERROSA_TENANT_ID causes clear startup failure.
-    #[test]
-    #[serial]
-    fn dbaas_env_overrides_missing_tenant_id_fails() {
-        unsafe {
-            std::env::set_var("FERROSA_CQL_PROXY_ADDR", "proxy.dbaas.ferrosa.io:9042");
-            std::env::set_var(
-                "FERROSA_GRAPH_PROXY_ADDR",
-                "http://graph.dbaas.ferrosa.io:7474",
-            );
-            std::env::remove_var("FERROSA_TENANT_ID");
-            std::env::set_var("FERROSA_API_KEY", "sk-xyz");
-        }
-        let mut config = minimal_config_with_proxy();
-        let err = apply_dbaas_env_overrides(&mut config).expect_err("missing tenant id must fail");
-        unsafe {
-            std::env::remove_var("FERROSA_CQL_PROXY_ADDR");
-            std::env::remove_var("FERROSA_GRAPH_PROXY_ADDR");
-            std::env::remove_var("FERROSA_API_KEY");
-        }
-        let msg = err.to_string();
-        assert!(
-            msg.contains("FERROSA_TENANT_ID"),
-            "error must name the missing variable, got: {msg}"
-        );
-    }
-
-    /// P0-11/W-02: missing FERROSA_API_KEY causes clear startup failure.
-    #[test]
-    #[serial]
-    fn dbaas_env_overrides_missing_api_key_fails() {
-        unsafe {
-            std::env::set_var("FERROSA_CQL_PROXY_ADDR", "proxy.dbaas.ferrosa.io:9042");
-            std::env::set_var(
-                "FERROSA_GRAPH_PROXY_ADDR",
-                "http://graph.dbaas.ferrosa.io:7474",
-            );
-            std::env::set_var("FERROSA_TENANT_ID", "tenant-xyz");
-            std::env::remove_var("FERROSA_API_KEY");
-        }
-        let mut config = minimal_config_with_proxy();
-        let err = apply_dbaas_env_overrides(&mut config).expect_err("missing api key must fail");
-        unsafe {
-            std::env::remove_var("FERROSA_CQL_PROXY_ADDR");
-            std::env::remove_var("FERROSA_GRAPH_PROXY_ADDR");
-            std::env::remove_var("FERROSA_TENANT_ID");
-        }
-        let msg = err.to_string();
-        assert!(
-            msg.contains("FERROSA_API_KEY"),
-            "error must name the missing variable, got: {msg}"
-        );
     }
 }
