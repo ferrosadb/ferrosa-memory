@@ -507,6 +507,7 @@ struct Progress {
     /// `None` until the stored one was read: a failure before that must not
     /// replace it.
     checkpoint: Option<DreamCheckpoint>,
+    run: Option<Arc<RunInputs>>,
 }
 
 impl Progress {
@@ -531,6 +532,7 @@ impl Progress {
                 totals: DreamPhaseStats::default(),
             },
             checkpoint: None,
+            run: None,
         }
     }
 
@@ -680,6 +682,17 @@ where
         // error that only returned left the run recorded "running" and the
         // request leased until the lease ran out.
         if let Err(error) = self.run_claimed(ctx, session_id, &mut at).await {
+            if let Some(run) = &at.run
+                && let Err(error) = run
+                    .sources
+                    .cleanup(self.storage.as_ref(), ctx, session_id)
+                    .await
+            {
+                tracing::warn!(
+                    %session_id, %run_id, error = %format!("{error:#}"),
+                    "could not look for forgotten sources after a failed dream; the next run does"
+                );
+            }
             return Err(self
                 .fail_run(
                     ctx,
@@ -712,7 +725,7 @@ where
                 .await?;
             if pacing::deep(checkpoint.phase) && (nap || pacing::busy()) {
                 let status = if nap { "napped" } else { "yielded" };
-                return self.pause_run(ctx, session_id, status, at).await;
+                return self.pause_run(ctx, session_id, &run, status, at).await;
             }
         }
         self.storage
@@ -743,7 +756,7 @@ where
         let storage = self.storage.as_ref();
         let scanning = std::time::Instant::now();
         let prepare =
-            async { index_stream::Scratch::prepare(storage, ctx, session_id).await };
+            async { index_stream::Scratch::prepare_clean(storage, ctx, session_id).await };
         let (sources, retrievable, fingerprint) = self
             .leased(ctx, session_id, prepare)
             .await?
@@ -781,6 +794,7 @@ where
             retrievable,
             lifecycle: Default::default(),
         });
+        at.run = Some(run.clone());
         Ok((run, checkpoint))
     }
 
@@ -851,10 +865,17 @@ where
         &self,
         ctx: &TenantContext,
         session_id: Uuid,
+        run: &RunInputs,
         status: &str,
         at: &mut Progress,
     ) -> Result<()> {
         let storage = self.storage.as_ref();
+        self.leased(
+            ctx,
+            session_id,
+            run.sources.cleanup(storage, ctx, session_id),
+        )
+        .await??;
         // Bump the generation under the current lease. Settling it now
         // leaves a pending request without a crash window.
         enqueue_dream(storage, ctx, session_id).await?;
@@ -5060,13 +5081,14 @@ mod tests {
         let report = worker.run_session(&ctx, session).await.unwrap();
 
         assert!(report.completed, "{report:?}");
-        // One source snapshot, final liveness and the trim of the run
-        // records, regardless of slice count.
+        // One source snapshot, a look for forgotten sources after Resolve and
+        // after Index, and the trim of the run records, regardless of slice
+        // count.
         assert_eq!(
             storage
                 .session_streams
                 .load(std::sync::atomic::Ordering::Relaxed),
-            3
+            4
         );
         for turn in &turns {
             assert!(

@@ -3003,6 +3003,15 @@ impl Storage for ReconnectingStorage {
             .await
     }
 
+    async fn entity_index_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        entity_id: uuid::Uuid,
+    ) -> anyhow::Result<()> {
+        delegate!(self, entity_index_delete, ctx, session_id, entity_id)
+    }
+
     async fn delete_entity_node(
         &self,
         ctx: &TenantContext,

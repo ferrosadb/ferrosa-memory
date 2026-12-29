@@ -225,6 +225,27 @@ pub(crate) async fn record<S: Storage + ?Sized>(
     });
     result
 }
+/// Where the dashboard preview of a source is kept.
+fn preview_slot(ctx: &TenantContext, row: &EntityEntry) -> (Uuid, usize) {
+    let slot = usize::from(row.entity_id.as_bytes()[0]) % SLOTS;
+    (index_id(RECENT, ctx.tenant_id, scope(row)), slot)
+}
+
+/// Empty the dashboard slot of `gone`, if another source has not taken it.
+pub(crate) async fn clear_preview<S: Storage + ?Sized>(
+    storage: &S,
+    ctx: &TenantContext,
+    gone: &EntityEntry,
+) -> Result<()> {
+    let (bucket, slot) = preview_slot(ctx, gone);
+    let id = index_id(RECENT, bucket, &slot.to_string());
+    let pointer = storage.entity_get_by_id(ctx, bucket, id).await?;
+    if pointer.is_some_and(|p| p.properties["source"] == json!(gone.entity_id)) {
+        storage.entity_delete(ctx, bucket, id).await?;
+    }
+    Ok(())
+}
+
 async fn persist<S: Storage + ?Sized>(
     storage: &S,
     ctx: &TenantContext,
@@ -248,8 +269,7 @@ async fn persist<S: Storage + ?Sized>(
     if hints.proposals.is_empty() && hints.artifacts.is_empty() && hints.mentions.is_empty() {
         return Ok(());
     }
-    let slot = usize::from(row.entity_id.as_bytes()[0]) % SLOTS;
-    let bucket = index_id(RECENT, ctx.tenant_id, scope(row));
+    let (bucket, slot) = preview_slot(ctx, row);
     let pointer = index_entity(
         ctx,
         bucket,

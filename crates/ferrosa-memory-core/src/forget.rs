@@ -1140,14 +1140,12 @@ pub(crate) async fn hard_delete_entity(
         clear_copies(storage, ctx, session_id, entity_id).await?;
     }
 
-    // Graph node + ALL incident edges (typed + legacy, both directions) in one
-    // atomic DETACH DELETE. Fails loud if the graph op fails (no swallow).
-    storage
-        .delete_entity_node(ctx, session_id, entity_id)
-        .await?;
+    // Its name index row and locator, then the graph node with the row and ALL
+    // incident edges (typed + legacy, both directions) in one atomic DETACH
+    // DELETE. Fails loud if the graph op fails (no swallow).
+    crate::derived_copies::delete_row(storage, ctx, session_id, entity_id).await?;
 
-    // The entity row, then its facts and every derived row keyed by it.
-    storage.entity_delete(ctx, session_id, entity_id).await?;
+    // Its facts and every derived row keyed by it.
     delete_facts_and_derived(storage, ctx, entity_id).await
 }
 
@@ -3922,8 +3920,9 @@ mod tests {
             let secret_text = turn("s1:1", "Adelaide visited Zqrareville.");
             let secret = put_entity(&store, &ctx, sid, "s1:1", &secret_text).await;
             let kept_text = turn("s1:2", "Adelaide visited Paris.");
-            put_entity(&store, &ctx, sid, "s1:2", &kept_text).await;
+            let kept = put_entity(&store, &ctx, sid, "s1:2", &kept_text).await;
             dream(&store, &ctx, sid).await;
+            assert!(!cited_by(&store, secret).await.is_empty(), "fixture");
             let before = dream_text(&store, secret).await;
             assert!(before.contains("zqrareville"), "fixture: {before}");
             for kind in [
@@ -3966,6 +3965,15 @@ mod tests {
 
             let after = dream_text(&store, secret).await;
             assert!(!after.contains("zqrareville"), "{mode:?}: {after}");
+            assert_eq!(cited_by(&store, secret).await, [""; 0], "{mode:?}");
+            if mode == ForgetMode::Hard {
+                assert_eq!(traces_of(&store, secret).await, [""; 0]);
+            }
+            // The other message mentions the speaker too, so her name stays.
+            let speaker = named(&store, "Adelaide").await;
+            let speaker = speaker.expect("a name that is still mentioned");
+            let cites = &speaker.properties["source_entity_id"];
+            assert_eq!(*cites, kept.to_string(), "{mode:?}");
 
             // The forget queued the session, and the next run brings the
             // message that was kept back into the chunks.
@@ -3976,15 +3984,307 @@ mod tests {
         }
     }
 
-    /// Run Dream over `sid` as the server does, from a queued request.
+    /// Rows, index entries and edges that still name `gone` as what they were
+    /// made from. Its own row and links are not counted: a retraction hides
+    /// those and keeps them for a restore.
+    async fn cited_by(store: &MockStorage, gone: Uuid) -> Vec<String> {
+        let id = gone.to_string();
+        let mut found = Vec::new();
+        for row in store.entities.lock().await.iter() {
+            let made_from = row.properties.to_string().contains(&id);
+            if row.entity_id != gone && (made_from || row.entity_name.contains(&id)) {
+                found.push(format!("row {} {}", row.entity_type, row.entity_name));
+            }
+        }
+        for row in store.entity_name_index.lock().await.iter() {
+            if row.entity_name.contains(&id) {
+                found.push(format!("name index {}", row.entity_name));
+            }
+        }
+        for edge in store.typed_edges.lock().await.iter() {
+            let made_from = edge.metadata.as_deref().is_some_and(|m| m.contains(&id));
+            if made_from && edge.src_id != gone && edge.dst_id != gone {
+                found.push(format!("edge {}", edge.edge_type));
+            }
+        }
+        found
+    }
+
+    /// Everything stored that a hard forget of `gone` has to remove.
+    async fn traces_of(store: &MockStorage, gone: Uuid) -> Vec<String> {
+        let mut found = cited_by(store, gone).await;
+        if store
+            .entities
+            .lock()
+            .await
+            .iter()
+            .any(|row| row.entity_id == gone)
+        {
+            found.push("its row".into());
+        }
+        for row in store.entity_name_index.lock().await.iter() {
+            if row.entity_id == gone {
+                found.push(format!("its name {}", row.entity_name));
+            }
+        }
+        for edge in store.typed_edges.lock().await.iter() {
+            if edge.src_id == gone || edge.dst_id == gone {
+                found.push(format!("its edge {}", edge.edge_type));
+            }
+        }
+        if dream_text(store, gone).await.contains("zqrareville") {
+            found.push("its words".into());
+        }
+        found
+    }
+
+    /// Forgets a message for good when a phase is about to run.
+    struct ForgetBefore {
+        phase: crate::dream_pipeline::DreamPhase,
+        message: Uuid,
+        inner: crate::dream_pipeline::StorageDreamRunner<MockStorage>,
+    }
+
+    impl crate::dream_pipeline::DreamPhaseRunner for ForgetBefore {
+        fn ontology_version(&self) -> String {
+            self.inner.ontology_version()
+        }
+        fn extractor_version(&self) -> String {
+            self.inner.extractor_version()
+        }
+        async fn run_phase(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            phase: crate::dream_pipeline::DreamPhase,
+            cursor: &[u8],
+            budget: usize,
+        ) -> anyhow::Result<crate::dream_pipeline::PhaseOutcome> {
+            use crate::dream_pipeline::DreamPhase;
+            let store = &*self.inner.storage;
+            // Search returns facts from the moment Resolve has stored them, so
+            // the end of the run would be late to take one back.
+            let before = [DreamPhase::Scan, DreamPhase::Extract, DreamPhase::Resolve];
+            if phase == DreamPhase::Temporal && before.contains(&self.phase) {
+                let left = traces_of(store, self.message).await;
+                assert_eq!(left, [""; 0], "after Resolve, {:?}", self.phase);
+            }
+            if phase == self.phase {
+                hard_delete_entity(store, ctx, session_id, self.message).await?;
+            }
+            self.inner
+                .run_phase(ctx, session_id, phase, cursor, budget)
+                .await
+        }
+    }
+
+    // A run works from what it read when it began. Whichever phase a forget
+    // comes before, and also when the run stops for a nap before its last
+    // phases, no run may leave anything of the message behind.
+    #[tokio::test]
+    async fn a_message_forgotten_during_a_dream_stays_forgotten() {
+        use crate::dream_pipeline::{DreamPhase, pacing};
+        for phase in [
+            DreamPhase::Scan,
+            DreamPhase::Extract,
+            DreamPhase::Resolve,
+            DreamPhase::Temporal,
+            DreamPhase::Spatial,
+            DreamPhase::Relate,
+            DreamPhase::Index,
+            DreamPhase::Export,
+        ] {
+            for nap in [false, true] {
+                let store = std::sync::Arc::new(MockStorage::new());
+                let ctx = ctx();
+                let sid = Uuid::new_v4();
+                let [secret, _] = two_places(&store, &ctx, sid).await;
+                let mut completed = false;
+                for _ in 0..10 {
+                    let inner = dream_runner(&store);
+                    let runner = ForgetBefore {
+                        phase,
+                        message: secret,
+                        inner,
+                    };
+                    let run = dream_with(&store, &ctx, sid, runner);
+                    completed = if nap {
+                        pacing::scheduled(0, run).await
+                    } else {
+                        run.await
+                    };
+                    let rows = store.entities.lock().await;
+                    let forgotten = !rows.iter().any(|row| row.entity_id == secret);
+                    drop(rows);
+                    if forgotten {
+                        let left = traces_of(&store, secret).await;
+                        assert_eq!(left, [""; 0], "{phase:?}, nap: {nap}");
+                    }
+                    if completed {
+                        break;
+                    }
+                }
+                assert!(completed, "{phase:?}, nap: {nap}");
+            }
+        }
+    }
+
+    // A process that died between a write and its check leaves rows that cite
+    // a message the session no longer lists. The next run clears them.
+    #[tokio::test]
+    async fn a_dream_clears_what_a_killed_run_left_of_a_forgotten_message() {
+        let store = std::sync::Arc::new(MockStorage::new());
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let [secret, kept] = two_places(&store, &ctx, sid).await;
+        dream(&store, &ctx, sid).await;
+        let rows = std::mem::take(&mut *store.entities.lock().await);
+        let made: Vec<EntityEntry> = rows
+            .iter()
+            .filter(|row| row.entity_id != secret && row.session_id == sid)
+            .cloned()
+            .collect();
+        let edges = store.typed_edges.lock().await.clone();
+        *store.entities.lock().await = rows;
+        hard_delete_entity(&*store, &ctx, sid, secret)
+            .await
+            .unwrap();
+        *store.entities.lock().await = made;
+        *store.typed_edges.lock().await = edges;
+        assert!(!traces_of(&store, secret).await.is_empty(), "fixture");
+
+        dream(&store, &ctx, sid).await;
+
+        assert_eq!(traces_of(&store, secret).await, [""; 0]);
+        let text = dream_text(&store, secret).await;
+        assert!(text.contains("visited paris"), "{text}");
+        assert!(!cited_by(&store, kept).await.is_empty());
+    }
+
+    // A fact names its message by the id it had in its conversation too, and
+    // some systems use UUIDs for that. It is no entity, and it is not gone.
+    #[tokio::test]
+    async fn a_dream_keeps_message_ids_that_look_like_entities() {
+        let store = std::sync::Arc::new(MockStorage::new());
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let message = Uuid::new_v4().to_string();
+        let text = serde_json::json!({
+            "id": message, "speaker": "Adelaide", "session_id": "s1",
+            "content": "Adelaide visited Paris.", "timestamp": "2:05 pm on 8 May, 2023",
+        });
+        put_entity(&store, &ctx, sid, &message, &text.to_string()).await;
+        let citing = || async {
+            let rows = store.entities.lock().await;
+            let cite = |row: &&EntityEntry| {
+                let sources = row.properties["source_ids"].as_array();
+                sources.is_some_and(|ids| ids.iter().any(|id| *id == message))
+            };
+            rows.iter().filter(cite).count()
+        };
+        dream(&store, &ctx, sid).await;
+        let first = citing().await;
+        assert!(first > 0, "fixture: no fact cites the message id");
+
+        dream(&store, &ctx, sid).await;
+
+        assert_eq!(citing().await, first);
+    }
+
+    // Only the row says under which name an entity is indexed, and deleting
+    // the graph node deletes the row.
+    #[tokio::test]
+    async fn a_hard_forget_deletes_the_name_index_row() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let secret = put_entity(&store, &ctx, sid, "Zqrareville", "a place").await;
+        assert_eq!(store.entity_name_index.lock().await.len(), 1);
+
+        hard_delete_entity(&store, &ctx, sid, secret).await.unwrap();
+
+        let left = store.entity_name_index.lock().await.len();
+        assert_eq!(left, 0, "the name outlived the entity");
+    }
+
+    // Writing an edge makes the nodes it joins, so one written after a forget
+    // brings back the node of what was forgotten.
+    #[tokio::test]
+    async fn an_edge_written_after_a_forget_is_removed_with_its_node() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let secret = put_entity(&store, &ctx, sid, "Zqrareville", "a place").await;
+        let row = store.entity_get_by_id(&ctx, sid, secret).await;
+        let row = row.unwrap().unwrap();
+        hard_delete_entity(&store, &ctx, sid, secret).await.unwrap();
+        add_typed_edge(&store, &ctx, sid, secret, "mentions", Uuid::new_v4()).await;
+
+        crate::derived_copies::clear_if_forgotten(&store, &ctx, &row)
+            .await
+            .unwrap();
+
+        assert_eq!(traces_of(&store, secret).await, [""; 0]);
+    }
+
+    // Names are Dream's until somebody links them to something themselves.
+    #[tokio::test]
+    async fn a_name_that_somebody_linked_outlives_the_message_it_came_from() {
+        let store = std::sync::Arc::new(MockStorage::new());
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let [secret, _] = two_places(&store, &ctx, sid).await;
+        dream(&store, &ctx, sid).await;
+        let place = named(&store, "Zqrareville").await;
+        let place = place.expect("a name from the message").entity_id;
+        let own = put_entity(&store, &ctx, sid, "Holiday", "my plans").await;
+        add_typed_edge(&store, &ctx, sid, own, "located_in", place).await;
+
+        hard_delete_entity(&*store, &ctx, sid, secret)
+            .await
+            .unwrap();
+
+        let kept = store.entity_get_by_id(&ctx, sid, place).await.unwrap();
+        assert_eq!(kept.expect("a linked name").context_snippet, "");
+        assert_eq!(cited_by(&store, secret).await, [""; 0]);
+        let edges = store.typed_edge_list_from(&ctx, sid, own).await.unwrap();
+        assert_eq!(edges.len(), 1);
+    }
+
+    async fn named(store: &MockStorage, name: &str) -> Option<EntityEntry> {
+        let rows = store.entities.lock().await;
+        rows.iter().find(|row| row.entity_name == name).cloned()
+    }
+
+    /// Two messages by one speaker, each about a place of its own.
+    async fn two_places(store: &MockStorage, ctx: &TenantContext, sid: Uuid) -> [Uuid; 2] {
+        let mut ids = [Uuid::nil(); 2];
+        for (i, place) in ["Zqrareville", "Paris"].into_iter().enumerate() {
+            let name = format!("s1:{}", i + 1);
+            let text = serde_json::json!({
+                "id": name, "speaker": "Adelaide", "session_id": "s1",
+                "content": format!("Adelaide visited {place}."),
+                "timestamp": "2:05 pm on 8 May, 2023",
+            });
+            ids[i] = put_entity(store, ctx, sid, &name, &text.to_string()).await;
+        }
+        ids
+    }
+
+    /// Run Dream over `sid` to its end.
     async fn dream(store: &std::sync::Arc<MockStorage>, ctx: &TenantContext, sid: Uuid) {
-        use crate::dream_pipeline::{DreamPipelineOptions, DreamWorker, StorageDreamRunner};
-        store.consolidation_request_upsert(ctx, sid).await.unwrap();
+        assert!(dream_with(store, ctx, sid, dream_runner(store)).await);
+    }
+
+    fn dream_runner(
+        store: &std::sync::Arc<MockStorage>,
+    ) -> crate::dream_pipeline::StorageDreamRunner<MockStorage> {
+        use crate::dream_pipeline::{DreamPipelineOptions, StorageDreamRunner};
         let mut ontology = crate::dream_pipeline::default_ontology();
         ontology.entity_labels = vec!["location".into()];
         let forms = serde_json::json!({"forms": {"visited": ["visit"]}});
         ontology.discovery = Some(serde_json::from_value(forms).unwrap());
-        let runner = StorageDreamRunner {
+        StorageDreamRunner {
             storage: std::sync::Arc::clone(store),
             ontology,
             embedding: None,
@@ -3993,8 +4293,20 @@ mod tests {
                 synthesis: true,
                 ..Default::default()
             },
-        };
-        let worker = DreamWorker::new(std::sync::Arc::clone(store), runner, "test");
+        }
+    }
+
+    /// Run Dream over `sid` as the server does, from a queued request. Returns
+    /// whether the run went through all its phases.
+    async fn dream_with(
+        store: &std::sync::Arc<MockStorage>,
+        ctx: &TenantContext,
+        sid: Uuid,
+        runner: impl crate::dream_pipeline::DreamPhaseRunner + Send + Sync,
+    ) -> bool {
+        store.consolidation_request_upsert(ctx, sid).await.unwrap();
+        let store = std::sync::Arc::clone(store);
+        let worker = crate::dream_pipeline::DreamWorker::new(store, runner, "test");
         let extractor = place_extractor().await;
         let config = crate::models::ModelsConfig {
             extractor: crate::models::EndpointConfig {
@@ -4007,7 +4319,7 @@ mod tests {
         let models = crate::models::Models::from_config(&config).unwrap();
         let run = worker.run_session(ctx, sid);
         let report = crate::models::scoped(std::sync::Arc::new(models), run).await;
-        assert!(report.unwrap().completed);
+        report.unwrap().completed
     }
 
     /// An extraction server that takes the last word of a sentence as a place.
@@ -4077,11 +4389,10 @@ mod tests {
             }
             text.push_str(&row.context_snippet);
             text.push_str(&row.properties.to_string());
-            // A name that extraction found keeps its row: one node per name
-            // for every message that mentions it.
-            if row.properties["extraction_derived"] != true {
-                text.push_str(&row.entity_name);
-            }
+            text.push_str(&row.entity_name);
+        }
+        for row in store.entity_name_index.lock().await.iter() {
+            text.push_str(&row.entity_name);
         }
         text.to_lowercase()
     }

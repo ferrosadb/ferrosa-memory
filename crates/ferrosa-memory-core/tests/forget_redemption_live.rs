@@ -200,6 +200,61 @@ mod needs_cluster {
         );
     }
 
+    /// A permanent forget takes the name with it. The graph delete removes the
+    /// entity's row, and only that row says under which name it is indexed.
+    #[tokio::test]
+    async fn a_permanent_forget_leaves_no_name_and_no_locator() {
+        let keyspace = "forget_name_index_live";
+        let storage = storage(&cluster(), keyspace).await;
+        let ctx = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "stdio".into(),
+        };
+        let entity = EntityEntry {
+            tenant_id: ctx.tenant_id,
+            entity_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            entity_name: "Zqrareville".into(),
+            entity_type: "location".into(),
+            context_snippet: "a secret place".into(),
+            confidence: 1.0,
+            created_at: jiff::Timestamp::now(),
+            ..Default::default()
+        };
+        let written = storage.entity_put(&ctx, &entity).await;
+        written.expect("write the fixture");
+        for (table, expected) in [("entity_name_index", 1), ("item_locator", 1)] {
+            let query = format!("SELECT * FROM {{ks}}.{table}");
+            assert_eq!(run(&storage, keyspace, &query, ()).await, expected);
+        }
+
+        let token = token_for(&ctx, &entity);
+        let forgotten = forget::confirm(
+            &storage,
+            &ctx,
+            &token,
+            &[entity.entity_id],
+            ForgetMode::Hard,
+            true,
+            "live",
+            "tester",
+            KEY,
+            600,
+            7,
+            25,
+            jiff::Timestamp::now(),
+        )
+        .await
+        .expect("forget for good");
+        assert_eq!(forgotten.forgotten.len(), 1, "{forgotten:?}");
+
+        for table in ["entity_name_index", "item_locator", "entity_store"] {
+            let query = format!("SELECT * FROM {{ks}}.{table}");
+            let left = run(&storage, keyspace, &query, ()).await;
+            assert_eq!(left, 0, "{table} still has the forgotten entity");
+        }
+    }
+
     /// Shares that release 0.59.2 stored, over several pages of the driver: the
     /// sweep deletes the ones whose note the journal says was permanently
     /// forgotten, keeps the rest, and has nothing to do once the table is gone.

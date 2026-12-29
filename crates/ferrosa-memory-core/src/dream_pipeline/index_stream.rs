@@ -23,6 +23,8 @@ const SCHEMA:&str="
  CREATE INDEX chronology ON source(stamp,turn) WHERE turn IS NOT NULL;
  CREATE INDEX speakers ON source(speaker) WHERE speaker IS NOT NULL;
  CREATE TABLE indexed(id BLOB PRIMARY KEY, kind TEXT, source BLOB) WITHOUT ROWID;
+ CREATE TABLE cited(id BLOB PRIMARY KEY, message TEXT) WITHOUT ROWID;
+ CREATE TABLE messages(id BLOB PRIMARY KEY) WITHOUT ROWID;
 ";
 
 /// Where a run notes the index rows it writes.
@@ -114,6 +116,30 @@ async fn delete_rows<S: Storage + ?Sized>(
 #[derive(Clone)]
 pub(super) struct Scratch(pub(super) ScratchDb);
 
+/// Note which sources a stored row says it was made from.
+fn note_cited(c: &Connection, e: &EntityEntry) -> Result<()> {
+    let mut put = c.prepare_cached(
+        "INSERT INTO cited VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET message=coalesce(message,?2)",
+    )?;
+    if let Some(id) = e.properties["source_entity_id"].as_str() {
+        let message = e.properties["source_message_id"].as_str();
+        let message = message.filter(|message| !message.is_empty());
+        match Uuid::parse_str(id) {
+            Ok(id) => put.execute(params![id, message])?,
+            Err(error) => {
+                tracing::warn!(entity_id = %e.entity_id, %error, "a stored row cites a source that is no id");
+                0
+            }
+        };
+    } else if let Some(fact) = FactAssertion::from_entity_entry(e)? {
+        // The others are ids that messages have in their conversation.
+        for id in fact.source_ids.iter().flat_map(|id| Uuid::parse_str(id)) {
+            put.execute(params![id, None::<String>])?;
+        }
+    }
+    Ok(())
+}
+
 fn store_page(
     c: &mut Connection,
     rows: Vec<EntityEntry>,
@@ -154,6 +180,7 @@ fn store_page(
                 )?;
             }
             if !is_source_entry(&e) {
+                note_cited(&tr, &e)?;
                 continue;
             }
             tr.execute(
@@ -164,6 +191,11 @@ fn store_page(
                 continue;
             }
             count += 1;
+            // A message's id in its conversation can be a UUID as well, and
+            // facts cite it next to the entity's.
+            if let Some(Ok(id)) = source_message_id(&e).map(|id| Uuid::parse_str(&id)) {
+                tr.execute("INSERT OR IGNORE INTO messages VALUES(?)", [id])?;
+            }
             if let Some(properties) = e.properties.as_object_mut() {
                 properties.remove("speaker_entity");
             }
@@ -227,6 +259,41 @@ impl Scratch {
                     size += bytes.len();
                 }
                 Ok(page)
+            })
+            .await
+    }
+
+    /// [`Self::prepare`], after clearing what an interrupted run had left of
+    /// sources that are gone.
+    pub(super) async fn prepare_clean<S: Storage + ?Sized>(
+        storage: &S,
+        ctx: &TenantContext,
+        session: Uuid,
+    ) -> Result<(Self, u64, String)> {
+        let prepared = Self::prepare(storage, ctx, session).await?;
+        let cited = prepared.0.missing_sources().await?;
+        if crate::derived_copies::clear_orphans(storage, ctx, session, cited).await? {
+            return Self::prepare(storage, ctx, session).await;
+        }
+        Ok(prepared)
+    }
+
+    /// The sources that stored rows cite and that this session does not list.
+    async fn missing_sources(&self) -> Result<Vec<crate::derived_copies::Source>> {
+        self.0
+            .run(|c| {
+                let mut query = c.prepare(
+                    "SELECT id,message FROM cited WHERE NOT EXISTS(
+                        SELECT 1 FROM source WHERE source.id=cited.id) AND NOT EXISTS(
+                        SELECT 1 FROM messages WHERE messages.id=cited.id)",
+                )?;
+                let rows = query.query_map([], |row| {
+                    Ok(crate::derived_copies::Source {
+                        id: row.get(0)?,
+                        message_id: row.get(1)?,
+                    })
+                })?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
             })
             .await
     }
@@ -321,12 +388,21 @@ impl Scratch {
         Ok(written + write_speakers(storage, ctx, session, group).await?)
     }
 
-    async fn cleanup<S: Storage + ?Sized>(
+    /// Clear what this run wrote from sources that a forget has taken away
+    /// since they were read. A run calls it after it has written, and wherever
+    /// it ends: the next run does not know these sources any more.
+    pub(super) async fn cleanup<S: Storage + ?Sized>(
         &self,
         storage: &S,
         ctx: &TenantContext,
         session: Uuid,
     ) -> Result<()> {
+        self.0
+            .run(|c| {
+                c.execute("UPDATE source SET live=0 WHERE live<>0", [])?;
+                Ok(())
+            })
+            .await?;
         let (tx, mut rx) = mpsc::channel(1);
         let producer = storage.entity_stream_session(ctx.clone(), session, PAGE, tx);
         let consumer = async move {
@@ -362,7 +438,7 @@ impl Scratch {
         let mut stream = self.pages("SELECT body FROM source WHERE live=0 ORDER BY id");
         while let Some(page) = stream.recv().await {
             for row in page? {
-                crate::derived_copies::clear_copies_of(storage, ctx, &row).await?;
+                crate::derived_copies::clear_late_copies(storage, ctx, &row).await?;
             }
         }
         // What an earlier, interrupted run noted about a turn that is gone.
