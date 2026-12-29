@@ -1380,7 +1380,7 @@ mod tests {
         #[test]
         fn all_mcp_graph_initializers_forward_configured_ca() {
             let main = include_str!("../../ferrosa-memory-mcp/src/main.rs");
-            let main = &main[main.find("async fn main()").expect("MCP main")..];
+            let main = &main[main.find("async fn run()").expect("MCP main")..];
             let main = main.split("#[cfg(test)]").next().unwrap();
             assert!(main.contains("GraphClient::from_config_with_ca("));
             assert!(main.contains("config.graph.tls_ca_path.as_deref()"));

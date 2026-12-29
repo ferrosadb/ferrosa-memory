@@ -12,6 +12,7 @@
 //!
 //! Last revised: 2026-11-19
 
+mod dream_worker;
 mod folder_monitoring;
 mod graph_outage_backoff;
 
@@ -3559,6 +3560,39 @@ async fn run_schema_migrations_if_enabled(config: &FerrosaCqlConfig) -> Result<(
                      lexical search may be degraded if FTS is unavailable."
                 ),
             }
+            // Migration 108's data half: entities written before the name index
+            // existed must be findable by exact name before the dedup lookup
+            // trusts the index. A missing index row degrades to the tenant
+            // scan the lookup ran before, so a failure does not hold the
+            // daemon NOT READY; the backfill resumes on the next start.
+            if migrated.is_ok() {
+                use ferrosa_memory_core::entity_name_index::BackfillOutcome;
+                match ferrosa_memory_core::entity_name_index::backfill(
+                    &admin_session,
+                    &config.keyspace,
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        // A new database has no rows, and no older server.
+                        if matches!(outcome, BackfillOutcome::Completed { rows_indexed, rows_skipped }
+                            if rows_indexed + rows_skipped > 0)
+                        {
+                            tracing::warn!(
+                                "the entity name index is complete and exact-name lookups rely on \
+                                 it. Stop every server older than this one that uses this \
+                                 database: it does not write to the index, and its entities would \
+                                 be stored twice. See \"Upgrading\" in docs/dream.md"
+                            );
+                        }
+                        tracing::debug!(?outcome, "entity name index backfill checked");
+                    }
+                    Err(error) => tracing::warn!(
+                        "entity name index backfill failed: {error:#}. Cross-session dedup falls \
+                         back to the tenant scan until it completes; it resumes on the next start."
+                    ),
+                }
+            }
             // LAST: prove the role that will serve can read the schema the
             // admin session just created. The DDL log above says the schema is
             // correct; it says nothing about privileges, and "schema applied,
@@ -4509,6 +4543,8 @@ struct TenantWorkers {
     cfg: ConsolidationConfig,
     metrics: Arc<ferrosa_memory_core::metrics::MemoryMetrics>,
     graph_gate: Arc<ConsolidationGraphGate>,
+    /// When set, a tenant gets a Dream worker instead of a consolidation one.
+    dream: Option<dream_worker::DreamRuntime>,
     state: std::sync::Mutex<TenantWorkerState>,
 }
 
@@ -4557,8 +4593,14 @@ impl TenantWorkers {
             cfg,
             metrics,
             graph_gate,
+            dream: None,
             state: std::sync::Mutex::new(TenantWorkerState::default()),
         }
+    }
+
+    fn with_dream(mut self, dream: Option<dream_worker::DreamRuntime>) -> Self {
+        self.dream = dream;
+        self
     }
 
     /// The tenants in `tenants` that have no worker yet, recorded as started.
@@ -4617,7 +4659,20 @@ impl TenantWorkers {
     }
 
     fn spawn_worker(&self, tenant: Uuid) {
-        let lease_owner = format!("{}@{}", Uuid::new_v4(), std::process::id());
+        let lease_owner = new_lease_owner();
+        if let Some(dream) = self.dream.clone() {
+            let handle = spawn_critical(
+                "dream_worker",
+                dream_worker::run(
+                    Arc::clone(&self.storage),
+                    auth::authenticate_stdio(tenant),
+                    dream,
+                    lease_owner,
+                ),
+            );
+            self.record_worker_handle(tenant, handle);
+            return;
+        }
         let handle = spawn_critical(
             "consolidation_worker_loop",
             consolidation_worker_loop(
@@ -4632,6 +4687,13 @@ impl TenantWorkers {
         );
         self.record_worker_handle(tenant, handle);
     }
+}
+
+/// A lease owner no other worker has. The process id alone is not one: every
+/// replica in a container runs as pid 1, and a worker that lost its lease to a
+/// replica of the same name would go on renewing it.
+fn new_lease_owner() -> String {
+    format!("{}@{}", Uuid::new_v4(), std::process::id())
 }
 
 /// One registry poll on this replica: every tenant the registry (or the auth
@@ -4860,11 +4922,25 @@ fn load_startup_config(cli: &ferrosa_memory_core::mcp_cli::McpArgs) -> anyhow::R
     Ok(config::parse_config(DEV_DEFAULT_CONFIG)?)
 }
 
+/// Stack of each runtime thread. One search needs close to the 2 MiB that a
+/// thread gets by default when the server is built without optimization, and
+/// running out aborts the process. The memory is reserved, not used.
+const THREAD_STACK_BYTES: usize = 8 << 20;
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(THREAD_STACK_BYTES)
+        .enable_all()
+        .build()
+}
+
 /// Entry point: any startup failure is one line on stderr and a non-zero exit,
 /// not a `Debug`-formatted error chain or a panic backtrace.
-#[tokio::main]
-async fn main() {
-    if let Err(e) = run().await {
+fn main() {
+    let result = runtime()
+        .map_err(anyhow::Error::from)
+        .and_then(|runtime| runtime.block_on(run()));
+    if let Err(e) = result {
         eprintln!(
             "ferrosa-memory-mcp: startup error: {}",
             format!("{e:#}").replace('\n', " ")
@@ -4914,6 +4990,7 @@ async fn run() -> anyhow::Result<()> {
     let settings = ferrosa_memory_core::settings::Settings::from_config(&config)?;
     ferrosa_memory_core::settings::install(settings)?;
     ferrosa_memory_core::models::install(Arc::clone(&models))?;
+    let dream = dream_worker::DreamRuntime::from_config(&config)?;
     let registry_policy = RegistryPolicy::from_env()?;
 
     if config.server.transport == "http" {
@@ -5085,7 +5162,12 @@ async fn run() -> anyhow::Result<()> {
     tokio::spawn(async move {
         use ferrosa_memory_core::embedding::{EmbeddingProbe, ProbeTransition};
 
-        let embed_health = ferrosa_memory_core::embedding::EmbeddingClient::new(&embeddings_config);
+        let Some(embed_health) =
+            ferrosa_memory_core::embedding::EmbeddingClient::when_enabled(&embeddings_config)
+        else {
+            tracing::info!("embeddings are disabled; search is lexical, phonetic and graph only");
+            return;
+        };
         let mut probe = EmbeddingProbe::new();
         // A monitor loop: it ends with the runtime. Each iteration is one
         // local GET followed by a sleep of at least MIN_DELAY, so it cannot
@@ -5347,9 +5429,19 @@ async fn run() -> anyhow::Result<()> {
                 })
             });
 
-            // Spawn consolidation background task.
-            if config.consolidation.enabled {
-                let lease_owner = format!("{}@{}", Uuid::new_v4(), std::process::id());
+            // Dream does the consolidation of the tenants it runs for.
+            if let Some(dream) = dream.clone() {
+                spawn_critical(
+                    "dream_worker",
+                    dream_worker::run(
+                        Arc::clone(&storage),
+                        (*ctx).clone(),
+                        dream,
+                        new_lease_owner(),
+                    ),
+                );
+            } else if config.consolidation.enabled {
+                let lease_owner = new_lease_owner();
                 let consolidation_session = Arc::clone(&session);
                 let consolidation_storage = Arc::clone(&storage);
                 let consolidation_ctx = Arc::clone(&ctx);
@@ -5473,14 +5565,17 @@ async fn run() -> anyhow::Result<()> {
             // them into the registry and starts every registered tenant —
             // including ones registered on another replica — on its polls.
             // Nothing is ever invented: no tenant, no worker.
-            let tenant_workers = config.consolidation.enabled.then(|| {
-                Arc::new(TenantWorkers::new(
-                    Arc::clone(&session),
-                    Arc::clone(&storage),
-                    config.consolidation.clone(),
-                    Arc::clone(&metrics),
-                    Arc::clone(&graph_gate),
-                ))
+            let tenant_workers = (config.consolidation.enabled || dream.is_some()).then(|| {
+                Arc::new(
+                    TenantWorkers::new(
+                        Arc::clone(&session),
+                        Arc::clone(&storage),
+                        config.consolidation.clone(),
+                        Arc::clone(&metrics),
+                        Arc::clone(&graph_gate),
+                    )
+                    .with_dream(dream.clone()),
+                )
             });
             if let Some(workers) = &tenant_workers {
                 let tenants = auth_validator.tenants();
@@ -5501,7 +5596,8 @@ async fn run() -> anyhow::Result<()> {
                     lease_seconds = config.consolidation.lease_seconds,
                     decay_factor = config.consolidation.edge_decay_factor,
                     prune_days = config.consolidation.stale_edge_max_days,
-                    "consolidation worker enabled (http transport)"
+                    dream = dream.is_some(),
+                    "background workers enabled (http transport)"
                 );
             }
             spawn_critical(
@@ -7666,7 +7762,7 @@ enabled = false
     #[test]
     fn startup_main_does_not_await_backend_connects_before_serving() {
         let source = include_str!("main.rs");
-        let main_start = source.find("async fn main()").expect("main must exist");
+        let main_start = source.find("async fn run()").expect("run must exist");
         let main_tail = &source[main_start..];
         let test_start = main_tail.find("#[cfg(test)]").unwrap_or(main_tail.len());
         let main_source = &main_tail[..test_start];
@@ -7805,6 +7901,19 @@ enabled = false
                 "required index {required} must be part of startup index repair"
             );
         }
+    }
+
+    /// Twice the default stack, on a worker thread.
+    #[test]
+    fn a_worker_thread_has_room_for_a_large_search() {
+        #[inline(never)]
+        fn fill() -> u8 {
+            let frame = std::hint::black_box([1_u8; 4 << 20]);
+            frame[frame.len() - 1]
+        }
+        let runtime = super::runtime().unwrap();
+        let task = runtime.spawn(async { fill() });
+        assert_eq!(runtime.block_on(task).unwrap(), 1);
     }
 
     #[test]
