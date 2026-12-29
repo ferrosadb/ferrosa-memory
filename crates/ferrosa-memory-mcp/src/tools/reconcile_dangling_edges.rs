@@ -10,27 +10,22 @@
 //!   cargo run --bin reconcile-dangling-edges -- --dry-run   # report only
 //!   cargo run --bin reconcile-dangling-edges                # delete dangling
 //!
-//! IMPORTANT — deletion limitation: deletes go through the graph engine, whose
-//! Cypher must anchor on an endpoint `:Entity` node. An edge with BOTH endpoints
-//! already deleted cannot be matched (the engine rejects relationship-only
-//! patterns), so this binary cannot remove fully-orphaned historical rows — it
-//! reports them. The durable fix is upstream: entity deletion now cleans an
-//! entity's edges first (see delete_typed_edges_referencing_entity_tenant_wide),
-//! preventing new orphans. Dry-run is the reliable use of this tool.
+//! An edge counts as deleted when it is gone from the table afterwards. One
+//! that is still there counts as failed, and the exit status is 1.
 //!
 //! Scope: the `typed_edges` table, which holds every edge_type streamed to the
 //! viz (including CO_OCCURS_WITH and `references` rows). A separate
 //! `co_occurs_with` backing table, if maintained, is not scanned here — but the
 //! viz layer defends against any dangling row regardless of its source table.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use ferrosa_memory_core::config::load_config;
 use ferrosa_memory_core::cql_storage::CqlStorage;
-use ferrosa_memory_core::graph::{EdgeEnd, GraphClient, GraphConfig};
+use ferrosa_memory_core::graph::{GraphClient, GraphConfig};
 use ferrosa_memory_core::reconcile::edge_is_dangling;
 use ferrosa_memory_core::storage::Storage;
-use ferrosa_memory_core::types::TenantContext;
+use ferrosa_memory_core::types::{TenantContext, TypedEdge};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -111,34 +106,42 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let graph = graph.expect("graph client is constructed for non-dry-run");
-    // The graph reaches an edge through its source, whose row may be in another
-    // session than the edge.
-    let stored_in: HashMap<uuid::Uuid, uuid::Uuid> = entities
-        .iter()
-        .map(|e| (e.entity_id, e.session_id))
-        .collect();
-    let mut deleted = 0usize;
-    let mut failed = 0usize;
-    for e in &dangling {
-        let src = EdgeEnd {
-            session_id: *stored_in.get(&e.src_id).unwrap_or(&e.session_id),
-            entity_id: e.src_id,
-        };
-        match graph
-            .delete_typed_edge(tenant_id, e.session_id, src, &e.edge_type, e.dst_id)
-            .await
-        {
-            Ok(_) => deleted += 1,
-            Err(err) => {
-                failed += 1;
-                tracing::warn!(src_id = %e.src_id, dst_id = %e.dst_id, error = %err, "failed to delete dangling edge");
-            }
-        }
-    }
+    let failed = delete_edges(&storage, &graph, &ctx, &dangling).await?;
+    let deleted = dangling.len() - failed;
     tracing::info!(deleted, failed, "reconcile complete");
     println!("DELETED dangling_typed_edges={deleted} failed={failed}");
     if failed > 0 {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// Delete `edges`, and return how many of them are still stored afterwards.
+async fn delete_edges(
+    storage: &CqlStorage,
+    graph: &GraphClient,
+    ctx: &TenantContext,
+    edges: &[&TypedEdge],
+) -> anyhow::Result<usize> {
+    for e in edges {
+        if let Err(err) = storage
+            .delete_typed_edge_through(graph, ctx, e.session_id, e.src_id, &e.edge_type, e.dst_id)
+            .await
+        {
+            tracing::warn!(src_id = %e.src_id, dst_id = %e.dst_id, error = %err, "failed to delete dangling edge");
+        }
+    }
+    let left = storage.typed_edge_list_all(ctx).await?;
+    let mut failed = 0;
+    for e in edges {
+        let is_left = left.iter().any(|l| {
+            (l.session_id, l.src_id, l.dst_id) == (e.session_id, e.src_id, e.dst_id)
+                && l.edge_type == e.edge_type
+        });
+        if is_left {
+            failed += 1;
+            tracing::warn!(src_id = %e.src_id, dst_id = %e.dst_id, edge_type = %e.edge_type, "dangling edge is still stored");
+        }
+    }
+    Ok(failed)
 }
