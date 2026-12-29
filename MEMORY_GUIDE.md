@@ -17,7 +17,7 @@ You have a semantic memory system. Use it BEFORE grep, find, or reading files. I
 
 ## Storing Knowledge
 
-- **`smart_ingest`** — Prefer this for durable knowledge. It automatically decides CREATE/UPDATE/SUPERSEDE/SKIP.
+- **`smart_ingest`** — Prefer this for durable knowledge. It automatically decides CREATE/UPDATE/SUPERSEDE/SKIP. To change an entry, ingest under its exact name; under another name no entry's text is overwritten.
 - **`upsert_entity`** — Valid low-level write path when you already know the exact entity shape and do not want smart conflict handling.
 - Store insights, decisions, relationships, and facts — not raw file contents
 - The system learns what's worth keeping

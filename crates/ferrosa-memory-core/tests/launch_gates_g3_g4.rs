@@ -227,7 +227,7 @@ mod needs_cluster {
         .await
         .expect("smart_ingest");
         let entity_id = match decision {
-            IngestDecision::Created { entity_id } => entity_id,
+            IngestDecision::Created { entity_id, .. } => entity_id,
             other => panic!("expected Created, got {other:?}"),
         };
 

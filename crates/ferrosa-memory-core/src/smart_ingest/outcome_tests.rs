@@ -174,3 +174,113 @@ async fn the_history_of_a_supersession_does_not_copy_the_old_text() {
         "the history says which entry was replaced: {facts:?}"
     );
 }
+
+/// The entry an outcome points at as similar, if it was stored beside one.
+fn similar_name(decision: &IngestDecision) -> Option<&str> {
+    match decision {
+        IngestDecision::Created { similar, .. } => similar.as_ref().map(|s| s.entity_name.as_str()),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn similar_text_under_another_name_keeps_both_texts() {
+    let f = Fixture::new();
+    let two = "Nightly backup runs at two in the morning on the main server";
+    let four = "Nightly backup runs at four in the morning on the main server";
+    f.created("Backup windows", two).await;
+
+    let decision = f.ingest("Backup window", four, false).await.unwrap();
+    assert_eq!(similar_name(&decision), Some("Backup windows"));
+    assert_eq!(
+        f.stored().await,
+        [row("Backup window", four), row("Backup windows", two)]
+    );
+}
+
+#[tokio::test]
+async fn a_long_text_that_differs_only_in_a_date_is_stored() {
+    let f = Fixture::new();
+    let freeze = |date: &str| {
+        format!(
+            "The release freeze for the billing service starts on the date below and nobody may \
+             merge schema changes payment rules or invoice templates before the owner has \
+             signed the checklist {date}"
+        )
+    };
+    let (march, april) = (freeze("2026-03-01"), freeze("2026-04-01"));
+    f.created("Release freezes", &march).await;
+
+    let decision = f.ingest("Release freeze", &april, false).await.unwrap();
+    assert_eq!(similar_name(&decision), Some("Release freezes"));
+    assert_eq!(
+        f.stored().await,
+        [
+            row("Release freeze", &april),
+            row("Release freezes", &march)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_same_text_under_a_variant_of_the_name_is_skipped_and_says_so() {
+    let f = Fixture::new();
+    f.created("Backup windows", "Nightly at two").await;
+
+    let decision = f
+        .ingest("Backup window", "Nightly  at two\n", false)
+        .await
+        .unwrap();
+    match decision {
+        IngestDecision::Skipped { reason, .. } => {
+            assert!(reason.contains("Backup windows"), "{reason}");
+            assert!(reason.contains("nothing was written"), "{reason}");
+        }
+        other => panic!("expected Skipped, got {other:?}"),
+    }
+    assert_eq!(f.stored().await, [row("Backup windows", "Nightly at two")]);
+}
+
+/// Names that number things name different things, whatever their texts say.
+#[tokio::test]
+async fn numbered_names_are_never_taken_for_one_another() {
+    for (first, second) in [
+        // The same text, a similar one, and one similar enough to supersede.
+        ("Runs Debian in rack two", "Runs Debian in rack two"),
+        (
+            "Runs Debian with 64 GB in rack two",
+            "Runs Debian with 64 GB in rack nine",
+        ),
+        (OLD, NEW),
+    ] {
+        for (one, two) in [("Server 1", "Server 2"), ("Plan A", "Plan B")] {
+            let f = Fixture::new();
+            let old = f.created(one, first).await;
+            let other = f.created("Rota", "who is on call").await;
+            f.link(old, other).await;
+
+            let decision = f.ingest(two, second, true).await.unwrap();
+            assert!(
+                matches!(decision, IngestDecision::Created { .. }),
+                "{one} / {two}: {decision:?}"
+            );
+            assert_eq!(f.links_of(old).await, 1, "{one} keeps its link");
+            let stored = f.stored().await;
+            assert!(stored.contains(&row(one, first)) && stored.contains(&row(two, second)));
+        }
+    }
+}
+
+/// With an embedding the nearest entry can have any name. The same text under
+/// an unrelated name is a second thing, not a duplicate.
+#[tokio::test]
+async fn the_same_text_under_an_unrelated_name_is_stored() {
+    let f = Fixture::new();
+    f.created("Billing", "Owned by the platform team").await;
+    let decision = f
+        .ingest("Shipping", "Owned by the platform team", true)
+        .await
+        .unwrap();
+    assert_eq!(similar_name(&decision), Some("Billing"));
+    assert_eq!(f.stored().await.len(), 2);
+}

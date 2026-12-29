@@ -5023,32 +5023,30 @@ impl Storage for CqlStorage {
     ) -> anyhow::Result<Option<EntityEntry>> {
         // Same exact-name idempotency key as entity_find_by_exact_name, but
         // intentionally omits session_id so smart_ingest can suppress obvious
-        // cross-session duplicates without broadening fuzzy/ANN matching.
+        // cross-session duplicates without broadening fuzzy/ANN matching. The
+        // PHONETIC index answers equality with names that only sound the same,
+        // so every candidate's name is compared here.
         let query = format!(
-            "SELECT entity_id, session_id FROM {}.entity_store \
+            "SELECT entity_id, session_id, entity_name, entity_type FROM {}.entity_store \
              WHERE tenant_id = ? AND entity_name = ? AND entity_type = ? \
              ALLOW FILTERING",
             self.keyspace
         );
-        #[allow(deprecated)]
-        let result = self
-            .session
-            .query_unpaged(query, (ctx.tenant_id, name, entity_type))
-            .await?;
-        let col_map = build_col_map(result.col_specs());
-        let rows = result.rows_or_empty();
-        let Some(row) = rows.first() else {
-            return Ok(None);
-        };
-        let entity_id = cql_get::<Uuid>(row, &col_map, "entity_id").map_err(|e| {
-            anyhow::anyhow!("entity_find_by_exact_name_any_session row missing entity_id: {e}")
-        })?;
-        let matched_session_id = cql_get::<Uuid>(row, &col_map, "session_id").map_err(|e| {
-            anyhow::anyhow!("entity_find_by_exact_name_any_session row missing session_id: {e}")
-        })?;
-
-        self.entity_get_by_id(ctx, matched_session_id, entity_id)
-            .await
+        let session = share_typed_session(&self.session);
+        let mut rows = session
+            .query_iter(
+                scylla::statement::query::Query::new(query).with_page_size(128),
+                (ctx.tenant_id, name, entity_type),
+            )
+            .await?
+            .rows_stream::<(Uuid, Uuid, String, String)>()?;
+        while let Some(row) = rows.next().await {
+            let (entity_id, session_id, candidate_name, candidate_type) = row?;
+            if candidate_name == name && candidate_type == entity_type {
+                return self.entity_get_by_id(ctx, session_id, entity_id).await;
+            }
+        }
+        Ok(None)
     }
 
     async fn entity_get_by_id(
