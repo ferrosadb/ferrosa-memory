@@ -1,8 +1,9 @@
 name: CI
 
 # CI for the public ferrosa-memory workspace. Everything runs on GitHub-hosted
-# runners with no secrets and reaches no other repository, so a pull request
-# from a fork runs exactly what a maintainer's does.
+# runners with no secrets and reaches no private repository, so a pull request
+# from a fork runs exactly what a maintainer's does. The tutorials job downloads
+# the published Ferrosa database.
 #
 # Tests that need a Ferrosa cluster or another service live in `needs_<thing>`
 # modules (.config/nextest.toml) and are not run here, except
@@ -144,12 +145,78 @@ jobs:
       - name: Tests (needs_loopback_net profile)
         run: cargo nextest run --workspace --all-features --locked --no-fail-fast --profile needs_loopback_net
 
+  # The commands that the tutorials show. They run in the order of the pages on a
+  # clean machine, against this commit's binaries packed as a release packs them
+  # and the published database, and the output that the pages show is compared.
+  # The macOS commands run in release.yml, against the published release.
+  tutorials:
+    name: Tutorials
+    needs: fmt-lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The checker's own tests
+        run: python3 scripts/docs/test_doc_blocks.py
+      - name: The pages and the README show tested commands only
+        run: python3 scripts/docs/doc_blocks.py check docs/tutorials --readme README.md
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
+        with:
+          toolchain: "1.98.0"   # keep in sync with rust-toolchain.toml
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ws-tutorials
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install the musl C toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools cmake
+      - name: Build
+        run: |
+          cargo build --release --locked --target "$TARGET" \
+            -p ferrosa-memory-mcp --bin ferrosa-memory-mcp \
+            -p fmem-cli --bin fmem
+      - name: Pack the binaries as a release does
+        run: scripts/docs-support/prepare-checkout.sh "$TARGET" "target/$TARGET/release" "$RUNNER_TEMP/feed"
+      # The database installer asks GitHub which release is the latest, without a
+      # login. GitHub limits such questions for each address, and runners share
+      # addresses. So ask with the job's token, and serve the answer to it. The
+      # release itself still comes from the web.
+      - name: Look up the latest release of the database
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST: https://api.github.com/repos/ferrosadb/ferrosa/releases/latest
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$LATEST" -o "$RUNNER_TEMP/feed/database-release.json"
+          echo "serve $LATEST $RUNNER_TEMP/feed/database-release.json" >> "$RUNNER_TEMP/feed/prelude"
+      # The pages connect both agents. That needs no login.
+      - name: Install Claude Code and Codex
+        run: npm install --global @anthropic-ai/claude-code@2.1.358 @openai/codex@0.180.0
+      # The database and one page's memory server run as services of the user.
+      - name: Start a systemd session for the user
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - name: Run all pages
+        run: python3 scripts/docs/doc_blocks.py run docs/tutorials --page getting-started --page http-and-tenants --page using-memory --page configuration --page operate --platform linux --job tutorials --real-home --prelude "$RUNNER_TEMP/feed/prelude" --transcript tutorials-transcript.txt
+      - name: Keep the transcript
+        if: ${{ always() && hashFiles('tutorials-transcript.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tutorials-transcript
+          path: tutorials-transcript.txt
+          if-no-files-found: error
+          retention-days: 14
+
   # Final gate: all checks must pass.
   ci-pass:
     name: CI Pass
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [fmt-lint, docs, advisories, test]
+    needs: [fmt-lint, docs, advisories, test, tutorials]
     if: always()
     steps:
       - name: Check all jobs passed
@@ -157,7 +224,8 @@ jobs:
           if [ "${{ needs.fmt-lint.result }}" != "success" ] || \
              [ "${{ needs.docs.result }}" != "success" ] || \
              [ "${{ needs.advisories.result }}" != "success" ] || \
-             [ "${{ needs.test.result }}" != "success" ]; then
+             [ "${{ needs.test.result }}" != "success" ] || \
+             [ "${{ needs.tutorials.result }}" != "success" ]; then
             echo "::error::One or more CI stages failed"
             exit 1
           fi

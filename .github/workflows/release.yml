@@ -304,3 +304,44 @@ jobs:
           grep -q "installing ferrosa-memory $TAG " install.err \
             || { echo "::error::latest did not resolve to $TAG"; exit 1; }
           "$prefix/bin/ferrosa-memory-mcp" --version
+
+  # ── Tutorials: the first page and the operating page, as a reader runs them ─
+  #
+  # Nothing is replaced here: the installer, the release and the database are
+  # the published ones. This is also where the macOS commands of the pages run.
+  # The pages install the latest release, so a prerelease has nothing to test.
+  tutorials-published:
+    name: Tutorials with the release (${{ matrix.os }})
+    needs: verify
+    if: ${{ !contains(github.ref_name, '-') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+          - os: macos-15
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Claude Code and Codex
+        run: npm install --global @anthropic-ai/claude-code@2.1.358 @openai/codex@0.180.0
+      - name: Start a systemd session for the user
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - name: Run the pages
+        run: python3 scripts/docs/doc_blocks.py run docs/tutorials --page getting-started --page operate --platform "$PLATFORM" --job tutorials-published --real-home --transcript tutorials-transcript.txt
+      - name: Keep the transcript
+        if: ${{ always() && hashFiles('tutorials-transcript.txt') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tutorials-transcript-${{ matrix.os }}
+          path: tutorials-transcript.txt
+          if-no-files-found: error
+          retention-days: 14
