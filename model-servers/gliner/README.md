@@ -58,9 +58,9 @@ word:
 
 - In scripts such as Chinese it is read token by token. Names in it are found
   one by one, and offsets still point into the text you sent.
-- A run of ASCII is data. The model does not read it, and the reply has a list
-  of such runs, which is otherwise left out:
-  `"unread": [{"start": 4, "end": 4004}]`.
+- That much ASCII is data, also when it is next to another script. The model does
+  not read it, and the reply has a list of such runs, which is otherwise left
+  out: `"unread": [{"start": 4, "end": 4004}]`.
 
 GLiNER2 reads the text at once and refuses more than 2048 tokens, labels
 included. That is around 7 KB of English.
