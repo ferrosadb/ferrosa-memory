@@ -689,20 +689,10 @@ pub async fn confirm(
     let token = decode(token_str, key, ttl_seconds, now)?;
     check_binding(&token, ctx)?;
 
-    // Selected must be a subset of the token's candidates.
-    let by_id: std::collections::HashMap<Uuid, &CandidateRef> =
-        token.candidates.iter().map(|c| (c.object_id, c)).collect();
-    for id in selected_ids {
-        anyhow::ensure!(
-            by_id.contains_key(id),
-            "selected id {id} is not in the token's candidate set"
-        );
-    }
-
-    let (passages, entities): (Vec<&CandidateRef>, Vec<&CandidateRef>) = selected_ids
-        .iter()
-        .map(|id| by_id[id])
-        .partition(|candidate| candidate.object_type == PASSAGE);
+    let (passages, entities): (Vec<&CandidateRef>, Vec<&CandidateRef>) =
+        selected_candidates(&token, selected_ids)?
+            .into_iter()
+            .partition(|candidate| candidate.object_type == PASSAGE);
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
     for candidate in entities {
@@ -746,7 +736,6 @@ pub async fn confirm(
         lease.renew(storage, ctx, jiff::Timestamp::now()).await?;
         delete_shared_copies(storage, ctx, &targets).await?;
     }
-    let authority = authority::lower(storage, ctx, &targets).await?;
     storage
         .forget_journal_update_status(
             ctx,
@@ -765,8 +754,25 @@ pub async fn confirm(
         skipped,
         restorable_until: restorable.then_some(restorable_until),
         forget_id: journal.forget_id,
-        authority,
+        authority: LoweredAuthority::of(&targets),
     })
+}
+
+/// The candidates of `token` that were selected. An id it does not hold is an
+/// error, for all of them.
+fn selected_candidates<'a>(
+    token: &'a ForgetToken,
+    selected_ids: &[Uuid],
+) -> anyhow::Result<Vec<&'a CandidateRef>> {
+    selected_ids
+        .iter()
+        .map(|id| {
+            let mut candidates = token.candidates.iter();
+            candidates.find(|c| c.object_id == *id).ok_or_else(|| {
+                anyhow::anyhow!("selected id {id} is not in the token's candidate set")
+            })
+        })
+        .collect()
 }
 
 /// How long a journal's lease lasts without renewal, in seconds. Whoever works
@@ -984,7 +990,7 @@ async fn redeem(
     Ok(())
 }
 
-/// Disposition one target of a redeemed token.
+/// Disposition one target of a redeemed token: its scores, then the entry.
 async fn dispose(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
@@ -994,6 +1000,7 @@ async fn dispose(
     restorable_until: jiff::Timestamp,
     now: jiff::Timestamp,
 ) -> anyhow::Result<ForgottenItem> {
+    authority::lower(storage, ctx, target).await?;
     let (outcome, new_state) = match mode {
         ForgetMode::Retract => {
             roll_retract_forward(storage, ctx, target, journal, restorable_until, now).await?;
@@ -1457,6 +1464,7 @@ async fn recover_journal(
     let targets = decode_targets(&entry.target_ids)?;
     for t in &targets {
         lease.renew(storage, ctx, jiff::Timestamp::now()).await?;
+        authority::lower(storage, ctx, t).await?;
         recover_entity_target(storage, ctx, mode, t, entry, purge_days, now).await?;
     }
     if mode == ForgetMode::Hard {
