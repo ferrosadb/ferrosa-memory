@@ -392,7 +392,6 @@ See [`examples/ferrosa-memory.toml`](examples/ferrosa-memory.toml) for all optio
 | `[server]` | Transport (stdio/http), port, log level |
 | `[ferrosa]` | CQL contact points, keyspace, replication, consistency, seeded Ferrosa credentials |
 | `[graph]` | Public graph endpoint location and Ferrosa graph credentials |
-| `[sparql]` | Public SPARQL endpoint enablement and URL |
 | `[datalog]` | Local ferrosa-memory Datalog engine limits and cache behavior |
 | `[memory]` | TTL, compression threshold, confidence gate, memo limits |
 | `[retrieval]` | Default result count for retrieval tools when `k`/`limit` is omitted |
@@ -490,7 +489,7 @@ The design addresses threats identified by MCPShield, MemoryGraft, and the LLM A
 - **Injection prevention** — all CQL/Cypher queries use parameterized prepared statements
 - **Privacy** — raw trajectories compressed and archived to Glacier within 30 days; cascade delete per session
 - **No agent approval** — an agent can submit a rule or a claim through the MCP tools, but a tool call can never approve one; only an approval recorded for a person authorizes it
-- **Optional two-person rule** — with `enhanced_security_mode` on (`[security] enhanced_security_mode = true` in the config, or `FERROSA_MEMORY_ENHANCED_SECURITY_MODE=1`/`true` in the environment; either one turns it on), a rule or claim authorizes only after approvals by two different people of the same artifact kind, reference, and reviewed version, each with a required review note. The mode is read once at startup and logged with its source; changing it requires a restart, and disabling it does not cancel approvals recorded while it was on. The same person approving twice is refused with `duplicate_device_approval`, and artifacts waiting for their second approval stay unauthorized — fail closed.
+- **Optional two-person rule** — with `enhanced_security_mode` on (`[security] enhanced_security_mode = true` in the config, or `FERROSA_MEMORY_ENHANCED_SECURITY_MODE=1`/`true` in the environment; either one turns it on), a rule or claim authorizes only after approvals by two different people of the same artifact kind, reference, and reviewed version, each with a required review note. The mode is read once at startup and logged with its source; changing it requires a restart, and disabling it does not cancel approvals recorded while it was on. The same person approving twice is refused with `duplicate_device_approval`, and artifacts waiting for their second approval stay unauthorized — fail closed. This build has no command to approve a rule or claim yet.
 
 ## Research Foundation
 
