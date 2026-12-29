@@ -62,6 +62,24 @@ pub struct Config {
     pub forget: ForgetConfig,
     #[serde(default)]
     pub consolidation: ConsolidationConfig,
+    #[serde(default)]
+    pub monitor: MonitorConfig,
+}
+
+/// Folders kept in memory ([`crate::folder_monitor`]). Which ones is not a
+/// setting: `fmem monitor <folder>` grants them one by one.
+#[derive(Debug, Deserialize, Clone)]
+pub struct MonitorConfig {
+    /// Whether this server reads the granted folders (default: true). What is
+    /// stored stays searchable when it does not.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// Cross-replica consolidation coordination settings.
