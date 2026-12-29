@@ -522,7 +522,7 @@ impl GraphClient {
             session_id,
             entity_id,
         };
-        self.put_typed_edge_between(
+        let cypher = build_typed_edge_merge_query(
             tenant_id,
             session_id,
             end(src_id),
@@ -530,26 +530,28 @@ impl GraphClient {
             end(dst_id),
             weight,
             metadata,
-        )
-        .await
+        );
+        self.execute_mutation(&cypher).await
     }
 
     /// [`Self::put_typed_edge`] for ends whose rows may be in other sessions than
     /// the edge. An end that has no row where `src` or `dst` says gets an empty
     /// one, so the caller must know where the rows are.
-    #[allow(clippy::too_many_arguments)]
     pub async fn put_typed_edge_between(
         &self,
         tenant_id: Uuid,
-        session_id: Uuid,
+        edge: &crate::types::TypedEdge,
         src: EdgeEnd,
-        edge_type: &str,
         dst: EdgeEnd,
-        weight: f64,
-        metadata: Option<&str>,
     ) -> anyhow::Result<()> {
         let cypher = build_typed_edge_merge_query(
-            tenant_id, session_id, src, edge_type, dst, weight, metadata,
+            tenant_id,
+            edge.session_id,
+            src,
+            &edge.edge_type,
+            dst,
+            edge.weight,
+            edge.metadata.as_deref(),
         );
         self.execute_mutation(&cypher).await
     }
