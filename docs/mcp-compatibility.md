@@ -14,7 +14,7 @@ Ferrosa Memory supports both existing MCP clients and the stateless HTTP model p
 | Progress and cancellation | Test fixture only | An opt-in, authenticated fixture validates request-scoped SSE progress and cancellation behavior. It is absent from production builds. |
 | Authentication | Internal/shared-service mode | TLS plus HTTP Basic authentication maps principals to tenants. Public OAuth protected-resource metadata and bearer verification are not implemented or advertised. |
 | MCP Tasks extension | Not implemented | Ferrosa Memory session tasks are a product workflow, not the `io.modelcontextprotocol/tasks` extension. Durable extension handles and `tasks/get`, `tasks/update`, and `tasks/cancel` remain follow-on work. |
-| MCP Apps | Not implemented | The workbench and visualizer are not advertised as MCP Apps. |
+| MCP Apps | Not implemented | The visualizer is not advertised as an MCP App. |
 | Modern stdio | Not targeted | Ferrosa Memory's stateless draft profile targets its long-running shared HTTP service. |
 | Official final-suite certification | Pending upstream | Run an adjustment and official-suite pass after the final specification and suite are published on July 28, 2026. |
 

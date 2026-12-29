@@ -16,11 +16,8 @@ The public workspace is five crates:
 | `ferrosa-memory-batch` | Batch ingest |
 | `ferrosa-memory-eval` | Evaluation harness |
 
-Other processes can extend a running memory by registering capabilities with
-it at runtime. Nothing in this workspace depends on them at compile time, and
-every authorization decision stays in this repository. `fmem <name>` runs an
-`fmem-<name>` helper found beside `fmem` or on `PATH`, and fails loudly when
-none exists.
+`fmem <name>` runs an `fmem-<name>` helper found beside `fmem` or on `PATH`,
+and fails loudly when none exists.
 
 ## Stack
 
@@ -33,10 +30,6 @@ Follow [AGENTS.md](AGENTS.md). In particular, every schema change must include
 an ordered, versioned, automatic, data-preserving migration. Migrations must
 support upgrading from version `N` to `M` by applying `N+1`, `N+2`, ... `M` in
 sequence, and must never silently drop, damage, or orphan legacy data.
-
-## Architecture
-
-Architecture and threat analysis live in the private development repository.
 
 ## No Workarounds for Ferrosa Bugs
 

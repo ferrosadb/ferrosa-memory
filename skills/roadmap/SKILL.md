@@ -97,7 +97,7 @@ Supporting reference: `../defer/references/deferred-work-conventions.md`.
 
 ```
 /roadmap
-/roadmap ~/src/ferrosa-suite/ferrosa
+/roadmap ~/src/ferrosa
 /roadmap . --persist
 ```
 

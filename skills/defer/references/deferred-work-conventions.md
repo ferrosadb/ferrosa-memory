@@ -48,7 +48,7 @@ differ, they are different work ("remove copy from `tools.html`" ≠ "… from
 > Why this is spelled out: the rule used to be normalized-title-only against
 > `--status triage` with no `--limit`, i.e. the 50 highest-priority rows of ~2821. One
 > decision (QA-0009) became 13 board rows, and a board-wide sweep found 99 such clusters.
-> Fixed in `defer-capture.sh` (research PR #97).
+> The capture hook now applies all three rules.
 
 ## Age and staleness (surfacing only — never auto-pruned)
 

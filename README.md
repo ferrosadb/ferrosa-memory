@@ -74,7 +74,6 @@ graph TD
         CC[Claude Code]
         CA[Claude.ai]
         TP[Third-party MCP clients]
-        WB[Workbench]
     end
 
     subgraph MCP["Ferrosa Memory MCP server"]
@@ -95,7 +94,6 @@ graph TD
     CC -->|stdio| TR
     CA -->|HTTP+SSE| TR
     TP -->|HTTP+SSE| TR
-    WB -->|CQL / SPARQL / Datalog surfaces| TR
     TR --> AT
     AT --> MEM
     MEM -->|direct CQL for memory records| APP
@@ -117,9 +115,7 @@ a public API; graph reads and writes go through graph interfaces.
 |---------|----------|
 | App-owned memory tables | Direct CQL is allowed. Ferrosa Memory owns the schema and migrations. |
 | Graph reads and writes | Use graph interfaces, not direct mutation of graph backing tables such as `typed_edges`, `folded_into`, `mentioned_in`, `co_occurs_with`, or `supersedes`. |
-| Workbench CQL | Authenticated pass-through to Ferrosa's public CQL contract. Fail loud if Ferrosa rejects the query. |
-| Workbench SPARQL | Authenticated pass-through to Ferrosa's public SPARQL contract. Fail loud if Ferrosa rejects the query. |
-| Workbench Datalog | Local Ferrosa Memory inference over Ferrosa-backed graph and app data. It is not a Ferrosa wire-protocol contract. |
+| Datalog tools | Local Ferrosa Memory inference over Ferrosa-backed graph and app data. It is not a Ferrosa wire-protocol contract. |
 
 That keeps the product honest: Ferrosa Memory uses Ferrosa instead of cloning
 Ferrosa behavior locally. If a public Ferrosa interface cannot express a needed
@@ -159,8 +155,8 @@ isolated for comparison. Per-search `--skill-limit` and
 
 ## Tools
 
-The current snapshot contains 95 MCP tool definitions. The default
-`tools/list` remains a smaller tier for agent token economy. Catalog discovery
+The default `tools/list` is a smaller tier of the full catalog, for agent
+token economy. Catalog discovery
 is paginated at complete tool boundaries and every caller-visible result is
 capped at 16,384 UTF-8 bytes. `include_all: true` remains a paginated
 compatibility mode.
@@ -170,8 +166,7 @@ place with `{"query":"graph"}`, filter with `{"categories":["graph"]}`, or
 fetch a full schema with `{"names":["search"]}`. When `has_more` is true, send
 the returned `hint.next_arguments` unchanged; it includes the opaque,
 catalog-versioned cursor. Final pages include a named-schema lookup hint, and a
-stale cursor returns current version plus safe restart arguments. See the
-the tool catalog contract.
+stale cursor returns current version plus safe restart arguments.
 
 | Group | Tools | Purpose |
 |-------|-------|---------|
@@ -251,8 +246,8 @@ cp -R skills/* ~/.claude/skills/
 - `/consolidate-wrapup` — force a consolidation pass at the end of a session
 - `/defer`, `/whats-next`, `/roadmap`, `/forge` — capture, surface and work follow-up items on the [`forge`](https://github.com/ferrosadb/forge) companion task board
 
-Every hook that writes to memory announces what it is about to write, before it writes
-it, and stops if you say so; see [`docs/agent-hooks.md`](docs/agent-hooks.md).
+Set `FERROSA_MEMORY_CAPTURE=off` in the hook environment, or create a `NO_CAPTURE` file in
+the hook directory (`~/.config/ferrosa-memory/hooks`), to stop the hooks from recording turns.
 
 See [`skills/README.md`](skills/README.md).
 
@@ -474,7 +469,7 @@ Shared HTTP mode requires:
 
 ```
 crates/
-  ferrosa-memory-core/   Shared library, storage abstractions, tool handlers, HTTP/workbench
+  ferrosa-memory-core/   Shared library, storage abstractions, tool handlers, HTTP/viz
   ferrosa-memory-mcp/    MCP server binary
   fmem-cli/              The `fmem` command-line client
   ferrosa-memory-batch/  Nightly routing guideline job
@@ -494,10 +489,8 @@ The design addresses threats identified by MCPShield, MemoryGraft, and the LLM A
 - **Memory poisoning defense** — confidence gating, retrieval anomaly detection (>3σ), append-only audit log
 - **Injection prevention** — all CQL/Cypher queries use parameterized prepared statements
 - **Privacy** — raw trajectories compressed and archived to Glacier within 30 days; cascade delete per session
-- **Human-only approval** — rules and claims authorize only through a person approving from a controller device; agent tool calls and self-approval are refused
-- **Optional two-person rule** — with `enhanced_security_mode` on (`[security] enhanced_security_mode = true` in the config, or `FERROSA_MEMORY_ENHANCED_SECURITY_MODE=1`/`true` in the environment; the env var wins), a rule or claim authorizes only after approvals by two different controller devices of the same artifact kind, reference, and reviewed version, each with a required review note. The mode is read once at startup and logged with its source; changing it requires a restart, and disabling it does not cancel approvals recorded while it was on. The same device approving twice is refused with `duplicate_device_approval`, and artifacts waiting for their second approval stay unauthorized — fail closed.
-
-The security section above summarises the threat analysis.
+- **No agent approval** — an agent can submit a rule or a claim through the MCP tools, but a tool call can never approve one; only an approval recorded for a person authorizes it
+- **Optional two-person rule** — with `enhanced_security_mode` on (`[security] enhanced_security_mode = true` in the config, or `FERROSA_MEMORY_ENHANCED_SECURITY_MODE=1`/`true` in the environment; either one turns it on), a rule or claim authorizes only after approvals by two different people of the same artifact kind, reference, and reviewed version, each with a required review note. The mode is read once at startup and logged with its source; changing it requires a restart, and disabling it does not cancel approvals recorded while it was on. The same person approving twice is refused with `duplicate_device_approval`, and artifacts waiting for their second approval stay unauthorized — fail closed.
 
 ## Research Foundation
 
@@ -510,8 +503,6 @@ The design is grounded in recent work on recursive language models, agent memory
 - **MIRIX** — six memory types needed for real-world agent workloads
 - **ACON** — failure-pair datasets for guideline refinement
 - **MCPShield / MemoryGraft** — MCP trust model, memory poisoning attacks
-
-Citations for the underlying research are listed above.
 
 ## Development
 

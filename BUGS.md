@@ -258,10 +258,10 @@ compaction and limiting storage management.
 
 | # | Issue | PR |
 |---|-------|----|
-| `create_edge` MERGE omitted `tenant_id`/`session_id` from relationship key — edges silently dropped or unretrievable | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) <!-- memory-public-ok: historical PR, exists only on the old public repo --> |
-| `hybrid_search` did not cross session boundary — entities stored under nil-session UUID were invisible to live sessions | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) <!-- memory-public-ok: historical PR, exists only on the old public repo --> |
-| No `list_entities` tool for structured equality filtering (status, entity_type, assignee, properties) | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) <!-- memory-public-ok: historical PR, exists only on the old public repo --> |
-| First-use setup: circular bootstrap — MCP PREPARE statements issued before keyspace migrations run, causing infinite reconnect loop | [#28](https://github.com/ferrosadb/ferrosa-memory/pull/28) <!-- memory-public-ok: historical PR, exists only on the old public repo --> |
+| `create_edge` MERGE omitted `tenant_id`/`session_id` from relationship key — edges silently dropped or unretrievable | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) |
+| `hybrid_search` did not cross session boundary — entities stored under nil-session UUID were invisible to live sessions | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) |
+| No `list_entities` tool for structured equality filtering (status, entity_type, assignee, properties) | [#27](https://github.com/ferrosadb/ferrosa-memory/pull/27) |
+| First-use setup: circular bootstrap — MCP PREPARE statements issued before keyspace migrations run, causing infinite reconnect loop | [#28](https://github.com/ferrosadb/ferrosa-memory/pull/28) |
 
 ## Fixed in 0.11.0 (ferrosa-memory-mcp)
 
