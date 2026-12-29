@@ -197,12 +197,13 @@ fn candidate_score(candidate: &(String, String)) -> u8 {
 }
 
 /// Truncate content for LLM prompts, breaking at word boundaries.
-fn truncate_for_prompt(content: &str, max_chars: usize) -> String {
-    if content.len() <= max_chars {
+fn truncate_for_prompt(content: &str, max_bytes: usize) -> String {
+    if content.len() <= max_bytes {
         return content.to_string();
     }
-    let boundary = content[..max_chars].rfind(' ').unwrap_or(max_chars);
-    format!("{}...", &content[..boundary])
+    let head = &content[..content.floor_char_boundary(max_bytes)];
+    let boundary = head.rfind(' ').unwrap_or(head.len());
+    format!("{}...", &head[..boundary])
 }
 
 /// Call Ollama to extract the primary named entity from content.
@@ -864,6 +865,13 @@ mod tests {
         let result = truncate_for_prompt(&long, 500);
         assert!(result.len() <= 504); // 500 + "..."
         assert!(result.ends_with("..."));
+    }
+
+    #[test]
+    fn truncate_for_prompt_cuts_between_characters() {
+        // Two bytes each and no space, so byte 5 is inside a character.
+        assert_eq!(truncate_for_prompt("ééééé", 5), "éé...");
+        assert_eq!(truncate_for_prompt("ab ééééé", 6), "ab...");
     }
 
     #[test]
