@@ -163,11 +163,6 @@ username = "ferrosa_admin"
 password = "ferrosa_admin"
 http_url = "http://localhost:7474"   # HTTP health/transaction endpoint
 
-[sparql]
-enabled = true
-# Omit http_url to use the built-in Ferrosa SPARQL listener default.
-# Set it only when the Ferrosa listener bind is overridden.
-
 [security]
 # audit_log_enabled = true
 # anomaly_detection_enabled = true

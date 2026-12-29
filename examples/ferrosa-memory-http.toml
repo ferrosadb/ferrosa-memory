@@ -52,10 +52,6 @@ http_url = "http://ferrosa-node1:7474"
 username = "ferrosa_admin"
 password = "ferrosa_admin"
 
-[sparql]
-enabled = true
-http_url = "http://ferrosa-node1:8080"
-
 [viz]
 enabled = false
 # If you enable viz under HTTP mode, you must also set:

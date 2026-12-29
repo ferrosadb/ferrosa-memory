@@ -49,10 +49,6 @@ username = "ferrosa_user"
 password = "ferrosa_user"
 http_url = "http://localhost:17474"
 
-[sparql]
-enabled = true
-http_url = "http://localhost:18080"
-
 [security]
 # audit_log_enabled = true
 # anomaly_detection_enabled = true
