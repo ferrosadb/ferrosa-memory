@@ -101,8 +101,8 @@ impl Reader {
         Ok(())
     }
 
-    /// Cut a text into windows that hold at most [`WINDOW_TOKENS`] each,
-    /// labels included.
+    /// Cut a text into windows that are within the token limit, labels
+    /// included.
     ///
     /// # Errors
     ///

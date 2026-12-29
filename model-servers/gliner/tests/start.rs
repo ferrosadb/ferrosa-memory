@@ -14,7 +14,9 @@ fn refused(args: &[&str]) -> String {
 
 fn export() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("encoder_fp16.onnx"), "").unwrap();
+    for name in ["encoder_fp16.onnx", "boundary_manifest.json"] {
+        std::fs::write(dir.path().join(name), "").unwrap();
+    }
     dir
 }
 
