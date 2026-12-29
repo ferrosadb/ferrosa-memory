@@ -49,6 +49,11 @@ tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 ordered-float = { workspace = true }
 tempfile = { workspace = true }
+notify = { workspace = true }
+ignore = { workspace = true }
+globset = { workspace = true }
+rustix = { workspace = true }
+regex = { workspace = true }
 nom = "8"
 nom-supreme = "0.8"
 base64 = "0.23"
