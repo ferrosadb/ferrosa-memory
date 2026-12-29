@@ -1,7 +1,8 @@
 //! `POST /v1/ner`: requests, limits and replies.
-use crate::engine::{ENTITIES, Engine};
+use crate::engine::{ENTITIES, Model};
 use crate::extract::{self, Entity, Filler, Range, Relation};
 use crate::files::{Architecture, Export};
+use crate::tagger::Tagger;
 use anyhow::Result;
 use model_http::{Failure, Identity, Loaded, Service};
 use serde::{Deserialize, Serialize};
@@ -47,43 +48,61 @@ pub struct Reply {
 }
 
 /// The extraction service for one export.
-pub struct Extractor {
+pub struct Extractor<M> {
     name: String,
     export: Export,
-    threads: usize,
+    tagger: Option<Tagger>,
+    load: Load<M>,
 }
 
-impl Extractor {
+/// Loads a model whose files have been checked.
+type Load<M> = Box<dyn Fn(&Export) -> Result<M> + Send + Sync>;
+
+impl<M> Extractor<M> {
     /// `name` is what callers send as `model`. It defaults to the published
-    /// model of this architecture.
-    pub fn new(name: Option<String>, export: Export, threads: usize) -> Self {
+    /// model of this architecture. `load` runs after the files were checked.
+    pub fn new(
+        name: Option<String>,
+        export: Export,
+        load: impl Fn(&Export) -> Result<M> + Send + Sync + 'static,
+    ) -> Self {
         let name = name.unwrap_or_else(|| export.architecture().model_name().into());
         Self {
             name,
             export,
-            threads,
+            tagger: None,
+            load: Box::new(load),
         }
+    }
+
+    /// Also answer with the relations `tagger` finds.
+    #[must_use]
+    pub fn with_tagger(self, tagger: Option<Tagger>) -> Self {
+        Self { tagger, ..self }
     }
 }
 
-impl Service for Extractor {
+impl<M: Model> Service for Extractor<M> {
     const PATH: &'static str = "/v1/ner";
     // The longest text with every character escaped, and the longest schema.
     const BODY_BYTES: usize = 256 << 10;
     type Request = Request;
     type Reply = Reply;
-    type Model = Engine;
+    type Model = M;
 
     fn name(&self) -> &str {
         &self.name
     }
 
-    fn load(&self) -> Result<Loaded<Engine>> {
-        let revision = self.export.verify()?;
-        let model = Engine::load(&self.export, self.threads)?;
+    fn load(&self) -> Result<Loaded<M>> {
+        let mut revision = format!("sha256:{}", self.export.verify()?);
+        if let Some(tagger) = &self.tagger {
+            revision = format!("{revision}+{}", tagger.sha256());
+        }
+        let model = (self.load)(&self.export)?;
         let identity = Identity {
             backend: "onnxruntime-cpu".into(),
-            revision: format!("sha256:{revision}"),
+            revision,
         };
         Ok(Loaded { model, identity })
     }
@@ -100,7 +119,7 @@ impl Service for Extractor {
         check(request, limit)
     }
 
-    fn infer(&self, engine: &mut Engine, request: Request) -> Result<Reply, Failure> {
+    fn infer(&self, model: &mut M, request: Request) -> Result<Reply, Failure> {
         let start = Instant::now();
         let Request {
             text,
@@ -108,12 +127,15 @@ impl Service for Extractor {
             relations,
             ..
         } = request;
-        let found = engine.mentions(&text, &labels, &relations)?;
-        let (entities, relations) = extract::sort(&text, &relations, found.mentions)?;
+        let found = model.mentions(&text, &labels, &relations)?;
+        let (entities, mut fillers) = extract::sort(&text, &relations, found.mentions)?;
+        if let Some(tagger) = &self.tagger {
+            tagger.extend(&text, &relations, &found.unread, &mut fillers);
+        }
         Ok(Reply {
             model: self.name.clone(),
             entities,
-            relations,
+            relations: fillers,
             unread: found.unread,
             latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         })

@@ -38,6 +38,15 @@ pub struct Entity {
     pub end: usize,
 }
 
+/// What found a relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Gliner,
+    /// [`crate::tagger`], which gives every relation the score 1.
+    Tagger,
+}
+
 /// The span that fills one role of one relation.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Filler {
@@ -48,6 +57,7 @@ pub struct Filler {
     pub score: f64,
     pub start: usize,
     pub end: usize,
+    pub source: Source,
 }
 
 /// A stretch of the text, as UTF-8 byte offsets, end excluded.
@@ -121,6 +131,7 @@ fn complete(relation: &Relation, mentions: &[Mention]) -> Vec<Filler> {
             score: m.score.into(),
             start: m.start,
             end: m.end,
+            source: Source::Gliner,
         }));
     }
     fillers

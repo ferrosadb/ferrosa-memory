@@ -85,3 +85,62 @@ requests it accepts, in many sizes and one after another. It was 3.6 GB and
 With any other export, such as your own fine-tune, write a list with
 `sha256sum *` (`shasum -a 256 *` on macOS) in the directory with the files.
 Pass it with `--checksums`, and name the model with `--model-name`.
+
+## The relation tagger
+
+The tagger is a second, much smaller source of relations. It is off unless you
+give the server its weights. It reads the grammar of a sentence: who did what,
+for any verb. GLiNER instead looks for the relations it is asked for. The reply
+holds what both found, and `source` says which one it was.
+
+```sh
+target/release/ferrosa-gliner-server --model gliner2.5 --model-name gliner2.5-tagger \
+  --tagger tagger.json --tagger-sha256 <its SHA-256>
+```
+
+**There is no published weights file yet**, so you need one of your own in the
+format below. The server checks its SHA-256 before it reads anything else, and
+does not start with a file that is damaged or does not fit.
+
+Callers may keep replies by model name, and Memory does. So give the server a
+new `--model-name` whenever you add, change or remove the tagger, and put the
+same name in the caller's configuration.
+
+It answers two kinds of requested relations and ignores all others:
+
+| Roles | Returned |
+|---|---|
+| `who performed the action`, `action verb`, `object affected by the action` | every verb with its subject and object |
+| `head` and `tail` | subject and object, when the relation's name is the verb. `_` counts as a space |
+
+For "I signed up for a class." the name can be `signed up for`. With base forms
+in the file, `sign up for` and `signs up for` work too. "Kim was managed by
+Lee." answers only to `managed by`.
+
+- `score` is always 1. The tagger finds a relation or does not, and has no
+  probability to give. It can still be wrong, so do not read 1 as certain.
+- If both sources find the same relation, the reply has it twice, in two slots.
+- It knows **English only**.
+- It says nothing about text that the reply lists as `unread`.
+- It says nothing about questions, denials, wishes, conditions, quotes and
+  sentences of more than 18 words. A subject has to be a name, a noun or "I".
+- A speaker in front of the text, as in "Zoë: I moved to Kraków.", is skipped.
+  The subject is then "I".
+
+The file is JSON of at most 64 MiB:
+
+```json
+{
+  "pos": {"3125182148": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+  "arcs": {"3125182148": [0, 0, 0, 0, 0]},
+  "forms": {"signed": ["sign"]}
+}
+```
+
+`pos` has the weights that give each word one of 12 classes, and `arcs` the ones
+for the 5 roles a word can have to a verb. Both are averaged perceptrons with
+16-bit integer weights, and the keys are 32-bit FNV-1a hashes of features.
+[`src/tagger/decode.rs`](src/tagger/decode.rs) defines the features, classes and
+roles. `forms` lists the base forms of verbs and may be left out. Then the
+second verb in "I repaired a pump and calibrated the sensors." gets no subject,
+and that sentence gives nothing.

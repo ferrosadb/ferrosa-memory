@@ -1,26 +1,28 @@
 //! The real program with real weights, on a loopback port of its own.
 //!
 //! `cargo nextest run --profile needs_model` with `GLINER_MODEL_DIR` naming an
-//! FP16 export and `ORT_DYLIB_PATH` naming an ONNX Runtime library.
+//! FP16 export and `ORT_DYLIB_PATH` naming an ONNX Runtime library. The profile
+//! `needs_tagger` also needs `RELATION_TAGGER`, a file for `--tagger`.
 
-mod needs_model {
+mod server {
     use model_http::testing::{Program, required};
     use serde_json::{Value, json};
     use std::process::Command;
 
-    const PROGRAM: &str = env!("CARGO_BIN_EXE_ferrosa-gliner-server");
+    pub const PROGRAM: &str = env!("CARGO_BIN_EXE_ferrosa-gliner-server");
 
-    struct Server {
+    pub struct Server {
         program: Program,
         client: reqwest::blocking::Client,
     }
 
     impl Server {
-        fn start() -> Self {
-            Self::run(&mut Command::new(PROGRAM))
+        /// With `options` besides the ones every test needs.
+        pub fn start(options: &[&str]) -> Self {
+            Self::run(Command::new(PROGRAM).args(options))
         }
 
-        fn run(program: &mut Command) -> Self {
+        pub fn run(program: &mut Command) -> Self {
             program
                 .args(["--model-name", "gliner"])
                 .args(["--model", &required("GLINER_MODEL_DIR")])
@@ -31,7 +33,13 @@ mod needs_model {
             }
         }
 
-        fn send(&self, text: &str, labels: &[&str], relations: Value) -> (u16, Value) {
+        pub fn revision(&self) -> String {
+            let reply = self.client.get(self.program.url("/healthz")).send();
+            let reply: Value = reply.unwrap().json().unwrap();
+            reply["revision"].as_str().unwrap().to_owned()
+        }
+
+        pub fn send(&self, text: &str, labels: &[&str], relations: Value) -> (u16, Value) {
             let body = json!({"model": "gliner", "text": text, "labels": labels,
                 "relations": relations});
             let request = self.client.post(self.program.url("/v1/ner"));
@@ -39,7 +47,12 @@ mod needs_model {
             (reply.status().as_u16(), reply.json().unwrap())
         }
 
-        fn ask(&self, text: &str, labels: &[&str], relations: Value) -> (Vec<Value>, Vec<Value>) {
+        pub fn ask(
+            &self,
+            text: &str,
+            labels: &[&str],
+            relations: Value,
+        ) -> (Vec<Value>, Vec<Value>) {
             let (status, reply) = self.send(text, labels, relations);
             assert_eq!(status, 200);
             let list = |name: &str| reply[name].as_array().expect("always a list").clone();
@@ -51,6 +64,13 @@ mod needs_model {
             (entities, relations)
         }
     }
+}
+
+mod needs_model {
+    use crate::server::{PROGRAM, Server};
+    use model_http::testing::required;
+    use serde_json::{Value, json};
+    use std::process::Command;
 
     /// The fillers as `role=text`, in role order.
     fn filled(relations: &[Value], roles: &[&str]) -> Vec<String> {
@@ -65,7 +85,7 @@ mod needs_model {
 
     #[test]
     fn finds_entities_pairs_and_three_role_relations() {
-        let server = Server::start();
+        let server = Server::start(&[]);
         let pair = ["head", "tail"];
         let works = json!([{"name": "works for", "roles": pair}]);
 
@@ -83,6 +103,7 @@ mod needs_model {
             filled(&relations, &pair),
             ["head=Zoë Łukasiewicz", "tail=Café Müller"]
         );
+        assert!(relations.iter().all(|r| r["source"] == "gliner"));
 
         // Three roles, no labels: the entity list is there and empty.
         let roles = ["agent", "action", "object"];
@@ -107,7 +128,7 @@ mod needs_model {
         let windows = std::path::Path::new(&required("GLINER_MODEL_DIR"))
             .join("boundary_manifest.json")
             .exists();
-        let server = Server::start();
+        let server = Server::start(&[]);
         let labels = ["person", "location"];
         let data = |size: usize| -> String {
             let mut state = 7_u32;
@@ -162,5 +183,60 @@ mod needs_model {
         drop(server);
         let left: Vec<_> = std::fs::read_dir(home.path()).unwrap().collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+mod needs_tagger {
+    use crate::server::Server;
+    use gliner_server::tagger::ACTION;
+    use model_http::testing::required;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    /// Role, text and score of what the tagger found for `name`.
+    fn tagged(relations: &[Value], name: &str) -> Vec<Value> {
+        let own = relations.iter().filter(|r| r["source"] == "tagger");
+        let named = own.filter(|r| r["name"] == name);
+        named
+            .map(|r| json!([r["role"], r["text"], r["score"]]))
+            .collect()
+    }
+
+    #[test]
+    fn adds_what_the_grammar_says() {
+        let file = required("RELATION_TAGGER");
+        let sha256 = Sha256::digest(std::fs::read(&file).unwrap());
+        let sha256: String = sha256.iter().map(|byte| format!("{byte:02x}")).collect();
+        let server = Server::start(&["--tagger", &file, "--tagger-sha256", &sha256]);
+        assert!(server.revision().ends_with(&format!("+{sha256}")));
+
+        let pair = ["head", "tail"];
+        let asked = json!([
+            {"name": "signed up for", "roles": pair},
+            {"name": "works for", "roles": pair},
+            {"name": "action", "roles": ACTION},
+        ]);
+        let text = "Zoë: I signed up for a pottery class.";
+        let (_, relations) = server.ask(text, &["person"], asked.clone());
+        assert_eq!(
+            tagged(&relations, "action"),
+            [
+                json!([ACTION[0], "I", 1.0]),
+                json!([ACTION[1], "signed up for", 1.0]),
+                json!([ACTION[2], "a pottery class", 1.0]),
+            ]
+        );
+        assert_eq!(
+            tagged(&relations, "signed up for"),
+            [
+                json!(["head", "I", 1.0]),
+                json!(["tail", "a pottery class", 1.0])
+            ]
+        );
+        assert!(tagged(&relations, "works for").is_empty());
+
+        let denied = "Zoë: I never signed up for a pottery class.";
+        let (_, relations) = server.ask(denied, &["person"], asked);
+        assert!(relations.iter().all(|r| r["source"] == "gliner"));
     }
 }
