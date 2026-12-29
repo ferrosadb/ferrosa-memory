@@ -74,22 +74,6 @@ pub const TOOLS: &[ToolMeta] = &[
         write: true,
     },
     ToolMeta {
-        name: "application_revision_append",
-        wire: "application_revision_append",
-        aliases: &[],
-        category: "applications",
-        tier1: false,
-        write: true,
-    },
-    ToolMeta {
-        name: "application_revision_get",
-        wire: "application_revision_get",
-        aliases: &[],
-        category: "applications",
-        tier1: false,
-        write: false,
-    },
-    ToolMeta {
         name: "batch_create_edges",
         wire: "edges_add",
         aliases: &["edges_add"],

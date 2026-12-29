@@ -1675,15 +1675,14 @@ mod tests {
             ClusterInfo, EdgeCountSnapshot, SessionPartitionScan, TextScan, TextScanBudget,
         };
         use crate::types::{
-            AliasEntry, ApplicationRevision, ApplicationRevisionAppend,
-            ApplicationRevisionAppendResult, ApprovalEntry, AuditEntry, ConfidenceScore,
-            ConsolidationRequest, ConsolidationResult, ConsolidationRun, DerivedFact,
-            DocumentChunk, EntityEntry, EntityListQuery, EntityTypeStateCount, FeedbackOutcome,
-            FoldEntry, FoldSummary, ForgetJournalEntry, ItemLocation, MaterializedEdge, MemoEntry,
-            MemoryState, PlanNode, PlanStatus, PromotedPredicate, ProvenanceStep, RetractionRecord,
-            RuleEntry, RuleState, SessionTask, SessionTaskAlias, SessionTaskEvent,
-            SessionTaskFocusEntry, SessionTaskPolicy, SessionTaskStatus, TemporalEvent,
-            TenantContext, ToolUsageRow, TypedEdge, WarmthEntry,
+            AliasEntry, ApprovalEntry, AuditEntry, ConfidenceScore, ConsolidationRequest,
+            ConsolidationResult, ConsolidationRun, DerivedFact, DocumentChunk, EntityEntry,
+            EntityListQuery, EntityTypeStateCount, FeedbackOutcome, FoldEntry, FoldSummary,
+            ForgetJournalEntry, ItemLocation, MaterializedEdge, MemoEntry, MemoryState, PlanNode,
+            PlanStatus, PromotedPredicate, ProvenanceStep, RetractionRecord, RuleEntry, RuleState,
+            SessionTask, SessionTaskAlias, SessionTaskEvent, SessionTaskFocusEntry,
+            SessionTaskPolicy, SessionTaskStatus, TemporalEvent, TenantContext, ToolUsageRow,
+            TypedEdge, WarmthEntry,
         };
         #[derive(Clone, Debug, PartialEq)]
         struct Write {
@@ -1789,9 +1788,6 @@ mod tests {
                 fold_complete(ctx: &TenantContext, session_id: Uuid, fold_id: Uuid, summary: &str, embedding: Vec<f32>, compression_ratio: f64) -> anyhow::Result<()>;
                 fold_search(ctx: &TenantContext, session_id: Uuid, query_embedding: &[f32], k: usize, include_raw: bool) -> anyhow::Result<Vec<FoldSummary>>;
                 entity_put(ctx: &TenantContext, entry: &EntityEntry) -> anyhow::Result<()>;
-                application_revision_get(ctx: &TenantContext, application_id: &str, revision_id: &str) -> anyhow::Result<Option<ApplicationRevision>>;
-                application_revision_head_get(ctx: &TenantContext, application_id: &str) -> anyhow::Result<Option<String>>;
-                application_revision_append(ctx: &TenantContext, request: &ApplicationRevisionAppend) -> anyhow::Result<ApplicationRevisionAppendResult>;
                 entity_find_phonetic(ctx: &TenantContext, session_id: Uuid, name: &str) -> anyhow::Result<Vec<EntityEntry>>;
                 entity_find_content_fts(ctx: &TenantContext, session_id: Uuid, query: &str, k: usize) -> anyhow::Result<Vec<EntityEntry>>;
                 entity_text_scan_bounded(ctx: &TenantContext, session_id: Uuid, query: &str, cap: usize, budget: TextScanBudget) -> anyhow::Result<TextScan>;

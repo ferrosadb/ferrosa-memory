@@ -15,36 +15,6 @@ pub struct TenantContext {
     pub session_origin: String,
 }
 
-/// One immutable JSON-LD application revision stored by fmem.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApplicationRevision {
-    pub application_id: String,
-    pub revision_id: String,
-    pub previous_revision: Option<String>,
-    pub digest: String,
-    pub context_uri: String,
-    pub document: serde_json::Value,
-    pub created_by: Uuid,
-    pub created_at: jiff::Timestamp,
-}
-
-/// Request to append a revision and atomically advance the tenant-scoped head.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApplicationRevisionAppend {
-    pub application_id: String,
-    pub revision_id: String,
-    pub expected_head: Option<String>,
-    pub context_uri: String,
-    pub document: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum ApplicationRevisionAppendResult {
-    Appended { revision: ApplicationRevision },
-    Conflict { current_head: Option<String> },
-}
-
 /// Status of a plan node in the hierarchy.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

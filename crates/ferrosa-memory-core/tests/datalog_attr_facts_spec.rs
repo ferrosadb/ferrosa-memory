@@ -140,7 +140,7 @@ async fn edge_metadata_projects_as_edge_attr_and_bad_metadata_is_counted() {
     for (dst, metadata) in [
         (
             b,
-            Some(r#"{"fai:predicate":"runs_on","since":2024,"tags":["x","y"],"n":{"k":1}}"#),
+            Some(r#"{"example:predicate":"runs_on","since":2024,"tags":["x","y"],"n":{"k":1}}"#),
         ),
         (c, Some("plain text, not json")),
     ] {
@@ -151,7 +151,7 @@ async fn edge_metadata_projects_as_edge_attr_and_bad_metadata_is_counted() {
                     tenant_id: ctx.tenant_id,
                     session_id,
                     src_id: a,
-                    edge_type: "fai_link".into(),
+                    edge_type: "example_link".into(),
                     dst_id: dst,
                     weight: 1.0,
                     metadata: metadata.map(str::to_string),
@@ -165,8 +165,8 @@ async fn edge_metadata_projects_as_edge_attr_and_bad_metadata_is_counted() {
     let (facts, report) = datalog::load_session_facts_reported(&store, &ctx, session_id)
         .await
         .unwrap();
-    let edge = |k: &str, v: Term| vec![Term::Const(a), s("fai_link"), Term::Const(b), s(k), v];
-    assert!(facts.contains("edge_attr", &edge("fai:predicate", s("runs_on"))));
+    let edge = |k: &str, v: Term| vec![Term::Const(a), s("example_link"), Term::Const(b), s(k), v];
+    assert!(facts.contains("edge_attr", &edge("example:predicate", s("runs_on"))));
     assert!(facts.contains("edge_attr", &edge("since", Term::float(2024.0))));
     assert!(facts.contains("edge_attr", &edge("tags", s("x"))));
     assert!(facts.contains("edge_attr", &edge("tags", s("y"))));
@@ -175,8 +175,8 @@ async fn edge_metadata_projects_as_edge_attr_and_bad_metadata_is_counted() {
     assert_eq!(report.unparseable_edge_metadata, 1, "{report:?}");
 }
 
-/// The rule fai needs, end to end over the real ingest path: attrs and the
-/// edge's `fai:predicate` written by `ingest_many` with `scope: "tenant"`
+/// What a placement rule needs, end to end over the real ingest path: attrs and the
+/// edge's `example:predicate` written by `ingest_many` with `scope: "tenant"`
 /// are readable as facts from the tenant partition.
 #[tokio::test]
 async fn ingest_many_writes_land_where_the_fact_loader_reads_them() {
@@ -199,8 +199,8 @@ async fn ingest_many_writes_land_where_the_fact_loader_reads_them() {
                      "context": "a vm", "attrs": {"vcpus": 2}},
                 ],
                 "edges": [
-                    {"src_id": vm, "dst_id": host, "edge_type": "fai_link",
-                     "metadata": {"fai:predicate": "runs_on"}},
+                    {"src_id": vm, "dst_id": host, "edge_type": "example_link",
+                     "metadata": {"example:predicate": "runs_on"}},
                 ],
                 "options": {"scope": "tenant", "embed_missing": false},
             }
@@ -223,14 +223,17 @@ async fn ingest_many_writes_land_where_the_fact_loader_reads_them() {
     assert!(report.is_clean(), "{report:?}");
     assert!(facts.contains("attr", &[Term::Const(host), s("kvm"), s("true")]));
     assert!(facts.contains("attr", &[Term::Const(vm), s("vcpus"), Term::float(2.0)]));
-    assert!(facts.contains("edge", &[Term::Const(vm), s("fai_link"), Term::Const(host)]));
+    assert!(facts.contains(
+        "edge",
+        &[Term::Const(vm), s("example_link"), Term::Const(host)]
+    ));
     assert!(facts.contains(
         "edge_attr",
         &[
             Term::Const(vm),
-            s("fai_link"),
+            s("example_link"),
             Term::Const(host),
-            s("fai:predicate"),
+            s("example:predicate"),
             s("runs_on"),
         ]
     ));

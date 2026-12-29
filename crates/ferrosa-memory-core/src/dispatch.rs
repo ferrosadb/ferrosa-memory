@@ -1223,7 +1223,7 @@ async fn dispatch_tool<S: crate::storage::Storage>(
             canonical_name != "retrieve_fold_context",
         )?;
         normalize_nested_embedding_arguments(&mut args, session.embed_dimensions)?;
-        if canonical_name != "configure" && !canonical_name.starts_with("fai_application_") {
+        if canonical_name != "configure" {
             if canonical_name == "delete_session"
                 && session.effective_default_session_id().is_none()
             {
@@ -1327,10 +1327,6 @@ async fn dispatch_tool<S: crate::storage::Storage>(
             Box::pin(handle_promote_entity_scope(args, storage, ctx, session))
         }
         "retrieve_entities" => Box::pin(handle_retrieve_entities(args, storage, ctx, session)),
-        "application_revision_get" => Box::pin(handle_application_revision_get(args, storage, ctx)),
-        "application_revision_append" => {
-            Box::pin(handle_application_revision_append(args, storage, ctx))
-        }
         "list_entities" => Box::pin(handle_list_entities(args, storage, ctx)),
         "record_outcome" => Box::pin(handle_record_outcome(args, storage, ctx)),
         "record_feedback" | "record_last_retrieval_feedback" => {
@@ -5118,100 +5114,6 @@ async fn handle_retrieve_entities<S: crate::storage::Storage>(
         })
         .collect();
     serde_json::to_value(&slim).map_err(|e| (INTERNAL_ERROR, e.to_string()))
-}
-
-async fn handle_application_revision_get<S: crate::storage::Storage>(
-    args: Value,
-    storage: &S,
-    ctx: &crate::types::TenantContext,
-) -> Result<Value, (i32, String)> {
-    let application_id = args
-        .get("application_id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or((INVALID_PARAMS, "application_id is required".into()))?;
-    let revision_id = match args.get("revision_id").and_then(Value::as_str) {
-        Some(revision_id) => Some(revision_id.to_owned()),
-        None => storage
-            .application_revision_head_get(ctx, application_id)
-            .await
-            .map_err(|error| {
-                (
-                    INTERNAL_ERROR,
-                    format!("read application revision head: {error}"),
-                )
-            })?,
-    };
-    let Some(revision_id) = revision_id else {
-        return Ok(serde_json::json!({"found": false, "application_id": application_id}));
-    };
-    let revision = storage
-        .application_revision_get(ctx, application_id, &revision_id)
-        .await
-        .map_err(|error| {
-            (
-                INTERNAL_ERROR,
-                format!("read application revision: {error}"),
-            )
-        })?;
-    Ok(serde_json::json!({
-        "found": revision.is_some(),
-        "revision": revision,
-    }))
-}
-
-async fn handle_application_revision_append<S: crate::storage::Storage>(
-    args: Value,
-    storage: &S,
-    ctx: &crate::types::TenantContext,
-) -> Result<Value, (i32, String)> {
-    let required_string = |field: &str| -> Result<String, (i32, String)> {
-        args.get(field)
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or((INVALID_PARAMS, format!("{field} is required")))
-    };
-    let application_id = required_string("application_id")?;
-    let revision_id = required_string("revision_id")?;
-    let context_uri = required_string("context_uri")?;
-    let expected_head = match args.get("expected_head") {
-        Some(Value::Null) => None,
-        Some(Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
-        _ => {
-            return Err((
-                INVALID_PARAMS,
-                "expected_head must be a revision URI or null".into(),
-            ));
-        }
-    };
-    let document = args
-        .get("document")
-        .filter(|value| value.is_object())
-        .cloned()
-        .ok_or((INVALID_PARAMS, "document must be a JSON object".into()))?;
-    let request = crate::types::ApplicationRevisionAppend {
-        application_id,
-        revision_id,
-        expected_head,
-        context_uri,
-        document,
-    };
-    let result = storage
-        .application_revision_append(ctx, &request)
-        .await
-        .map_err(|error| {
-            (
-                INTERNAL_ERROR,
-                format!("append application revision: {error}"),
-            )
-        })?;
-    serde_json::to_value(result).map_err(|error| {
-        (
-            INTERNAL_ERROR,
-            format!("serialize application revision result: {error}"),
-        )
-    })
 }
 
 fn parse_entity_list_scope(args: &Value) -> Result<crate::types::EntityListScope, (i32, String)> {

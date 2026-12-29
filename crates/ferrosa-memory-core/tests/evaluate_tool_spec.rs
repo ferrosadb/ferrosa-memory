@@ -64,8 +64,8 @@ struct Fleet {
     laptop: Uuid,
 }
 
-/// A host with KVM running one VM, and a laptop without it, written the way
-/// fai writes: `ingest_many` with `scope: "tenant"`.
+/// A host with KVM running one VM, and a laptop without it, written
+/// through `ingest_many` with `scope: "tenant"`.
 async fn ingest_fleet(store: &MockStorage, ctx: &TenantContext, session: &SessionState) -> Fleet {
     let fleet = Fleet {
         host: Uuid::new_v4(),
@@ -96,8 +96,8 @@ async fn ingest_fleet(store: &MockStorage, ctx: &TenantContext, session: &Sessio
                  "attrs": {"kvm": false, "region": "sfo", "seen_at": last_month}},
             ],
             "edges": [
-                {"src_id": fleet.vm, "dst_id": fleet.host, "edge_type": "fai_link",
-                 "metadata": {"fai:predicate": "runs_on"}},
+                {"src_id": fleet.vm, "dst_id": fleet.host, "edge_type": "example_link",
+                 "metadata": {"example:predicate": "runs_on"}},
             ],
             "options": {"scope": "tenant", "embed_missing": false},
         }),
@@ -116,7 +116,7 @@ fn tuples<'a>(body: &'a Value, predicate: &str) -> &'a Vec<Value> {
 }
 
 #[tokio::test]
-async fn tenant_scope_reads_what_fai_wrote_and_wide_heads_come_back_whole() {
+async fn tenant_scope_reads_tenant_writes_and_wide_heads_come_back_whole() {
     let store = MockStorage::new();
     let ctx = test_ctx();
     let session = SessionState::default();
@@ -130,7 +130,7 @@ async fn tenant_scope_reads_what_fai_wrote_and_wide_heads_come_back_whole() {
         json!({
             "scope": "tenant",
             "rules": [
-                r#"runs_on(V, H, R) :- edge_attr(V, "fai_link", H, "fai:predicate", "runs_on"), attr(H, "region", R)."#,
+                r#"runs_on(V, H, R) :- edge_attr(V, "example_link", H, "example:predicate", "runs_on"), attr(H, "region", R)."#,
                 r#"placement(V, H, R, C, K) :- runs_on(V, H, R), attr(V, "vcpus", C), attr(H, "kvm", K)."#,
             ],
             "predicates": ["runs_on", "placement"],
