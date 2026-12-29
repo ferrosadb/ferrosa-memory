@@ -20,14 +20,14 @@ use crate::remotes::types::{
     RemotePolicyFact, RemoteStub, TeachingItem, TeachingPacket,
 };
 use crate::types::{
-    AliasEntry, ApplicationRevision, ApplicationRevisionAppend, ApplicationRevisionAppendResult,
-    ApprovalEntry, AuditEntry, ConfidenceScore, ConsolidationRequest, ConsolidationResult,
-    ConsolidationRun, DerivedFact, DocumentChunk, EntityEntry, EntityListQuery, EntityListScope,
-    EntityTypeStateCount, FeedbackOutcome, FoldEntry, FoldSummary, ForgetJournalEntry,
-    ItemLocation, MaterializedEdge, MemoEntry, MemoryState, PlanNode, PlanStatus,
-    PromotedPredicate, ProvenanceStep, RetractionRecord, RuleEntry, RuleState, SessionTask,
-    SessionTaskAlias, SessionTaskEvent, SessionTaskFocusEntry, SessionTaskPolicy,
-    SessionTaskStatus, TemporalEvent, TenantContext, ToolUsageRow, TypedEdge, WarmthEntry,
+    AliasEntry, ApprovalEntry, AuditEntry, ConfidenceScore, ConsolidationRequest,
+    ConsolidationResult, ConsolidationRun, DerivedFact, DocumentChunk, EntityEntry,
+    EntityListQuery, EntityListScope, EntityTypeStateCount, FeedbackOutcome, FoldEntry,
+    FoldSummary, ForgetJournalEntry, ItemLocation, MaterializedEdge, MemoEntry, MemoryState,
+    PlanNode, PlanStatus, PromotedPredicate, ProvenanceStep, RetractionRecord, RuleEntry,
+    RuleState, SessionTask, SessionTaskAlias, SessionTaskEvent, SessionTaskFocusEntry,
+    SessionTaskPolicy, SessionTaskStatus, TemporalEvent, TenantContext, ToolUsageRow, TypedEdge,
+    WarmthEntry,
 };
 
 pub(crate) fn entity_list_sessions(
@@ -578,38 +578,6 @@ pub trait Storage: Send + Sync {
         ctx: &TenantContext,
         entry: &EntityEntry,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
-
-    /// Read one immutable application revision from the authenticated tenant's namespace.
-    fn application_revision_get(
-        &self,
-        ctx: &TenantContext,
-        application_id: &str,
-        revision_id: &str,
-    ) -> impl std::future::Future<Output = anyhow::Result<Option<ApplicationRevision>>> + Send {
-        let _ = (ctx, application_id, revision_id);
-        async { Ok(None) }
-    }
-
-    /// Read the current revision head for an application.
-    fn application_revision_head_get(
-        &self,
-        ctx: &TenantContext,
-        application_id: &str,
-    ) -> impl std::future::Future<Output = anyhow::Result<Option<String>>> + Send {
-        let _ = (ctx, application_id);
-        async { Ok(None) }
-    }
-
-    /// Append an immutable revision and compare-and-set the current head.
-    fn application_revision_append(
-        &self,
-        ctx: &TenantContext,
-        request: &ApplicationRevisionAppend,
-    ) -> impl std::future::Future<Output = anyhow::Result<ApplicationRevisionAppendResult>> + Send
-    {
-        let _ = (ctx, request);
-        async { anyhow::bail!("application revisions are not supported by this storage backend") }
-    }
 
     /// Find entities by name match, ranked by relevance.
     /// Matches on exact name, :: segment, and substring (in that priority order).

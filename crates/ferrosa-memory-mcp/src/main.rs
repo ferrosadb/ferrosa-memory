@@ -2964,37 +2964,6 @@ impl Storage for ReconnectingStorage {
             .delete_supersedes_edge(ctx.tenant_id, new_event_id, old_event_id)
             .await
     }
-
-    async fn application_revision_get(
-        &self,
-        ctx: &TenantContext,
-        application_id: &str,
-        revision_id: &str,
-    ) -> anyhow::Result<Option<ApplicationRevision>> {
-        delegate!(
-            self,
-            application_revision_get,
-            ctx,
-            application_id,
-            revision_id
-        )
-    }
-
-    async fn application_revision_head_get(
-        &self,
-        ctx: &TenantContext,
-        application_id: &str,
-    ) -> anyhow::Result<Option<String>> {
-        delegate!(self, application_revision_head_get, ctx, application_id)
-    }
-
-    async fn application_revision_append(
-        &self,
-        ctx: &TenantContext,
-        request: &ApplicationRevisionAppend,
-    ) -> anyhow::Result<ApplicationRevisionAppendResult> {
-        delegate!(self, application_revision_append, ctx, request)
-    }
 }
 
 /// Backoff schedule for CQL reconnection: 1s, 2s, 4s, 8s, 16s, then 30s.

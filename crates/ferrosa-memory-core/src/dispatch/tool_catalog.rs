@@ -473,7 +473,7 @@ fn project(record: &ToolRecord, detail: CatalogDetail) -> Result<Value, CatalogE
             // The one part of the schema a caller cannot do without.
             //
             // A compact entry carries no inputSchema on purpose -- the whole
-            // point is to describe 100+ tools inside a token budget, and the
+            // point is to describe 100 tools inside a token budget, and the
             // digest plus a `detail=schema` follow-up is how a client gets the
             // rest. But that left the compact catalog saying nothing about
             // which arguments are mandatory, and "absent" is read by clients as

@@ -2380,44 +2380,6 @@ fn derived_cache_tools() -> &'static [ToolFactory] {
     }]
 }
 
-fn application_resource_tools() -> &'static [ToolFactory] {
-    &[
-        |_types: &Value| {
-            ToolDef {
-                name: "application_revision_get".into(),
-                description: "Read an immutable JSON-LD application revision from the authenticated tenant database. Omit revision_id to read the current head."
-                    .into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "application_id": { "type": "string", "maxLength": 2048 },
-                        "revision_id": { "type": "string", "maxLength": 2048 }
-                    },
-                    "required": ["application_id"]
-                }),
-            }
-        },
-        |_types: &Value| {
-            ToolDef {
-                name: "application_revision_append".into(),
-                description: "Append an immutable JSON-LD application revision and compare-and-set the current head. A stale expected_head returns a conflict and never overwrites the current revision."
-                    .into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "application_id": { "type": "string", "maxLength": 2048 },
-                        "revision_id": { "type": "string", "maxLength": 2048 },
-                        "expected_head": { "type": ["string", "null"], "maxLength": 2048 },
-                        "context_uri": { "type": "string", "maxLength": 2048 },
-                        "document": { "type": "object" }
-                    },
-                    "required": ["application_id", "revision_id", "expected_head", "context_uri", "document"]
-                }),
-            }
-        },
-    ]
-}
-
 /// Builds one tool definition. Non-capturing, so a family is a static
 /// slice of these and addressing one entry constructs exactly that tool.
 pub(super) type ToolFactory = fn(&Value) -> ToolDef;
@@ -2480,7 +2442,6 @@ pub(super) fn family_tools(family: usize) -> Option<(&'static str, &'static [Too
         25 => ("reasoning", predicate_promotion_tools()),
         26 => ("graph", typed_edge_tools()),
         27 => ("reasoning", derived_cache_tools()),
-        28 => ("applications", application_resource_tools()),
         _ => return None,
     })
 }

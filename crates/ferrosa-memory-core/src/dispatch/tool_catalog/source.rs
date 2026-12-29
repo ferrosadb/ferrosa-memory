@@ -684,7 +684,7 @@ mod tests {
         }
     }
 
-    /// The 102-definition characterization: the index is the whole catalog, in
+    /// The 100-definition characterization: the index is the whole catalog, in
     /// catalog order, with unique keys, and independent of entity types. The
     /// total is pinned so an unintended addition or loss is visible.
     #[test]
@@ -692,7 +692,7 @@ mod tests {
         let index = index();
         let fresh = tool_definition_records(&[]).count();
         assert_eq!(index.len(), fresh, "the index covers every definition");
-        assert_eq!(index.len(), 102, "the pinned definition count changed");
+        assert_eq!(index.len(), 100, "the pinned definition count changed");
         let unique = index.keys().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(unique.len(), index.len(), "stable keys are unique");
         assert!(unique.contains("context"));

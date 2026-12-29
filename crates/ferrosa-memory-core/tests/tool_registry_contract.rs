@@ -27,20 +27,6 @@ use uuid::Uuid;
 const FROZEN: &[(&str, &str, &str, bool, bool)] = &[
     ("all_tools", "all_tools", "discovery", true, false),
     ("append_to_fold", "fold_append", "folds", false, true),
-    (
-        "application_revision_append",
-        "application_revision_append",
-        "applications",
-        false,
-        true,
-    ),
-    (
-        "application_revision_get",
-        "application_revision_get",
-        "applications",
-        false,
-        false,
-    ),
     ("batch_create_edges", "edges_add", "graph", false, true),
     ("batch_delete_edges", "edges_delete", "graph", false, true),
     (
@@ -555,6 +541,38 @@ fn registry_table_declares_no_duplicate_alias() {
         }
     }
     assert_eq!(seen.len(), FROZEN_ALIASES.len());
+}
+
+/// A removed tool gets the same answer as a name that never existed, and the
+/// full catalog no longer carries it or its category.
+#[tokio::test]
+async fn removed_application_tools_are_unknown_tools() {
+    let storage = MockStorage::new();
+    let session = SessionState::default();
+    let ctx = TenantContext {
+        tenant_id: Uuid::new_v4(),
+        session_origin: "tool-registry-contract".into(),
+    };
+    let registry = ToolRegistry::standard();
+
+    for name in [
+        "application_revision_get",
+        "application_revision_append",
+        "no_such_tool",
+    ] {
+        let error = dispatch(
+            "tools/call",
+            json!({ "name": name, "arguments": {} }),
+            &storage,
+            &ctx,
+            &session,
+        )
+        .await
+        .expect_err("an unregistered tool is refused");
+        assert_eq!(error, (-32601, format!("unknown tool: {name}")));
+        assert!(!registry.contains(name), "{name} is still registered");
+    }
+    assert!(TOOLS.iter().all(|meta| meta.category != "applications"));
 }
 
 /// Every tool the catalog advertises must reach a handler.
