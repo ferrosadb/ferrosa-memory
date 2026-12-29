@@ -261,6 +261,30 @@ async fn a_forget_does_not_raise_a_dependents_score() {
     assert_eq!(f.scores(dependent).await, (-0.8, 0.5));
 }
 
+/// A forget that a crash cut short before it lowered anything is finished by
+/// recovery, scores included, and can be restored like any other.
+#[tokio::test]
+async fn recovery_finishes_lowering_the_scores() {
+    let f = Fixture::new();
+    let entry = f.entry("Valve", 0.4, 0.7).await;
+    let dependent = f.entry("Pump", 0.25, 0.5).await;
+    f.depends_on(dependent, entry).await;
+    f.forget(&[entry]).await;
+    f.score(entry, 0.4, 0.7).await;
+    f.score(dependent, 0.25, 0.5).await;
+    f.store.forget_journal.lock().await[0].status = "in_progress".into();
+
+    let later = jiff::Timestamp::now() + jiff::Span::new().hours(1);
+    let recovered = recover_unfinished_forgets(&f.store, &f.ctx, 7, later).await;
+    assert_eq!(recovered.unwrap(), 1);
+    assert_eq!(f.scores(entry).await, (FORGOTTEN, 0.0));
+    assert_eq!(f.scores(dependent).await, (DEPENDENT, 0.5));
+
+    assert!(f.restore(entry).await);
+    assert_eq!(f.scores(entry).await, (0.4, 0.7));
+    assert_eq!(f.scores(dependent).await, (0.25, 0.5));
+}
+
 /// What the scores were before an older forget is not known. Neutral ones let
 /// search find the entries again.
 #[tokio::test]

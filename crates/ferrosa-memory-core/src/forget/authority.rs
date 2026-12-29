@@ -31,6 +31,22 @@ pub struct LoweredAuthority {
     pub dependent_reputation: f64,
 }
 
+impl LoweredAuthority {
+    /// What [`lower`] does for `targets`.
+    pub(super) fn of(targets: &[ParsedTarget]) -> Self {
+        let recorded = targets.iter().filter_map(|t| t.prior_authority.as_ref());
+        let dependents: BTreeSet<Uuid> = recorded
+            .flat_map(|prior| &prior.dependents)
+            .map(|dependent| dependent.id)
+            .collect();
+        Self {
+            forgotten_hard_negative: targets.iter().map(|t| t.object_id).collect(),
+            dependents_demoted: dependents.into_iter().collect(),
+            dependent_reputation: DEPENDENT,
+        }
+    }
+}
+
 /// A target's scores before its forget, and those of the entries linking to it.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct PriorAuthority {
@@ -100,34 +116,29 @@ async fn unlower(
     Ok(())
 }
 
-/// Lower the scores of the forgotten `targets` and of the entries linking to
-/// them.
+/// Lower the scores of the forgotten `target` and of the entries linking to it.
+/// Repeatable. Only what the journal recorded is lowered, so a restore can
+/// always undo it: a journal of an earlier release lowers nothing here.
 pub(super) async fn lower(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
-    targets: &[ParsedTarget],
-) -> anyhow::Result<LoweredAuthority> {
-    let mut dependents = BTreeSet::new();
-    for target in targets {
-        set_scores(storage, ctx, target.object_id, target.session_id, |row| {
-            row.reputation = FORGOTTEN;
-            row.pagerank = 0.0;
+    target: &ParsedTarget,
+) -> anyhow::Result<()> {
+    let Some(prior) = &target.prior_authority else {
+        return Ok(());
+    };
+    set_scores(storage, ctx, target.object_id, target.session_id, |row| {
+        row.reputation = FORGOTTEN;
+        row.pagerank = 0.0;
+    })
+    .await?;
+    for dependent in &prior.dependents {
+        set_scores(storage, ctx, dependent.id, target.session_id, |row| {
+            row.reputation = row.reputation.min(DEPENDENT);
         })
         .await?;
-        for dependent in target.prior_authority.iter().flat_map(|p| &p.dependents) {
-            if dependents.insert(dependent.id) {
-                set_scores(storage, ctx, dependent.id, target.session_id, |row| {
-                    row.reputation = row.reputation.min(DEPENDENT);
-                })
-                .await?;
-            }
-        }
     }
-    Ok(LoweredAuthority {
-        forgotten_hard_negative: targets.iter().map(|t| t.object_id).collect(),
-        dependents_demoted: dependents.into_iter().collect(),
-        dependent_reputation: DEPENDENT,
-    })
+    Ok(())
 }
 
 /// Undo what the forget `forget_id` did to the scores of `entity_id` and of
