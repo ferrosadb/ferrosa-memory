@@ -88,6 +88,10 @@ impl Fixture {
     }
 
     async fn forget(&self, ids: &[Uuid]) -> ConfirmResult {
+        self.forget_as(ids, ForgetMode::Retract).await
+    }
+
+    async fn forget_as(&self, ids: &[Uuid], mode: ForgetMode) -> ConfirmResult {
         let mut candidates = Vec::new();
         for id in ids {
             let entity = self
@@ -116,8 +120,8 @@ impl Fixture {
             &self.ctx,
             &encode(&token, KEY).unwrap(),
             ids,
-            ForgetMode::Retract,
-            false,
+            mode,
+            mode == ForgetMode::Hard,
             "r",
             "tester",
             KEY,
@@ -324,6 +328,80 @@ async fn a_restore_never_puts_back_the_score_that_hides_an_entry() {
     f.forget(&[entry]).await;
     f.restore(entry).await;
     assert_eq!(f.scores(entry).await, (0.0, 0.0));
+}
+
+/// Ingest a text under `name`, and return the id it is stored under.
+async fn ingest(f: &Fixture, name: &str, text: &str) -> Uuid {
+    use crate::smart_ingest::{IngestConfig, IngestDecision, smart_ingest};
+    let embedding = [0.1, 0.2];
+    let decision = smart_ingest(
+        &f.store,
+        &f.ctx,
+        f.session,
+        text,
+        "project",
+        Some(&embedding[..]),
+        None,
+        &IngestConfig::default(),
+        Some(name),
+        None,
+    )
+    .await
+    .unwrap();
+    match decision {
+        IngestDecision::Created { entity_id, .. } => entity_id,
+        IngestDecision::Superseded { new_entity_id, .. } => new_entity_id,
+        other => panic!("expected a new entry for {name:?}, got {other:?}"),
+    }
+}
+
+/// Whether search can return the entry, and a purge of what was forgotten
+/// leaves it.
+async fn is_there_to_stay(f: &Fixture, id: Uuid) -> bool {
+    let much_later = jiff::Timestamp::now() + jiff::Span::new().hours(24 * 365);
+    purge_expired_retractions(&f.store, &f.ctx, much_later)
+        .await
+        .unwrap();
+    let entity = f.store.entity_get_by_id(&f.ctx, f.session, id).await;
+    let visible = entity.unwrap().is_some_and(|e| e.state.is_retrievable());
+    visible && !was_forgotten(&f.store, &f.ctx, id).await.unwrap()
+}
+
+/// The name of a forgotten entry is free. What is stored under it must not land
+/// in the forgotten row, which is hidden and will be purged.
+#[tokio::test]
+async fn an_entry_stored_under_the_name_of_a_forgotten_one_is_a_new_one() {
+    for mode in [ForgetMode::Retract, ForgetMode::Hard] {
+        let f = Fixture::new();
+        let forgotten = ingest(&f, "Valve", "closes the north pipe").await;
+        f.forget_as(&[forgotten], mode).await;
+        let new = ingest(&f, "Valve", "closes the south pipe").await;
+        assert_ne!(new, forgotten);
+        assert!(is_there_to_stay(&f, new).await, "{mode:?}");
+        // The live one is found by its name now, not the forgotten one.
+        let found = f
+            .store
+            .entity_find_by_exact_name(&f.ctx, f.session, "Valve", "project")
+            .await;
+        assert_eq!(found.unwrap().map(|e| e.entity_id), Some(new));
+    }
+}
+
+/// The same for an entry that replaced another and was forgotten: replacing the
+/// old one again, however often, does not bring its id back.
+#[tokio::test]
+async fn a_forgotten_replacement_can_be_stored_again() {
+    for mode in [ForgetMode::Retract, ForgetMode::Hard] {
+        let f = Fixture::new();
+        ingest(&f, "Retry Policy", "alpha beta gamma").await;
+        let mut ids = std::collections::BTreeSet::new();
+        for round in 0..10 {
+            let id = ingest(&f, "retry-policy", "alpha beta delta").await;
+            assert!(ids.insert(id), "{mode:?}, round {round}: a forgotten id");
+            assert!(is_there_to_stay(&f, id).await, "{mode:?}, round {round}");
+            f.forget_as(&[id], mode).await;
+        }
+    }
 }
 
 /// Consolidation prunes the rows of entries that score low, as a forgotten one

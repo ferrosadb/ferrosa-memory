@@ -2,7 +2,8 @@
 //!
 //! - An outcome that says something was stored is backed by a row holding it.
 //! - No entry's text or links are changed by an ingest under another name,
-//!   except by a supersession, which says so.
+//!   except by a supersession, which says so and needs the names to be two
+//!   spellings of one.
 //! - A supersession that fails part way leaves the old entry and its links as
 //!   they were, and the same ingest repeated completes it without duplicates.
 
@@ -39,13 +40,24 @@ impl Fixture {
         content: &str,
         by_meaning: bool,
     ) -> anyhow::Result<IngestDecision> {
+        self.ingest_as("project", name, content, by_meaning).await
+    }
+
+    /// The same for an entry of the type `entity_type`.
+    async fn ingest_as(
+        &self,
+        entity_type: &str,
+        name: &str,
+        content: &str,
+        by_meaning: bool,
+    ) -> anyhow::Result<IngestDecision> {
         let embedding = [0.1, 0.2];
         smart_ingest(
             &self.store,
             &self.ctx,
             self.session,
             content,
-            "project",
+            entity_type,
             by_meaning.then_some(&embedding[..]),
             None,
             &IngestConfig::default(),
@@ -107,7 +119,7 @@ const NEW: &str = "alpha beta delta";
 /// The old entry, linked to another one, ready to be superseded by meaning.
 async fn linked_old_entry() -> (Fixture, Uuid) {
     let f = Fixture::new();
-    let old = f.created("Old Topic", OLD).await;
+    let old = f.created("Retry Policy", OLD).await;
     let other = f.created("Rota", "who is on call").await;
     f.link(old, other).await;
     (f, old)
@@ -118,20 +130,24 @@ async fn a_supersession_that_cannot_store_the_new_entry_keeps_the_old_links() {
     let (f, old) = linked_old_entry().await;
     *f.store.force_entity_put_error.lock().await = Some(("project".into(), "node down".into()));
 
-    let failed = f.ingest("New Topic", NEW, true).await;
+    let failed = f.ingest("retry-policy", NEW, true).await;
     assert!(failed.is_err(), "the failure is reported: {failed:?}");
     assert_eq!(f.links_of(old).await, 1, "the old entry keeps its link");
-    assert_eq!(f.stored().await[0], row("Old Topic", OLD));
+    assert_eq!(f.stored().await[0], row("Retry Policy", OLD));
 
     *f.store.force_entity_put_error.lock().await = None;
-    let retried = f.ingest("New Topic", NEW, true).await.unwrap();
+    let retried = f.ingest("retry-policy", NEW, true).await.unwrap();
     assert!(
         matches!(retried, IngestDecision::Superseded { old_entity_id, .. } if old_entity_id == old),
         "the same ingest completes the supersession: {retried:?}"
     );
     assert_eq!(f.links_of(old).await, 0);
     let names: Vec<String> = f.stored().await.into_iter().map(|(name, _)| name).collect();
-    assert_eq!(names, ["New Topic", "Old Topic", "Rota"], "no duplicates");
+    assert_eq!(
+        names,
+        ["Retry Policy", "Rota", "retry-policy"],
+        "no duplicates"
+    );
     let facts = f.store.temporal_events.lock().await.len();
     assert_eq!(facts, 2, "one fact for each side of the replacement");
     let links = f.store.edges.lock().await.clone();
@@ -145,7 +161,7 @@ async fn a_supersession_that_cannot_clear_the_old_links_is_reported_and_repeatab
     let (f, old) = linked_old_entry().await;
     f.store.arm_forget_crash(0);
 
-    let error = f.ingest("New Topic", NEW, true).await.unwrap_err();
+    let error = f.ingest("retry-policy", NEW, true).await.unwrap_err();
     assert!(
         format!("{error:#}").contains("is stored"),
         "the error says what was written: {error:#}"
@@ -153,10 +169,14 @@ async fn a_supersession_that_cannot_clear_the_old_links_is_reported_and_repeatab
     assert_eq!(f.links_of(old).await, 1);
 
     f.store.disarm_forget_crash();
-    let retried = f.ingest("New Topic", NEW, true).await.unwrap();
+    let retried = f.ingest("retry-policy", NEW, true).await.unwrap();
     assert!(matches!(retried, IngestDecision::Updated { .. }));
     let names: Vec<String> = f.stored().await.into_iter().map(|(name, _)| name).collect();
-    assert_eq!(names, ["New Topic", "Old Topic", "Rota"], "no duplicates");
+    assert_eq!(
+        names,
+        ["Retry Policy", "Rota", "retry-policy"],
+        "no duplicates"
+    );
 }
 
 /// A hard forget of the replaced entry must leave no copy of its text, so the
@@ -164,7 +184,7 @@ async fn a_supersession_that_cannot_clear_the_old_links_is_reported_and_repeatab
 #[tokio::test]
 async fn the_history_of_a_supersession_does_not_copy_the_old_text() {
     let (f, old) = linked_old_entry().await;
-    f.ingest("New Topic", NEW, true).await.unwrap();
+    f.ingest("retry-policy", NEW, true).await.unwrap();
     let facts = f.store.temporal_events.lock().await.clone();
     assert!(facts.iter().all(|fact| !fact.fact_text.contains(OLD)));
     assert!(
@@ -283,4 +303,78 @@ async fn the_same_text_under_an_unrelated_name_is_stored() {
         .unwrap();
     assert_eq!(similar_name(&decision), Some("Billing"));
     assert_eq!(f.stored().await.len(), 2);
+}
+
+/// Texts similar enough to supersede, under names of two things: names with
+/// nothing in common, which the nearest entry by meaning can have, and names
+/// that contain one another. Both entries and the links stay.
+#[tokio::test]
+async fn an_entry_with_the_name_of_another_thing_is_not_superseded() {
+    for (one, two) in [
+        ("Printer in the north hall", "Coffee machine"),
+        ("Anna Lind", "Anna Lindqvist"),
+        ("Payments ledger export", "Payments ledger"),
+        ("C++", "C"),
+        ("Zone 5", "Zone -5"),
+    ] {
+        for by_meaning in [true, false] {
+            let f = Fixture::new();
+            let old = f.created(one, OLD).await;
+            let other = f.created("Rota", "who is on call").await;
+            f.link(old, other).await;
+
+            let decision = f.ingest(two, NEW, by_meaning).await.unwrap();
+            assert!(
+                matches!(decision, IngestDecision::Created { .. }),
+                "{one} / {two}: {decision:?}"
+            );
+            assert_eq!(f.links_of(old).await, 1, "{one} keeps its link");
+            let stored = f.stored().await;
+            assert!(stored.contains(&row(one, OLD)) && stored.contains(&row(two, NEW)));
+        }
+    }
+}
+
+/// A name of one type and the same name of another are two things. The texts
+/// range from nothing in common to the same.
+#[tokio::test]
+async fn an_entry_of_another_type_is_not_overwritten() {
+    for text in ["a planet", NEW, OLD] {
+        for name in ["Mercury", "mercury"] {
+            for by_meaning in [true, false] {
+                let f = Fixture::new();
+                let project = f.created("Mercury", OLD).await;
+                let other = f.created("Rota", "who is on call").await;
+                f.link(project, other).await;
+
+                let decision = f.ingest_as("bug", name, text, by_meaning).await.unwrap();
+                assert_eq!(similar_name(&decision), Some("Mercury"), "{decision:?}");
+                assert_eq!(f.links_of(project).await, 1);
+                let stored = f.stored().await;
+                assert!(stored.contains(&row("Mercury", OLD)), "{stored:?}");
+                assert!(stored.contains(&row(name, text)), "{stored:?}");
+            }
+        }
+    }
+}
+
+/// The nearest entries by meaning can be about something else while the one of
+/// that name comes after them.
+#[tokio::test]
+async fn an_entry_of_the_same_name_is_compared_before_a_nearer_one() {
+    let f = Fixture::new();
+    for name in [
+        "Coffee machine",
+        "Harbor crane",
+        "Night shift",
+        "Label roll",
+    ] {
+        f.created(name, NEW).await;
+    }
+    let old = f.created("Retry Policy", OLD).await;
+    let decision = f.ingest("retry-policy", NEW, true).await.unwrap();
+    assert!(
+        matches!(decision, IngestDecision::Superseded { old_entity_id, .. } if old_entity_id == old),
+        "{decision:?}"
+    );
 }

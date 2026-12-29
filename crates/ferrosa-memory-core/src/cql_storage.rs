@@ -1611,11 +1611,20 @@ fn trim_entity_list_matches(matches: &mut Vec<EntityEntry>, limit: usize) {
     matches.truncate(limit);
 }
 
-/// Fold PHONETIC candidates into at most one byte-exact entity identity.
+/// Whether an entity row's `state` column is that of an entry not forgotten. A
+/// row that never had its state changed has none.
+fn stored_state_is_live(state: Option<&str>) -> bool {
+    state != Some(MemoryState::Unavailable.to_string().as_str())
+}
+
+/// Fold PHONETIC candidates into at most one byte-exact entity identity, which
+/// is a forgotten entry's only if no other has the name.
 struct ExactEntityNameCandidates<'a> {
     expected_name: &'a str,
     expected_type: &'a str,
     selected: Option<Uuid>,
+    /// A forgotten entry of that name, for when there is no other.
+    forgotten: Option<Uuid>,
 }
 
 impl<'a> ExactEntityNameCandidates<'a> {
@@ -1624,11 +1633,24 @@ impl<'a> ExactEntityNameCandidates<'a> {
             expected_name,
             expected_type,
             selected: None,
+            forgotten: None,
+        }
+    }
+
+    fn matches(&self, name: &str, entity_type: &str) -> bool {
+        name == self.expected_name && entity_type == self.expected_type
+    }
+
+    /// Take note of a forgotten entry. Its name is free, so any number of them
+    /// can have it.
+    fn observe_forgotten(&mut self, id: Uuid, name: &str, entity_type: &str) {
+        if self.matches(name, entity_type) {
+            self.forgotten.get_or_insert(id);
         }
     }
 
     fn observe(&mut self, id: Uuid, name: &str, entity_type: &str) -> anyhow::Result<()> {
-        if name != self.expected_name || entity_type != self.expected_type {
+        if !self.matches(name, entity_type) {
             return Ok(());
         }
         if let Some(selected) = self.selected {
@@ -1645,7 +1667,7 @@ impl<'a> ExactEntityNameCandidates<'a> {
     }
 
     fn selected(&self) -> Option<Uuid> {
-        self.selected
+        self.selected.or(self.forgotten)
     }
 }
 
@@ -4978,7 +5000,7 @@ impl Storage for CqlStorage {
         // only identity columns and examine every candidate before hydrating
         // a unique byte-exact name/type match.
         let query = format!(
-            "SELECT entity_id, entity_name, entity_type FROM {}.entity_store \
+            "SELECT entity_id, entity_name, entity_type, state FROM {}.entity_store \
              WHERE tenant_id = ? AND session_id = ? \
                AND entity_name = ? AND entity_type = ? \
              ALLOW FILTERING",
@@ -4991,11 +5013,15 @@ impl Storage for CqlStorage {
                 (ctx.tenant_id, session_id, name, entity_type),
             )
             .await?
-            .rows_stream::<(Uuid, String, String)>()?;
+            .rows_stream::<(Uuid, String, String, Option<String>)>()?;
         let mut candidates = ExactEntityNameCandidates::new(name, entity_type);
         while let Some(row) = rows.next().await {
-            let (id, candidate_name, candidate_type) = row?;
-            candidates.observe(id, &candidate_name, &candidate_type)?;
+            let (id, candidate_name, candidate_type, state) = row?;
+            if stored_state_is_live(state.as_deref()) {
+                candidates.observe(id, &candidate_name, &candidate_type)?;
+            } else {
+                candidates.observe_forgotten(id, &candidate_name, &candidate_type);
+            }
         }
         drop(rows);
         let Some(entity_id) = candidates.selected() else {
@@ -5028,7 +5054,7 @@ impl Storage for CqlStorage {
         // PHONETIC index answers equality with names that only sound the same,
         // so every candidate's name is compared here.
         let query = format!(
-            "SELECT entity_id, session_id, entity_name, entity_type FROM {}.entity_store \
+            "SELECT entity_id, session_id, entity_name, entity_type, state FROM {}.entity_store \
              WHERE tenant_id = ? AND entity_name = ? AND entity_type = ? \
              ALLOW FILTERING",
             self.keyspace
@@ -5040,14 +5066,24 @@ impl Storage for CqlStorage {
                 (ctx.tenant_id, name, entity_type),
             )
             .await?
-            .rows_stream::<(Uuid, Uuid, String, String)>()?;
+            .rows_stream::<(Uuid, Uuid, String, String, Option<String>)>()?;
+        let mut forgotten = None;
         while let Some(row) = rows.next().await {
-            let (entity_id, session_id, candidate_name, candidate_type) = row?;
-            if candidate_name == name && candidate_type == entity_type {
+            let (entity_id, session_id, candidate_name, candidate_type, state) = row?;
+            if candidate_name != name || candidate_type != entity_type {
+                continue;
+            }
+            if stored_state_is_live(state.as_deref()) {
                 return self.entity_get_by_id(ctx, session_id, entity_id).await;
             }
+            forgotten.get_or_insert((session_id, entity_id));
         }
-        Ok(None)
+        match forgotten {
+            Some((session_id, entity_id)) => {
+                self.entity_get_by_id(ctx, session_id, entity_id).await
+            }
+            None => Ok(None),
+        }
     }
 
     async fn entity_get_by_id(
@@ -12741,6 +12777,20 @@ mod exact_entity_name_candidates_tests {
             .expect("further repetitions of that UUID remain idempotent");
 
         assert_eq!(candidates.selected(), Some(exact_id));
+    }
+
+    /// Its name is free: a forgotten entry neither hides nor makes ambiguous
+    /// the one stored under it since, and is found only when it is alone.
+    #[test]
+    fn a_forgotten_entry_gives_way_to_one_that_is_not() {
+        let live = Uuid::from_u128(3);
+        let mut candidates = ExactEntityNameCandidates::new("Roberta", "person");
+        candidates.observe_forgotten(Uuid::from_u128(1), "Roberta", "person");
+        candidates.observe_forgotten(Uuid::from_u128(2), "Roberta", "person");
+        candidates.observe_forgotten(Uuid::from_u128(4), "Robert", "person");
+        assert_eq!(candidates.selected(), Some(Uuid::from_u128(1)));
+        candidates.observe(live, "Roberta", "person").unwrap();
+        assert_eq!(candidates.selected(), Some(live));
     }
 
     #[test]

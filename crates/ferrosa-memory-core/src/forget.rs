@@ -1135,6 +1135,20 @@ async fn delete_facts_and_derived(
     clear_derived(storage, ctx, entity_id).await
 }
 
+/// Whether `entity_id` was forgotten and not restored, so that a new entry
+/// stored under it would be hidden, or purged with the forgotten one.
+pub(crate) async fn was_forgotten(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    entity_id: Uuid,
+) -> anyhow::Result<bool> {
+    Ok(storage
+        .retraction_get_latest(ctx, entity_id)
+        .await?
+        .is_some()
+        || authority::is_hidden(storage, ctx, entity_id).await?)
+}
+
 // ─── Restore ──────────────────────────────────────────────────────
 
 /// Restore a retracted entity to its prior state, with everything the retract
