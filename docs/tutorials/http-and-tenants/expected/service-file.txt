@@ -1,0 +1,2 @@
+Created symlink /home/you/.config/systemd/user/default.target.wants/ferrosa-memory-http.service → /home/you/.config/systemd/user/ferrosa-memory-http.service.
+200

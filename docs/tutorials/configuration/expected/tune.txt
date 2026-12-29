@@ -1,0 +1,8 @@
+...
+{
+  "fusion": {
+    "ann_weight": null,
+    "context_ann_weight": null,
+...
+  "skill_min_relevance": 0.6
+}

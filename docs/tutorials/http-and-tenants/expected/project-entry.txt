@@ -1,0 +1,9 @@
+Checking memory. This starts the server as your agent would, which can take up to 45 s.
+Claude Code: ok
+  config    ok           `ferrosa-memory` in /home/you/team/.mcp.json
+  server    ok           http://127.0.0.1:8765/mcp: it answers and asks for credentials, so its database was not checked
+  hooks     note         not installed (optional)
+  skills    note         not installed (optional)
+...
+
+Memory is working.

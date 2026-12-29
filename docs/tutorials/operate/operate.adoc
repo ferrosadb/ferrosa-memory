@@ -1,0 +1,322 @@
+= Look after your installation
+:page-id: operate
+:requires: getting-started
+
+This page is for the time after
+xref:../getting-started/getting-started.adoc[the first page]: check, upgrade, back up,
+restore and remove Ferrosa Memory.
+
+[#doctor]
+== Check that it works
+
+[source,bash]
+----
+include::steps.sh[tag=doctor]
+----
+
+.You should see one part for each agent you connected
+[.output]
+----
+include::expected/doctor.txt[]
+----
+
+`fmem doctor` follows the way from the settings of the agent to the database, and stops at
+the first thing that is broken. It changes nothing. It ends with the exit code 0 when memory works,
+1 when something is broken or could not be checked, and 2 when it could not start
+the check.
+
+This is what each line can say:
+
+[cols="1,3,3"]
+|===
+| Line | What it says | What to do
+
+| `config`
+| `no ferrosa-memory entry in` a file
+| Run `fmem harness setup`, then restart the agent. If another agent on this computer is
+connected, this is only a note.
+
+| `config`
+| `cannot read` a file
+| Open the file and repair it. The rest of the line says where it is not valid.
+
+| `program`
+| a file that does not exist or cannot run
+| Install Ferrosa Memory again. If you moved it, run `fmem harness setup`.
+
+| `server`
+| `it answers, and so does its database`
+| Nothing. All is well.
+
+| `server`
+| `it stopped before answering`
+| Read the reason that follows. Often the configuration file is missing or has
+a mistake.
+
+| `server`
+| `could not read from its database within 45 s`
+| Start the database. If it runs, check `contact_points`, `username` and `password` in
+the configuration file. The log has the exact error.
+
+| `server`
+| an HTTP address where nothing answers
+| Start the HTTP server, or correct the address in the settings of the agent.
+
+| `server`
+| `it answers and asks for credentials`
+| The server runs. `fmem doctor` has no login for it, so it did not check the database.
+`fmem search` does.
+
+| `versions`
+| `the server is` one version `and this fmem is` another
+| Upgrade the older one.
+
+| `process`
+| `started before` the program `was replaced`
+| Restart the HTTP server, so that it runs the new version.
+
+| `process`
+| `could not see which process serves it`
+| Nothing. The check needs the program `lsof`.
+
+| `hooks`, `skills`
+| `not installed (optional)`
+| Nothing. Memory works without them.
+|===
+
+The log is `~/.ferrosa-memory/logs/memory-mcp.log`.
+
+=== "connection not yet established"
+
+The server answers an agent at once, and connects to the database in the background. That
+takes a few seconds. A tool that is called before it is done fails with the text `CQL
+connection not yet established, retrying in background`. Call the tool again. If the message
+does not go away, the database is not running, or the login is wrong.
+
+== Upgrade
+
+Look at the version you have:
+
+[source,bash]
+----
+include::steps.sh[tag=versions]
+----
+
+.You should see the same version twice
+[.output]
+----
+include::expected/versions.txt[]
+----
+
+Close your agents, <<backup,make a backup>>, and run the installer again. It replaces the
+programs and keeps your configuration:
+
+[source,bash]
+----
+include::steps.sh[tag=upgrade]
+----
+
+.You should see this at the end
+[.output]
+----
+include::expected/upgrade.txt[]
+----
+
+If a new version needs other tables, the server changes them at its first start. That is
+why you made a backup.
+
+If you run an HTTP server, restart it as well. The database has its own installer.
+Run it again to upgrade the database.
+
+[#backup]
+== Back up
+
+A backup needs two things:
+
+* the data of the database, `~/.ferrosa/data`
+* `~/.ferrosa-memory/config`, because the file `ferrosa-memory.tenant-id` in it says which
+memories are yours. With the data alone, the server would start with an empty memory.
+
+Close your agents and stop the HTTP server, if you run one. Then stop the
+database, so that its files do not change while you copy them.
+
+.Linux only
+[source,bash,role=only,platform=linux,tested-by=tutorials]
+----
+include::steps.sh[tag=stop-linux]
+----
+
+.macOS only
+[source,bash,role=only,platform=macos,tested-by=tutorials-published]
+----
+include::steps.sh[tag=stop-macos]
+----
+
+While the database is stopped, memory does not work, and `fmem doctor` says so after 45
+seconds:
+
+[source,bash,expect-exit=1]
+----
+include::steps.sh[tag=broken]
+----
+
+.You should see
+[.output]
+----
+include::expected/broken.txt[]
+----
+
+Copy both folders and the configuration of the database into one file. The first line makes
+sure that only you can read the file, because it contains passwords.
+
+[source,bash]
+----
+include::steps.sh[tag=backup]
+----
+
+.You should see that the tenant id is in the backup
+[.output]
+----
+include::expected/backup.txt[]
+----
+
+Start the database again:
+
+.Linux only
+[source,bash,role=only,platform=linux,tested-by=tutorials]
+----
+include::steps.sh[tag=start-linux]
+----
+
+.macOS only
+[source,bash,role=only,platform=macos,tested-by=tutorials-published]
+----
+include::steps.sh[tag=start-macos]
+----
+
+Wait until it is ready:
+
+[source,bash]
+----
+include::steps.sh[tag=started]
+----
+
+Keep the file on another computer or disk. If your database stores its data in a bucket or runs
+as a cluster, use the backup of the database instead, and save only
+`~/.ferrosa-memory/config` like this.
+
+== Restore
+
+To see that restoring works, store something that is not in the backup. `ask-memory.py` is the
+small program from the first page. It stores an entry and then lists all facts:
+
+[source,bash]
+----
+include::steps.sh[tag=after-backup]
+----
+
+.You should see the new entry and two facts
+[.output]
+----
+include::expected/after-backup.txt[]
+----
+
+Stop the database again:
+
+.Linux only
+[source,bash,role=only,platform=linux,tested-by=tutorials]
+----
+include::steps.sh[tag=stop-again-linux]
+----
+
+.macOS only
+[source,bash,role=only,platform=macos,tested-by=tutorials-published]
+----
+include::steps.sh[tag=stop-again-macos]
+----
+
+Move the present data out of the way and unpack the backup:
+
+[source,bash]
+----
+include::steps.sh[tag=restore]
+----
+
+Start the database:
+
+.Linux only
+[source,bash,role=only,platform=linux,tested-by=tutorials]
+----
+include::steps.sh[tag=start-again-linux]
+----
+
+.macOS only
+[source,bash,role=only,platform=macos,tested-by=tutorials-published]
+----
+include::steps.sh[tag=start-again-macos]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=restored]
+----
+
+.You should see only the fact from the backup
+[.output]
+----
+include::expected/restored.txt[]
+----
+
+When you are sure that everything is there, delete `~/.ferrosa/data.before-restore`.
+
+To move to another computer, install the database and Ferrosa Memory there, stop the
+database, and restore the file in the same way.
+
+== Remove Ferrosa Memory
+
+Remove the entries from your agents, with the commands of the agents themselves. Leave out the
+one you do not use:
+
+[source,bash]
+----
+include::steps.sh[tag=remove-agents]
+----
+
+.You should see
+[.output]
+----
+include::expected/remove-agents.txt[]
+----
+
+If you put an entry into the `.mcp.json` of a project, delete it there too. Check the result:
+
+[source,bash,expect-exit=1]
+----
+include::steps.sh[tag=doctor-removed]
+----
+
+.You should see that there is no entry any more
+[.output]
+----
+include::expected/doctor-removed.txt[]
+----
+
+Then delete the programs, the examples and the log:
+
+[source,bash]
+----
+include::steps.sh[tag=uninstall]
+----
+
+.You should see that only the configuration is left
+[.output]
+----
+include::expected/uninstall.txt[]
+----
+
+With the configuration and the database still there, you can install Ferrosa Memory again later
+and find all your memories. To give them up for good, delete `~/.ferrosa-memory` and
+the database.
+
+`fmem` keeps its list of servers and their logins in `~/.ferrosa/config/servers.toml` and
+`~/.ferrosa/config/remote-credentials`.

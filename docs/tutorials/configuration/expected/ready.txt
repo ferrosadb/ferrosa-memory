@@ -1,0 +1,1 @@
+Default memory server is remote:127.0.0.1:8765/mcp (local).

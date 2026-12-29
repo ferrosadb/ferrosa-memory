@@ -1,0 +1,7 @@
+...
+entity cafeec32-3407-4870-a80f-df92db3eef8f
+  entity_name: staging database port
+  entity_type: fact
+  tags: []
+
+The staging database listens on port 6543.

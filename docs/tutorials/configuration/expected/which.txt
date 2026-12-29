@@ -1,0 +1,20 @@
+...
+file: /home/you/.ferrosa-memory/config/http.toml
+embeddings.baseUrl = "http://127.0.0.1:11434"
+embeddings.dimensions = 768
+embeddings.model = "nomic-embed-text-v2-moe"
+embeddings.provider = "ollama"
+ferrosa.contactPoints = ["localhost:9042"]
+ferrosa.keyspace = "agent_memory"
+graph.boltUri = "bolt://localhost:7687"
+graph.httpUrl = "http://localhost:7474"
+judge.enabled = false
+judge.model = "qwen2.5-coder:7b"
+judge.provider = "ollama"
+server.bindAddr = "127.0.0.1"
+server.httpPort = 8765
+server.publicPort = null
+server.requireTls = false
+server.transport = "http"
+viz.enabled = false
+viz.port = 8766

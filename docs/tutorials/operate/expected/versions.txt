@@ -1,0 +1,2 @@
+ferrosa-memory-mcp 0.59.2
+fmem 0.59.2

@@ -1,0 +1,315 @@
+[cols="2,2,4"]
+|===
+| Setting | Value | Meaning
+
+3+h| `[server]`
+
+| `transport`
+| `+"stdio"+`
+| `stdio` when an agent starts the server, `http` when it runs by itself
+
+| `bind_addr`
+| _not set:_ `+"0.0.0.0"+`
+| The address to listen on with `http`. Anything but `127.0.0.1`, `localhost` or `::1` needs HTTPS
+
+| `http_port`
+| _not set:_ `+8765+`
+| The port to listen on with `http`
+
+| `require_tls`
+| _not set:_ `+false+`
+| `true` serves HTTPS, and then needs the certificate and its key
+
+| `auth_file`
+| _not set:_ `+"/home/you/.ferrosa-memory/config/http-auth.toml"+`
+| The file with the users, their password hashes and their tenants. Required with `http`
+
+| `cert_path`
+| _not set:_ `+"/home/you/.ferrosa-memory/config/tls.crt"+`
+| The certificate for HTTPS, as a PEM file
+
+| `key_path`
+| _not set:_ `+"/home/you/.ferrosa-memory/config/tls.key"+`
+| The private key of the certificate, as a PEM file
+
+| `request_timeout_seconds`
+| _not set:_ `+30+`
+| How long one request may take
+
+| `rate_limit_per_minute`
+| _not set:_ `+50+`
+| Connections a minute from one address. `-1` is unlimited and `0` refuses all. Not set, it is unlimited on this computer and 50 on an address that others can reach
+
+3+h| `[ferrosa]`
+
+| `contact_points`
+| `+["localhost:9042"]+`
+| The addresses of the database. Several nodes of one cluster are possible
+
+| `keyspace`
+| `+"agent_memory"+`
+| Where the tables are. Two keyspaces are two separate memories
+
+| `username`
+| `+"ferrosa_admin"+`
+| The database user for normal work
+
+| `password`
+| `+"ferrosa_admin"+`
+| Its password
+
+| `admin_username`
+| `+"ferrosa_admin"+`
+| The database user that creates and changes the tables
+
+| `admin_password`
+| `+"ferrosa_admin"+`
+| Its password
+
+| `tls_ca_path`
+| _not set:_ `+"/home/you/ferrosa-ca.pem"+`
+| The certificate authority of a database that requires TLS
+
+3+h| `[graph]`
+
+| `bolt_uri`
+| `+"bolt://localhost:7687"+`
+| The Bolt address of the database, for the links between entries
+
+| `http_url`
+| `+"http://localhost:7474"+`
+| The HTTP address of the same part of the database
+
+| `username`
+| `+"ferrosa_admin"+`
+| The user for both
+
+| `password`
+| `+"ferrosa_admin"+`
+| Its password
+
+3+h| `[embeddings]`
+
+| `provider`
+| `+"ollama"+`
+| How to talk to the embedding server: `ollama` or `openai_compatible`
+
+| `base_url`
+| `+"http://127.0.0.1:11434"+`
+| The address of the embedding server
+
+| `model`
+| `+"nomic-embed-text-v2-moe"+`
+| The name of the embedding model
+
+| `dimensions`
+| `+768+`
+| How many numbers the model returns for a text. The tables need 768
+
+| `api_key_file`
+| _not set:_ `+"/home/you/.ferrosa-memory/config/embeddings.key"+`
+| A file that holds only the key of the embedding server
+
+| `request_timeout_seconds`
+| _not set:_ `+10+`
+| How long to wait for the embedding server
+
+| `document_prefix`
+| _not set:_ `+"search_document: "+`
+| Put before a text that is stored. The model tells you if it needs one
+
+| `query_prefix`
+| _not set:_ `+"search_query: "+`
+| Put before a question
+
+3+h| `[judge]`
+
+| `enabled`
+| `+true+`
+| `false` stops the server from asking a chat model
+
+| `provider`
+| `+"ollama"+`
+| How to talk to the chat model: `ollama` or `openai_compatible`
+
+| `base_url`
+| `+"http://127.0.0.1:11434"+`
+| The address of the chat model
+
+| `model`
+| `+"qwen2.5-coder:7b"+`
+| The name of the chat model
+
+| `timeout_seconds`
+| `+60+`
+| How long to wait for it
+
+| `max_rerank_candidates`
+| _not set:_ `+8+`
+| How many results it sorts at most
+
+3+h| `[retrieval]`
+
+| `default_limit`
+| `+10+`
+| How many results a search returns when it does not say, from 1 to 50
+
+3+h| `[search]`
+
+| `skill_min_relevance`
+| `+0.6+`
+| How well a skill must fit to be shown first, from 0 to 1
+
+| `skill_limit`
+| `+1+`
+| How many skills may be shown first. `0` shows none
+
+| `rerank_min_candidates`
+| _not set:_ `+2+`
+| With fewer results than this the judge is not asked
+
+| `rerank_max_candidates`
+| _not set:_ `+50+`
+| The most results a search may ask the judge to sort
+
+| `rerank_min_score_coverage`
+| _not set:_ `+5+`
+| How many results the judge must score before its order is used
+
+| `rerank_batch_size`
+| _not set:_ `+5+`
+| How many results the judge gets at a time
+
+3+h| `[search.fusion]`
+
+| `ann_weight`
+| _not set:_ `+1.0+`
+| Entries with a similar meaning
+
+| `context_ann_weight`
+| _not set:_ `+1.0+`
+| Conversations with a similar meaning
+
+| `context_bm25_weight`
+| _not set:_ `+1.5+`
+| Conversations with the same words
+
+| `datalog_frontier_weight`
+| _not set:_ `+2.0+`
+| Entries that are linked to a result
+
+| `document_ann_weight`
+| _not set:_ `+1.5+`
+| Documents with a similar meaning
+
+| `document_bm25_weight`
+| _not set:_ `+2.5+`
+| Documents with the same words
+
+| `document_phonetic_weight`
+| _not set:_ `+1.0+`
+| Documents with words that sound alike
+
+| `entity_content_fts_weight`
+| _not set:_ `+1.5+`
+| Entries with the same words in their text
+
+| `fold_weight`
+| _not set:_ `+1.0+`
+| Summaries of finished sub-tasks
+
+| `foresight_weight`
+| _not set:_ `+1.6+`
+| Facts that are true for a limited time. Off until you set it
+
+| `pagerank_weight`
+| _not set:_ `+1.0+`
+| Entries that many others link to
+
+| `phonetic_weight`
+| _not set:_ `+1.0+`
+| Entries with a name that sounds alike
+
+| `profile_weight`
+| _not set:_ `+1.0+`
+| Summaries of sessions. Off until you set it
+
+| `reputation_weight`
+| _not set:_ `+0.5+`
+| Entries with good ratings
+
+| `scene_weight`
+| _not set:_ `+1.8+`
+| Groups of related entries. Off until you set it
+
+| `warmth_weight`
+| _not set:_ `+1.0+`
+| Entries that were used recently
+
+| `workspace_weight`
+| _not set:_ `+2.0+`
+| Entries that were stored from the same folder
+
+3+h| `[forget]`
+
+| `retract_purge_days`
+| _not set:_ `+7+`
+| How many days a forgotten entry can be restored
+
+| `candidate_limit`
+| _not set:_ `+10+`
+| How many entries the first step of `forget` proposes
+
+| `candidate_max`
+| _not set:_ `+50+`
+| The most it may propose
+
+| `token_ttl_seconds`
+| _not set:_ `+600+`
+| How long the token of the first step is valid
+
+| `high_impact_edge_threshold`
+| _not set:_ `+25+`
+| An entry with more links than this needs an extra confirmation
+
+3+h| `[consolidation]`
+
+| `enabled`
+| _not set:_ `+true+`
+| `false` switches off the background work that links entries that belong together
+
+| `poll_seconds`
+| _not set:_ `+20+`
+| How often it looks for work
+
+3+h| `[enrich]`
+
+| `llm_base_url`
+| _not set:_ `+"http://localhost:1234"+`
+| The chat model that the tool `enrich` asks
+
+| `llm_model`
+| _not set:_ `+"google/gemma-4-31b"+`
+| Its name
+
+3+h| `[viz]`
+
+| `enabled`
+| `+false+`
+| `true` serves a web page that shows the entries and links
+
+| `port`
+| _not set:_ `+8766+`
+| The port of that page
+
+| `tenant_id`
+| _not set:_ `+"00000000-0000-4000-8000-000000000000"+`
+| Whose memory the page shows. Required with `http`
+
+3+h| `[security]`
+
+| `enhanced_security_mode`
+| _not set:_ `+false+`
+| `true` means that two people must approve a rule before it is used
+
+|===

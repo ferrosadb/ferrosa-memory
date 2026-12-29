@@ -1,0 +1,305 @@
+[cols="1,3,2"]
+|===
+| Tool | What it does | Arguments
+
+| `aliases`
+| Give a tool another name with fixed arguments
+| *`action`*, *`alias_name`*, `args_templates`, `canonical_tool`, `fixed_arguments`, `parameter_map`, `scope_kind`, `scope_ref`, `session_scope`, `status`, `workspace_scope`
+
+| `approvals`
+| Record and read who approved a rule, a claim or an alias
+| *`action`*, *`artifact_kind`*, *`artifact_ref`*, `decision`, `review_note`, `reviewer`, `scope`, `session_scope`, `workspace_scope`
+
+| `authority`
+| Raise or lower how much search trusts certain entries
+| `global`, `pagerank`, `reason`, `reputation`, `scope`, `target_id`, `target_ids`
+
+| `chain`
+| Find the shortest path of links between two entries
+| *`destination`*, *`source`*, `max_hops`
+
+| `claims`
+| Store statements that need a review before they count
+| *`action`*, `claim_id`, `claim_text`, `confidence`, `domain`, `include_unapproved`, `source_ref`, `status`, `support_count`, `workspace_scope`
+
+| `consolidate`
+| Ask the server to look for entries that belong together and link them
+| none
+
+| `ctx_ingest`
+| Store part of a conversation
+| *`conversation_id`*, *`messages`*, `embed_missing`, `segmentation`
+
+| `ctx_search`
+| Search stored conversations only
+| *`query`*, `expand`, `limit`, `query_embedding`
+
+| `ctx_window`
+| Read the parts of a conversation around one part, by its segment id
+| *`segment_id`*, `max_tokens`, `next`, `prev`
+
+| `delete_session`
+| Delete everything that was stored in the session of the server
+| none
+
+| `demote`
+| Lower the state of an entry by one step: active, dormant, silent, unavailable
+| *`entity_id`*
+
+| `derive`
+| Return facts that rules derived from the links, with their origin
+| *`predicate`*
+
+| `derived_cache`
+| List the derived facts that the server keeps ready
+| `limit`
+
+| `describe`
+| Return the version, the settings in use without passwords, and the health of the server
+| `caller`, `include`, `redaction`
+
+| `done`
+| Mark a reminder as done
+| *`intention_id`*
+
+| `duplicates`
+| Find entries with nearly the same text
+| `threshold`
+
+| `edges_add`
+| Create several links
+| *`edges`*
+
+| `edges_delete`
+| Delete several links
+| *`edges`*
+
+| `edges_update`
+| Change several links
+| *`edges`*
+
+| `enrich`
+| Let a language model write descriptions for entries about code
+| `dry_run`, `entity_types`, `force`, `operations`
+
+| `entities_delete`
+| Delete entries by id, at once and for good
+| *`entities`*
+
+| `evaluate`
+| Try your own Datalog rules on the stored facts without storing a result
+| *`predicates`*, *`rules`*, *`scope`*, `max_facts`, `max_iterations`
+
+| `explain`
+| Show why a derived fact holds
+| *`predicate`*, `dst_id`, `limit`, `src_id`
+
+| `explore`
+| Walk through the links from an entry
+| *`traversal`*, `entity_id`, `fold_id`, `limit`, `max_depth`
+
+| `fact`
+| Store a dated fact about an entry
+| *`entity_id`*, *`fact_text`*, `confidence`
+
+| `feedback_record`
+| Rate an item that came from another memory server
+| *`feedback`*, *`remote_id`*, *`scope`*, *`source_namespace`*, *`target_id`*
+
+| `fold`
+| Find the summaries of finished sub-tasks that match a vector
+| *`query_embedding`*, `include_raw`, `k`, `query`
+
+| `fold_append`
+| Add a turn to the record of a sub-task
+| *`fold_id`*, *`repl_turn`*
+
+| `fold_done`
+| Close the record of a sub-task with a summary
+| *`embedding`*, *`fold_id`*, *`summary`*
+
+| `fold_start`
+| Start a record of a sub-task
+| *`depth`*, *`initial_context`*, `parent_fold_id`
+
+| `history`
+| Return the facts about an entry, newest first, or the one that is current
+| *`entity_id`*
+
+| `importance`
+| Compute how important an entry is from its age, use and past ratings
+| *`entity_id`*
+
+| `ingest_batch`
+| Store several entries
+| *`entities`*
+
+| `ingest_conversation`
+| Store a page of a conversation turn by turn
+| *`conversation_id`*, *`turns`*, `options`, `previous_turn_id`
+
+| `ingest_many`
+| Store several entries and the links between them
+| *`entities`*, `edges`, `options`
+
+| `intend`
+| Store a reminder with a trigger
+| *`description`*, *`trigger`*, `priority`, `repo`
+
+| `intentions`
+| List the reminders
+| `all_repos`
+
+| `memo`
+| Look up the stored result of an earlier model call
+| *`context_slice`*, *`model_version`*, *`prompt`*
+
+| `memo_store`
+| Store the result of a model call to use it again
+| *`context_slice`*, *`model_version`*, *`prompt`*, *`result`*, `embedding`, `ttl_days`
+
+| `metrics`
+| Count entries and links by kind
+| none
+
+| `migrations`
+| Show the version of the database tables
+| none
+
+| `outcome`
+| Report whether a search helped, to improve later ones
+| *`latency_ms`*, *`program_type`*, *`query_id`*, *`succeeded`*, *`task_complexity`*, *`token_cost`*, `cwd`, `entity_ids`, `retrieval_sources`
+
+| `plan`
+| Read the plan of the session as a tree
+| `max_depth`
+
+| `plan_update`
+| Mark a step of the plan as finished or failed
+| *`depth`*, *`status`*, *`subtask_id`*, `outcome_summary`
+
+| `plan_write`
+| Add a step to the plan
+| *`depth`*, *`goal_text`*, *`subtask_id`*, `parent_subtask`
+
+| `pred_promote`
+| Store the results of a rule permanently
+| *`predicate`*
+
+| `predict`
+| Guess which entries will be needed next, from what was used together before
+| `limit`, `threshold`
+
+| `promote`
+| Raise the state of an entry by one step
+| *`entity_id`*
+
+| `promote_scope`
+| Move entries between your session and the memory shared by the tenant
+| *`entity_ids`*, *`to`*
+
+| `pull_commit`
+| Store what a preview from another memory server offered
+| *`learner_decision`*, *`preview`*
+
+| `pull_preview`
+| Look at what another memory server offers before you store it
+| *`public_identity`*, *`query`*, *`remote_id`*, *`remote_name`*, *`signed_packet`*, `local_applicability`, `preview_ttl_seconds`
+
+| `recurse`
+| Search several times, each time starting from what was found before
+| *`query`*, `convergence_threshold`, `embedding`, `limit`, `max_passes`
+
+| `remote_add`
+| Register another memory server to exchange entries with
+| *`endpoint`*, *`instance_id`*, *`name`*, *`public_key_fingerprint`*, *`trust_class`*, `remote_id`
+
+| `remote_capabilities`
+| Show what a registered server must support
+| *`remote_id`*
+
+| `remote_detail`
+| Show the settings of a registered server
+| *`remote_id`*
+
+| `remote_explain_policy`
+| Show why a registered server may or may not do something
+| *`action`*, *`namespace`*, *`remote_id`*
+
+| `remote_health`
+| Check the settings of a registered server without connecting to it
+| *`remote_id`*
+
+| `remote_list`
+| List the registered servers
+| `limit`
+
+| `remote_remove`
+| Switch a registered server off
+| *`remote_id`*
+
+| `remote_update_policy`
+| Add rules about what a registered server may do
+| *`facts`*, *`remote_id`*
+
+| `restore`
+| Bring back an entry that was forgotten
+| *`entity_id`*
+
+| `rules`
+| Create, read, change and delete Datalog rules
+| *`action`*, `family`, `name`, `rule_body`, `rule_id`, `rule_weight`
+
+| `ruleset`
+| Show the rules that are in force
+| `family`
+
+| `skill`
+| Read the steps of one skill
+| *`skill_name`*, `current_context`
+
+| `skill_ingest`
+| Store a skill, which is a method with steps
+| *`category`*, *`description`*, *`name`*, `completion_criteria`, `content_hash`, `output_artifacts`, `prerequisites`, `steps`, `tags`, `trigger_keywords`
+
+| `skill_verify`
+| Check that a stored skill is linked correctly
+| *`skill_name`*
+
+| `skills`
+| Find skills that fit the task at hand
+| *`context`*, `embedding`, `limit`, `min_score`
+
+| `snooze`
+| Let a reminder come back later
+| *`intention_id`*
+
+| `spread`
+| Search outward from several entries along their links
+| *`seeds`*, `decay`, `limit`, `max_hops`
+
+| `tag_parent`
+| Put one tag below another
+| *`child_tag`*, *`parent_tag`*
+
+| `teach_query_stream`
+| Answer a question from another memory server
+| *`query`*, *`remote_id`*, `grants`, `include_detail`, `include_raw_context`, `include_skill`, `learner_instance_id`, `max_items`, `namespaces`, `query_embedding`
+
+| `trust_update`
+| Raise or lower the trust in another memory server
+| *`reinforcements`*, *`remote_id`*, *`scope`*, *`source_namespace`*
+
+| `type_counts`
+| Count entries by type and state
+| `scope`
+
+| `upsert`
+| Store an entry as given, without comparing it with others
+| *`context_snippet`*, *`entity_name`*, *`entity_type`*, `confidence`, `embedding`, `source_fold_id`
+
+| `usage_mark`
+| Report that an item from another memory server was used
+| *`remote_id`*, *`scope`*, *`source_namespace`*, *`target_id`*, *`usage`*
+
+|===

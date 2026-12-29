@@ -1,0 +1,5 @@
+Checking memory. This starts the server as your agent would, which can take up to 45 s.
+Claude Code: BROKEN
+  config    BROKEN       no `ferrosa-memory` entry in /home/you/.claude.json. To connect it, run `fmem harness setup --harness claude-code`
+
+Memory is not working. Fix the BROKEN line, then run this again.

@@ -1,0 +1,7 @@
+Codex: no memory entry yet; will add it to /home/you/.codex/config.toml
+
+The entry starts /home/you/.ferrosa-memory/bin/ferrosa-memory-mcp
+  with FERROSA_MEMORY_CONFIG=/home/you/.ferrosa-memory/config/ferrosa-memory.toml
+
+Codex: connected in /home/you/.codex/config.toml
+Restart the agent, then run `fmem doctor` to check that memory answers.

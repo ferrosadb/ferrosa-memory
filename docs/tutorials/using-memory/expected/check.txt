@@ -1,0 +1,16 @@
+...
+{
+...
+  "triggered": [
+    {
+...
+      "description": "Ask the platform team before you change the signing keys",
+      "id": "bf17fd2f-3c70-452e-9ff5-1e3fd559ca6d",
+      "priority": "normal",
+      "repo": "checkout",
+      "status": "triggered",
+...
+      "triggered_at": "2026-12-29T08:16:28.290287239Z"
+    }
+  ]
+}

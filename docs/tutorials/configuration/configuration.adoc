@@ -1,0 +1,256 @@
+= Configure Ferrosa Memory
+:page-id: configuration
+:requires: http-and-tenants
+
+Ferrosa Memory works without any change to its configuration. This page shows
+how to change a setting, how to add a local model so that search matches by meaning,
+and lists every setting and every `fmem` command.
+
+== Which file is used
+
+The server uses the first of these that exists:
+
+. the file named with `--config`
+. the file named in the environment variable `FERROSA_MEMORY_CONFIG`
+. `ferrosa-memory.toml` in the folder where the server starts
+. `~/.ferrosa-memory/config/ferrosa-memory.toml`, for a server in
+`~/.ferrosa-memory/bin`
+. `~/.ferrosa/config/ferrosa-memory.toml`
+. on Linux `~/.config/ferrosa/memory.toml`, on macOS
+`~/Library/Application Support/ferrosa/memory.toml`
+
+If the first or the second names a file that does not exist, the server
+stops with an error. It does not go on to the next one.
+
+`fmem harness setup` writes the second one into the settings of your agent. So the agents
+use `~/.ferrosa-memory/config/ferrosa-memory.toml`, and the server from
+xref:../http-and-tenants/http-and-tenants.adoc[Use memory from a terminal and from
+several agents] uses `http.toml` in the same folder.
+
+Start that server in a second terminal:
+
+[source,bash,role=long-running,terminal=server]
+----
+include::steps.sh[tag=start]
+----
+
+Back in the first terminal:
+
+[source,bash]
+----
+include::steps.sh[tag=ready]
+----
+
+.You should see
+[.output]
+----
+include::expected/ready.txt[]
+----
+
+A running server tells you which file it read and which settings it uses. Passwords are
+left out:
+
+[source,bash]
+----
+include::steps.sh[tag=which]
+----
+
+.You should see
+[.output]
+----
+include::expected/which.txt[]
+----
+
+== Change a setting
+
+Edit the file, then restart the server. Agents start their own server, so
+restart the agent.
+
+Some settings of search can also be changed while the server runs. `fmem tune show` prints
+them:
+
+[source,bash]
+----
+include::steps.sh[tag=tune]
+----
+
+.You should see
+[.output]
+----
+include::expected/tune.txt[]
+----
+
+`null` means that the server chooses the weight for each search. `fmem tune set
+skill_limit=2` changes a value and saves it. To save it, the server writes the sections
+`[judge]`, `[search]`, `[retrieval]` and `[forget]` into a marked part at the end of its
+configuration file. From then on, edit these four sections there, and only while the
+server is stopped. A section that appears twice stops the server from starting.
+
+== Search with and without a model
+
+Without a model, search finds the words of an entry, names that sound alike, and entries
+that are linked to a result:
+
+[source,bash]
+----
+include::steps.sh[tag=words-only]
+----
+
+.You should see
+[.output]
+----
+include::expected/words-only.txt[]
+----
+
+It does not find an entry that says the same in other words:
+
+[source,bash]
+----
+include::steps.sh[tag=by-meaning-before]
+----
+
+.You should see nothing found
+[.output]
+----
+include::expected/by-meaning-before.txt[]
+----
+
+An _embedding model_ closes this gap. It turns a text into 768 numbers, and texts with a
+similar meaning get similar numbers. https://ollama.com[Ollama] runs such a model on your
+own computer, free of charge. You need about 1 GB of disk space.
+
+Install Ollama. On macOS, download the app from https://ollama.com/download and open it.
+On Linux:
+
+.Linux only
+[source,bash,role=only,platform=linux,tested-by=tutorials]
+----
+include::steps.sh[tag=ollama-linux]
+----
+
+Download the model. This takes some minutes:
+
+[source,bash,timeout=1800]
+----
+include::steps.sh[tag=ollama-pull]
+----
+
+These settings tell the server where the model is. The two prefixes are part of how this
+model was trained. Other models need other ones, or none.
+
+[source,bash]
+----
+include::steps.sh[tag=embeddings]
+----
+
+The configuration of your agents has the same section already, without the prefixes. Add
+them there as well, so that the server of the agent and this one treat texts alike.
+
+Press Ctrl+C in the second terminal. Then start the server again there:
+
+[source,bash,role=long-running,terminal=server,stops=server]
+----
+include::steps.sh[tag=start-again]
+----
+
+Entries that were stored without a model have no numbers yet. Store an entry again under the
+same type and name to add them:
+
+[source,bash]
+----
+include::steps.sh[tag=store-again]
+----
+
+.You should see
+[.output]
+----
+include::expected/store-again.txt[]
+----
+
+Now the same search finds it:
+
+[source,bash]
+----
+include::steps.sh[tag=by-meaning]
+----
+
+.You should see
+[.output]
+----
+include::expected/by-meaning.txt[]
+----
+
+`entity_ann` is the search by meaning. The JSON form of a search says whether the
+model answered. It is `generated` when it did, and `failed` when it did not:
+
+[source,bash]
+----
+include::steps.sh[tag=embedding-status]
+----
+
+.You should see
+[.output]
+----
+include::expected/embedding-status.txt[]
+----
+
+If the model does not answer, search goes on without it, and the server writes a warning to
+its log.
+
+=== Another embedding server
+
+Set `provider = "openai_compatible"` for a server that offers `/v1/embeddings`, such as
+llama.cpp, LM Studio or vLLM. Set `base_url` and `model` to match, and `api_key_file` if
+it asks for a key. The model has to return 768 numbers.
+
+Do not change the model later without need. Numbers from two models cannot be compared, so
+every entry would have to be stored again.
+
+== The judge
+
+The _judge_ is a chat model that reads the results of a search and sorts them again. It is
+optional, and it makes each search slower. The configuration of your agents has it switched on
+and expects the model `qwen2.5-coder:7b` in Ollama. If that model is not there, search keeps
+its own order. To stop the server from asking, set `enabled = false` under `[judge]`.
+
+The server on this page has it switched off:
+
+[source,bash]
+----
+include::steps.sh[tag=judge]
+----
+
+.You should see
+[.output]
+----
+include::expected/judge.txt[]
+----
+
+`skipped` in place of `disabled` means that the judge is on but gave no usable answer. The
+line then ends with the reason.
+
+== All settings
+
+This is the content of the file that the installer writes. _not set_ marks a line
+that is commented out there. It shows the default, or an example if there is no default.
+
+include::generated/settings.adoc[]
+
+Limits for single addresses go into the section `[server.rate_limit_overrides]`, for example
+`"203.0.113.7" = -1`.
+
+== All fmem commands
+
+`fmem COMMAND --help` shows the options of a command.
+
+include::generated/commands.adoc[]
+
+Most commands talk to the default server over HTTP. `fmem doctor` and `fmem harness setup`
+work without one. `--endpoint ADDRESS` asks another server for once.
+
+Press Ctrl+C in the second terminal to stop the server:
+
+[source,bash,stops=server,expect-exit=7]
+----
+include::steps.sh[tag=stopped]
+----
