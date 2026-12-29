@@ -5,9 +5,6 @@
 //! a fixed command line, so upgrading `fmem` upgrades capture, and a payload field
 //! this build does not recognise is a field it ignores rather than a crash inside a
 //! script nobody updated.
-//!
-//! Specification: `specs/turn-notifications/hooks-and-artifacts.md`, frozen by
-//! `adr-001-hook-artifact-and-join-contract.md` (decisions D043–D056).
 
 pub mod consent;
 pub mod cursor;
@@ -20,7 +17,7 @@ pub mod sink;
 pub mod store;
 pub mod vocab;
 
-pub use payload::{Payload, capture_session_uuid, session_key, session_uuid};
+pub use payload::{Payload, session_key, session_uuid};
 pub use run::{DryRun, Options, Report, Sink, read_stdin, run};
 pub use sink::McpSink;
 pub use store::{HookEvent, Invocation, Plan};
@@ -29,23 +26,12 @@ pub use vocab::{
 };
 
 #[cfg(test)]
-mod formal_conformance {
-    //! The Rust constants and the Lean model must not drift.
-    //!
-    //! `specs/turn-notifications/formal/lean4/TurnFormal/Hook.lean` mirrors these
-    //! numbers and `Pipeline.lean` mirrors the older ones. A model that still says
-    //! `2097152` after the product moved to a different window is a proof about a
-    //! program that no longer exists — it reads as verification while verifying
-    //! nothing. These tests are the seam: change a bound in the product and the
-    //! build tells you to change the model in the same commit.
-    //!
-    //! The reverse direction (a model value with no product counterpart) cannot be
-    //! caught from here; `tests/formal_conformance.rs` reads the `.lean` sources and
-    //! asserts every mirrored literal is still present, which closes it.
+mod contract {
+    //! The bounds and closed sets of the hook contract, pinned to literals: what is
+    //! stored depends on them, so changing one is a decision, not an edit.
 
     #[test]
-    fn the_extraction_bounds_are_the_models() {
-        // Hook.lean: `maxTitle`, `maxUri`, `MAX_ARTIFACTS`, `MAX_BODY_BYTES`.
+    fn the_extraction_bounds_are_pinned() {
         assert_eq!(super::extract::MAX_ARTIFACTS, 32);
         assert_eq!(super::extract::MAX_BODY_BYTES, 4096);
         assert_eq!(super::extract::MAX_TITLE_CHARS, 200);
@@ -53,28 +39,20 @@ mod formal_conformance {
     }
 
     #[test]
-    fn the_cursor_bounds_are_the_models() {
-        // Hook.lean: `backfillBytes`, `MAX_LINES`.
+    fn the_cursor_bounds_are_pinned() {
         assert_eq!(super::cursor::BACKFILL_BYTES, 2_097_152);
         assert_eq!(super::cursor::MAX_LINES, 20_000);
     }
 
     #[test]
-    fn the_preview_bound_is_the_models() {
-        // Pipeline.lean: `clipped`, whose ceiling is 139 (`< 140`, D005).
-        assert_eq!(
-            super::entity::PREVIEW_MAX_CHARS - 1,
-            139,
-            "Pipeline.lean's `clipped` bounds the rendered length at 139"
-        );
+    fn the_preview_bound_is_pinned() {
+        assert_eq!(super::entity::PREVIEW_MAX_CHARS, 140);
     }
 
     #[test]
-    fn the_closed_sets_have_the_models_arity() {
-        // Hook.lean and Pipeline.lean both enumerate these; an eighth kind or a
-        // seventh harness is an ADR amendment, not an edit here.
+    fn the_closed_sets_have_the_pinned_arity() {
         assert_eq!(super::vocab::Kind::ALL.len(), 7);
-        assert_eq!(super::vocab::Harness::ALL.len(), 6);
+        assert_eq!(super::vocab::Harness::ALL.len(), 5);
         assert_eq!(super::vocab::Harness::HOOKABLE.len(), 4);
         assert_eq!(super::vocab::Outcome::ALL.len(), 5);
         assert_eq!(super::vocab::ArtifactState::ALL.len(), 4);

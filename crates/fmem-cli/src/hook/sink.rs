@@ -35,9 +35,9 @@ impl McpSink {
     ///
     /// # Errors
     ///
-    /// `tenant` is not a UUID, or the client already names a different tenant
-    /// (the default server's enrollment). Either way nothing would reach the
-    /// tenant that was configured, so nothing is sent at all.
+    /// `tenant` is not a UUID, or the client already names a different tenant.
+    /// Either way nothing would reach the tenant that was configured, so nothing
+    /// is sent at all.
     pub fn new(client: McpClient, tenant: Option<String>) -> Result<Self, String> {
         let client = match &tenant {
             Some(raw) => {
@@ -310,8 +310,8 @@ mod tests {
     }
 
     #[test]
-    fn a_configured_tenant_the_server_choice_contradicts_is_refused() {
-        // The default server already names tenant A; the hook is configured for B.
+    fn a_configured_tenant_the_client_contradicts_is_refused() {
+        // The client already names tenant A; the hook is configured for B.
         let other = "00000000-0000-4000-8000-000000000001";
         let client = crate::mcp::McpClient::new("http://127.0.0.1:1/mcp".into(), None)
             .with_tenant(other.parse().expect("uuid"))

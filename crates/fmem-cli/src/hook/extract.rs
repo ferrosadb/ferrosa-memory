@@ -1,4 +1,4 @@
-//! Deterministic extraction (ADR-001 §1.2, `hooks-and-artifacts.md`).
+//! Deterministic extraction (ADR-001 §1.2).
 //!
 //! Reads only what the transcript records. It never infers an outcome from a claim
 //! in prose — an assistant saying "I'm done" is not an outcome (§4.2), and a marker
@@ -274,9 +274,8 @@ pub fn from_reply(reply: &str, anchor_seed: &str) -> Extraction {
         });
     }
 
-    // At most one `next_action` per turn (§ `Deterministic extraction`). Keep the
-    // first and drop later ones; a reply with none is untouched. `Hook.lean`'s
-    // `one_next_action` proves the bound this implements.
+    // At most one `next_action` per turn . Keep the first and drop later ones; a
+    // reply with none is untouched.
     let mut kept = false;
     extraction.artifacts.retain(|a| {
         if a.kind != Kind::NextAction {

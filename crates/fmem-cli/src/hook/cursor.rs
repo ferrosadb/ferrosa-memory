@@ -8,7 +8,7 @@
 //! # What is not obvious
 //!
 //! **The cursor is not a fact about the work.** It is a local read position, so it
-//! is never synced to fmem storage or the gateway, and nothing but the hook writes
+//! is never sent to the memory server, and nothing but the hook writes
 //! it. A `doctor` run reads it to report, and that is all.
 //!
 //! **Backfill is not distrust.** `backfilled: true` means "this turn was located by

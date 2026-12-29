@@ -16,13 +16,11 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// The five hook harnesses plus the two non-hook sources of a turn.
+/// The four hook harnesses, plus the legacy `unknown`.
 ///
-/// `alter-zero` is the sixth value added by D051; the coordinator's
-/// `InspectableHarness::id` must spell it exactly this way, and a test there
-/// asserts the intersection — the string is the wire form, the cursor directory
-/// name and the harness segment of the session derivation all at once, so a
-/// second spelling anywhere would split one session into two.
+/// The string is the wire form, the cursor directory name and the harness segment
+/// of the session derivation all at once, so a second spelling anywhere would split
+/// one session into two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Harness {
@@ -30,9 +28,6 @@ pub enum Harness {
     Codex,
     Hermes,
     AlterZero,
-    /// The share-sheet path (D035). Carries no harness session of its own; §5.3
-    /// case 5 derives one from `(machine_id, capture_id)`.
-    Shared,
     /// Legacy rows only. This build never produces it (D046): a hook invoked
     /// with no harness, or one outside the set, is refused.
     Unknown,
@@ -40,18 +35,16 @@ pub enum Harness {
 
 impl Harness {
     /// The closed set, in the ADR's order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::Hermes,
         Self::AlterZero,
-        Self::Shared,
         Self::Unknown,
     ];
 
-    /// The harnesses a `fmem hook` invocation may name. `shared` arrives through
-    /// the control channel's `capture_turn`, and `unknown` is legacy-only, so
-    /// neither is a legal `--harness` argument.
+    /// The harnesses a `fmem hook` invocation may name. `unknown` is legacy-only,
+    /// so it is not a legal `--harness` argument.
     pub const HOOKABLE: [Self; 4] = [Self::ClaudeCode, Self::Codex, Self::Hermes, Self::AlterZero];
 
     /// The wire form — the ADR's string, the doc's table column, the argument.
@@ -62,7 +55,6 @@ impl Harness {
             Self::Codex => "codex",
             Self::Hermes => "hermes",
             Self::AlterZero => "alter-zero",
-            Self::Shared => "shared",
             Self::Unknown => "unknown",
         }
     }
@@ -157,8 +149,6 @@ pub enum Source {
     Deterministic,
     /// The `--analyze` pass. Always accompanied by a `model`.
     Llm,
-    /// The share-sheet capture path.
-    SharedCapture,
 }
 
 impl Source {
@@ -167,7 +157,6 @@ impl Source {
         match self {
             Self::Deterministic => "deterministic",
             Self::Llm => "llm",
-            Self::SharedCapture => "shared-capture",
         }
     }
 }
@@ -360,11 +349,6 @@ pub enum Refusal {
     /// No `turn_id` in the payload and none derivable from the transcript; without
     /// it the commit has no idempotency key.
     NoTurnIdentity,
-    /// The machine is enrolled under no identity.
-    NoMachineIdentity,
-    /// The machine is enrolled to no person. An artifact nobody owns can never be
-    /// shown to anyone.
-    NoOwner,
     /// The harness is absent, or outside the closed set. Never recorded as
     /// `unknown` (D046).
     UnknownHarness(String),
@@ -379,8 +363,6 @@ impl Refusal {
         match self {
             Self::NoSession => "no_session",
             Self::NoTurnIdentity => "no_turn_identity",
-            Self::NoMachineIdentity => "no_machine_identity",
-            Self::NoOwner => "no_owner",
             Self::UnknownHarness(_) => "unknown_harness",
             Self::ArtifactIdForbidden => "artifact_id_forbidden",
         }
@@ -396,8 +378,6 @@ impl Refusal {
             Self::NoTurnIdentity => {
                 "the payload carries no turn id and the transcript has no entry id".to_owned()
             }
-            Self::NoMachineIdentity => "this machine is enrolled under no identity".to_owned(),
-            Self::NoOwner => "this machine is enrolled to no person".to_owned(),
             Self::UnknownHarness(got) => format!(
                 "harness {got:?} is not one of {}. `unknown` is never recorded (ADR-001 \
                  §2.1): pass the harness that actually ran the turn",
@@ -427,19 +407,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_harness_set_has_six_values_and_the_hook_set_four() {
-        assert_eq!(Harness::ALL.len(), 6, "ADR-001 §2.1, D051");
-        assert_eq!(
-            Harness::HOOKABLE.len(),
-            4,
-            "shared and unknown never arrive here"
-        );
+    fn the_harness_set_has_five_values_and_the_hook_set_four() {
+        assert_eq!(Harness::ALL.len(), 5);
+        assert_eq!(Harness::HOOKABLE.len(), 4, "unknown never arrives here");
         let ids: std::collections::BTreeSet<_> = Harness::ALL.iter().map(|h| h.id()).collect();
-        assert_eq!(ids.len(), 6, "two harnesses must never share a spelling");
+        assert_eq!(ids.len(), 5, "two harnesses must never share a spelling");
     }
 
     #[test]
-    fn alter_zero_is_the_sixth_value_and_round_trips() {
+    fn alter_zero_round_trips() {
         assert_eq!(Harness::from_id("alter-zero"), Some(Harness::AlterZero));
         assert_eq!(Harness::AlterZero.id(), "alter-zero");
     }
@@ -525,8 +501,6 @@ mod tests {
     fn refusals_carry_the_adr_reason_strings() {
         assert_eq!(Refusal::NoSession.id(), "no_session");
         assert_eq!(Refusal::NoTurnIdentity.id(), "no_turn_identity");
-        assert_eq!(Refusal::NoMachineIdentity.id(), "no_machine_identity");
-        assert_eq!(Refusal::NoOwner.id(), "no_owner");
         assert_eq!(Refusal::UnknownHarness("x".into()).id(), "unknown_harness");
         assert_eq!(Refusal::ArtifactIdForbidden.id(), "artifact_id_forbidden");
     }
