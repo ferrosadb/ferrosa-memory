@@ -378,3 +378,82 @@ async fn an_entry_of_the_same_name_is_compared_before_a_nearer_one() {
         "{decision:?}"
     );
 }
+
+/// Ingest texts without a name, as an agent does that leaves it out.
+async fn ingest_unnamed(f: &Fixture, content: &str, by_meaning: bool) -> IngestDecision {
+    let embedding = [0.1, 0.2];
+    smart_ingest(
+        &f.store,
+        &f.ctx,
+        f.session,
+        content,
+        "tool",
+        by_meaning.then_some(&embedding[..]),
+        None,
+        &IngestConfig::default(),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+/// The name is then guessed from the text, and two texts that mention one thing
+/// get the same guess. That does not make the second a new version of the first.
+#[tokio::test]
+async fn texts_without_a_name_never_replace_one_another() {
+    let texts = [
+        "Docker runs on the build box",
+        "Docker licence expires in May",
+        "Docker runs on the build machine",
+        // The same opening words as the one before, too.
+        "Docker runs on the build machine in the north hall and nowhere else",
+        "Docker runs on the build machine in the south hall and nowhere else",
+    ];
+    for by_meaning in [true, false] {
+        let f = Fixture::new();
+        for text in texts {
+            let decision = ingest_unnamed(&f, text, by_meaning).await;
+            assert!(
+                matches!(decision, IngestDecision::Created { .. }),
+                "{text}: {decision:?}"
+            );
+        }
+        // Each repeat finds its own text, under whatever name it was stored.
+        for text in texts {
+            let decision = ingest_unnamed(&f, text, by_meaning).await;
+            assert!(
+                matches!(decision, IngestDecision::Skipped { .. }),
+                "{text}: {decision:?}"
+            );
+        }
+        let stored = f.stored().await;
+        let mut kept: Vec<_> = stored.iter().map(|(_, text)| text.as_str()).collect();
+        kept.sort_unstable();
+        let mut expected = texts;
+        expected.sort_unstable();
+        assert_eq!(kept, expected);
+        let names: std::collections::BTreeSet<_> = stored.iter().map(|(name, _)| name).collect();
+        assert_eq!(names.len(), texts.len(), "one name each: {stored:?}");
+    }
+}
+
+/// Nor does a guessed name replace the entry somebody stored under it.
+#[tokio::test]
+async fn a_text_without_a_name_leaves_a_named_entry_as_it_is() {
+    for by_meaning in [true, false] {
+        for name in ["Docker", "docker"] {
+            let f = Fixture::new();
+            f.ingest_as("tool", name, OLD, false).await.unwrap();
+            let text = "Docker alpha beta delta";
+            let decision = ingest_unnamed(&f, text, by_meaning).await;
+            assert!(
+                matches!(decision, IngestDecision::Created { .. }),
+                "{name}: {decision:?}"
+            );
+            let stored = f.stored().await;
+            assert!(stored.contains(&row(name, OLD)), "{stored:?}");
+            assert!(stored.iter().any(|(_, t)| t == text), "{stored:?}");
+        }
+    }
+}

@@ -13,6 +13,11 @@
 //! in the answer, and only a text that is already stored is skipped. A forgotten
 //! entry counts as not there: its name is free, and it stays forgotten.
 //!
+//! A text that comes without a name gets one guessed from its words. The guess
+//! says what the text mentions, not that it is a new version of the entry of
+//! that name, so such a text never replaces anything: it is stored under a name
+//! that is free, or skipped when an entry of a guessed name already holds it.
+//!
 //! What is reported is what was written: every outcome but `Skipped` follows a
 //! write, and `Skipped` says that nothing was written.
 
@@ -144,7 +149,8 @@ pub async fn smart_ingest(
     ner_config: Option<&NerConfig>,
 ) -> anyhow::Result<IngestDecision> {
     // Resolve entity name once for all code paths
-    let (resolved_name, resolved_type) =
+    let is_named = entity_name.is_some_and(|name| !name.trim().is_empty());
+    let (mut resolved_name, resolved_type) =
         resolve_entity_name(entity_name, content, entity_type, ner_config).await;
 
     // Issue #148: derive the scope from the type and resolve the physical
@@ -158,45 +164,30 @@ pub async fn smart_ingest(
     let (storage_session, ingested_by) =
         crate::scope::resolve_storage_session(session_id, scope, ctx.tenant_id);
 
-    // Always check for an exact-name match first. This path preserves updates for
-    // repeated entity names, but it is still a dedup optimization: a read-side
-    // timeout here must not prevent the write path from creating a new memory.
-    let mut existing = if !resolved_name.is_empty() {
-        match storage
-            .entity_find_by_exact_name(ctx, storage_session, &resolved_name, &resolved_type)
-            .await
-        {
-            Ok(found) => found.into_iter().filter(is_live).collect(),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    entity_name = %resolved_name,
-                    entity_type = %resolved_type,
-                    "smart_ingest: exact dedup lookup failed; continuing with create path"
-                );
-                Vec::new()
-            }
-        }
+    // Always check for an exact-name match first.
+    let mut existing = Vec::new();
+    if is_named {
+        existing.extend(
+            find_by_name(
+                storage,
+                ctx,
+                storage_session,
+                &resolved_name,
+                &resolved_type,
+            )
+            .await,
+        );
     } else {
-        Vec::new()
-    };
-
-    // Suppress obvious cross-session duplicates. Keep this deliberately exact
-    // for now: cross-session fuzzy/ANN matches can create surprising updates
-    // when two sessions discuss similarly named but unrelated things.
-    if existing.is_empty() && !resolved_name.is_empty() {
-        match storage
-            .entity_find_by_exact_name_any_session(ctx, &resolved_name, &resolved_type)
-            .await
-        {
-            Ok(found) => existing.extend(found.into_iter().filter(is_live)),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    entity_name = %resolved_name,
-                    entity_type = %resolved_type,
-                    "smart_ingest: cross-session exact dedup lookup failed; continuing with create path"
-                );
+        for name in guessed_names(resolved_name.clone(), content) {
+            match find_by_name(storage, ctx, storage_session, &name, &resolved_type).await {
+                Some(entry) if same_words(content, &entry.context_snippet) => {
+                    return Ok(skipped(&entry, 1.0));
+                }
+                Some(_) => {}
+                None => {
+                    resolved_name = name;
+                    break;
+                }
             }
         }
     }
@@ -287,7 +278,7 @@ pub async fn smart_ingest(
     // Exact name match → always update, regardless of content similarity.
     // This handles the case where the same entity is being updated with new info
     // (e.g., marking a bug as resolved).
-    if same_type && best_match.entity_name == resolved_name {
+    if is_named && same_type && best_match.entity_name == resolved_name {
         let updated = crate::types::EntityEntry {
             context_snippet: content.to_string(),
             entity_embedding: embedding.map(|e| e.to_vec()),
@@ -323,17 +314,11 @@ pub async fn smart_ingest(
             similarity,
             "smart_ingest: SKIPPED (same text)"
         );
-        return Ok(IngestDecision::Skipped {
-            existing_entity_id: best_match.entity_id,
-            similarity,
-            reason: format!(
-                "{:?} already holds this text; nothing was written",
-                best_match.entity_name
-            ),
-        });
+        return Ok(skipped(&best_match, similarity));
     }
 
-    if same_type
+    if is_named
+        && same_type
         && similarity > config.create_threshold
         && similarity <= config.update_threshold
         && same_spelling(&resolved_name, &best_match.entity_name)
@@ -365,6 +350,73 @@ pub async fn smart_ingest(
         similarity,
     });
     create(storage, ctx, &entry, similar).await
+}
+
+/// The live entry with exactly this name and type: in `session_id` if there is
+/// one, else in any session of the tenant.
+///
+/// Finding duplicates must not keep a memory from being stored, so a lookup that
+/// fails is logged and counts as finding none. Across sessions only the exact
+/// name counts: two sessions can discuss similarly named but unrelated things.
+async fn find_by_name<S: Storage + ?Sized>(
+    storage: &S,
+    ctx: &TenantContext,
+    session_id: Uuid,
+    name: &str,
+    entity_type: &str,
+) -> Option<crate::types::EntityEntry> {
+    if name.is_empty() {
+        return None;
+    }
+    let live = |found: anyhow::Result<Option<crate::types::EntityEntry>>, place: &str| match found {
+        Ok(entry) => entry.filter(is_live),
+        Err(error) => {
+            tracing::warn!(%error, entity_name = %name, %entity_type, place,
+                "smart_ingest: exact dedup lookup failed; continuing with create path");
+            None
+        }
+    };
+    let own = storage
+        .entity_find_by_exact_name(ctx, session_id, name, entity_type)
+        .await;
+    if let Some(entry) = live(own, "session") {
+        return Some(entry);
+    }
+    let any = storage
+        .entity_find_by_exact_name_any_session(ctx, name, entity_type)
+        .await;
+    live(any, "tenant")
+}
+
+/// The longest opening of a text that is used in its name, in characters.
+const OPENING_CHARS: usize = 120;
+
+/// Names for a text that came without one, the plainest first: the guess, the
+/// opening words of the text, and those with a digest of the whole text, which
+/// only the same text has.
+fn guessed_names(guess: String, content: &str) -> [String; 3] {
+    let words: Vec<&str> = content.split_whitespace().collect();
+    let opening: String = words[..words.len().min(8)]
+        .join(" ")
+        .chars()
+        .take(OPENING_CHARS)
+        .collect();
+    let digest = Uuid::new_v5(&Uuid::NAMESPACE_OID, words.join(" ").as_bytes());
+    let digest = digest.simple().to_string();
+    let with_digest = format!("{opening} ({})", &digest[..12]);
+    [guess, opening, with_digest]
+}
+
+/// The answer to an ingest of a text that `entry` already holds.
+fn skipped(entry: &crate::types::EntityEntry, similarity: f64) -> IngestDecision {
+    IngestDecision::Skipped {
+        existing_entity_id: entry.entity_id,
+        similarity,
+        reason: format!(
+            "{:?} already holds this text; nothing was written",
+            entry.entity_name
+        ),
+    }
 }
 
 /// Whether an entry a lookup found is there for an ingest. A forgotten one can
