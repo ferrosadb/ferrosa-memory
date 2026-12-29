@@ -65,74 +65,100 @@ pub fn redact_part(text: &str, part: Range<usize>, kind: Kind) -> (String, u32) 
 /// What of the value `found` with a secret-sounding name is a secret.
 fn judge(text: &str, kind: Kind, found: &Assigned) -> Option<Range<usize>> {
     let at = found.value.clone();
-    let (name, value) = (&text[found.name.clone()], &text[at.clone()]);
-    if is_count(name, value) {
+    let value = &text[at.clone()];
+    if is_count(&text[found.name.clone()], value) {
         return None;
     }
     let line = line_before(text, found.name.start);
-    let is_config = matches!(kind, Kind::Settings | Kind::Log);
     let is_code = kind == Kind::Code && !is_comment(line);
     match found.form {
-        Form::Block => return Some(at),
-        Form::Parameter => return (!value.starts_with('$')).then_some(at),
-        Form::Below => return (kind == Kind::Settings).then_some(at),
+        Form::Block => Some(at),
+        Form::Parameter => (!value.starts_with('$')).then_some(at),
+        Form::Below => (kind == Kind::Settings).then_some(at),
         Form::Element => {
             let stands_for_one = is_expression(value) || says_no_secret(value);
-            return (is_config || !stands_for_one).then_some(at);
+            (is_config(kind) || !stands_for_one).then_some(at)
         }
         Form::Flag if found.quote == Quote::None => {
             let word = first_word(value);
             let named = word.starts_with(['$', '<', '-', '(', '{', '`']);
-            return (!named).then(|| range(at.start, word));
+            (!named).then(|| range(at.start, word))
         }
-        Form::Spaced => return spaced(kind, is_code, line, text, found),
-        Form::Described if is_code => return None,
-        Form::Assigned | Form::Described | Form::Flag => {}
+        Form::Spaced => spaced(kind, is_code, line, text, found),
+        Form::Described if is_code => None,
+        Form::Assigned | Form::Described | Form::Flag if found.quote == Quote::None => {
+            unquoted(text, kind, is_code, line, found)
+        }
+        Form::Assigned | Form::Described | Form::Flag => quoted(text, kind, is_code, line, found),
     }
-    match found.quote {
-        Quote::Closed if closes(text, kind, is_code, &at) => {
-            let about_text = kind == Kind::Log && is_token(name) && !found.quoted_name;
-            let any = if about_text {
-                looks_chosen(value) || (value.contains(char::is_alphanumeric) && !names_text(line))
-            } else {
-                is_config || value.chars().count() >= 4
-            };
-            return any.then_some(at);
-        }
-        Quote::None => {}
-        Quote::Closed | Quote::Open => {
-            // The quote is not closed where it should be, so it is no quote.
-            let end = at.start + value.find('\n').unwrap_or(value.len());
-            return if is_config {
-                (end > at.start).then_some(at.start..end)
-            } else {
-                prose(text, found, at.start..end)
-            };
-        }
+}
+
+/// Settings and logs, where a value is a value and not a sentence.
+fn is_config(kind: Kind) -> bool {
+    matches!(kind, Kind::Settings | Kind::Log)
+}
+
+/// What of a value that begins with a quote is a secret.
+fn quoted(
+    text: &str,
+    kind: Kind,
+    is_code: bool,
+    line: &str,
+    found: &Assigned,
+) -> Option<Range<usize>> {
+    let at = found.value.clone();
+    let value = &text[at.clone()];
+    if found.quote == Quote::Closed && closes(text, kind, is_code, &at) {
+        let any = if is_in_message(text, kind, found) {
+            looks_chosen(value) || (value.contains(char::is_alphanumeric) && !names_text(line))
+        } else {
+            is_config(kind) || value.chars().count() >= 4
+        };
+        return any.then_some(at);
     }
+    // The quote is not closed where it should be, so it is no quote.
+    let end = at.start + value.find('\n').unwrap_or(value.len());
+    if is_config(kind) {
+        (end > at.start).then_some(at.start..end)
+    } else {
+        prose(text, found, at.start..end)
+    }
+}
+
+/// What of a value without quotes is a secret.
+fn unquoted(
+    text: &str,
+    kind: Kind,
+    is_code: bool,
+    line: &str,
+    found: &Assigned,
+) -> Option<Range<usize>> {
+    let at = found.value.clone();
     if is_code {
         return literal(text, line, found);
     }
     if found.form == Form::Described {
         return described(text, found);
     }
-    if kind == Kind::Log
-        && is_token(name)
-        && !found.quoted_name
-        && between(text, found).contains(':')
-    {
-        let word = first_word(value);
+    if is_in_message(text, kind, found) {
+        let word = first_word(&text[at.clone()]);
         return if names_text(line) {
             looks_chosen(word).then(|| range(at.start, word))
         } else {
             prose(text, found, at)
         };
     }
-    if is_config {
+    if is_config(kind) {
         Some(at)
     } else {
         prose(text, found, at)
     }
+}
+
+/// Whether this is `token: ...` in a log, which is mostly a message of a parser.
+fn is_in_message(text: &str, kind: Kind, found: &Assigned) -> bool {
+    let is_token = text[found.name.clone()].to_lowercase().ends_with("token");
+    kind == Kind::Log && is_token && !found.quoted_name && between(text, found).contains(':')
 }
 
 /// The text between a name and its value.
@@ -177,11 +203,6 @@ fn is_count(name: &str, value: &str) -> bool {
     let name = name.to_lowercase();
     let others = ["passw", "passphrase", "secret", "key", "credential"];
     number && value.len() < COUNT_DIGITS && !others.iter().any(|other| name.contains(other))
-}
-
-/// Whether the last word of a name is `token`.
-fn is_token(name: &str) -> bool {
-    name.to_lowercase().ends_with("token")
 }
 
 /// Whether what follows is a token of a text and not one that opens something:
