@@ -19,8 +19,7 @@ import re
 import sys
 from pathlib import Path
 
-ASSETS = ["crates/ferrosa-memory-core/assets/viz.html",
-          "crates/ferrosa-memory-core/assets/workbench.html"]
+ASSETS = ["crates/ferrosa-memory-core/assets/viz.html"]
 
 # Tokens that are legitimately dark-only: they carry no colour.
 NON_COLOUR = {"--font-sans", "--font-serif", "--font-mono", "--panel-top",
@@ -100,7 +99,7 @@ def main() -> int:
         for f in fails:
             print(" ", f)
         return 1
-    print(f"check-viz-theme: ok ({len(ASSETS)} assets, light blocks in sync)")
+    print(f"check-viz-theme: ok ({len(ASSETS)} asset(s), light blocks in sync)")
     return 0
 
 

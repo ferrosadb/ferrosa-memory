@@ -15,9 +15,6 @@ the ID in a comment or assertion message.
 ## Sprint 9 — graph-boundary and role-auth cutover
 
 - T-U-011 — graph write path delegates to public Cypher client
-- T-U-012 — workbench CQL path shaped as public passthrough
-- T-U-013 — workbench Datalog path shaped as public passthrough
-- T-U-014 — workbench SPARQL path shaped as public passthrough
 - T-U-015 — least-privilege role can still write app-owned tables
 - T-C-006 — Sprint 9 cross-cutting contract coverage
 - T-I-015 — integration: graph-boundary end-to-end (part 1)

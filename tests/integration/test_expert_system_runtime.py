@@ -16,7 +16,6 @@ SKILL_RS = REPO_ROOT / "crates/ferrosa-memory-core/src/skill.rs"
 ENRICH_RS = REPO_ROOT / "crates/ferrosa-memory-core/src/enrich.rs"
 EXPERT_SYSTEM_RS = REPO_ROOT / "crates/ferrosa-memory-core/src/expert_system.rs"
 MCP_MAIN_RS = REPO_ROOT / "crates/ferrosa-memory-mcp/src/main.rs"
-SYNC_MAIN_RS = REPO_ROOT / "crates/ferrosa-memory-sync/src/main.rs"
 EX_HTTP_CONFIG = REPO_ROOT / "examples/ferrosa-memory-http.toml"
 EX_HTTP_AUTH = REPO_ROOT / "examples/http-auth.toml"
 
@@ -59,8 +58,8 @@ def test_t_i_002_live_and_ready_probes_diverge_correctly():
     assert ('("GET", "/healthz/live")') in http
     assert ('("GET", "/healthz/ready")') in http
     assert 'text_response("200 OK", "ok")' in http
-    # The 503 body names the unmet condition after a "not ready" prefix
-    # (t_8056ef46); callers match on the prefix.
+    # The 503 body names the unmet condition after a "not ready" prefix;
+    # callers match on the prefix.
     assert '"503 Service Unavailable",' in http
     assert 'format!("not ready: {reason}")' in http
     assert 'Ok(()) => Ok(text_response("200 OK", "ready"))' in http
@@ -90,7 +89,7 @@ def test_t_i_004_registry_and_evaluator_use_same_effective_rules():
     # A query loads the effective rules of every family (built-ins + approved
     # registry rules, the same source the registry tools serve) and keeps the
     # queried predicate's dependency closure, so a rule's dependencies in other
-    # families are evaluated too (t_f04fee14).
+    # families are evaluated too.
     assert "load_rules_for_predicates(storage, ctx, &[predicate])" in datalog
     assert "load_effective_rules(storage, ctx, None)" in datalog
     assert "loaded.refuse_if_withheld(predicates)?" in datalog
@@ -104,11 +103,9 @@ def test_t_i_005_unapproved_artifacts_stay_out_of_default_runtime():
     """T-I-005: unapproved artifacts stay out of default runtime."""
     datalog = _read_text(DATALOG_RS)
     dispatch = _read_text(DISPATCH_RS)
-    http = _read_text(HTTP_RS)
 
     assert "if crate::expert_system::is_artifact_approved" in datalog
     assert "approval_state" in dispatch
-    assert '("GET", "/workbench/api/rules")' in http
     assert '"source": "registry"' in dispatch
     assert "load_effective_rule_entries(storage, ctx, family)" in datalog
 
@@ -116,10 +113,7 @@ def test_t_i_005_unapproved_artifacts_stay_out_of_default_runtime():
 def test_t_i_006_explanation_returns_complete_ordered_support_chain():
     """T-I-006: explanation returns complete ordered support chain."""
     dispatch = _read_text(DISPATCH_RS)
-    http = _read_text(HTTP_RS)
 
-    assert '("POST", "/workbench/api/datalog/query")' in http
-    assert "call_tool_http" in http
     assert "explain_derived" in dispatch
     assert "let chain: Vec<Value> = fact" in dispatch
     assert "parent_src" in dispatch
@@ -153,13 +147,12 @@ def test_t_i_007_graph_writes_route_through_graph_write_seam():
     assert "graph_write::create_typed_edge" in enrich
 
 
-def test_t_i_013_serving_and_sync_paths_do_not_mutate_graph_tables_with_raw_cql():
+def test_t_i_013_serving_paths_do_not_mutate_graph_tables_with_raw_cql():
     """T-I-013: runtime graph mutations no longer name graph-owned backing tables."""
     combined = "\n".join(
         [
             _read_text(REPO_ROOT / "crates/ferrosa-memory-core/src/cql_storage.rs"),
             _read_text(MCP_MAIN_RS),
-            _read_text(SYNC_MAIN_RS),
         ]
     )
 
@@ -178,7 +171,7 @@ def test_t_i_013_serving_and_sync_paths_do_not_mutate_graph_tables_with_raw_cql(
 
 
 def test_t_i_014_dead_local_cql_emulator_is_removed():
-    """T-I-014: workbench CQL no longer has a local semantic emulator fallback."""
+    """T-I-014: CQL is never answered by a local emulator."""
     expert_system = _read_text(EXPERT_SYSTEM_RS)
     assert "run_readonly_cql" not in expert_system
     assert "parse_readonly_query" not in expert_system

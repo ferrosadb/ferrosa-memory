@@ -22,7 +22,7 @@ def test_t_d_001_shared_service_mixed_traffic_stays_resource_stable():
     assert config["sample_interval_seconds"] <= 10
     assert config["monitors"]["memory"]["slope_mb_per_hour_threshold"] > 0
     assert config["monitors"]["disk"]["slope_mb_per_hour_threshold"] > 0
-    assert "workbench-home" in locust
+    assert "viz-page" in locust
     assert "viz-snapshot" in locust
 
 
@@ -39,8 +39,8 @@ def test_t_d_002_explanation_and_explorer_soak_shows_no_leaks():
     assert "logs.sample" in runner
 
 
-def test_t_d_003_viz_workbench_burn_in_respects_cleanup_and_auth_posture():
-    """T-D-003: viz/workbench burn-in respects cleanup and auth posture."""
+def test_t_d_003_viz_burn_in_respects_cleanup_and_auth_posture():
+    """T-D-003: viz burn-in respects cleanup and auth posture."""
     config = yaml.safe_load(DURATION_CONFIG.read_text())
     locust = _read(LOCUSTFILE)
 
@@ -48,4 +48,4 @@ def test_t_d_003_viz_workbench_burn_in_respects_cleanup_and_auth_posture():
     assert 'host = os.environ.get("FERROSA_OPERATOR_BASE_URL"' in locust
     assert "FERROSA_OPERATOR_USERNAME" in locust
     assert "FERROSA_OPERATOR_PASSWORD" in locust
-    assert "workbench-summary" in locust
+    assert "viz-derived-facts" in locust
