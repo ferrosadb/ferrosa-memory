@@ -2550,8 +2550,7 @@ mod tests {
 
     #[test]
     fn ingest_entity_type_enum_offers_the_note_type() {
-        // DT-26: notes are stored internally with `entity_type: "note"`
-        // (ferrosa-memory-sync `NoteMemoryWriter`), but the ingest enum is
+        // Notes are stored with `entity_type: "note"`, but the ingest enum is
         // built from the type registry, which had no note-like type. A
         // caller could not choose "note" for `ingest`/`upsert_entity`.
         let types = crate::cql_storage::CqlStorage::default_entity_types();

@@ -481,7 +481,7 @@ fn project(record: &ToolRecord, detail: CatalogDetail) -> Result<Value, CatalogE
             // `content` and got -32602 "missing required string: content", an
             // error the listing said could not happen. Worse, the call fails at
             // STORE time, so every retrieval test after it returns zero for the
-            // wrong reason (QA-0068).
+            // wrong reason.
             //
             // Required names only -- no types, no descriptions, no properties.
             // That is a handful of tokens per tool and it is the difference
@@ -782,7 +782,7 @@ mod tests {
     /// without `content` and got -32602 "missing required string: content", an
     /// error the listing said could not happen. Worse, the call fails at STORE
     /// time, so every retrieval check after it returns zero for the wrong
-    /// reason (QA-0068).
+    /// reason.
     #[test]
     fn a_compact_listing_names_the_arguments_a_caller_must_supply() {
         let query = CatalogQuery::for_surface(
