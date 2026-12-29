@@ -11,6 +11,8 @@ This folder holds the source of the plugins, for people who work on them. The pl
 contain the programs: install Ferrosa Memory first. Then use either `fmem harness setup` or a
 plugin, not both, because each of them adds a memory server to the agent.
 
+Our tests do not run the commands on this page.
+
 The plugin `ferrosa-memory` needs two settings after a normal installation:
 
 - its option `config_file` must be the full path of
