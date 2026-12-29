@@ -77,7 +77,7 @@ async fn an_uninstalled_process_refuses_to_authorize() {
     let error = expert_system::record_human_approval(
         &store,
         &ctx,
-        &HumanApprover::control_device(Uuid::new_v4()),
+        &HumanApprover::device(Uuid::new_v4()),
         ApprovalTarget::Rule {
             rule_id: RULE_ID,
             version: 1,
