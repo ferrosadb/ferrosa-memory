@@ -104,9 +104,9 @@ Add to the existing `#[cfg(test)] mod tests` block in `ner.rs`:
 ```rust
 #[test]
 fn parse_llm_json_response_extracts_name_and_type() {
-    let json = r#"{"name": "Ben Kearns", "type": "person"}"#;
+    let json = r#"{"name": "Ada Lovelace", "type": "person"}"#;
     let (name, etype) = parse_extraction_response(json);
-    assert_eq!(name, "Ben Kearns");
+    assert_eq!(name, "Ada Lovelace");
     assert_eq!(etype, "person");
 }
 
@@ -127,8 +127,8 @@ fn parse_llm_json_response_missing_name_returns_empty() {
 
 #[test]
 fn heuristic_extraction_finds_capitalized_entity() {
-    let (name, etype) = heuristic_extract_entity("Ben Kearns built Ferrosa from scratch");
-    assert_eq!(name, "Ben Kearns");
+    let (name, etype) = heuristic_extract_entity("Ada Lovelace built Ferrosa from scratch");
+    assert_eq!(name, "Ada Lovelace");
     assert_eq!(etype, "person");
 }
 
@@ -365,12 +365,12 @@ async fn smart_ingest_uses_explicit_entity_name() {
         &store,
         &ctx,
         Uuid::new_v4(),
-        "Ben Kearns is the developer of ferrosa-memory-mcp and has ops background",
+        "Ada Lovelace is the developer of ferrosa-memory-mcp and has ops background",
         "person",
         None,
         None,
         &IngestConfig::default(),
-        Some("Ben Kearns"),
+        Some("Ada Lovelace"),
         None, // no NER config — should use explicit name
     )
     .await
@@ -381,7 +381,7 @@ async fn smart_ingest_uses_explicit_entity_name() {
     // Verify the stored entity has the clean name
     let entities = store.entities.lock().await;
     assert_eq!(entities.len(), 1);
-    assert_eq!(entities[0].entity_name, "Ben Kearns");
+    assert_eq!(entities[0].entity_name, "Ada Lovelace");
 }
 
 #[tokio::test]
@@ -559,7 +559,7 @@ In the `smart_ingest` `ToolDef` properties (line ~347), add `entity_name`:
 "entity_name": {
     "type": "string",
     "maxLength": 256,
-    "description": "Clean entity name (e.g. 'Ben Kearns', 'Ferrosa'). If omitted, extracted automatically from content via LLM or heuristic."
+    "description": "Clean entity name (e.g. 'Ada Lovelace', 'Ferrosa'). If omitted, extracted automatically from content via LLM or heuristic."
 },
 ```
 

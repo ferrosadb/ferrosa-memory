@@ -2,7 +2,7 @@
 ## Product Specification v0.1
 
 **Status:** Pre-implementation draft
-**Authors:** Ben
+**Authors:** Ferrosa Memory maintainers
 **Last updated:** 2026-03-21
 **Repository:** TBD (ferrosa-memory-mcp)
 

@@ -52,8 +52,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy (warnings as errors)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # P0-11/W-01: no hardcoded loopback CQL addresses in non-test source.
-      - name: No loopback CQL addresses in production source (p0-11)
+      # No hardcoded loopback CQL addresses in non-test source.
+      - name: No loopback CQL addresses in production source
         run: ./.github/scripts/check-no-prod-loopback.sh
 
   docs:

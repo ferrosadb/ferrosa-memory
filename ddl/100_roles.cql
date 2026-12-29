@@ -6,7 +6,7 @@
 -- (ferrosa-schema::auth::bootstrap), which owns their credentials: random in
 -- production, an explicit FERROSA_SEED_ADMIN_PASSWORD when given. A password
 -- here would be published with this repository, and a failed statement used
--- to echo it into the daemon log (t_a93137d5). If the roles are missing, the
+-- to echo it into the daemon log. If the roles are missing, the
 -- GRANTs below fail loudly, which is the right outcome: memory must not
 -- create a superuser with a known password.
 --

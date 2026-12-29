@@ -1368,7 +1368,7 @@ for line in sys.stdin:
     /// machine, 6-12 s with 48 other processes making fresh executables (a
     /// machine full of cargo builds), milliseconds once assessed. Without this,
     /// [`recorded_args`]'s 10 s bound timed that queue, and the spawn tests
-    /// failed under load with "never recorded its arguments" (t_64751f4f). The
+    /// failed under load with "never recorded its arguments". The
     /// warm-up argument exits before the script records anything. ETXTBSY is
     /// retried here as [`spawn_args_recording_binary`] retries it.
     fn warm_up(script: &std::path::Path) {

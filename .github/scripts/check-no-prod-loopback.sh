@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P0-11 W-01: forbid hardcoded loopback CQL addresses in NON-TEST source.
+# Forbid hardcoded loopback CQL addresses in NON-TEST source.
 #
 # The original grep also caught test fixtures that LITERALLY exist to verify
 # the loopback validator works (and so must hardcode "localhost:19042"). This
@@ -25,7 +25,7 @@ for root in "${ROOTS[@]}"; do
     # this leaves the production prefix only.
     prod_only=$(awk '/^#\[cfg\(test\)\]/ { exit } { print }' "$f")
     if matches=$(echo "$prod_only" | grep -nE "$PATTERN" 2>/dev/null); then
-      echo "ERROR: hardcoded loopback CQL address in production code (p0-11 W-01):"
+      echo "ERROR: hardcoded loopback CQL address in production code:"
       echo "$matches" | sed "s|^|  $f:|"
       found=1
     fi
@@ -34,7 +34,7 @@ done
 
 if [ "$found" -ne 0 ]; then
   echo
-  echo "Production code must read CQL addresses from FERROSA_CQL_PROXY_ADDR (p0-11)."
+  echo "Production code must read CQL addresses from FERROSA_CQL_PROXY_ADDR."
   echo "Test fixtures testing the validator are allowed and must live inside"
   echo "#[cfg(test)] blocks."
   exit 1

@@ -3,7 +3,7 @@
 # commit SHA, OR explicitly allowlisted in `.github/actions-allowlist`.
 #
 # Fails loud — non-zero exit with a list of offending file:line entries.
-# Per the project fail-loud rule (rules/safety.md), this script never
+# This script never
 # downgrades to a warning on weird input; if the workflow dir is missing
 # or the allowlist parser sees a malformed entry, it exits non-zero.
 #

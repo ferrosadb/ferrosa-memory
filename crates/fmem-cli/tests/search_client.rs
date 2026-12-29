@@ -288,12 +288,12 @@ fn the_text_output_prints_each_results_id_for_fmem_get() {
 fn a_task_hit_prints_its_board_id_not_its_fusion_id() {
     let response = SearchResponse::from_mcp_text(
         r#"{"count":1,"results":[{"id":"4dc32d9b-84e7-5845-bde8-30469e1dcd8f",
-            "fetch_id":"t_582ec2f5","result_type":"task","score":0.49,
-            "content":"t_582ec2f5 remove session_id from tool schemas [triage]"}]}"#,
+            "fetch_id":"t_00000001","result_type":"task","score":0.49,
+            "content":"t_00000001 remove session_id from tool schemas [triage]"}]}"#,
     )
     .expect("a task hit parses");
 
-    assert_eq!(response.hits[0].id, "t_582ec2f5");
+    assert_eq!(response.hits[0].id, "t_00000001");
     let rendered = render_text(&response);
     assert!(!rendered.contains("4dc32d9b"), "{rendered}");
 }

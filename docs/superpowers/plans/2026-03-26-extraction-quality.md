@@ -15,17 +15,17 @@
 **Files:**
 - Modify: `crates/ferrosa-memory-core/src/smart_ingest.rs`
 
-The `i > 0` check at line ~271 skips ALL entities at position 0, including real entities like "Ben Kearns". The intent was to skip sentence starters like "The" and "However" — but those are already handled by `is_common_word()`.
+The `i > 0` check at line ~271 skips ALL entities at position 0, including real entities like "Ada Lovelace". The intent was to skip sentence starters like "The" and "However" — but those are already handled by `is_common_word()`.
 
 - [ ] **Step 1: Write failing test**
 
 ```rust
 #[test]
 fn extract_entities_at_position_zero() {
-    let text = "Ben Kearns built Ferrosa from scratch";
+    let text = "Ada Lovelace built Ferrosa from scratch";
     let candidates = extract_entity_candidates(text);
     let names: Vec<&str> = candidates.iter().map(|c| c.0.as_str()).collect();
-    assert!(names.contains(&"Ben Kearns"), "should extract entity at position 0, got: {names:?}");
+    assert!(names.contains(&"Ada Lovelace"), "should extract entity at position 0, got: {names:?}");
 }
 ```
 
@@ -94,9 +94,9 @@ Currently takes the first candidate blindly. Should prefer multi-word proper nam
 ```rust
 #[test]
 fn heuristic_prefers_multi_word_over_single_word() {
-    // "Storage" is a single generic word, "Ben Kearns" is a proper name
-    let (name, _) = heuristic_extract_entity("Storage design by Ben Kearns is excellent");
-    assert_eq!(name, "Ben Kearns", "should prefer multi-word entity over single word");
+    // "Storage" is a single generic word, "Ada Lovelace" is a proper name
+    let (name, _) = heuristic_extract_entity("Storage design by Ada Lovelace is excellent");
+    assert_eq!(name, "Ada Lovelace", "should prefer multi-word entity over single word");
 }
 
 #[test]
@@ -131,7 +131,7 @@ pub fn heuristic_extract_entity(content: &str) -> (String, String) {
 }
 
 /// Rank entity candidates by quality. Prefers:
-/// 1. Multi-word entities with a non-concept type (e.g. "Ben Kearns" → person)
+/// 1. Multi-word entities with a non-concept type (e.g. "Ada Lovelace" → person)
 /// 2. Single-word entities with a non-concept type (e.g. "Docker" → tool)
 /// 3. Multi-word entities typed as concept
 /// 4. Single-word entities typed as concept
@@ -199,7 +199,7 @@ fn llm_prompt_truncates_long_content() {
 
 #[test]
 fn llm_prompt_preserves_short_content() {
-    let short = "Ben Kearns built Ferrosa";
+    let short = "Ada Lovelace built Ferrosa";
     let result = truncate_for_prompt(short, 500);
     assert_eq!(result, short);
 }
@@ -229,7 +229,7 @@ let prompt = format!(
     "/no_think\nExtract the single most important named entity from this text.\n\
      Return JSON: {{\"name\": \"<entity name>\", \"type\": \"<one of: person|org|tool|project|place|event|concept|decision|pattern|preference>\"}}\n\
      Rules:\n\
-     - name must be a proper noun or specific name (e.g. \"Ben Kearns\", \"Docker\", \"Ferrosa\")\n\
+     - name must be a proper noun or specific name (e.g. \"Ada Lovelace\", \"Docker\", \"Ferrosa\")\n\
      - name must NOT be empty\n\
      - name must NOT be a generic word like \"Storage\" or \"Original\"\n\
      Text: {truncated_content}\n\

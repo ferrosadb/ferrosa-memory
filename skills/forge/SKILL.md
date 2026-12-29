@@ -91,8 +91,8 @@ mcp__forge__task_create(title="repair the quarantined system_schema.columns node
 
 frg task create --title "add --workspace-path to the hook path" --body "repo=/Users/me/src/x …" \
                 --created-by deferred:hook --priority 60
-frg task comment t_1a2b3c4d --body "fixed in 3f9a1c2; cargo test -p ferrosa-memory-mcp passes"
-frg task update t_1a2b3c4d --status complete --summary "Node repaired; 4 assets republished."
+frg task comment t_00000001 --body "fixed in 3f9a1c2; cargo test -p ferrosa-memory-mcp passes"
+frg task update t_00000001 --status complete --summary "Node repaired; 4 assets republished."
 ```
 
 ## Notes

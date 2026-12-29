@@ -63,7 +63,7 @@ repos:
         stages: [pre-push]
 
       - id: no-prod-loopback-prepush
-        name: no hardcoded loopback CQL in prod source (p0-11 W-01)
+        name: no hardcoded loopback CQL in prod source
         entry: ./.github/scripts/check-no-prod-loopback.sh
         language: system
         pass_filenames: false

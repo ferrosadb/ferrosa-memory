@@ -4,7 +4,7 @@
 Only a manifest that says `"degraded": false` is good. A manifest written
 before the flag existed, an unreadable one, or a missing one proves nothing
 about the dump, so it is unverified: never counted as good, never pruned as
-degraded (t_35925d6d). The reason goes to stderr so the log says why.
+degraded. The reason goes to stderr so the log says why.
 
 Usage: backup_manifest_status.py <backup-dir>
 """

@@ -10,7 +10,7 @@
 ```rust
 entity_name: content.split_whitespace().take(8).collect::<Vec<_>>().join(" ")
 ```
-This produces names like "Ben Kearns is the developer of ferrosa-memory-mcp. Ops" instead of "Ben Kearns". NER classifiers (heuristic and LLM) can't classify sentence fragments, so most entities end up typed as "concept".
+This produces names like "Ada Lovelace is the developer of ferrosa-memory-mcp. Ops" instead of "Ada Lovelace". NER classifiers (heuristic and LLM) can't classify sentence fragments, so most entities end up typed as "concept".
 
 ## Design
 
@@ -67,7 +67,7 @@ Add optional `entity_name` property to the `smart_ingest` tool definition:
   "entity_name": {
     "type": "string",
     "maxLength": 256,
-    "description": "Clean entity name (e.g. 'Ben Kearns', 'Ferrosa'). If omitted, extracted automatically from content."
+    "description": "Clean entity name (e.g. 'Ada Lovelace', 'Ferrosa'). If omitted, extracted automatically from content."
   }
 }
 ```

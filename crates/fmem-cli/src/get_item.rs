@@ -147,16 +147,16 @@ mod tests {
 
     #[test]
     fn a_board_task_id_is_an_item_id() {
-        assert_eq!(parse_item_id("t_582ec2f5").unwrap(), "t_582ec2f5");
+        assert_eq!(parse_item_id("t_00000001").unwrap(), "t_00000001");
     }
 
     #[test]
     fn a_task_renders_its_body_after_its_identity() {
         let payload = serde_json::json!({
-            "id": "t_582ec2f5",
+            "id": "t_00000001",
             "item_kind": "task",
             "item": {
-                "task_id": "t_582ec2f5",
+                "task_id": "t_00000001",
                 "title": "remove session_id from tool schemas",
                 "status": "triage",
                 "priority": 60,
@@ -165,7 +165,7 @@ mod tests {
             }
         });
         let text = render_text(&payload).unwrap();
-        assert!(text.starts_with("task t_582ec2f5\n"), "{text}");
+        assert!(text.starts_with("task t_00000001\n"), "{text}");
         assert!(
             text.contains("  title: remove session_id from tool schemas\n"),
             "{text}"
