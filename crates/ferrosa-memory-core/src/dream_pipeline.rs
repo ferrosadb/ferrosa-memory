@@ -234,6 +234,21 @@ pub struct DreamRunStats {
     pub totals: DreamPhaseStats,
 }
 
+impl DreamRunStats {
+    /// Add what one slice of `phase` did.
+    fn record(&mut self, phase: String, outcome: &PhaseOutcome) {
+        if let Some(gap) = &outcome.embedding_gap {
+            let reason = format!("{phase}: {}", gap.reason);
+            self.degraded = Some(match self.degraded.take() {
+                Some(earlier) => format!("{earlier}; {reason}"),
+                None => reason,
+            });
+        }
+        self.totals.add(&outcome.stats);
+        self.phases.entry(phase).or_default().add(&outcome.stats);
+    }
+}
+
 pub trait DreamPhaseRunner {
     fn ontology_version(&self) -> String;
     fn extractor_version(&self) -> String;
@@ -424,7 +439,17 @@ pub async fn load_checkpoint<S: Storage + ?Sized>(
     if entry.entity_type != DREAM_CHECKPOINT_TYPE {
         return Ok(DreamCheckpoint::default());
     }
-    serde_json::from_value(entry.properties).context("invalid dream checkpoint properties")
+    // It only says how far an earlier run got, so the session is dreamed from
+    // the start. As an error it stopped every session, on every poll.
+    Ok(
+        serde_json::from_value(entry.properties).unwrap_or_else(|error| {
+            tracing::warn!(
+                %session_id, %error,
+                "the dream checkpoint does not decode; the session is dreamed from the start"
+            );
+            DreamCheckpoint::default()
+        }),
+    )
 }
 
 pub async fn save_checkpoint<S: Storage + ?Sized>(
@@ -460,6 +485,98 @@ pub async fn enqueue_dream<S: Storage + ?Sized>(
     session_id: Uuid,
 ) -> Result<()> {
     storage.consolidation_request_upsert(ctx, session_id).await
+}
+
+/// Another worker holds the lease now, and with it the request and the
+/// checkpoint.
+#[derive(Debug)]
+struct LostLease(Uuid);
+
+impl std::fmt::Display for LostLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "dream worker lost its lease for session {}", self.0)
+    }
+}
+
+impl std::error::Error for LostLease {}
+
+/// How far a claimed run has got, for the records of how it ended.
+struct Progress {
+    report: DreamRunReport,
+    stats: DreamRunStats,
+    /// `None` until the stored one was read: a failure before that must not
+    /// replace it.
+    checkpoint: Option<DreamCheckpoint>,
+}
+
+impl Progress {
+    fn new(session_id: Uuid) -> Self {
+        Self {
+            report: DreamRunReport {
+                session_id,
+                ..Default::default()
+            },
+            stats: DreamRunStats {
+                operations: Default::default(),
+                source_count: 0,
+                source_revision: String::new(),
+                run_id: Uuid::now_v7(),
+                session_id,
+                started_at: Timestamp::now(),
+                finished_at: None,
+                status: "running".to_string(),
+                error: None,
+                degraded: None,
+                phases: BTreeMap::new(),
+                totals: DreamPhaseStats::default(),
+            },
+            checkpoint: None,
+        }
+    }
+
+    /// The request result for a run that ended with `status`.
+    fn result(&self, status: &str) -> ConsolidationResult {
+        ConsolidationResult {
+            status: status.to_string(),
+            entities_processed: self.report.processed.min(i32::MAX as u64) as i32,
+            connections_created: self.stats.totals.edges.min(i32::MAX as u64) as i32,
+            error: None,
+        }
+    }
+}
+
+/// Where a run starts, given what the last one stored, and the revision whose
+/// links it may keep.
+fn resume(
+    stored: DreamCheckpoint,
+    fingerprint: String,
+    ontology: String,
+    extractor: String,
+) -> (DreamCheckpoint, Option<String>) {
+    let complete =
+        stored.phase == DreamPhase::Done && !stored.embedding_pending && !stored.extraction_pending;
+    let prior = stored.link_revision.clone().filter(|_| complete);
+    let unchanged = stored.source_fingerprint == fingerprint
+        && stored.ontology_version == ontology
+        && stored.extractor_version == extractor;
+    // A cursor identifies a position in one revision only. Route feedback
+    // can change independently, even if every source is unchanged.
+    let mut checkpoint = if stored.phase == DreamPhase::Done {
+        let mut fresh = DreamCheckpoint::default();
+        if unchanged && complete {
+            fresh.link_revision = prior.clone();
+            fresh.phase = DreamPhase::Export;
+        }
+        fresh
+    } else if !unchanged && !stored.source_fingerprint.is_empty() {
+        DreamCheckpoint::default()
+    } else {
+        stored
+    };
+    checkpoint.ontology_version = ontology;
+    checkpoint.extractor_version = extractor;
+    checkpoint.source_fingerprint = fingerprint;
+    (checkpoint, prior)
 }
 
 pub struct DreamWorker<S, R> {
@@ -502,12 +619,13 @@ where
         loop {
             let expires = Timestamp::now()
                 + jiff::SignedDuration::from_secs(self.lease_seconds.min(i64::MAX as u64) as i64);
-            anyhow::ensure!(
-                self.storage
-                    .consolidation_request_renew(ctx, session, &self.lease_owner, expires)
-                    .await?,
-                "dream worker lost its lease for session {session}"
-            );
+            if !self
+                .storage
+                .consolidation_request_renew(ctx, session, &self.lease_owner, expires)
+                .await?
+            {
+                return Err(LostLease(session).into());
+            }
             tokio::select! {
                 output=&mut work=>return Ok(output),
                 _=tokio::time::sleep(cadence)=>{}
@@ -543,10 +661,7 @@ where
     }
 
     async fn claim_and_run(&self, ctx: &TenantContext, session_id: Uuid) -> Result<DreamRunReport> {
-        let mut report = DreamRunReport {
-            session_id,
-            ..Default::default()
-        };
+        let mut at = Progress::new(session_id);
         let expires = Timestamp::now()
             + jiff::SignedDuration::from_secs(self.lease_seconds.min(i64::MAX as u64) as i64);
         if !self
@@ -554,93 +669,103 @@ where
             .consolidation_request_claim(ctx, session_id, &self.lease_owner, expires)
             .await?
         {
-            report.skipped = true;
-            return Ok(report);
+            at.report.skipped = true;
+            return Ok(at.report);
         }
-
-        let run_id = Uuid::now_v7();
-        let mut stats = DreamRunStats {
-            operations: Default::default(),
-            source_count: 0,
-            source_revision: String::new(),
-            run_id,
-            session_id,
-            started_at: Timestamp::now(),
-            finished_at: None,
-            status: "running".to_string(),
-            error: None,
-            degraded: None,
-            phases: BTreeMap::new(),
-            totals: DreamPhaseStats::default(),
-        };
-        if let Err(error) = save_run_stats(self.storage.as_ref(), ctx, &stats).await {
+        let run_id = at.stats.run_id;
+        if let Err(error) = save_run_stats(self.storage.as_ref(), ctx, &at.stats).await {
             tracing::warn!(%session_id, %run_id, "could not persist dream run stats: {error:#}");
         }
+        // Whatever fails from here on ends the run like a failed phase does. An
+        // error that only returned left the run recorded "running" and the
+        // request leased until the lease ran out.
+        if let Err(error) = self.run_claimed(ctx, session_id, &mut at).await {
+            return Err(self
+                .fail_run(
+                    ctx,
+                    session_id,
+                    &mut at.stats,
+                    at.checkpoint.as_ref(),
+                    error,
+                )
+                .await);
+        }
+        at.report.stats = Some(at.stats);
+        Ok(at.report)
+    }
 
-        // A failure here ends the run like a failed phase does. It used to
-        // return with the run recorded "running" and the request leased until
-        // the lease ran out, so the statistics showed a run that never ended.
-        let prepare =
-            async { index_stream::Scratch::prepare(self.storage.as_ref(), ctx, session_id).await };
+    /// Everything a run does under its lease.
+    async fn run_claimed(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        at: &mut Progress,
+    ) -> Result<()> {
+        let (run, mut checkpoint) = self.open_run(ctx, session_id, at).await?;
+        let nap = pacing::enabled()
+            && matches!(
+                checkpoint.phase,
+                DreamPhase::Scan | DreamPhase::Extract | DreamPhase::Resolve
+            );
+        while checkpoint.phase != DreamPhase::Done {
+            self.run_tick(ctx, session_id, &run, &mut checkpoint, at)
+                .await?;
+            if pacing::deep(checkpoint.phase) && (nap || pacing::busy()) {
+                let status = if nap { "napped" } else { "yielded" };
+                return self.pause_run(ctx, session_id, status, at).await;
+            }
+        }
+        self.storage
+            .consolidation_request_complete(
+                ctx,
+                session_id,
+                &self.lease_owner,
+                at.result("completed"),
+                None,
+            )
+            .await?;
+        if let Err(e) = memo::remember_links(&run, at.stats.run_id.to_string()).await {
+            tracing::warn!(%e,"could not cache completed Dream vectors");
+        }
+        self.close_run(ctx, session_id, "completed", at).await;
+        at.report.completed = true;
+        at.report.embedding_pending = checkpoint.embedding_pending;
+        Ok(())
+    }
+
+    /// Read the session and the stored checkpoint.
+    async fn open_run(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        at: &mut Progress,
+    ) -> Result<(Arc<RunInputs>, DreamCheckpoint)> {
+        let storage = self.storage.as_ref();
         let scanning = std::time::Instant::now();
-        let (sources, retrievable, source_fingerprint) = match self
+        let prepare =
+            async { index_stream::Scratch::prepare(storage, ctx, session_id).await };
+        let (sources, retrievable, fingerprint) = self
             .leased(ctx, session_id, prepare)
             .await?
-            .with_context(|| format!("dream could not load session {session_id} to fingerprint it"))
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return Err(self
-                    .fail_run(ctx, session_id, &mut stats, None, error)
-                    .await);
-            }
-        };
-        stats.source_revision = source_fingerprint.clone();
-        stats.source_count = retrievable;
-        let scan = stats.operations.entry("prepare".into()).or_default();
+            .with_context(|| {
+                format!("dream could not load session {session_id} to fingerprint it")
+            })?;
+        at.stats.source_revision = fingerprint.clone();
+        at.stats.source_count = retrievable;
+        let scan = at.stats.operations.entry("prepare".into()).or_default();
         scan.observe(scanning, false);
-        scan.inputs = stats.source_count;
-        scan.kept = stats.source_count;
-        let mut checkpoint = match load_checkpoint(self.storage.as_ref(), ctx, session_id).await {
-            Ok(checkpoint) => checkpoint,
-            Err(error) => {
-                return Err(self
-                    .fail_run(ctx, session_id, &mut stats, None, error)
-                    .await);
-            }
-        };
-        let ontology = self.runner.ontology_version();
-        let extractor = self.runner.extractor_version();
-        let complete = checkpoint.phase == DreamPhase::Done
-            && !checkpoint.embedding_pending
-            && !checkpoint.extraction_pending;
-        let prior = if complete {
-            checkpoint.link_revision.clone()
-        } else {
-            None
-        };
-        let unchanged = checkpoint.source_fingerprint == source_fingerprint
-            && checkpoint.ontology_version == ontology
-            && checkpoint.extractor_version == extractor;
-        // A cursor identifies a position in one revision only. Route feedback
-        // can change independently, even if every source is unchanged.
-        if checkpoint.phase == DreamPhase::Done {
-            let reuse = unchanged && complete;
-            checkpoint = DreamCheckpoint::default();
-            if reuse {
-                checkpoint.link_revision = prior.clone();
-                checkpoint.phase = DreamPhase::Export;
-            }
-        } else if !unchanged && !checkpoint.source_fingerprint.is_empty() {
-            checkpoint = DreamCheckpoint::default();
-        }
-        checkpoint.ontology_version = ontology;
-        checkpoint.extractor_version = extractor;
-        checkpoint.source_fingerprint = source_fingerprint;
-        let renewed = index_stream::renewed_rows().await?;
+        scan.inputs = retrievable;
+        scan.kept = retrievable;
+        let (checkpoint, prior) = resume(
+            load_checkpoint(storage, ctx, session_id).await?,
+            fingerprint,
+            self.runner.ontology_version(),
+            self.runner.extractor_version(),
+        );
+        at.checkpoint = Some(checkpoint.clone());
         let run = Arc::new(RunInputs {
-            renewed,
-            operations: std::sync::Mutex::new(stats.operations.clone()),
+            renewed: index_stream::renewed_rows().await?,
+            operations: std::sync::Mutex::new(at.stats.operations.clone()),
             responses: Default::default(),
             prior,
             linked: Default::default(),
@@ -656,140 +781,117 @@ where
             retrievable,
             lifecycle: Default::default(),
         });
-        let nap = pacing::enabled()
-            && matches!(
-                checkpoint.phase,
-                DreamPhase::Scan | DreamPhase::Extract | DreamPhase::Resolve
-            );
-        while checkpoint.phase != DreamPhase::Done {
-            let phase_name = checkpoint.phase.as_str().to_string();
-            let work = async {
-                Box::pin(self.runner.run_phase(
-                    ctx,
-                    session_id,
-                    checkpoint.phase,
-                    &checkpoint.cursor,
-                    self.tick_budget,
-                ))
-                .await
-            };
-            let started = std::time::Instant::now();
-            let result = self
-                .leased(ctx, session_id, INPUTS.scope(run.clone(), work))
-                .await?;
-            {
-                let mut ops = run
-                    .operations
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                ops.entry(phase_name.clone())
-                    .or_default()
-                    .observe(started, result.is_err());
-                stats.operations = ops.clone();
-            }
-            let outcome = match result {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    return Err(self
-                        .fail_run(ctx, session_id, &mut stats, Some(&checkpoint), error)
-                        .await);
-                }
-            };
-            report.processed += outcome.processed;
-            if let Some(gap) = outcome.embedding_gap {
-                checkpoint.embedding_pending |= gap.retry;
-                let reason = format!("{phase_name}: {}", gap.reason);
-                stats.degraded = Some(match stats.degraded.take() {
-                    Some(earlier) => format!("{earlier}; {reason}"),
-                    None => reason,
-                });
-            }
-            stats.totals.add(&outcome.stats);
-            stats
-                .phases
-                .entry(phase_name)
-                .or_default()
-                .add(&outcome.stats);
-            if outcome.done {
-                checkpoint.phase = checkpoint.phase.next();
-                checkpoint.cursor.clear();
-                report.phases_completed += 1;
-            } else {
-                checkpoint.cursor = outcome.cursor;
-            }
-            checkpoint.updated_at = Timestamp::now();
-            checkpoint.extraction_pending |= run.extraction_failed.get().is_some();
-            if checkpoint.phase == DreamPhase::Done
-                && (run.linked.get().is_some() || run.witnesses.get().is_some())
-            {
-                checkpoint.link_revision = Some(run_id.to_string());
-            }
-            checkpoint.attempts = checkpoint.attempts.saturating_add(1);
-            save_checkpoint(self.storage.as_ref(), ctx, session_id, &checkpoint).await?;
-            if let Err(error) = save_run_stats(self.storage.as_ref(), ctx, &stats).await {
-                tracing::warn!(%session_id, %run_id, "could not persist dream run progress: {error:#}");
-            }
-            if pacing::deep(checkpoint.phase) && (nap || pacing::busy()) {
-                // Bump the generation under the current lease. Settling it now
-                // leaves a pending request without a crash window.
-                let db = self.storage.as_ref();
-                enqueue_dream(db, ctx, session_id).await?;
-                let status = if nap { "napped" } else { "yielded" };
-                db.consolidation_request_complete(
-                    ctx,
-                    session_id,
-                    &self.lease_owner,
-                    ConsolidationResult {
-                        status: status.into(),
-                        entities_processed: report.processed.min(i32::MAX as u64) as i32,
-                        connections_created: stats.totals.edges.min(i32::MAX as u64) as i32,
-                        error: None,
-                    },
-                    None,
-                )
-                .await?;
-                stats.status = status.into();
-                stats.finished_at = Some(Timestamp::now());
-                save_run_stats(db, ctx, &stats).await?;
-                report.stats = Some(stats);
-                return Ok(report);
-            }
-        }
+        Ok((run, checkpoint))
+    }
 
-        self.storage
+    /// Run one slice of the checkpoint's phase and store how far that got.
+    async fn run_tick(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        run: &Arc<RunInputs>,
+        checkpoint: &mut DreamCheckpoint,
+        at: &mut Progress,
+    ) -> Result<()> {
+        let phase_name = checkpoint.phase.as_str().to_string();
+        let work = async {
+            Box::pin(self.runner.run_phase(
+                ctx,
+                session_id,
+                checkpoint.phase,
+                &checkpoint.cursor,
+                self.tick_budget,
+            ))
+            .await
+        };
+        let started = std::time::Instant::now();
+        let result = self
+            .leased(ctx, session_id, INPUTS.scope(run.clone(), work))
+            .await?;
+        {
+            let mut ops = run
+                .operations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ops.entry(phase_name.clone())
+                .or_default()
+                .observe(started, result.is_err());
+            at.stats.operations = ops.clone();
+        }
+        let outcome = result?;
+        at.report.processed += outcome.processed;
+        at.report.phases_completed += usize::from(outcome.done);
+        checkpoint.embedding_pending |= outcome.embedding_gap.as_ref().is_some_and(|gap| gap.retry);
+        at.stats.record(phase_name, &outcome);
+        if outcome.done {
+            checkpoint.phase = checkpoint.phase.next();
+            checkpoint.cursor.clear();
+        } else {
+            checkpoint.cursor = outcome.cursor;
+        }
+        checkpoint.updated_at = Timestamp::now();
+        checkpoint.extraction_pending |= run.extraction_failed.get().is_some();
+        let linked = run.linked.get().is_some() || run.witnesses.get().is_some();
+        if checkpoint.phase == DreamPhase::Done && linked {
+            checkpoint.link_revision = Some(at.stats.run_id.to_string());
+        }
+        checkpoint.attempts = checkpoint.attempts.saturating_add(1);
+        at.checkpoint = Some(checkpoint.clone());
+        let storage = self.storage.as_ref();
+        save_checkpoint(storage, ctx, session_id, checkpoint).await?;
+        if let Err(error) = save_run_stats(storage, ctx, &at.stats).await {
+            let run_id = at.stats.run_id;
+            tracing::warn!(%session_id, %run_id, "could not persist dream run progress: {error:#}");
+        }
+        Ok(())
+    }
+
+    /// End a run before its long phases and leave the rest to a later one.
+    async fn pause_run(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        status: &str,
+        at: &mut Progress,
+    ) -> Result<()> {
+        let storage = self.storage.as_ref();
+        // Bump the generation under the current lease. Settling it now
+        // leaves a pending request without a crash window.
+        enqueue_dream(storage, ctx, session_id).await?;
+        storage
             .consolidation_request_complete(
                 ctx,
                 session_id,
                 &self.lease_owner,
-                ConsolidationResult {
-                    status: "completed".to_string(),
-                    entities_processed: report.processed.min(i32::MAX as u64) as i32,
-                    connections_created: stats.totals.edges.min(i32::MAX as u64) as i32,
-                    error: None,
-                },
+                at.result(status),
                 None,
             )
             .await?;
-        if let Err(e) = memo::remember_links(&run, run_id.to_string()).await {
-            tracing::warn!(%e,"could not cache completed Dream vectors");
-        }
-        stats.status = "completed".to_string();
-        stats.finished_at = Some(Timestamp::now());
-        let storage = self.storage.as_ref();
-        persist_with_retry("completed dream run stats", session_id, || {
-            save_run_stats(storage, ctx, &stats)
+        self.close_run(ctx, session_id, status, at).await;
+        Ok(())
+    }
+
+    /// Record how a run ended whose request is settled.
+    async fn close_run(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        status: &str,
+        at: &mut Progress,
+    ) {
+        at.stats.status = status.to_string();
+        at.stats.finished_at = Some(Timestamp::now());
+        let (storage, stats) = (self.storage.as_ref(), &at.stats);
+        persist_with_retry(&format!("{status} dream run stats"), session_id, || {
+            save_run_stats(storage, ctx, stats)
         })
         .await;
-        drop(run);
-        report.completed = true;
-        report.embedding_pending = checkpoint.embedding_pending;
-        report.stats = Some(stats);
-        Ok(report)
     }
 
     /// Record a run that ended in `error`: the failed run record, the
     /// checkpoint reached (when the run got that far), the failed request and
-    /// a retry request. Returns the error to propagate.
+    /// a retry request. Returns the error to propagate. A run that lost its
+    /// lease only has its own record to write.
     async fn fail_run(
         &self,
         ctx: &TenantContext,
@@ -811,6 +913,9 @@ where
             save_run_stats(storage, ctx, stats)
         })
         .await;
+        if error.is::<LostLease>() {
+            return error;
+        }
         if let Some(checkpoint) = checkpoint {
             persist_with_retry("dream checkpoint", session_id, || {
                 save_checkpoint(storage, ctx, session_id, checkpoint)
@@ -970,9 +1075,7 @@ where
         let mut deep = Vec::new();
         let mut local = Vec::new();
         for id in sessions {
-            if pacing::enabled()
-                && pacing::deep(load_checkpoint(self.storage.as_ref(), ctx, id).await?.phase)
-            {
+            if pacing::enabled() && self.is_deep(ctx, id).await {
                 deep.push(id);
             } else {
                 local.push(id);
@@ -1007,6 +1110,22 @@ where
             });
         }
         Ok(reports)
+    }
+
+    /// Whether the long phases of a session are next. One whose checkpoint
+    /// cannot be read is taken now: its own run meets the error and reports it,
+    /// and the other sessions go on.
+    async fn is_deep(&self, ctx: &TenantContext, session_id: Uuid) -> bool {
+        match load_checkpoint(self.storage.as_ref(), ctx, session_id).await {
+            Ok(checkpoint) => pacing::deep(checkpoint.phase),
+            Err(error) => {
+                tracing::warn!(
+                    %session_id, error = %format!("{error:#}"),
+                    "could not read a dream checkpoint before its run"
+                );
+                false
+            }
+        }
     }
 
     /// Waiting sessions whose last run failed.
@@ -3217,6 +3336,123 @@ mod tests {
             runs.iter().any(|run| run.status == "failed"),
             "the failed run left no record: {runs:?}"
         );
+    }
+
+    /// A checkpoint only says how far an earlier run got. One that does not
+    /// decode restarts its session, and holds up neither the poll nor the
+    /// catch-up scan for the others.
+    #[tokio::test]
+    async fn an_undecodable_checkpoint_restarts_its_session_alone() {
+        let storage = Arc::new(MockStorage::default());
+        let ctx = ctx();
+        let sessions = [Uuid::new_v4(), Uuid::new_v4()];
+        for session in sessions {
+            let turn = source_turn(&ctx, session, "s1:1", "Adelaide met Paris.");
+            storage.entity_put(&ctx, &turn).await.unwrap();
+        }
+        let db = storage.as_ref();
+        save_checkpoint(db, &ctx, sessions[0], &DreamCheckpoint::default())
+            .await
+            .unwrap();
+        let mut rows = storage.entities.lock().await;
+        let id = checkpoint_entity_id(sessions[0]);
+        let broken = rows.iter_mut().find(|row| row.entity_id == id).unwrap();
+        broken.properties = serde_json::json!({"phase": "a phase of another build"});
+        drop(rows);
+        let runner = FakeRunner {
+            calls: Default::default(),
+            fail_once: false.into(),
+        };
+        let mut worker = DreamWorker::new(storage.clone(), runner, "owner");
+
+        let found = worker.enqueue_missing(&ctx).await.unwrap();
+        assert_eq!(found.enqueued, 2);
+        let reports = pacing::scheduled(0, worker.run_pending(&ctx)).await;
+        let reports = reports.unwrap();
+
+        assert_eq!(reports.len(), 2);
+        assert!(reports.iter().all(|r| r.error.is_none()), "{reports:?}");
+        for session in sessions {
+            let reached = load_checkpoint(db, &ctx, session).await.unwrap();
+            assert_eq!(reached.phase, DreamPhase::Spatial);
+        }
+    }
+
+    /// Whatever fails after the claim ends the run: its record says "failed"
+    /// and its request waits for the next try. A checkpoint that could not be
+    /// stored left the run "running" and the request leased.
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_that_cannot_be_stored_ends_the_run() {
+        let storage = Arc::new(MockStorage::default());
+        let ctx = ctx();
+        let session = Uuid::new_v4();
+        storage
+            .consolidation_request_upsert(&ctx, session)
+            .await
+            .unwrap();
+        *storage.force_entity_put_error.lock().await =
+            Some((DREAM_CHECKPOINT_TYPE.to_string(), "write refused".into()));
+        let runner = FakeRunner {
+            calls: Default::default(),
+            fail_once: false.into(),
+        };
+        let worker = DreamWorker::new(storage.clone(), runner, "owner");
+
+        let error = worker.run_session(&ctx, session).await.unwrap_err();
+
+        assert!(format!("{error:#}").contains("write refused"), "{error:#}");
+        let runs = list_run_stats(storage.as_ref(), &ctx, 10).await.unwrap();
+        let states: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
+        assert_eq!(states, ["failed"]);
+        let request = storage.consolidation_request_get(&ctx, session).await;
+        let request = request.unwrap().unwrap();
+        assert_eq!(request.state, ConsolidationRequestState::Pending);
+        assert_eq!(request.lease_owner, None);
+    }
+
+    /// A run whose lease another worker took records only itself: the request
+    /// and the checkpoint are the other worker's now.
+    #[tokio::test]
+    async fn a_run_that_lost_its_lease_leaves_the_request_alone() {
+        struct Thief(Arc<MockStorage>);
+        impl DreamPhaseRunner for Thief {
+            fn ontology_version(&self) -> String {
+                "test-v1".into()
+            }
+            fn extractor_version(&self) -> String {
+                "fake-v1".into()
+            }
+            async fn run_phase(
+                &self,
+                _ctx: &TenantContext,
+                _session_id: Uuid,
+                _phase: DreamPhase,
+                _cursor: &[u8],
+                _budget: usize,
+            ) -> Result<PhaseOutcome> {
+                let mut requests = self.0.consolidation_requests.lock().await;
+                requests[0].lease_owner = Some("new-owner".into());
+                Ok(PhaseOutcome::completed(1))
+            }
+        }
+        let storage = Arc::new(MockStorage::default());
+        let ctx = ctx();
+        let session = Uuid::new_v4();
+        enqueue_dream(storage.as_ref(), &ctx, session)
+            .await
+            .unwrap();
+        let worker = DreamWorker::new(storage.clone(), Thief(storage.clone()), "owner");
+
+        let error = worker.run_session(&ctx, session).await.unwrap_err();
+
+        assert!(error.is::<LostLease>(), "{error:#}");
+        let request = storage.consolidation_request_get(&ctx, session).await;
+        let request = request.unwrap().unwrap();
+        assert_eq!(request.state, ConsolidationRequestState::Leased);
+        assert_eq!(request.lease_owner.as_deref(), Some("new-owner"));
+        assert_eq!(request.generation, Some(1), "it was queued again");
+        let runs = list_run_stats(storage.as_ref(), &ctx, 10).await.unwrap();
+        assert_eq!(runs[0].status, "failed");
     }
 
     /// A session the runner cannot read fails its run. It used to be read as
