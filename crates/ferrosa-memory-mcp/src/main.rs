@@ -245,8 +245,8 @@ struct ReconnectingStorage {
     /// Signalled when a connection error is detected, waking the reconnect loop.
     reconnect_signal: tokio::sync::Notify,
     probe_signal: tokio::sync::Notify,
-    /// Signalled each time the storage becomes ready to serve.
-    became_ready: tokio::sync::Notify,
+    /// Whether the storage is ready to serve, as of the last readiness probe.
+    ready: tokio::sync::watch::Sender<bool>,
     /// Signalled when a migration run fails, waking `migration_retry_loop`.
     migration_retry_signal: tokio::sync::Notify,
     /// Config needed to reconnect (stashed at creation time).
@@ -296,7 +296,7 @@ impl ReconnectingStorage {
             probe_sequence: AtomicU64::new(0),
             reconnect_signal: tokio::sync::Notify::new(),
             probe_signal: tokio::sync::Notify::new(),
-            became_ready: tokio::sync::Notify::new(),
+            ready: tokio::sync::watch::Sender::new(false),
             migration_retry_signal: tokio::sync::Notify::new(),
             cql_config: config,
             run_migrations_on_connect,
@@ -1831,6 +1831,21 @@ impl Storage for ReconnectingStorage {
 
     async fn entity_locator_complete(&self) -> anyhow::Result<bool> {
         delegate!(self, entity_locator_complete)
+    }
+
+    async fn entity_row_exists(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        delegate!(self, entity_row_exists, ctx, session_id, entity_id)
+    }
+
+    async fn unfinished_hard_forget_tenants(
+        &self,
+    ) -> anyhow::Result<std::collections::BTreeSet<Uuid>> {
+        delegate!(self, unfinished_hard_forget_tenants)
     }
 
     async fn entity_list_session(
@@ -3436,11 +3451,10 @@ async fn cql_readiness_probe_loop(storage: Arc<ReconnectingStorage>) {
                 "CQL readiness probe failed or timed out; /healthz/ready will report not ready"
             );
         }
-        match readiness_edge(&mut last_readiness, &storage.readiness()) {
-            Some(Ok(())) => {
-                tracing::info!("/healthz/ready is now ready");
-                storage.became_ready.notify_one();
-            }
+        let readiness = storage.readiness();
+        storage.ready.send_replace(readiness.is_ok());
+        match readiness_edge(&mut last_readiness, &readiness) {
+            Some(Ok(())) => tracing::info!("/healthz/ready is now ready"),
             Some(Err(reason)) => tracing::warn!(%reason, "/healthz/ready is now not ready"),
             None => {}
         }
@@ -4420,29 +4434,67 @@ async fn tenant_registry_loop(
     }
 }
 
-/// Once the storage is ready, delete what permanent forgets of earlier
-/// releases left in the note-share table, so an upgrade clears it without a
-/// command. One pass per process: forgets made by this release leave nothing.
-/// A failed pass is logged and runs again when the storage next becomes ready,
-/// or on the next start.
-async fn delete_shared_copies_of_forgotten_notes(storage: Arc<ReconnectingStorage>) {
-    loop {
-        storage.became_ready.notified().await;
-        match ferrosa_memory_core::shared_copies::sweep_forgotten_copies(
-            storage.as_ref(),
-            "shared-copy-sweep",
-        )
-        .await
-        {
-            Ok(swept) => {
-                tracing::debug!(?swept, "shared copies of forgotten notes checked");
-                return;
+/// Attempts at finishing permanent forgets each time the storage becomes ready.
+const FINISH_FORGETS_ATTEMPTS: u32 = 5;
+
+/// How long a failed attempt waits before the next one.
+const FINISH_FORGETS_RETRY: Duration = Duration::from_secs(60);
+
+/// Once the storage is ready, finish the permanent forgets that a crash
+/// interrupted and delete the note shares that forgets of earlier releases left
+/// behind ([`ferrosa_memory_core::forget::finish_permanent_forgets`]), so
+/// neither needs a command. One complete pass per process is enough: a forget
+/// made from now on finishes itself or reports that it did not.
+///
+/// A pass that fails is logged and tried again, as is one that finds a forget
+/// still held by its lease, once that lease has run out. After
+/// [`FINISH_FORGETS_ATTEMPTS`] the next loss and return of the storage, or the
+/// next start, tries again.
+async fn finish_permanent_forgets(
+    storage: Arc<impl Storage>,
+    mut ready: tokio::sync::watch::Receiver<bool>,
+) {
+    // The wait fails only when the storage is gone, and the process with it.
+    while ready.wait_for(|ready| *ready).await.is_ok() {
+        for attempt in 1..=FINISH_FORGETS_ATTEMPTS {
+            let now = jiff::Timestamp::now();
+            let pass = ferrosa_memory_core::forget::finish_permanent_forgets(
+                storage.as_ref(),
+                "finish-forgets",
+                now,
+            );
+            let wait = match pass.await {
+                Ok(None) => {
+                    tracing::debug!("interrupted forgets and shares of forgotten notes checked");
+                    return;
+                }
+                Ok(Some(held_until)) => {
+                    tracing::info!(
+                        attempt, %held_until,
+                        "a permanent forget may still be running; checking again after its lease"
+                    );
+                    held_until.duration_since(now).unsigned_abs()
+                }
+                Err(e) => {
+                    tracing::error!(
+                        attempt,
+                        attempts = FINISH_FORGETS_ATTEMPTS,
+                        error = %format!("{e:#}"),
+                        "permanent forgets are not all finished; text of forgotten notes may \
+                         still be stored"
+                    );
+                    FINISH_FORGETS_RETRY
+                }
+            };
+            if attempt < FINISH_FORGETS_ATTEMPTS {
+                tokio::time::sleep(wait).await;
             }
-            Err(e) => tracing::error!(
-                error = %format!("{e:#}"),
-                "shared copies of notes forgotten by an earlier release were not all deleted; \
-                 the next start or reconnect tries again"
-            ),
+        }
+        tracing::error!(
+            "permanent forgets are still not all finished; the next reconnect or start tries again"
+        );
+        if ready.wait_for(|ready| !*ready).await.is_err() {
+            return;
         }
     }
 }
@@ -4663,9 +4715,10 @@ async fn run() -> anyhow::Result<()> {
         "migration_retry_loop",
         migration_retry_loop(Arc::clone(&storage)),
     );
-    tokio::spawn(delete_shared_copies_of_forgotten_notes(Arc::clone(
-        &storage,
-    )));
+    tokio::spawn(finish_permanent_forgets(
+        Arc::clone(&storage),
+        storage.ready.subscribe(),
+    ));
     storage.reconnect_signal.notify_one();
 
     // Load dynamic type registry from the database (falls back to defaults).
@@ -6966,6 +7019,96 @@ enabled = false
         assert!(!reason.contains("CREATE TABLE"), "{reason}");
         assert!(reason.len() <= 400, "{} bytes", reason.len());
         assert!(reason.contains("first line"), "{reason}");
+    }
+
+    /// A leftover of an earlier forget: a share whose note the journal records
+    /// as permanently forgotten.
+    async fn storage_with_a_leftover_share() -> Arc<ferrosa_memory_core::storage::mock::MockStorage>
+    {
+        use ferrosa_memory_core::storage::mock::{MockNoteShare, MockStorage};
+        let storage = Arc::new(MockStorage::new());
+        let (tenant_id, note, now) = (Uuid::new_v4(), Uuid::new_v4(), jiff::Timestamp::now());
+        storage.note_shares.lock().await.insert(
+            Uuid::new_v4(),
+            MockNoteShare {
+                owner: Some(tenant_id),
+                note_id: Some(note),
+                entitlement_json: "private text".into(),
+            },
+        );
+        storage
+            .forget_journal
+            .lock()
+            .await
+            .push(ForgetJournalEntry {
+                tenant_id,
+                forget_id: Uuid::new_v4(),
+                target_ids: serde_json::json!([{
+                    "object_type": "entity", "object_id": note, "session_id": Uuid::new_v4(),
+                }])
+                .to_string(),
+                mode: "hard".into(),
+                step_states: "{}".into(),
+                status: "completed".into(),
+                reason: "r".into(),
+                actor: "tester".into(),
+                created_at: now,
+                updated_at: now,
+                lease_version: None,
+                lease_expires_at: None,
+            });
+        storage
+    }
+
+    /// A storage that is ready from the first probe on has no readiness edge to
+    /// wait for, and one failed read must not leave the text in place for the
+    /// life of the process.
+    #[tokio::test(start_paused = true)]
+    async fn permanent_forgets_are_finished_without_an_edge_and_after_a_failed_read() {
+        let storage = storage_with_a_leftover_share().await;
+        *storage.force_note_share_error.lock().await = Some("timed out".into());
+        let (_ready, is_ready) = tokio::sync::watch::channel(true);
+        let (finished, ()) = tokio::join!(
+            tokio::time::timeout(
+                FINISH_FORGETS_RETRY * 1000,
+                finish_permanent_forgets(Arc::clone(&storage), is_ready),
+            ),
+            async {
+                tokio::time::sleep(FINISH_FORGETS_RETRY / 2).await;
+                assert_eq!(storage.note_shares.lock().await.len(), 1);
+                *storage.force_note_share_error.lock().await = None;
+            }
+        );
+        finished.expect("the task ends once everything is finished");
+        assert!(storage.note_shares.lock().await.is_empty());
+    }
+
+    /// The attempts are bounded; after them the storage has to go and come back.
+    #[tokio::test(start_paused = true)]
+    async fn finishing_permanent_forgets_gives_up_until_the_storage_returns() {
+        let storage = storage_with_a_leftover_share().await;
+        *storage.force_note_share_error.lock().await = Some("timed out".into());
+        let (ready, is_ready) = tokio::sync::watch::channel(true);
+        let (finished, ()) = tokio::join!(
+            tokio::time::timeout(
+                FINISH_FORGETS_RETRY * 1000,
+                finish_permanent_forgets(Arc::clone(&storage), is_ready),
+            ),
+            async {
+                tokio::time::sleep(FINISH_FORGETS_RETRY * 100).await;
+                let attempts = storage
+                    .note_share_pages
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(attempts, FINISH_FORGETS_ATTEMPTS as usize);
+                *storage.force_note_share_error.lock().await = None;
+                ready.send_replace(false);
+                tokio::time::sleep(FINISH_FORGETS_RETRY).await;
+                assert_eq!(storage.note_shares.lock().await.len(), 1);
+                ready.send_replace(true);
+            }
+        );
+        finished.expect("the task ends once everything is finished");
+        assert!(storage.note_shares.lock().await.is_empty());
     }
 
     /// Readiness changes are logged on the edge, not on every probe tick.

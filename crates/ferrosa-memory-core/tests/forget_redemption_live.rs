@@ -296,6 +296,197 @@ mod needs_cluster {
         assert_eq!(third, swept(0, 0));
     }
 
+    fn note_in(ctx: &TenantContext, session_id: Uuid) -> EntityEntry {
+        EntityEntry {
+            tenant_id: ctx.tenant_id,
+            entity_id: Uuid::new_v4(),
+            session_id,
+            entity_name: "a note".into(),
+            entity_type: "fact".into(),
+            context_snippet: "still stored text".into(),
+            confidence: 1.0,
+            created_at: jiff::Timestamp::now(),
+            ..Default::default()
+        }
+    }
+
+    /// Run `cql` in the test keyspace, `{ks}` standing for its name.
+    async fn run(
+        storage: &CqlStorage,
+        keyspace: &str,
+        cql: &str,
+        values: impl scylla::serialize::row::SerializeRow,
+    ) -> usize {
+        storage
+            .session()
+            .query_unpaged(cql.replace("{ks}", keyspace), values)
+            .await
+            .expect(cql)
+            .rows_or_empty()
+            .len()
+    }
+
+    async fn share_note(storage: &CqlStorage, keyspace: &str, owner: Uuid, note: Uuid) -> Uuid {
+        let share_id = Uuid::new_v4();
+        run(
+            storage,
+            keyspace,
+            "INSERT INTO {ks}.note_share_entitlements \
+             (share_id, owner_account_id, note_id, recipient_account_id, entitlement_json, \
+              revoked) VALUES (?, ?, ?, ?, 'private text', false)",
+            (share_id, owner, note, Uuid::new_v4()),
+        )
+        .await;
+        share_id
+    }
+
+    async fn share_is_stored(storage: &CqlStorage, keyspace: &str, share_id: Uuid) -> bool {
+        let query = "SELECT share_id FROM {ks}.note_share_entitlements WHERE share_id = ?";
+        run(storage, keyspace, query, (share_id,)).await == 1
+    }
+
+    async fn journal_forget(
+        storage: &CqlStorage,
+        ctx: &TenantContext,
+        (note, session_id): (Uuid, Uuid),
+        mode: &str,
+        status: &str,
+    ) {
+        let at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(5);
+        let journal = ferrosa_memory_core::types::ForgetJournalEntry {
+            tenant_id: ctx.tenant_id,
+            forget_id: Uuid::new_v4(),
+            target_ids: serde_json::json!([{
+                "object_type": "entity", "object_id": note, "session_id": session_id,
+            }])
+            .to_string(),
+            mode: mode.into(),
+            step_states: "{}".into(),
+            status: status.into(),
+            reason: "live".into(),
+            actor: "tester".into(),
+            created_at: at,
+            updated_at: at,
+            lease_version: None,
+            lease_expires_at: None,
+        };
+        let written = storage.forget_journal_insert_if_absent(ctx, &journal).await;
+        assert!(written.expect("record the forget"));
+    }
+
+    /// A note row with a required column missing cannot be read as an entity, but
+    /// the note is still stored: the sweep keeps its share. A row recreated by a
+    /// state update that lost to the delete holds no note, and does not.
+    #[tokio::test]
+    async fn the_sweep_keeps_the_share_of_a_damaged_note_but_not_of_an_empty_row() {
+        use ferrosa_memory_core::shared_copies::sweep_forgotten_copies;
+        let keyspace = "forget_damaged_note_live";
+        let storage = bare_storage(&cluster(), keyspace).await;
+        ferrosa_memory_core::item_locator::backfill(storage.session(), keyspace)
+            .await
+            .expect("backfill the locator");
+        let ctx = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "stdio".into(),
+        };
+        let session_id = Uuid::new_v4();
+        for column in ["entity_name", "entity_type", "context_snippet"] {
+            let note = note_in(&ctx, session_id);
+            let key = (ctx.tenant_id, session_id, note.entity_id);
+            storage.entity_put(&ctx, &note).await.expect("store a note");
+            let share = share_note(&storage, keyspace, ctx.tenant_id, note.entity_id).await;
+            // Retracted and restored: a completed journal, no retraction record.
+            let target = (note.entity_id, session_id);
+            journal_forget(&storage, &ctx, target, "retract", "completed").await;
+            let damage = format!(
+                "DELETE {column} FROM {{ks}}.entity_store \
+                 WHERE tenant_id = ? AND session_id = ? AND entity_id = ?"
+            );
+            run(&storage, keyspace, &damage, key).await;
+            sweep_forgotten_copies(&storage, "test")
+                .await
+                .expect("sweep");
+            assert!(
+                share_is_stored(&storage, keyspace, share).await,
+                "without {column}"
+            );
+
+            let deleted = storage
+                .entity_delete(&ctx, session_id, note.entity_id)
+                .await;
+            assert!(deleted.expect("delete the note"), "without {column}");
+            let late = "UPDATE {ks}.entity_store SET state = 'active' \
+                        WHERE tenant_id = ? AND session_id = ? AND entity_id = ?";
+            run(&storage, keyspace, late, key).await;
+            let row = "SELECT entity_id FROM {ks}.entity_store \
+                       WHERE tenant_id = ? AND session_id = ? AND entity_id = ?";
+            assert_eq!(run(&storage, keyspace, row, key).await, 1);
+            sweep_forgotten_copies(&storage, "test")
+                .await
+                .expect("sweep");
+            assert!(!share_is_stored(&storage, keyspace, share).await);
+        }
+    }
+
+    /// An interrupted hard forget names a session its note has since left. While
+    /// the locator cannot say where the note is, nothing of it is deleted and the
+    /// forget stays open; once it can, the forget is closed and the note kept.
+    #[tokio::test]
+    async fn a_start_keeps_a_moved_note_whether_or_not_the_locator_knows_it() {
+        let keyspace = "forget_moved_note_live";
+        let storage = storage(&cluster(), keyspace).await;
+        let ctx = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "stdio".into(),
+        };
+        let note = note_in(&ctx, Uuid::new_v4());
+        storage.entity_put(&ctx, &note).await.expect("store a note");
+        let fact = ferrosa_memory_core::types::TemporalEvent {
+            tenant_id: ctx.tenant_id,
+            entity_id: note.entity_id,
+            event_time: jiff::Timestamp::now(),
+            event_id: Uuid::now_v7(),
+            fact_text: "a fact".into(),
+            supersedes_id: None,
+            valid_until: None,
+            source_session: note.session_id,
+            confidence: 1.0,
+        };
+        storage
+            .temporal_put(&ctx, &fact)
+            .await
+            .expect("store a fact");
+        let share = share_note(&storage, keyspace, ctx.tenant_id, note.entity_id).await;
+        // As a row from before migration 075: stored, but not located.
+        let unlocate = "DELETE FROM {ks}.item_locator WHERE tenant_id = ? AND item_id = ?";
+        run(
+            &storage,
+            keyspace,
+            unlocate,
+            (ctx.tenant_id, note.entity_id),
+        )
+        .await;
+        let target = (note.entity_id, Uuid::new_v4());
+        journal_forget(&storage, &ctx, target, "hard", "in_progress").await;
+
+        for located in [false, true] {
+            if located {
+                ferrosa_memory_core::item_locator::backfill(storage.session(), keyspace)
+                    .await
+                    .expect("backfill the locator");
+            }
+            let now = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+            let finished = forget::finish_permanent_forgets(&storage, "test", now).await;
+            assert_eq!(finished.is_ok(), located, "{finished:?}");
+            let open = storage.forget_journal_list_unfinished(&ctx).await;
+            assert_eq!(open.expect("read the journal").is_empty(), located);
+            assert_eq!(state(&storage, &ctx, &note).await, MemoryState::Active);
+            let fact = storage.temporal_get_current(&ctx, note.entity_id).await;
+            assert!(fact.expect("read the fact").is_some());
+            assert!(share_is_stored(&storage, keyspace, share).await);
+        }
+    }
+
     /// The journal lease is a conditional update on the `int` fencing token: a
     /// claim from the token the row holds wins, a second claim from the same
     /// token loses and changes nothing, and a claim on a missing row loses. The

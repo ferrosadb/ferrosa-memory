@@ -6370,11 +6370,9 @@ impl Storage for CqlStorage {
         session_id: Uuid,
         entity_id: Uuid,
     ) -> anyhow::Result<bool> {
-        let exists = self
-            .entity_get_by_id(ctx, session_id, entity_id)
-            .await?
-            .is_some();
-        if !exists {
+        // Not `entity_get_by_id`: it reports a damaged row as absent, and the text
+        // left in one would outlive the delete.
+        if !self.entity_row_exists(ctx, session_id, entity_id).await? {
             return Ok(false);
         }
         let query = format!(
@@ -6863,6 +6861,35 @@ impl Storage for CqlStorage {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Page { rows, next })
+    }
+
+    async fn unfinished_hard_forget_tenants(
+        &self,
+    ) -> anyhow::Result<std::collections::BTreeSet<Uuid>> {
+        let mut rows = self
+            .session
+            .query_iter(
+                format!(
+                    "SELECT tenant_id, mode, status FROM {}.forget_journal",
+                    self.keyspace
+                ),
+                (),
+            )
+            .await
+            .context("scanning forget_journal for unfinished forgets")?;
+        let col_map = build_col_map(rows.get_column_specs());
+        let mut tenants = std::collections::BTreeSet::new();
+        while let Some(row) = rows.next().await {
+            let row = row.context("scanning forget_journal for unfinished forgets")?;
+            // A row without a mode or status counts, so that recovery of its
+            // tenant reports it.
+            let mode: Option<String> = cql_get(&row, &col_map, "mode")?;
+            let status: Option<String> = cql_get(&row, &col_map, "status")?;
+            if status.as_deref() != Some("completed") && mode.as_deref() != Some("retract") {
+                tenants.insert(cql_get(&row, &col_map, "tenant_id")?);
+            }
+        }
+        Ok(tenants)
     }
 
     // --- Stored note shares ---
@@ -9456,6 +9483,49 @@ impl Storage for CqlStorage {
             }
         }
         Ok(())
+    }
+
+    async fn entity_row_exists(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        // Every column that holds the entity's text. No insert leaves them all
+        // unset; an update that lands after a delete can.
+        const TEXT: [&str; 6] = [
+            "entity_name",
+            "entity_type",
+            "context_snippet",
+            "description",
+            "tags",
+            "properties",
+        ];
+        let result = self
+            .session
+            .query_unpaged(
+                format!(
+                    "SELECT entity_id, {} FROM {}.entity_store \
+                     WHERE tenant_id = ? AND session_id = ? AND entity_id = ?",
+                    TEXT.join(", "),
+                    self.keyspace
+                ),
+                (ctx.tenant_id, session_id, entity_id),
+            )
+            .await
+            .with_context(|| format!("checking whether entity {entity_id} is stored"))?;
+        let col_map = build_col_map(result.col_specs());
+        let rows = result.rows_or_empty();
+        let Some(row) = rows.first() else {
+            return Ok(false);
+        };
+        checked_entity_row_id(row, &col_map, entity_id)?;
+        for column in TEXT {
+            if cql_get::<Option<String>>(row, &col_map, column)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn entity_locator_complete(&self) -> anyhow::Result<bool> {
