@@ -325,3 +325,29 @@ async fn a_restore_never_puts_back_the_score_that_hides_an_entry() {
     f.restore(entry).await;
     assert_eq!(f.scores(entry).await, (0.0, 0.0));
 }
+
+/// Consolidation prunes the rows of entries that score low, as a forgotten one
+/// and its dependents do. The scores are recorded, so a restore still knows.
+#[tokio::test]
+async fn a_restore_puts_back_scores_that_consolidation_pruned() {
+    let f = Fixture::new();
+    let entry = f.entry("Valve", 0.4, 0.7).await;
+    let dependent = f.entry("Pump", 0.25, 0.5).await;
+    let plain = f.entry("Hose", 0.0, 0.0).await;
+    for id in [dependent, plain] {
+        f.depends_on(id, entry).await;
+    }
+    f.forget(&[entry]).await;
+    for id in [entry, dependent, plain] {
+        f.store.warmth_delete(&f.ctx, id).await.unwrap();
+    }
+
+    assert!(f.restore(entry).await);
+    let reputation = async |id| {
+        let row = f.store.warmth_get(&f.ctx, id).await.unwrap();
+        row.map(|row| row.reputation)
+    };
+    assert_eq!(reputation(entry).await, Some(0.4));
+    assert_eq!(reputation(dependent).await, Some(0.25));
+    assert_eq!(reputation(plain).await, None, "no row, no score");
+}

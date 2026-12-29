@@ -7,7 +7,9 @@
 //! What the scores were is recorded in the forget's journal before anything is
 //! lowered. A restore puts a score back only where it still is what the forget
 //! left, so a change made since then stands, and keeps an entry lowered while
-//! something else it links to is still forgotten.
+//! something else it links to is still forgotten. Consolidation removes the rows
+//! of entries that score low, which these do, so a score that is not there
+//! counts as what the forget left.
 //!
 //! Releases before this module lowered the scores and recorded nothing, and
 //! their restores left them. Those scores come back neutral: what they were is
@@ -127,13 +129,20 @@ pub(super) async fn lower(
     let Some(prior) = &target.prior_authority else {
         return Ok(());
     };
-    set_scores(storage, ctx, target.object_id, target.session_id, |row| {
-        row.reputation = FORGOTTEN;
-        row.pagerank = 0.0;
-    })
+    set_scores(
+        storage,
+        ctx,
+        target.object_id,
+        target.session_id,
+        0.0,
+        |row| {
+            row.reputation = FORGOTTEN;
+            row.pagerank = 0.0;
+        },
+    )
     .await?;
     for dependent in &prior.dependents {
-        set_scores(storage, ctx, dependent.id, target.session_id, |row| {
+        set_scores(storage, ctx, dependent.id, target.session_id, 0.0, |row| {
             row.reputation = row.reputation.min(DEPENDENT);
         })
         .await?;
@@ -182,7 +191,7 @@ pub(super) async fn put_back(
     } else {
         prior.reputation
     };
-    set_scores(storage, ctx, entity_id, session_id, |row| {
+    set_scores(storage, ctx, entity_id, session_id, FORGOTTEN, |row| {
         if row.reputation == FORGOTTEN {
             row.reputation = own;
         }
@@ -193,7 +202,7 @@ pub(super) async fn put_back(
     .await?;
     for dependent in &prior.dependents {
         if !still_lowered.contains_key(&dependent.id) {
-            set_scores(storage, ctx, dependent.id, session_id, |row| {
+            set_scores(storage, ctx, dependent.id, session_id, DEPENDENT, |row| {
                 if row.reputation == DEPENDENT {
                     row.reputation = dependent.reputation;
                 }
@@ -315,32 +324,34 @@ async fn scores(
 }
 
 /// Change an entry's scores and nothing else of its row. Writes only if they
-/// changed; an entry without a row gets one in `session_id`.
+/// changed; an entry without a row is changed from the reputation `absent`, and
+/// gets a row in `session_id` unless its scores are then what no row means.
 async fn set_scores(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     entity_id: Uuid,
     session_id: Uuid,
+    absent: f64,
     change: impl FnOnce(&mut WarmthEntry),
 ) -> anyhow::Result<()> {
     let now = jiff::Timestamp::now();
-    let mut row = storage
-        .warmth_get(ctx, entity_id)
-        .await?
-        .unwrap_or(WarmthEntry {
-            tenant_id: ctx.tenant_id,
-            entity_id,
-            session_id,
-            warmth: 0.0,
-            pagerank: 0.0,
-            reputation: 0.0,
-            last_accessed_at: now,
-            access_count: 0,
-            decay_zone: DecayZone::Knowledge,
-            updated_at: now,
-            decayed_at: None,
-        });
-    let before = (row.reputation, row.pagerank);
+    let stored = storage.warmth_get(ctx, entity_id).await?;
+    let before = stored
+        .as_ref()
+        .map_or((0.0, 0.0), |row| (row.reputation, row.pagerank));
+    let mut row = stored.unwrap_or(WarmthEntry {
+        tenant_id: ctx.tenant_id,
+        entity_id,
+        session_id,
+        warmth: 0.0,
+        pagerank: 0.0,
+        reputation: absent,
+        last_accessed_at: now,
+        access_count: 0,
+        decay_zone: DecayZone::Knowledge,
+        updated_at: now,
+        decayed_at: None,
+    });
     change(&mut row);
     if (row.reputation, row.pagerank) == before {
         return Ok(());
