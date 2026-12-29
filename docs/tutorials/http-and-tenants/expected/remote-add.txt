@@ -1,0 +1,1 @@
+Added remote 'local' (http://127.0.0.1:8765/mcp), id remote:127.0.0.1:8765/mcp.

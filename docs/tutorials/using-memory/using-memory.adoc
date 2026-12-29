@@ -1,0 +1,533 @@
+= Store, find, connect and forget
+:page-id: using-memory
+:requires: http-and-tenants
+
+This page shows what an agent can do with Ferrosa Memory. An agent calls
+_tools_. Here you call the same tools yourself with `fmem call`, and see what the
+agent sees.
+
+You need the server and the login from
+xref:../http-and-tenants/http-and-tenants.adoc[Use memory from a terminal and from
+several agents]. Start the server in a second terminal:
+
+[source,bash,role=long-running,terminal=server]
+----
+include::steps.sh[tag=start]
+----
+
+In the first terminal, wait until it is ready and make it the default. On this page, `...`
+stands for lines that are left out. The first line of each answer is one of them. It names the
+server that was asked.
+
+[source,bash]
+----
+include::steps.sh[tag=ready]
+----
+
+.You should see
+[.output]
+----
+include::expected/ready.txt[]
+----
+
+== When an agent uses memory
+
+The server tells each agent when to use its tools. A good session looks like this:
+
+[cols="1,1,3"]
+|===
+| When | Tool | Why
+
+| A session starts
+| `check`, `task_current`
+| Reminders for this work, and the task that was open
+
+| Before reading files
+| `search`
+| Somebody may have found the answer already
+
+| A hit is a title, or part of a text
+| `get`, `context`
+| Read the whole entry, or what was said around it
+
+| Something new is learned
+| `ingest`
+| A decision, a fact, a preference or a fix
+
+| Two entries belong together
+| `edge`
+| Search can follow the link later
+
+| After a search
+| `feedback`
+| Useful results rank higher next time in the same folder
+
+| Something is wrong or private
+| `forget`
+| Take it out of memory
+|===
+
+Agents follow this better if you also write it in the instruction file of
+your project, `CLAUDE.md` or `AGENTS.md`. For example: "Search memory before
+you read files. Store each decision, with its reason."
+
+== Store
+
+An entry has a type, a name and a text. You choose the type. Common ones are
+`project`, `decision`, `fact`, `rule` and `bug`.
+
+[source,bash]
+----
+include::steps.sh[tag=store]
+----
+
+.You should see
+[.output]
+----
+include::expected/store.txt[]
+----
+
+The lines left out are advice to the agent. Store one more:
+
+[source,bash]
+----
+include::steps.sh[tag=store-rule]
+----
+
+.You should see
+[.output]
+----
+include::expected/store-rule.txt[]
+----
+
+To correct an entry, store it again with exactly the same type and name. The new
+text replaces the old one, and the id stays the same:
+
+[source,bash]
+----
+include::steps.sh[tag=replace]
+----
+
+.You should see
+[.output]
+----
+include::expected/replace.txt[]
+----
+
+What to store: decisions and their reasons, facts that took time to find,
+preferences, and the cause of a bug. What not to store: passwords, and whole files that
+are in your repository anyway.
+
+== Find
+
+Ask in your own words:
+
+[source,bash]
+----
+include::steps.sh[tag=search]
+----
+
+.You should see
+[.output]
+----
+include::expected/search.txt[]
+----
+
+A spelling mistake does not stop the search, as long as one word is right:
+
+[source,bash]
+----
+include::steps.sh[tag=search-typo]
+----
+
+.You should see
+[.output]
+----
+include::expected/search-typo.txt[]
+----
+
+This installation matches words, sounds and links. To match by meaning as well, for example
+to find "release day" when you search for "shipping schedule", add a model. See
+xref:../configuration/configuration.adoc[Configure Ferrosa Memory].
+
+The next steps need the ids of the two entries. These lines read them from the JSON
+form of the search result:
+
+[source,bash]
+----
+include::steps.sh[tag=ids]
+----
+
+Read one entry in full:
+
+[source,bash]
+----
+include::steps.sh[tag=get]
+----
+
+.You should see
+[.output]
+----
+include::expected/get.txt[]
+----
+
+Or list all entries of one type:
+
+[source,bash]
+----
+include::steps.sh[tag=list]
+----
+
+.You should see
+[.output]
+----
+include::expected/list.txt[]
+----
+
+== Connect
+
+A link has a direction and a type. This one says that the checkout service depends on the
+rule about refunds:
+
+[source,bash]
+----
+include::steps.sh[tag=edge]
+----
+
+.You should see
+[.output]
+----
+include::expected/edge.txt[]
+----
+
+Common types are `depends_on`, `contains`, `part_of`, `implements`, `uses` and `related_to`.
+
+Search follows links. The words "card payments" are only in the text of the checkout
+service, but the result now has the rule as well:
+
+[source,bash]
+----
+include::steps.sh[tag=follow]
+----
+
+.You should see
+[.output]
+----
+include::expected/follow.txt[]
+----
+
+`--fts` searches the text of the entries, and `--dl` follows the links of
+what that finds. Without options the server uses all its ways of searching.
+
+Tags are for your own filters. Add some to an entry:
+
+[source,bash]
+----
+include::steps.sh[tag=update]
+----
+
+.You should see
+[.output]
+----
+include::expected/update.txt[]
+----
+
+== Say which results were good
+
+`feedback` rates the results of the last search, in order. `1` is good, `-1` is bad
+and `"-"` means you cannot tell. Ratings count for searches from the same folder.
+
+[source,bash]
+----
+include::steps.sh[tag=feedback]
+----
+
+.You should see
+[.output]
+----
+include::expected/feedback.txt[]
+----
+
+== Facts that end
+
+`set_foresight` stores a fact with an end date. After that date search does
+not return it any more. Such facts have no weight in search until you give them one:
+
+[source,bash]
+----
+include::steps.sh[tag=foresight-on]
+----
+
+.You should see
+[.output]
+----
+include::expected/foresight-on.txt[]
+----
+
+Store two facts. The second one ended long ago:
+
+[source,bash]
+----
+include::steps.sh[tag=foresight]
+----
+
+.You should see
+[.output]
+----
+include::expected/foresight.txt[]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=foresight-search]
+----
+
+.You should see only the fact that is still true
+[.output]
+----
+include::expected/foresight-search.txt[]
+----
+
+== Tasks
+
+Tasks tell the next session what this one was doing. An agent opens a task when
+it starts work:
+
+[source,bash]
+----
+include::steps.sh[tag=task-put]
+----
+
+.You should see
+[.output]
+----
+include::expected/task-put.txt[]
+----
+
+A new session asks for the open task:
+
+[source,bash]
+----
+include::steps.sh[tag=task-current]
+----
+
+.You should see
+[.output]
+----
+include::expected/task-current.txt[]
+----
+
+When the work is done:
+
+[source,bash]
+----
+include::steps.sh[tag=task-done]
+----
+
+.You should see
+[.output]
+----
+include::expected/task-done.txt[]
+----
+
+`completed_without_resume_candidate` means that no other task was waiting.
+
+== Reminders
+
+`intend` stores a reminder with a trigger. This one belongs to work on the repository
+`checkout` that mentions signing keys:
+
+[source,bash]
+----
+include::steps.sh[tag=intend]
+----
+
+.You should see
+[.output]
+----
+include::expected/intend.txt[]
+----
+
+`check` compares what the agent is about to do with the reminders:
+
+[source,bash]
+----
+include::steps.sh[tag=check]
+----
+
+.You should see
+[.output]
+----
+include::expected/check.txt[]
+----
+
+The reminder comes back at every `check` until it is marked as done:
+
+[source,bash]
+----
+include::steps.sh[tag=intend-done]
+----
+
+.You should see
+[.output]
+----
+include::expected/intend-done.txt[]
+----
+
+== Conversations
+
+An agent can store part of a conversation, so that its words are not lost when the
+session is shortened or ends:
+
+[source,bash]
+----
+include::steps.sh[tag=conversation]
+----
+
+.You should see
+[.output]
+----
+include::expected/conversation.txt[]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=conversation-search]
+----
+
+.You should see
+[.output]
+----
+include::expected/conversation-search.txt[]
+----
+
+A long conversation is stored in several parts. `context` reads the part that was found, with
+the parts before and after it:
+
+[source,bash]
+----
+include::steps.sh[tag=context]
+----
+
+.You should see
+[.output]
+----
+include::expected/context.txt[]
+----
+
+== Forget
+
+Forgetting takes two steps, so that nothing is removed by accident. The first step only
+proposes. It removes nothing:
+
+[source,bash]
+----
+include::steps.sh[tag=forget-propose]
+----
+
+.You should see the entries that match
+[.output]
+----
+include::expected/forget-propose.txt[]
+----
+
+An agent has to show you this list and ask. The second step needs the token from the
+first, and the ids that you chose. The token is valid for ten minutes:
+
+[source,bash]
+----
+include::steps.sh[tag=forget-confirm]
+----
+
+.You should see
+[.output]
+----
+include::expected/forget-confirm.txt[]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=forgotten]
+----
+
+.You should see
+[.output]
+----
+include::expected/forgotten.txt[]
+----
+
+The entry is hidden, not deleted. For seven days you can bring it back:
+
+[source,bash]
+----
+include::steps.sh[tag=restore]
+----
+
+.You should see
+[.output]
+----
+include::expected/restore.txt[]
+----
+
+The line left out in the entry holds its rating from before.
+
+To delete an entry at once and for good, add `--arg mode=hard` to the second step.
+
+== Limits of this version
+
+* After `restore`, search still leaves the entry out. `get` and `list` show it.
+* Two entries of the same type need clearly different names. With names that sound nearly
+the same, such as "backup window" and "backup windows", the server can answer `Updated` and
+keep the old text, or fail with an error. Look at the entry with `fmem get` if you are not sure.
+* All sessions of a tenant share the entries of the types `code_symbol`, `concept`, `decision`,
+`org`, `pattern`, `person`, `place`, `skill` and `tag`. Search does not follow a link _to_ an entry of these types from an entry
+of another type, and after such a link `forget` can fail to find the shared entry. Links
+between the other types, as on this page, do not have this problem.
+* `entities_update` ignores a field that it does not know. The text of an entry is the field
+`context_snippet`.
+
+== How much is stored
+
+[source,bash]
+----
+include::steps.sh[tag=stats]
+----
+
+.You should see
+[.output]
+----
+include::expected/stats.txt[]
+----
+
+== All tools
+
+An agent gets this short list of tools when it connects. Arguments in bold are
+required.
+
+include::generated/default-tools.adoc[]
+
+The server has more tools than that. An agent finds them with
+`all_tools` and can then call them like the others:
+
+[source,bash]
+----
+include::steps.sh[tag=all-tools]
+----
+
+.You should see
+[.output]
+----
+include::expected/all-tools.txt[]
+----
+
+These are all of the others:
+
+include::generated/more-tools.adoc[]
+
+Press Ctrl+C in the second terminal to stop the server. `curl` then ends with the error
+code 7, because nothing answers:
+
+[source,bash,stops=server,expect-exit=7]
+----
+include::steps.sh[tag=stopped]
+----

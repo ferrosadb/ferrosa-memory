@@ -1,0 +1,9 @@
+...
+leg fanout (candidates per source):
+  entity_phonetic       1  weight 1
+
+1 result(s):
+   1. [entity  ] 0.462  cbad56f7-5657-40db-b924-b34802500097
+      release day
+
+fmem get <id> prints an item in full.

@@ -1,0 +1,9 @@
+...
+leg fanout (candidates per source):
+  entity_store_fallback       1  weight 1.5
+
+1 result(s):
+   1. [entity  ] 0.230  b685b1b9-538d-45cf-8e79-e97df3e41d23
+      The checkout service takes card payments. It is written in Go.
+
+fmem get <id> prints an item in full.

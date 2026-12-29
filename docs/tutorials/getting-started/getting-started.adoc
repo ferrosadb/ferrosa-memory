@@ -1,0 +1,250 @@
+= Give your coding agent a memory
+:page-id: getting-started
+
+A coding agent forgets everything when a session ends. Ferrosa Memory is a
+server that keeps what the agent learns, such as decisions, facts and how things
+are connected, and finds it again in the next session. The agent talks to it over the
+https://modelcontextprotocol.io[Model Context Protocol] (MCP), which Claude Code,
+Codex and many other tools support.
+
+This page installs everything on one computer:
+
+. the Ferrosa database, which stores the memories
+. Ferrosa Memory, which your agent starts when it needs it
+. the connection between your agent and Ferrosa Memory
+
+You need macOS on Apple silicon or Linux, `curl`, and Python 3 for the test near
+the end. You need no account and no API key. Everything stays on your computer.
+
+== 1. Install the database
+
+[source,bash]
+----
+include::steps.sh[tag=database]
+----
+
+This installs the latest stable release under `~/.ferrosa` and starts it as a
+service of your user account, so it also runs after a restart. The option
+`--no-password` keeps the default login, `ferrosa_admin` with the password
+`ferrosa_admin`, which Ferrosa Memory is set up to use. The database accepts
+connections from this computer only.
+
+Wait until it is ready:
+
+[source,bash]
+----
+include::steps.sh[tag=database-ready]
+----
+
+.You should see
+[.output]
+----
+include::expected/database-ready.txt[]
+----
+
+Do you already run a Ferrosa database? Skip this step. The next one shows where to
+enter its address. The
+https://github.com/ferrosadb/ferrosa[database repository] explains the other
+ways to install it.
+
+== 2. Install Ferrosa Memory
+
+[source,bash]
+----
+include::steps.sh[tag=install]
+----
+
+The installer checks the download against its published checksum and puts two
+programs in `~/.ferrosa-memory/bin`:
+
+* `ferrosa-memory-mcp` is the server. Your agent starts it.
+* `fmem` is the command you use to connect agents, check that memory works, and
+search it from a terminal.
+
+It then prints the next steps, which are the ones on this page. If your database
+runs on another computer, enter its address now as `contact_points` in
+`~/.ferrosa-memory/config/ferrosa-memory.toml`.
+
+Put the programs on your path. To keep this for new terminals, add the first line
+to your shell profile, which is `~/.zshrc` on macOS and usually `~/.bashrc` on
+Linux.
+
+[source,bash]
+----
+include::steps.sh[tag=path]
+----
+
+.You should see a version number
+[.output]
+----
+include::expected/path.txt[]
+----
+
+== 3. Check that it works
+
+[source,bash]
+----
+include::steps.sh[tag=doctor]
+----
+
+.You should see
+[.output]
+----
+include::expected/doctor.txt[]
+----
+
+`fmem doctor` starts the server the way an agent does and reads from the
+database. The first start also creates the tables, so it can take some seconds.
+If a line says `BROKEN`, the text beside it says what to do. All the
+answers are listed in xref:../operate/operate.adoc#doctor[Look after your installation].
+
+If you use Claude Code or Codex already, the output has one part for each of
+them. They say `BROKEN` until you have done the next step.
+
+== 4. Connect your agent
+
+=== Claude Code
+
+[source,bash]
+----
+include::steps.sh[tag=claude-code]
+----
+
+.You should see
+[.output]
+----
+include::expected/claude-code.txt[]
+----
+
+=== Codex
+
+[source,bash]
+----
+include::steps.sh[tag=codex]
+----
+
+.You should see
+[.output]
+----
+include::expected/codex.txt[]
+----
+
+The command adds one entry to the settings of the agent and leaves the rest of the
+file as it was. Without `--yes` it shows the change and asks first.
+
+*Restart the agent now.* An agent reads its list of servers only when it starts.
+Then check the connection:
+
+[source,bash]
+----
+include::steps.sh[tag=doctor-agents]
+----
+
+.You should see one part for each agent you connected
+[.output]
+----
+include::expected/doctor-agents.txt[]
+----
+
+The two lines marked `note` are about optional extras. You do not need them.
+
+== 5. Store something and find it in a new session
+
+In the agent, say:
+
+* _"Remember that the staging database listens on port 6543."_
+* Quit the agent, start it again, and ask: _"Which port does the staging database
+use?"_
+
+The agent calls the tool `ingest` for the first and `search` for the second.
+
+You can also do this without an agent. The following program reads the entry that
+you made for Claude Code, starts the server from it and sends it one tool call,
+as Claude Code does. Each run is a new session.
+
+[source,bash]
+----
+include::steps.sh[tag=client]
+----
+
+Store a fact:
+
+[source,bash]
+----
+include::steps.sh[tag=store]
+----
+
+.You should see an id and the word Created
+[.output]
+----
+include::expected/store.txt[]
+----
+
+Start a new session and ask a question in other words:
+
+[source,bash]
+----
+include::steps.sh[tag=find]
+----
+
+.You should see the same id and the fact
+[.output]
+----
+include::expected/find.txt[]
+----
+
+== 6. Connect another MCP client
+
+Any program that can start an MCP server over standard input and output can use
+Ferrosa Memory. It needs two things: the path of the server, and the environment
+variable `FERROSA_MEMORY_CONFIG` with the path of the configuration file. Use full
+paths, because most clients do not understand `~`.
+
+Many clients read a file in this form. Here it is `.mcp.json`, which
+Claude Code reads for one project folder:
+
+[source,bash]
+----
+include::steps.sh[tag=other-client]
+----
+
+.You should see the path of the new file
+[.output]
+----
+include::expected/other-client.txt[]
+----
+
+== Where things are
+
+[source,bash]
+----
+include::steps.sh[tag=files]
+----
+
+.You should see
+[.output]
+----
+include::expected/files.txt[]
+----
+
+`config/ferrosa-memory.toml`:: The settings: the database address and login, and
+the optional models.
+`config/ferrosa-memory.tenant-id`:: A random id that the server made on its first
+start. Your memories are stored under this id. *Keep this file.* With another id
+the server starts with an empty memory, although the old entries are still in the
+database.
+`logs/memory-mcp.log`:: What the server reports. Look here first when something is wrong.
+`share/`:: Example configuration files.
+
+The memories themselves are in the database, under `~/.ferrosa/data`.
+
+== What next
+
+* xref:../http-and-tenants/http-and-tenants.adoc[Use memory from a terminal and
+from several agents] runs one server for all of them.
+* xref:../using-memory/using-memory.adoc[Store, find, connect and forget] shows
+what an agent can do with memory.
+* xref:../configuration/configuration.adoc[Configure Ferrosa Memory] adds a
+local model, so that search also matches by meaning.
+* xref:../operate/operate.adoc[Look after your installation] covers upgrades,
+backups and removal.

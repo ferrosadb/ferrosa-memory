@@ -1,0 +1,15 @@
+...
+{
+  "errors": 0,
+  "not_found": 0,
+  "results": [
+    {
+      "entity_id": "b685b1b9-538d-45cf-8e79-e97df3e41d23",
+      "index": 0,
+      "status": "updated"
+    }
+  ],
+  "total": 1,
+  "unchanged": 0,
+  "updated": 1
+}

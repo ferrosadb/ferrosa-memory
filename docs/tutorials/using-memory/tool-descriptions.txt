@@ -1,0 +1,100 @@
+all_tools: List every tool, find some by a word, or get the full schema of some
+check: Return the reminders that match what you are about to do
+chunk_ctx: Read the parts of a document before and after a part that search found
+config: Read or change settings of the running server, such as the number of results
+context: Read what was said before and after a part of a conversation or document
+edge: Link two entries
+entities_update: Change fields of entries by id, such as the text (`context_snippet`) or the tags
+feedback: Rate the results of the last search
+find: Find entries by name only
+forget: Propose entries to forget, then forget the ones you confirm
+get: Read one item in full by its id
+ingest: Store an entry, or replace the one with the same type and name
+list: List entries by type or by the value of a field
+search: Search entries, conversations, documents, facts and skills together
+set_foresight: Store a fact that is true for a limited time
+stats: Count what is stored
+task_cancel: Close a task without finishing it
+task_current: Return the task that is open now, and what else is open
+task_done: Mark a task as finished
+task_focus: Move a task to the top, and remember the one it replaces
+task_get: Read one task
+task_list: List tasks, all or by status
+task_observe: Let a client report events, such as a change of topic, so that the open task can follow
+task_put: Create or change a task
+turn_chain: Read the turns of a stored conversation in order
+aliases: Give a tool another name with fixed arguments
+approvals: Record and read who approved a rule, a claim or an alias
+authority: Raise or lower how much search trusts certain entries
+chain: Find the shortest path of links between two entries
+claims: Store statements that need a review before they count
+consolidate: Ask the server to look for entries that belong together and link them
+ctx_ingest: Store part of a conversation
+ctx_search: Search stored conversations only
+ctx_window: Read the parts of a conversation around one part, by its segment id
+delete_session: Delete everything that was stored in the session of the server
+demote: Lower the state of an entry by one step: active, dormant, silent, unavailable
+derive: Return facts that rules derived from the links, with their origin
+derived_cache: List the derived facts that the server keeps ready
+describe: Return the version, the settings in use without passwords, and the health of the server
+done: Mark a reminder as done
+duplicates: Find entries with nearly the same text
+edges_add: Create several links
+edges_delete: Delete several links
+edges_update: Change several links
+enrich: Let a language model write descriptions for entries about code
+entities_delete: Delete entries by id, at once and for good
+evaluate: Try your own Datalog rules on the stored facts without storing a result
+explain: Show why a derived fact holds
+explore: Walk through the links from an entry
+fact: Store a dated fact about an entry
+feedback_record: Rate an item that came from another memory server
+fold: Find the summaries of finished sub-tasks that match a vector
+fold_append: Add a turn to the record of a sub-task
+fold_done: Close the record of a sub-task with a summary
+fold_start: Start a record of a sub-task
+history: Return the facts about an entry, newest first, or the one that is current
+importance: Compute how important an entry is from its age, use and past ratings
+ingest_batch: Store several entries
+ingest_conversation: Store a page of a conversation turn by turn
+ingest_many: Store several entries and the links between them
+intend: Store a reminder with a trigger
+intentions: List the reminders
+memo: Look up the stored result of an earlier model call
+memo_store: Store the result of a model call to use it again
+metrics: Count entries and links by kind
+migrations: Show the version of the database tables
+outcome: Report whether a search helped, to improve later ones
+plan: Read the plan of the session as a tree
+plan_update: Mark a step of the plan as finished or failed
+plan_write: Add a step to the plan
+pred_promote: Store the results of a rule permanently
+predict: Guess which entries will be needed next, from what was used together before
+promote: Raise the state of an entry by one step
+promote_scope: Move entries between your session and the memory shared by the tenant
+pull_commit: Store what a preview from another memory server offered
+pull_preview: Look at what another memory server offers before you store it
+recurse: Search several times, each time starting from what was found before
+remote_add: Register another memory server to exchange entries with
+remote_capabilities: Show what a registered server must support
+remote_detail: Show the settings of a registered server
+remote_explain_policy: Show why a registered server may or may not do something
+remote_health: Check the settings of a registered server without connecting to it
+remote_list: List the registered servers
+remote_remove: Switch a registered server off
+remote_update_policy: Add rules about what a registered server may do
+restore: Bring back an entry that was forgotten
+rules: Create, read, change and delete Datalog rules
+ruleset: Show the rules that are in force
+skill: Read the steps of one skill
+skill_ingest: Store a skill, which is a method with steps
+skill_verify: Check that a stored skill is linked correctly
+skills: Find skills that fit the task at hand
+snooze: Let a reminder come back later
+spread: Search outward from several entries along their links
+tag_parent: Put one tag below another
+teach_query_stream: Answer a question from another memory server
+trust_update: Raise or lower the trust in another memory server
+type_counts: Count entries by type and state
+upsert: Store an entry as given, without comparing it with others
+usage_mark: Report that an item from another memory server was used

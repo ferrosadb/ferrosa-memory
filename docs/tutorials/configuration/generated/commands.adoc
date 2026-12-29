@@ -1,0 +1,62 @@
+[cols="1,3"]
+|===
+| Command | What it does
+
+| `fmem status`
+| Show the memory systems configured on this host
+
+| `fmem doctor`
+| Check that memory works, and name what is broken when it does not
+
+| `fmem repair`
+| Find and fix problems in this host's memory systems, by risk class
+
+| `fmem harness setup`
+| Show what would change, ask, write it, and read it back
+
+| `fmem hook`
+| Run one agent lifecycle event, with the harness's payload on standard input
+
+| `fmem list`
+| List every memory server this host knows, default first
+
+| `fmem set default`
+| Make a memory server the default, by id or name
+
+| `fmem set name`
+| Give a memory server a human-readable name. An empty name clears it
+
+| `fmem get`
+| Fetch one item from the memory server by the id `fmem search` printed
+
+| `fmem config get`
+| Read a property
+
+| `fmem remote add`
+| Add a remote memory server by host or URL
+
+| `fmem remote set`
+| Set a remote server property
+
+| `fmem remote remove`
+| Remove a configured remote server
+
+| `fmem remote credential`
+| Store the HTTP Basic credential fmem sends to a remote
+
+| `fmem tools`
+| List every tool the memory server advertises, with its arguments
+
+| `fmem call`
+| Call any memory tool by name with JSON arguments
+
+| `fmem tune show`
+| Show effective server-wide search settings
+
+| `fmem tune set`
+| Persist settings, e.g. skill_min_relevance=60% skill_limit=2
+
+| `fmem search`
+| Run a memory search and show what each retrieval leg contributed
+
+|===

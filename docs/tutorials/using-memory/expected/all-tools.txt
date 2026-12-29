@@ -1,0 +1,6 @@
+...
+skill_ingest - Ingest a methodology into the global skill catalog.
+skills - Find methodologies relevant to your current task from the global skill catalog.
+skill - Fetch the structured steps for a named skill.
+tag_parent - Idempotently create a PARENT_TAG edge between two tags in the global taxonomy, resolving tags by name (creating them if missing).
+skill_verify - Verify a skill's graph neighborhood for ingest pipelines and audits.

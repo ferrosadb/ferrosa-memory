@@ -1,0 +1,9 @@
+/home/you/.ferrosa-memory:
+bin
+config
+logs
+share
+
+/home/you/.ferrosa-memory/config:
+ferrosa-memory.tenant-id
+ferrosa-memory.toml

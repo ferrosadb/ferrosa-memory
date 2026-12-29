@@ -1,0 +1,4 @@
+fmem: memory server http://127.0.0.1:8765/mcp (from --endpoint)
+leg fanout: not reported by the server
+
+0 result(s):

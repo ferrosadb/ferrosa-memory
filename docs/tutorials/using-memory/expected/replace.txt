@@ -1,0 +1,7 @@
+...
+{
+  "action": "Updated",
+  "entity_id": "1e98cd6c-9eb9-487d-ba27-2607b73a89a3",
+...
+  "similarity": 1.0
+}

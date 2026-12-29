@@ -1,0 +1,7 @@
+...
+1 tool(s) at http://127.0.0.1:8765/mcp
+  forget
+      args: acknowledge_high_impact, confirm, forget_token, limit, mode, query, reason, scope, selected_ids
+      Candidate-confirmed forgetting, in two phases
+
+Call one with: fmem call <tool> --arg name=value

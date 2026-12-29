@@ -1,0 +1,3 @@
+Removed MCP server ferrosa-memory from user config
+File modified: /home/you/.claude.json
+Removed global MCP server 'ferrosa-memory'.

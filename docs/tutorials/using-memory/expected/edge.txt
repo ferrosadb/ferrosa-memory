@@ -1,0 +1,8 @@
+...
+{
+  "created": true,
+  "dst_id": "1e98cd6c-9eb9-487d-ba27-2607b73a89a3",
+  "edge_type": "depends_on",
+  "src_id": "b685b1b9-538d-45cf-8e79-e97df3e41d23",
+  "weight": 1.0
+}

@@ -1,0 +1,8 @@
+Checking memory. This starts the server as your agent would, which can take up to 45 s.
+Neither Claude Code nor Codex is used under /home/you, so this checked the installed server itself.
+
+Memory server: ok
+  program   ok           /home/you/.ferrosa-memory/bin/ferrosa-memory-mcp
+  server    ok           started it: it answers, and so does its database
+
+Memory is working.

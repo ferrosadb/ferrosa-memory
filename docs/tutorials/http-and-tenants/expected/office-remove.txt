@@ -1,0 +1,3 @@
+Removed remote 'office' (https://memory.example.com/mcp).
+Memory servers (* = default):
+* remote:127.0.0.1:8765/mcp  local  remote      http://127.0.0.1:8765/mcp; credential stored

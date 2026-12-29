@@ -1,0 +1,14 @@
+...
+{
+...
+  "forgotten": [
+    {
+      "id": "1e98cd6c-9eb9-487d-ba27-2607b73a89a3",
+      "new_state": "unavailable",
+      "outcome": "retracted"
+    }
+  ],
+...
+  "restorable_until": "2027-01-05T08:16:28.364034215Z",
+  "skipped": []
+}

@@ -1,0 +1,105 @@
+[cols="1,3,2"]
+|===
+| Tool | What it does | Arguments
+
+| `all_tools`
+| List every tool, find some by a word, or get the full schema of some
+| `categories`, `cursor`, `detail`, `names`, `query`
+
+| `check`
+| Return the reminders that match what you are about to do
+| *`context`*, `repo`
+
+| `chunk_ctx`
+| Read the parts of a document before and after a part that search found
+| *`chunk_id`*, `max_tokens`, `next`, `prev`
+
+| `config`
+| Read or change settings of the running server, such as the number of results
+| `agent`, `agent_session_id`, `cwd`, `debug_stop`, `default_limit`, `external_session_id`, `persist`, `retrieval_limit`, `search`, `session_start`, `thread_id`, `workspace`
+
+| `context`
+| Read what was said before and after a part of a conversation or document
+| *`id`*, `max_tokens`, `next`, `prev`
+
+| `edge`
+| Link two entries
+| *`dst_entity_id`*, *`edge_type`*, *`src_entity_id`*, `metadata`, `weight`
+
+| `entities_update`
+| Change fields of entries by id, such as the text (`context_snippet`) or the tags
+| *`entities`*
+
+| `feedback`
+| Rate the results of the last search
+| `cwd`, `entity_ids`, `judge`, `query_id`, `reason`, `relevant`, `scores`
+
+| `find`
+| Find entries by name only
+| *`query`*, `embedding`, `k`, `strategy`
+
+| `forget`
+| Propose entries to forget, then forget the ones you confirm
+| `acknowledge_high_impact`, `confirm`, `forget_token`, `limit`, `mode`, `query`, `reason`, `scope`, `selected_ids`
+
+| `get`
+| Read one item in full by its id
+| *`id`*
+
+| `ingest`
+| Store an entry, or replace the one with the same type and name
+| *`content`*, *`entity_type`*, `embedding`, `entity_name`, `source_fold_id`
+
+| `list`
+| List entries by type or by the value of a field
+| `entity_type`, `filters`, `include_cross_session`, `limit`, `scope`
+
+| `search`
+| Search entries, conversations, documents, facts and skills together
+| *`query`*, `candidate_limit`, `chunk_expansion`, `chunk_max_tokens`, `chunk_next`, `chunk_prev`, `cwd`, `datalog_frontier`, `datalog_frontier_edge_limit`, `datalog_frontier_max_hops`, `datalog_frontier_min_confidence`, `datalog_frontier_seed_limit`, `embedding`, `fusion_profile`, `fusion_weights`, `include_cross_session`, `limit`, `memory_kinds`, `min_score`, `offset`, `query_decomposition`, `query_embed_variants`, `query_task`, `query_variant_limit`, `query_variants`, `rerank`, `rerank_candidates`, `scope`, `skill_limit`, `skill_min_relevance`, `workspace_cwd`
+
+| `set_foresight`
+| Store a fact that is true for a limited time
+| *`content`*, `valid_from`, `valid_until`
+
+| `stats`
+| Count what is stored
+| `scope`
+
+| `task_cancel`
+| Close a task without finishing it
+| *`task_id`*, `outcome_summary`
+
+| `task_current`
+| Return the task that is open now, and what else is open
+| none
+
+| `task_done`
+| Mark a task as finished
+| *`task_id`*, `outcome_summary`
+
+| `task_focus`
+| Move a task to the top, and remember the one it replaces
+| *`task_id`*, `reason`
+
+| `task_get`
+| Read one task
+| `alias`, `alias_scope`, `task_id`
+
+| `task_list`
+| List tasks, all or by status
+| `status`
+
+| `task_observe`
+| Let a client report events, such as a change of topic, so that the open task can follow
+| *`event_type`*, `payload`, `task_id`, `title`
+
+| `task_put`
+| Create or change a task
+| *`title`*, `alias`, `alias_scope`, `client_agent`, `description`, `external_session_id`, `focus`, `parent_task_id`, `priority`, `status`, `tags`, `task_id`, `thread_id`, `workspace`
+
+| `turn_chain`
+| Read the turns of a stored conversation in order
+| *`start_turn_id`*, `limit`
+
+|===

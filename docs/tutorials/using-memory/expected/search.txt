@@ -1,0 +1,9 @@
+...
+leg fanout (candidates per source):
+  entity_store_fallback       1  weight 1.5
+
+1 result(s):
+   1. [entity  ] 0.230  1e98cd6c-9eb9-487d-ba27-2607b73a89a3
+      Refunds above 500 euros need a second person.
+
+fmem get <id> prints an item in full.
