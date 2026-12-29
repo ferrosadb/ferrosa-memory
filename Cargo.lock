@@ -754,7 +754,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "ferrosa-memory-batch"
-version = "0.59.2"
+version = "0.60.0"
 dependencies = [
  "anyhow",
  "ferrosa-memory-core",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-memory-core"
-version = "0.59.2"
+version = "0.60.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-memory-eval"
-version = "0.59.2"
+version = "0.60.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosa-memory-mcp"
-version = "0.59.2"
+version = "0.60.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -879,7 +879,7 @@ checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "fmem-cli"
-version = "0.59.2"
+version = "0.60.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

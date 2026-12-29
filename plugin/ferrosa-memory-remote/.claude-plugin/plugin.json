@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "ferrosa-memory-remote",
-  "version": "0.59.2",
+  "version": "0.60.0",
   "displayName": "Ferrosa Memory (remote server)",
   "description": "Ferrosa Memory on a server you reach over HTTP: the ferrosa-memory MCP server at your server_url, the turn-recording hooks pointed at the same server, and the memory skills. Install this or ferrosa-memory, not both.",
   "author": {

@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ferrosa-memory-remote",
-  "version": "0.59.2",
+  "version": "0.60.0",
   "description": "Ferrosa Memory on a server you reach over HTTP: turn-recording hooks and the memory skills. Add the server itself to the harness as a Streamable HTTP MCP server.",
   "author": {
     "name": "Ferrosa",

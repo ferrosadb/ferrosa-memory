@@ -3,7 +3,7 @@ members = ["crates/ferrosa-memory-core", "crates/fmem-cli", "crates/ferrosa-memo
 resolver = "2"
 
 [workspace.package]
-version = "0.59.2"
+version = "0.60.0"
 edition = "2024"
 license = "Apache-2.0"
 # Nothing here goes to crates.io. Saying so lets a downstream cargo-deny with
