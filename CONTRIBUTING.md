@@ -16,18 +16,24 @@ Participation is conditioned on adherence to its terms.
 
 ### Prerequisites
 
-- Rust stable (current: see `rust-toolchain.toml` if present)
-- A POSIX-ish environment (Linux, macOS)
-- Optional: a running Ferrosa instance for integration tests
-  (`curl -fsSL https://www.ferrosa.ai/install.sh | bash` to get one locally)
+- macOS or Linux
+- [rustup](https://rustup.rs), which installs the toolchain that `rust-toolchain.toml` names
+- A C compiler, `cmake` and `perl`, because some dependencies are compiled from C
+- To use the server or run the tests that need a database: a Ferrosa database. The
+  [first tutorial](docs/tutorials/getting-started/getting-started.adoc) installs one.
 
 ### Building
 
 ```bash
 git clone https://github.com/ferrosadb/ferrosa-memory.git
 cd ferrosa-memory
-cargo build --workspace
+cargo build --release -p ferrosa-memory-mcp -p fmem-cli
+target/release/fmem --version
 ```
+
+To try your build with an agent, [install a release](README.md#install) first. Then put the
+path of `target/release/ferrosa-memory-mcp` in the settings of the agent. The configuration
+file can stay the same.
 
 ### Running the Test Suite
 
@@ -67,6 +73,29 @@ The same checks CI runs:
 4. `cargo nextest run --workspace --all-features` and
    `cargo nextest run --workspace --all-features --profile needs_loopback_net` — tests pass
 5. `cargo deny --all-features check advisories bans licenses sources` — dependency policy
+
+### Tutorials and the README
+
+`docs/tutorials/` holds one folder for each guide. A page contains no command of its own: it
+includes the commands from `steps.sh` and the output from `expected/`. The CI job `tutorials`
+installs this repository's build on a clean machine, runs every command and compares the
+output. [`scripts/docs/README.md`](scripts/docs/README.md) describes the format.
+
+After a change to a page, to `README.md` or to something they show:
+
+```bash
+python3 scripts/docs/doc_blocks.py lock docs/tutorials
+python3 scripts/docs/doc_blocks.py check docs/tutorials --readme README.md
+```
+
+To run the pages yourself, use a virtual machine that you can throw away. They install
+services and use the standard ports. `scripts/docs-support/prepare-checkout.sh` packs your
+build for them.
+
+Two tables are made from the program: the list of tools in `using-memory` and the list of
+settings in `configuration`. If you add a tool or a setting, add its description to
+`tool-descriptions.txt` or `settings.txt` in the folder of the page, and run `generate.py`
+there. The run fails when one is missing.
 
 ## Development Workflow
 

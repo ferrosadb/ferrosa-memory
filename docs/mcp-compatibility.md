@@ -1,31 +1,23 @@
-# MCP compatibility matrix
+# MCP compatibility
 
-Ferrosa Memory supports both existing MCP clients and the stateless HTTP model proposed for the `2026-07-28` draft. The draft is not final until the MCP project publishes the final schema and conformance suite; this matrix describes the implementation and evidence in this repository.
+Ferrosa Memory supports MCP clients of the older revisions and, over HTTP, the main parts of the revision `2026-07-28`. This table says which parts.
 
 | Surface | Status | Evidence and limits |
 |---|---|---|
-| Legacy stdio | Supported | `initialize`, `notifications/initialized`, tools, and current client workflows remain unchanged. |
-| Legacy HTTP | Supported | Stable protocol headers do not trigger draft-only validation. Regression coverage protects Claude Code, Goose, and other stable clients. |
-| Draft Streamable HTTP | Supported profile | Stateless `POST /mcp`, `server/discover`, per-request version/capability metadata, mirrored headers, modern result envelopes, and cache metadata are tested. |
-| Tools | Supported | Deterministic `tools/list`, `tools/call`, input schemas, and a conservative structured-output envelope. Precise per-tool output schemas remain follow-on work. |
+| Older revisions over stdio | Supported | `initialize`, `notifications/initialized`, tools, and current client workflows remain unchanged. |
+| Older revisions over HTTP | Supported | Requests without the new headers are handled as before. Tests cover the clients in use, such as Claude Code. |
+| `2026-07-28` over HTTP | Supported | Stateless `POST /mcp`, `server/discover`, per-request version/capability metadata, mirrored headers, modern result envelopes, and cache metadata are tested. |
+| Tools | Supported | Deterministic `tools/list`, `tools/call`, input schemas, and a conservative structured-output envelope. There is no output schema for each tool yet. |
 | Prompts | Supported subset | Static `forget`, `resume`, `recall`, and `remind` workflows through `prompts/list` and `prompts/get`. |
 | Resources | Supported subset | Session task resources and workspace-wide active-task resources through `resources/list` and `resources/read`. |
 | Subscriptions | Supported subset | `subscriptions/listen` streams updates for the task resources above. Other resource and catalog notifications are not advertised. |
 | Progress and cancellation | Test fixture only | An opt-in, authenticated fixture validates request-scoped SSE progress and cancellation behavior. It is absent from production builds. |
-| Authentication | Internal/shared-service mode | TLS plus HTTP Basic authentication maps principals to tenants. Public OAuth protected-resource metadata and bearer verification are not implemented or advertised. |
-| MCP Tasks extension | Not implemented | Ferrosa Memory session tasks are a product workflow, not the `io.modelcontextprotocol/tasks` extension. Durable extension handles and `tasks/get`, `tasks/update`, and `tasks/cancel` remain follow-on work. |
+| Authentication | HTTP Basic only | Each user belongs to a tenant. OAuth is not implemented. HTTPS is required on every address but the local one. |
+| MCP Tasks extension | Not implemented | Ferrosa Memory session tasks are a product workflow, not the `io.modelcontextprotocol/tasks` extension. |
 | MCP Apps | Not implemented | The visualizer is not advertised as an MCP App. |
-| Modern stdio | Not targeted | Ferrosa Memory's stateless draft profile targets its long-running shared HTTP service. |
-| Official final-suite certification | Pending upstream | Run an adjustment and official-suite pass after the final specification and suite are published on July 28, 2026. |
+| `2026-07-28` over stdio | Not implemented | Over stdio, use an older revision. |
+| Official conformance tests | Not run | The tests of this repository cover the parts above. |
 
-## Machine-readable discovery
+## Ask the server
 
-Call `server/discover` using the draft request metadata described in [MCP draft protocol support](mcp-draft-support.md). Its supported-profile metadata is authoritative for methods currently implemented by a running server. Clients must not infer support for every draft feature from the advertised protocol version.
-
-## Release claim
-
-A defensible pre-final claim is:
-
-> Ferrosa Memory supports the MCP `2026-07-28` draft stateless server profile over authenticated Streamable HTTP while preserving legacy MCP clients.
-
-Do not describe this as final-spec certification, public OAuth support, or support for the MCP Tasks or Apps extensions until those claims have corresponding implementation and conformance evidence.
+`server/discover` returns what a running server supports. [MCP revision 2026-07-28](mcp-2026-07-28.md) shows the request. Do not assume from the protocol version alone that a server has every part of the revision.
