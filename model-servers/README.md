@@ -254,8 +254,17 @@ curl -s http://127.0.0.1:8793/v1/rerank -H 'content-type: application/json' -d '
   ```json
   {"status":"ready","model":"qrranker","backend":"metal","revision":"sha256:2a3ac26b8bc75eac-bcaf871750830078"}
   ```
-- **Stopping.** On Ctrl-C and SIGTERM the running request finishes and waiting
-  ones get 503.
+- **Connections.** At most 64 more than `--queue` may be open. A further one is
+  closed without an answer. The log says when that starts and when it is over. A
+  connection is also closed after 10 s without a complete request header.
+- **Names.** Without `--token-file` a request has to be addressed to `localhost`
+  or `127.0.0.1`. Any other `Host` is a 403, so that a web page cannot reach the
+  server under a name of its own.
+- **Stopping.** On Ctrl-C and SIGTERM the running request finishes, waiting ones
+  get 503, and the server exits. That takes as long as the request does, which
+  can be over a minute. systemd kills a service after 90 s and launchd after
+  20 s: raise `TimeoutStopSec` or `ExitTimeOut` if replies must not be lost. A
+  second signal stops the server at once.
 - **Privacy.** The servers send nothing anywhere but the replies. The log holds
   no request text and no token. ONNX Runtime, which GLiNER uses, has telemetry
   of its own, and the GLiNER server
@@ -277,7 +286,7 @@ ssh -N -L 8793:127.0.0.1:8793 gpu-host
 ```
 
 **A reverse proxy with TLS**, on the machine that runs the model server. Give the
-server a token:
+server a token. Without one it refuses the proxy's requests:
 
 ```sh
 (umask 077 && openssl rand -hex 32 > reranker.token)

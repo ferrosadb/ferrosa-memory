@@ -1376,12 +1376,16 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "serde",
  "serde_json",
  "subtle",
  "tempfile",
  "tokio",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2246,6 +2250,7 @@ version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",

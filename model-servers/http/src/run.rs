@@ -1,6 +1,6 @@
 //! What every server's `main` does: options, logging, signals, exit status.
 use crate::{Config, Server, Service, Token};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -36,7 +36,8 @@ impl ServerArgs {
     }
 }
 
-/// Run a server until SIGINT or SIGTERM. `service` is called once, before the
+/// Run a server until SIGINT or SIGTERM. The running request may finish first,
+/// and a second signal does not wait for it. `service` is called once, before the
 /// port is taken, so it can refuse to start.
 ///
 /// The log goes to standard error and has no level to raise: more detail could
@@ -86,14 +87,30 @@ fn start<S: Service>(
             server.address(),
             service.name()
         );
-        let stop = async {
-            tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let signals = async {
+            let mut signal = async || {
+                tokio::select! {
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
+                }
+            };
+            signal().await;
+            tracing::info!("stopping after the running request; a second signal stops at once");
+            if stop.send(()).is_err() {
+                tracing::debug!("the server has already ended");
             }
-            tracing::info!("stopping");
+            signal().await;
         };
-        server.serve(service, stop).await
+        let stopped = async {
+            if stopped.await.is_err() {
+                tracing::debug!("nothing listens for signals");
+            }
+        };
+        tokio::select! {
+            served = server.serve(service, stopped) => served,
+            () = signals => Err(anyhow!("stopped by a second signal")),
+        }
     })
 }
 

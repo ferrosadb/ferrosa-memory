@@ -61,6 +61,11 @@ impl Failure {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
     }
 
+    pub(crate) fn other_host() -> Self {
+        let message = "without --token-file the Host header has to be localhost or 127.0.0.1";
+        Self::new(StatusCode::FORBIDDEN, "host_not_allowed", message)
+    }
+
     pub(crate) fn not_json() -> Self {
         let message = "the content type must be application/json";
         Self::new(

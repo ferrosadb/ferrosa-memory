@@ -1,4 +1,5 @@
 //! Binding, serving and stopping.
+use crate::connections::{self, Limits};
 use crate::routes::{self, Shared};
 use crate::worker::{self, Phase};
 use crate::{Service, Token};
@@ -10,8 +11,12 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-/// How long running requests may take to finish after a stop.
-const GRACE: Duration = Duration::from_secs(30);
+/// How long a caller may take to send a header, and stay without a request.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long callers have after a stop to receive a finished reply.
+const LINGER: Duration = Duration::from_secs(2);
+/// Connections beside the ones whose requests wait in the queue.
+const SPARE_CONNECTIONS: usize = 64;
 
 pub struct Config {
     pub listen: SocketAddr,
@@ -59,12 +64,12 @@ impl Server {
     }
 
     /// Load the model and answer requests until `stop` completes. Then the
-    /// running request finishes, waiting ones get 503, and this returns.
+    /// running request finishes, however long it takes, waiting ones get 503,
+    /// and this returns.
     ///
     /// # Errors
     ///
-    /// The model cannot be loaded, or requests were still running 30 seconds
-    /// after `stop`.
+    /// The model cannot be loaded.
     pub async fn serve<S: Service>(self, service: S, stop: impl Future<Output = ()>) -> Result<()> {
         let service = Arc::new(service);
         let (jobs, queue) = mpsc::channel(self.config.queue);
@@ -76,27 +81,27 @@ impl Server {
             phase: watching.clone(),
             queue: jobs,
         });
-        let http = axum::serve(self.listener, router).with_graceful_shutdown(stopping(watching));
-        let http = tokio::spawn(http.into_future());
+        let limits = Limits {
+            open: self.config.queue + SPARE_CONNECTIONS,
+            header: HEADER_TIMEOUT,
+            linger: LINGER,
+        };
+        let stopped = stopping(watching);
+        let http = tokio::spawn(connections::serve(self.listener, router, limits, stopped));
 
         let died = tokio::select! {
             () = stop => None,
             end = &mut worker => Some(end),
         };
         phase.send_replace(Phase::Stopping);
-        let finish = async {
-            http.await.context("the HTTP task panicked")??;
-            match died {
-                Some(end) => match end.context("the inference thread died")? {
-                    Err(error) => Err(error),
-                    Ok(()) => Err(anyhow!("the inference thread stopped on its own")),
-                },
-                None => worker.await.context("the inference thread died")?,
-            }
-        };
-        tokio::time::timeout(GRACE, finish)
-            .await
-            .with_context(|| format!("still busy {} s after the stop", GRACE.as_secs()))?
+        http.await.context("the HTTP task panicked")?;
+        match died {
+            Some(end) => match end.context("the inference thread died")? {
+                Err(error) => Err(error),
+                Ok(()) => Err(anyhow!("the inference thread stopped on its own")),
+            },
+            None => worker.await.context("the inference thread died")?,
+        }
     }
 }
 

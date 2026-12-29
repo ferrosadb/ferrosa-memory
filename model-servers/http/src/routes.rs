@@ -4,10 +4,14 @@ use crate::{Failure, Service, Token};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Request, State};
+use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use http_body_util::LengthLimitError;
 use serde_json::json;
+use std::error::Error;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -59,6 +63,9 @@ async fn answer<S: Service>(
     request: Request,
 ) -> Result<Response, Failure> {
     let (parts, body) = request.into_parts();
+    if shared.token.is_none() && !names_this_machine(&parts.headers) {
+        return Err(Failure::other_host());
+    }
     if let Some(token) = &shared.token
         && !token.authorizes(&parts.headers)
     {
@@ -71,10 +78,7 @@ async fn answer<S: Service>(
     let body = tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, S::BODY_BYTES))
         .await
         .map_err(|_| Failure::slow_body(BODY_TIMEOUT.as_secs()))?
-        .map_err(|_| {
-            let limit = S::BODY_BYTES;
-            Failure::too_large(format!("the body is cut off or over {limit} bytes"))
-        })?;
+        .map_err(|error| unreadable(&error, S::BODY_BYTES))?;
     let request: S::Request = serde_json::from_slice(&body)
         .map_err(|error| Failure::invalid(format!("the body is not a request: {error}")))?;
     let name = shared.service.name();
@@ -97,6 +101,31 @@ fn ready(phase: &Phase) -> Result<(), Failure> {
             "the server is shutting down",
         )),
     }
+}
+
+fn unreadable(error: &axum::Error, limit: usize) -> Failure {
+    if error
+        .source()
+        .is_some_and(|cause| cause.is::<LengthLimitError>())
+    {
+        Failure::too_large(format!("the body is over {limit} bytes"))
+    } else {
+        Failure::invalid("the body is cut off or not encoded as its headers say")
+    }
+}
+
+/// Whether the caller asked for this machine and not for some other name that
+/// leads to it. Browsers always say what they asked for.
+fn names_this_machine(headers: &HeaderMap) -> bool {
+    let Some(host) = headers.get(header::HOST) else {
+        return true;
+    };
+    let Ok(host) = Authority::try_from(host.as_bytes()) else {
+        return false;
+    };
+    let host = host.host();
+    let address = host.trim_start_matches('[').trim_end_matches(']').parse();
+    host.eq_ignore_ascii_case("localhost") || address.is_ok_and(|ip: IpAddr| ip.is_loopback())
 }
 
 fn is_json(headers: &HeaderMap) -> bool {
@@ -128,4 +157,36 @@ async fn infer<S: Service>(shared: &Shared<S>, request: S::Request) -> Result<S:
             "the inference thread ended before it answered",
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_names_of_this_machine_pass() {
+        let named = |host: &str| {
+            let host = host.parse().unwrap();
+            names_this_machine(&[(header::HOST, host)].into_iter().collect())
+        };
+        for host in [
+            "127.0.0.1:8791",
+            "localhost",
+            "LocalHost:1",
+            "[::1]:8791",
+            "127.1.2.3",
+        ] {
+            assert!(named(host), "{host}");
+        }
+        for host in [
+            "example.com",
+            "127.0.0.1.example.com:8791",
+            "10.0.0.1",
+            "",
+            "a b",
+        ] {
+            assert!(!named(host), "{host}");
+        }
+        assert!(names_this_machine(&HeaderMap::new()));
+    }
 }
