@@ -19,7 +19,7 @@ mod text;
 mod weights;
 
 /// Whether this build can use a GPU.
-const GPU: bool = cfg!(any(
+pub const GPU: bool = cfg!(any(
     all(target_os = "macos", feature = "metal"),
     all(target_os = "linux", feature = "cuda")
 ));

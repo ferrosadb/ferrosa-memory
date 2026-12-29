@@ -1,16 +1,9 @@
 //! What the program does when it cannot start.
-use std::process::Command;
+use model_http::testing;
 
-/// Run the program and return its log. It must fail.
+/// Run the program and return its log. It must fail before it takes its port.
 fn refused(args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_ferrosa-gliner-server"))
-        .args(["--listen", "127.0.0.1:0"])
-        .args(args)
-        .env_remove("ORT_DYLIB_PATH")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let log = String::from_utf8(output.stderr).unwrap();
+    let log = testing::refused(env!("CARGO_BIN_EXE_ferrosa-gliner-server"), args);
     assert!(!log.contains("listening"), "{log}");
     log
 }

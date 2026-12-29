@@ -63,6 +63,8 @@ mod failure;
 mod routes;
 mod run;
 mod server;
+#[cfg(feature = "testing")]
+pub mod testing;
 mod token;
 mod worker;
 
