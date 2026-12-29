@@ -38,7 +38,7 @@ arguments = { entity_name = "Vector Search", entity_type = "concept", context_sn
 
 [[steps]]
 tool = "upsert_entity"
-arguments = { entity_name = "Ben Kearns", entity_type = "person", context_snippet = "Ben Kearns is the primary developer of Ferrosa DB, responsible for the CQL protocol, graph engine, and vector search subsystems." }
+arguments = { entity_name = "Ada Lovelace", entity_type = "person", context_snippet = "Ada Lovelace is the primary developer of Ferrosa DB, responsible for the CQL protocol, graph engine, and vector search subsystems." }
 
 # Step 6: Run consolidation to discover CO_OCCURS edges
 [[steps]]

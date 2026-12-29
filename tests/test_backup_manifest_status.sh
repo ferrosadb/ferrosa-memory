@@ -1,8 +1,8 @@
 #!/bin/bash
 # Tests for scripts/backup_manifest_status.py, the retention classifier in
-# scripts/backup-memory.sh (t_35925d6d). The local backup log said
+# scripts/backup-memory.sh. A backup log once said
 # "10 good" while the status file said "last clean backup: never": all ten
-# were 2026-08 dumps written before manifests carried a `degraded` flag, and a
+# were older dumps written before manifests carried a `degraded` flag, and a
 # missing flag read as clean. Only an explicit `"degraded": false` is good.
 set -u
 STATUS="$(cd "$(dirname "$0")/.." && pwd)/scripts/backup_manifest_status.py"

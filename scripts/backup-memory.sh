@@ -99,10 +99,10 @@ for port in ports:
         cluster = Cluster(['$CQL_HOST'], port=port, load_balancing_policy=RoundRobinPolicy(), protocol_version=4, connect_timeout=5)
         session = cluster.connect('agent_memory')
         # QUORUM, not the driver default LOCAL_ONE. A single replica can be
-        # arbitrarily stale — on 2026-08-07 node2 was 22 days behind and still
-        # answered /readyz true (t_891840e7). A LOCAL_ONE pre-flight against
+        # arbitrarily stale: a node can be weeks behind and still answer
+        # /readyz true. A LOCAL_ONE pre-flight against
         # that node reports a plausible-looking count and green-lights a
-        # backup that is missing 41% of the data.
+        # backup that is missing much of the data.
         rows = session.execute(SimpleStatement(
             'SELECT COUNT(*) FROM agent_memory.entity_store',
             consistency_level=ConsistencyLevel.QUORUM))
@@ -273,7 +273,7 @@ def load_baseline():
             print(f'  baseline candidate {name} skipped: manifest unreadable ({e})', file=sys.stderr)
             continue
         # Same rule as backup_manifest_status.py: only an explicit
-        # \"degraded\": false is a good backup (t_35925d6d).
+        # \"degraded\": false is a good backup.
         if m.get('degraded') is not False:
             continue
         return name, m
@@ -515,8 +515,8 @@ if baseline is not None:
     prev_ok = {t: e['rows'] for t, e in prev.items() if isinstance(e, dict) and 'rows' in e}
 
     # A table that existed before and is gone now means schema loss, not data
-    # loss — exactly the 2026-08-06 incident (t_cd44f3eb), where a node served
-    # 69 of 73 tables and every query against it succeeded.
+    # loss. A node can come up serving only some of the tables, and every query
+    # against the ones it has succeeds, so nothing else would report it.
     for t in sorted(set(prev_ok) - set(tables)):
         regressions.append({'table': t, 'kind': 'table_missing',
                             'previous_rows': prev_ok[t], 'current_rows': None})
@@ -569,7 +569,7 @@ if regressions:
             print(f\"    {r['table']}: {r['previous_rows']} -> {r['current_rows']} \"
                   f\"({r['lost_fraction']:.1%} lost)\", file=sys.stderr)
     print('  Marked degraded; it will NOT be counted as a good backup for retention.', file=sys.stderr)
-    print('  Check replica divergence before trusting it (see t_891840e7).', file=sys.stderr)
+    print('  Check replica divergence before trusting it.', file=sys.stderr)
 
 if aborted_reason:
     print(f'  total: {grand_total} rows across {len(tables) - len(failures)}/{len(tables)} tables '
@@ -608,7 +608,7 @@ done
 # evicts the last complete one, which is the failure this guard exists to
 # prevent. Unverified (a manifest with no boolean `degraded` flag: the 2026-08
 # dumps predate it) used to read as good, so the log said "10 good" while the
-# status file said "last clean backup: never" (t_35925d6d). They are kept, not
+# status file said "last clean backup: never". They are kept, not
 # pruned: no current run writes one, so the set cannot grow.
 GOOD_LIST=""
 DEGRADED_LIST=""

@@ -7,7 +7,7 @@
 -- every row. Three inputs, one override:
 --
 --   entity_source     where this entity came from, as a path
---   tier_root_alias   two paths that name the same root (bkearns/research
+--   tier_root_alias   two paths that name the same root (alice/research
 --                     and research), longest prefix wins
 --   tier_root_rule    a root's tier
 --   tier_promotion    a human overriding the derived tier for one entity
@@ -44,7 +44,7 @@ CREATE INDEX IF NOT EXISTS idx_entity_source_root
 -- tenant is the right shape: the whole rule set loads in a single read.
 CREATE TABLE IF NOT EXISTS agent_memory.tier_root_alias (
     tenant_id      uuid,
-    alias_prefix   text,    -- e.g. bkearns/research/corpus
+    alias_prefix   text,    -- e.g. alice/research/corpus
     canonical_root text,    -- e.g. research/corpus
     created_at     timestamp,
     created_by     text,

@@ -12,7 +12,7 @@
 -- more than the value it read, conditionally on that value (`IF lease_version
 -- = ?`), so of two claimants exactly one wins and an overtaken holder finds
 -- out at its next renewal. It is an `int` because Ferrosa never matches an LWT
--- condition on a `timestamp` column (ferrosa t_07632c59).
+-- condition on a `timestamp` column.
 --
 -- lease_expires_at: when the holder's lease runs out. A claimer takes over
 -- only once its own clock is past this plus a skew margin.

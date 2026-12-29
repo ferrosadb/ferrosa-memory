@@ -4,7 +4,7 @@ name: Actions Pin Guard
 # to a 40-char commit SHA (or explicitly allowlisted in
 # .github/actions-allowlist with a documented justification).
 #
-# This is the supply-chain regression gate for P0-12.
+# This is the supply-chain regression gate: a moved tag cannot change what CI runs.
 
 on:
   push:

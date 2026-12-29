@@ -36,7 +36,7 @@ covers the item. Prefer updating/commenting over duplicating.
 
 Match on all three, not just the first:
 1. normalized title (lowercased, whitespace collapsed, trailing punctuation stripped);
-2. **token overlap ≥ 55%**, or a **shared ticket id** (`QA-0009`, `FG-003`, `T-35`) plus
+2. **token overlap ≥ 55%**, or a **shared ticket id** (`QA-0001`, `FG-003`, `T-35`) plus
    ≥ 25% overlap — a shared id is the strongest signal there is;
 3. rows created earlier in the same batch, which a pool fetched once before the loop
    cannot see.
@@ -46,8 +46,8 @@ differ, they are different work ("remove copy from `tools.html`" ≠ "… from
 `how-to-use.html`"). Suppressing real deferred work is the worse failure of the two.
 
 > Why this is spelled out: the rule used to be normalized-title-only against
-> `--status triage` with no `--limit`, i.e. the 50 highest-priority rows of ~2821. One
-> decision (QA-0009) became 13 board rows, and a board-wide sweep found 99 such clusters.
+> `--status triage` with no `--limit`, i.e. the 50 highest-priority rows of a board that held
+> thousands. One decision could become a dozen rows that nothing ever merged.
 > The capture hook now applies all three rules.
 
 ## Age and staleness (surfacing only — never auto-pruned)
