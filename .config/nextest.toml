@@ -68,6 +68,7 @@ filter = '''
     or binary(timestamp_units_live)
     or binary(shared_type_edges_live)
     or binary(smart_ingest_live)
+    or test(/cql_storage::derived_counts::needs_cluster::/)
 )) or (package(ferrosa-memory-eval) and (
     test(/(^|::)needs_cluster::/)
     or test(live_multi_replica_consolidation_takeover_after_holder_kill)
