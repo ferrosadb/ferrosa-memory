@@ -9,11 +9,11 @@
       "outputs": 9
     },
     "getting-started": {
-      "total": 13,
-      "linux": 13,
-      "macos": 13,
+      "total": 12,
+      "linux": 12,
+      "macos": 12,
       "not_run": 0,
-      "outputs": 10
+      "outputs": 9
     },
     "http-and-tenants": {
       "total": 32,
@@ -23,11 +23,11 @@
       "outputs": 19
     },
     "operate": {
-      "total": 20,
-      "linux": 16,
-      "macos": 16,
+      "total": 24,
+      "linux": 20,
+      "macos": 20,
       "not_run": 0,
-      "outputs": 10
+      "outputs": 13
     },
     "using-memory": {
       "total": 33,
@@ -36,5 +36,11 @@
       "not_run": 0,
       "outputs": 30
     }
+  },
+  "untested": {
+    "docs/mcp-2026-07-28-demo.md": 6,
+    "docs/mcp-2026-07-28.md": 18,
+    "plugin/README.md": 1,
+    "CONTRIBUTING.md": 4
   }
 }

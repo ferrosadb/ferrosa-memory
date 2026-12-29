@@ -15,7 +15,7 @@ several agents]. Start the server in a second terminal:
 include::steps.sh[tag=start]
 ----
 
-In the first terminal, wait until it is ready and make it the default. On this page, `...`
+In the first terminal, wait until it is ready and make it the default. On this page, `+...+`
 stands for lines that are left out. The first line of each answer is one of them. It names the
 server that was asked.
 

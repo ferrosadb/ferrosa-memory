@@ -16,6 +16,13 @@ curl -fsSL https://raw.githubusercontent.com/ferrosadb/ferrosa-memory/main/scrip
 fmem doctor
 # end::upgrade[]
 
+# tag::old-memories[]
+python3 -m venv ~/ferrosa-clients
+~/ferrosa-clients/bin/pip install -q cqlsh
+~/ferrosa-clients/bin/cqlsh -u ferrosa_admin -p ferrosa_admin 127.0.0.1 -e "
+  SELECT tenant_id, entity_type, entity_name, context_snippet FROM agent_memory.entity_store" > ~/old-memories.txt
+# end::old-memories[]
+
 # tag::stop-linux[]
 systemctl --user stop ferrosa.service
 # end::stop-linux[]
@@ -79,6 +86,32 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.ferrosadb.ferrosa.
 curl -fs --retry 60 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:9090/readyz
 python3 ~/ask-memory.py list entity_type=fact
 # end::restored[]
+
+# tag::new-password[]
+~/.ferrosa/bin/ferrosa-ctl auth set-password --force --user ferrosa_admin
+# end::new-password[]
+
+# tag::settings-password[]
+python3 - <<'EOF'
+import getpass, glob, os, re
+
+word = getpass.getpass("New password of ferrosa_admin: ")
+value = '"' + word.replace("\\", "\\\\").replace('"', '\\"') + '"'
+for path in glob.glob(os.path.expanduser("~/.ferrosa-memory/config/*.toml")):
+    with open(path) as file:
+        text = file.read()
+    if "[ferrosa]" in text:
+        text = re.sub(r"(?m)^(password|admin_password) = .*", lambda line: f"{line[1]} = {value}", text)
+        os.chmod(path, 0o600)
+        with open(path, "w") as file:
+            file.write(text)
+print("The new password is in the configuration of Ferrosa Memory.")
+EOF
+# end::settings-password[]
+
+# tag::password-works[]
+fmem doctor --harness claude-code
+# end::password-works[]
 
 # tag::remove-agents[]
 claude mcp remove ferrosa-memory -s user

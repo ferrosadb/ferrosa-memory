@@ -15,8 +15,8 @@ account, no API key and no model.
 
 ## Install
 
-You need macOS on Apple silicon or Linux, and `curl`. Install the database first. This
-starts it as a service of your user account:
+You need `curl`, and macOS on Apple silicon or Linux with systemd (x86-64 or arm64). Install
+the database first. This starts it as a service of your user account:
 
 <!-- step: getting-started#database -->
 ```bash
@@ -38,16 +38,6 @@ export PATH="$HOME/.ferrosa-memory/bin:$PATH"
 fmem --version
 ```
 
-Check that the server starts and reads from the database:
-
-<!-- step: getting-started#doctor -->
-```bash
-fmem doctor
-```
-
-It must end with `Memory is working.` If a line says `BROKEN`, the text beside it says what
-to do.
-
 ## Connect your agent
 
 Claude Code:
@@ -64,11 +54,20 @@ Codex:
 fmem harness setup --harness codex --yes
 ```
 
-Restart the agent, and run `fmem doctor` again. Then tell the agent something to remember,
-start a new session, and ask for it.
+Restart the agent. Then check that it can reach the memory:
+
+<!-- step: getting-started#doctor-agents -->
+```bash
+fmem doctor
+```
+
+It must end with `Memory is working.` If a line says `BROKEN`, the text beside it says what
+to do. Now tell the agent something to remember, start a new session, and ask for it.
 
 For any other MCP client, see
-[Connect another MCP client](docs/tutorials/getting-started/getting-started.adoc#_6_connect_another_mcp_client).
+[Connect another MCP client](docs/tutorials/getting-started/getting-started.adoc#other-client).
+
+When all works, [change the password of the database](docs/tutorials/operate/operate.adoc#passwords).
 
 ## Guides
 

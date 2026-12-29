@@ -13,8 +13,14 @@ This page installs everything on one computer:
 . Ferrosa Memory, which your agent starts when it needs it
 . the connection between your agent and Ferrosa Memory
 
-You need macOS on Apple silicon or Linux, `curl`, and Python 3 for the test near
-the end. You need no account and no API key. Everything stays on your computer.
+You need `curl`, Python 3 for the test near the end, and one of these systems:
+
+* macOS on Apple silicon
+* Linux with systemd, on x86-64 or arm64
+
+The database uses the ports 5432, 7474, 7687, 8080, 8815, 9042, 9090 and 17000 on your
+computer, so no other program may use them. You need no account and no API key.
+Everything stays on your computer.
 
 == 1. Install the database
 
@@ -27,7 +33,8 @@ This installs the latest stable release under `~/.ferrosa` and starts it as a
 service of your user account, so it also runs after a restart. The option
 `--no-password` keeps the default login, `ferrosa_admin` with the password
 `ferrosa_admin`, which Ferrosa Memory is set up to use. The database accepts
-connections from this computer only.
+connections from this computer only. Everybody who can use this computer knows that
+password, so xref:../operate/operate.adoc#passwords[change it] when all works.
 
 Wait until it is ready:
 
@@ -80,28 +87,10 @@ include::steps.sh[tag=path]
 include::expected/path.txt[]
 ----
 
-== 3. Check that it works
+== 3. Connect your agent
 
-[source,bash]
-----
-include::steps.sh[tag=doctor]
-----
-
-.You should see
-[.output]
-----
-include::expected/doctor.txt[]
-----
-
-`fmem doctor` starts the server the way an agent does and reads from the
-database. The first start also creates the tables, so it can take some seconds.
-If a line says `BROKEN`, the text beside it says what to do. All the
-answers are listed in xref:../operate/operate.adoc#doctor[Look after your installation].
-
-If you use Claude Code or Codex already, the output has one part for each of
-them. They say `BROKEN` until you have done the next step.
-
-== 4. Connect your agent
+Do this for each agent you use. If you use another one, go on with
+<<other-client,Connect another MCP client>>.
 
 === Claude Code
 
@@ -130,10 +119,12 @@ include::expected/codex.txt[]
 ----
 
 The command adds one entry to the settings of the agent and leaves the rest of the
-file as it was. Without `--yes` it shows the change and asks first.
+file as it was. If the file existed before, the old version is kept beside it, with
+`.before-fmem-` in its name. Without `--yes` the command shows the change and asks first.
 
 *Restart the agent now.* An agent reads its list of servers only when it starts.
-Then check the connection:
+
+== 4. Check that it works
 
 [source,bash]
 ----
@@ -145,6 +136,11 @@ include::steps.sh[tag=doctor-agents]
 ----
 include::expected/doctor-agents.txt[]
 ----
+
+`fmem doctor` starts the server the way your agent does and reads from the
+database. The first start also creates the tables, so it can take some seconds.
+If a line says `BROKEN`, the text beside it says what to do. All the
+answers are listed in xref:../operate/operate.adoc#doctor[Look after your installation].
 
 The two lines marked `note` are about optional extras. You do not need them.
 
@@ -193,6 +189,7 @@ include::steps.sh[tag=find]
 include::expected/find.txt[]
 ----
 
+[#other-client]
 == 6. Connect another MCP client
 
 Any program that can start an MCP server over standard input and output can use
