@@ -70,6 +70,7 @@ pub mod intention;
 pub mod item_locator;
 pub mod knowledge;
 pub mod legacy_sessions;
+pub mod local_tenant;
 pub mod mcp_cli;
 pub mod memo;
 pub mod metrics;

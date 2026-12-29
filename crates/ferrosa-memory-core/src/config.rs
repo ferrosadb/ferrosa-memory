@@ -1425,6 +1425,16 @@ pub fn set_config_path_override(path: PathBuf) -> anyhow::Result<()> {
         .map_err(|prior| anyhow::anyhow!("config path override already set to {}", prior.display()))
 }
 
+/// `~/.ferrosa/config/ferrosa-memory.toml`, when a home directory is known.
+#[must_use]
+pub fn default_install_config_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| {
+        home.join(".ferrosa")
+            .join("config")
+            .join("ferrosa-memory.toml")
+    })
+}
+
 /// Locate the config from the real process environment.
 pub fn locate_config_path() -> Result<PathBuf, ConfigLocateError> {
     let env = std::env::var_os("FERROSA_MEMORY_CONFIG");
@@ -1433,11 +1443,7 @@ pub fn locate_config_path() -> Result<PathBuf, ConfigLocateError> {
     // side; resolution has to know it too, or every binary invoked outside the
     // installer's own environment (doctor, a bare MCP server) decides the host is
     // unconfigured.
-    let install_file = dirs::home_dir().map(|home| {
-        home.join(".ferrosa")
-            .join("config")
-            .join("ferrosa-memory.toml")
-    });
+    let install_file = default_install_config_path();
     locate_config(&LocateInputs {
         explicit: CONFIG_PATH_OVERRIDE.get().map(PathBuf::as_path),
         env: env.as_deref(),
