@@ -225,9 +225,8 @@ def json_default(obj):
     raise TypeError(f'Not serializable: {type(obj).__name__}={obj!r}')
 
 # Discover every user table in the keyspace from system_schema.
-# system_schema.tables' WHERE predicate isn't reliable on Ferrosa
-# (see ../ferrosa/specs/todo/bug-system-schema-where-predicate-not-honored.md),
-# so filter client-side.
+# system_schema.tables' WHERE predicate isn't reliable on Ferrosa, so filter
+# client-side.
 all_rows = list(session.execute('SELECT keyspace_name, table_name FROM system_schema.tables'))
 tables = sorted({
     r.table_name for r in all_rows if getattr(r, 'keyspace_name', None) == keyspace

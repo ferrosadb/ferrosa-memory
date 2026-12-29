@@ -3945,9 +3945,9 @@ mod tests {
         }
     }
 
-    // ── W-04 tests ───────────────────────────────────────────────────────────
+    // ── roles DDL tests ───────────────────────────────────────────────────────────
 
-    /// P0-11/W-04: no USE system_auth statement survives split_cql processing
+    /// No USE system_auth statement survives split_cql processing
     /// of the ROLES_DDL. The runtime DDL stream must never contain a
     /// `USE system_auth` token — an external tenant's role has no access to
     /// the system_auth keyspace.
@@ -4227,7 +4227,7 @@ mod tests {
         );
     }
 
-    /// P0-11/W-04: should_apply_roles_ddl is false unless explicitly enabled.
+    /// `should_apply_roles_ddl` is false unless explicitly enabled.
     #[test]
     fn should_apply_roles_ddl_false_by_default() {
         // FERROSA_AUTH_ENABLED is not set in the test environment.

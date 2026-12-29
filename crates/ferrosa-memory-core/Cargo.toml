@@ -69,8 +69,7 @@ serial_test = "4.0"
 # `test-util` gives the paused clock: the search-latency tests hang a fulltext
 # leg for the 19 s it hung on the live engine and measure virtual time.
 tokio = { workspace = true, features = ["test-util"] }
-# Property/fuzz testing of config parsing + validation (config-robustness
-# initiative). Matches the version used in ferrosa-memory-sync.
+# Property/fuzz testing of config parsing and validation.
 proptest = "1"
 # Self-signed cert generation for HTTPS integration tests — the
 # bug-http-parser-rejects-split-send spec's acceptance criterion
