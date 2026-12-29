@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::confidence;
 use crate::storage::Storage;
-use crate::types::{TemporalEvent, TenantContext};
+use crate::types::{EntityEntry, TemporalEvent, TenantContext};
 
 /// Write a new temporal fact for an entity.
 ///
@@ -27,9 +27,6 @@ pub async fn write_temporal_fact(
     source_session: Uuid,
     confidence: f64,
 ) -> anyhow::Result<Uuid> {
-    let event_id = Uuid::now_v7();
-    let now = jiff::Timestamp::now();
-
     // Check for existing current fact
     let current = storage.temporal_get_current(ctx, entity_id).await?;
     let supersedes_id = if let Some(ref existing) = current {
@@ -45,19 +42,16 @@ pub async fn write_temporal_fact(
     let event = TemporalEvent {
         tenant_id: ctx.tenant_id,
         entity_id,
-        event_time: now,
-        event_id,
+        event_time: jiff::Timestamp::now(),
+        event_id: Uuid::now_v7(),
         fact_text: fact_text.to_string(),
         supersedes_id,
         valid_until: None,
         source_session,
         confidence,
     };
-
-    storage.temporal_put(ctx, &event).await?;
-
-    // Record confidence score for the new fact (non-fatal)
-    let _ = confidence::record_fact_confidence(storage, ctx, entity_id, fact_text, 1, 0).await;
+    put_current_fact(storage, ctx, &event).await?;
+    let event_id = event.event_id;
 
     // Create SUPERSEDES edge if this fact replaces an older one
     if let Some(old_id) = supersedes_id
@@ -70,6 +64,86 @@ pub async fn write_temporal_fact(
 
     tracing::info!(%event_id, %entity_id, supersedes = ?supersedes_id, "temporal fact written");
     Ok(event_id)
+}
+
+/// Store a fact that is now current, and score it. The score is derived data,
+/// so failing to write it is logged and does not fail the fact.
+async fn put_current_fact(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    event: &TemporalEvent,
+) -> anyhow::Result<()> {
+    storage.temporal_put(ctx, event).await?;
+    if let Err(e) =
+        confidence::record_fact_confidence(storage, ctx, event.entity_id, &event.fact_text, 1, 0)
+            .await
+    {
+        tracing::warn!(event_id = %event.event_id, error = %e, "fact confidence not recorded");
+    }
+    Ok(())
+}
+
+/// Record that the entity `entity_id`, which now says `fact_text`, replaced the
+/// entity `replaced`.
+///
+/// `SUPERSEDES` links two facts of one entity, so the replaced entity is
+/// written as the first fact of the new one's chain. It is named by its id, not
+/// quoted: the text stays in one place, and forgetting the replaced entity for
+/// good leaves no copy of it here.
+///
+/// Writes nothing twice: a repeat after a partial failure rewrites the first
+/// fact in place and reuses the second.
+pub async fn record_replacement(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    entity_id: Uuid,
+    fact_text: &str,
+    source_session: Uuid,
+    replaced: &EntityEntry,
+) -> anyhow::Result<()> {
+    let now = jiff::Timestamp::now();
+    let first = TemporalEvent {
+        tenant_id: ctx.tenant_id,
+        entity_id,
+        event_time: replaced.created_at,
+        event_id: replaced.entity_id,
+        fact_text: format!("Said by entity {}, now replaced", replaced.entity_id),
+        supersedes_id: None,
+        valid_until: Some(now),
+        source_session: replaced.session_id,
+        confidence: replaced.confidence,
+    };
+    storage.temporal_put(ctx, &first).await?;
+
+    let current = match storage.temporal_get_current(ctx, entity_id).await? {
+        Some(fact) if fact.fact_text == fact_text => fact,
+        Some(_) => {
+            write_temporal_fact(storage, ctx, entity_id, fact_text, source_session, 1.0).await?;
+            return Ok(());
+        }
+        None => {
+            let fact = TemporalEvent {
+                event_time: now,
+                event_id: Uuid::now_v7(),
+                fact_text: fact_text.to_string(),
+                supersedes_id: Some(first.event_id),
+                valid_until: None,
+                source_session,
+                confidence: 1.0,
+                ..first.clone()
+            };
+            put_current_fact(storage, ctx, &fact).await?;
+            fact
+        }
+    };
+    crate::graph_write::create_supersedes_edge(
+        storage,
+        ctx,
+        current.event_id,
+        first.event_id,
+        entity_id,
+    )
+    .await
 }
 
 /// Get the current (most recent valid) fact for an entity.

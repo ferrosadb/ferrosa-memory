@@ -4987,7 +4987,15 @@ pub mod mock {
             _ctx: &TenantContext,
             event: &TemporalEvent,
         ) -> anyhow::Result<()> {
-            self.temporal_events.lock().await.push(event.clone());
+            let mut events = self.temporal_events.lock().await;
+            // Upsert on the primary key, as the table does.
+            events.retain(|e| {
+                !(e.tenant_id == event.tenant_id
+                    && e.entity_id == event.entity_id
+                    && e.event_time == event.event_time
+                    && e.event_id == event.event_id)
+            });
+            events.push(event.clone());
             Ok(())
         }
 
@@ -5223,20 +5231,35 @@ pub mod mock {
 
         async fn edge_supersedes(
             &self,
-            _ctx: &TenantContext,
+            ctx: &TenantContext,
             new_id: Uuid,
             old_id: Uuid,
             entity: Uuid,
         ) -> anyhow::Result<()> {
+            // The graph links facts that are stored under `entity`, and refuses
+            // any other id (`GraphClient::put_supersedes_edge`).
+            let events = self.temporal_events.lock().await;
+            let is_fact = |id: Uuid| {
+                events.iter().any(|e| {
+                    e.tenant_id == ctx.tenant_id && e.entity_id == entity && e.event_id == id
+                })
+            };
+            anyhow::ensure!(
+                is_fact(new_id) && is_fact(old_id),
+                "SUPERSEDES requires both persisted Fact endpoints in the requested \
+                 tenant/entity scope"
+            );
+            drop(events);
             // Use new_event_id as source, old_event_id as target
             // (entity_id is context, not an edge endpoint for the viz graph)
-            self.edges.lock().await.push(MockEdge {
+            self.merge_edge(MockEdge {
                 source: new_id,
                 target: old_id,
                 edge_type: "SUPERSEDES".into(),
                 session_id: Uuid::nil(), // supersedes edges aren't session-scoped
                 entity_id: Some(entity),
-            });
+            })
+            .await;
             Ok(())
         }
 

@@ -6040,7 +6040,7 @@ async fn handle_smart_ingest<S: crate::storage::Storage>(
         Some(&ner_config),
     )
     .await
-    .map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
+    .map_err(|e| (INTERNAL_ERROR, format!("{e:#}")))?;
 
     // Emit viz event based on ingest decision
     let decision_json =

@@ -9,6 +9,7 @@
 //! similar to an existing memory, update it. If it contradicts, supersede.
 //! If it's genuinely new, create.
 
+use anyhow::Context;
 use uuid::Uuid;
 
 use crate::storage::Storage;
@@ -315,7 +316,7 @@ pub async fn smart_ingest(
 
     if similarity > config.create_threshold {
         // Moderately similar but different — supersede
-        let new_id = Uuid::new_v4();
+        let new_id = replacement_id(ctx.tenant_id, best_match.entity_id, &resolved_name);
         let entry = crate::types::EntityEntry {
             tenant_id: ctx.tenant_id,
             entity_id: new_id,
@@ -335,73 +336,7 @@ pub async fn smart_ingest(
             created_at: jiff::Timestamp::now(),
             ..Default::default()
         };
-        storage.entity_put(ctx, &entry).await?;
-        let removed_edges = delete_typed_edges_referencing_entity(
-            storage,
-            ctx,
-            storage_session,
-            best_match.entity_id,
-        )
-        .await?;
-        // Two writes, because they answer two different questions, and the
-        // temporal chain cannot stand in for the edge.
-        //
-        // The edge links NEW to OLD — two different entities. A temporal fact
-        // chain is per entity, so `write_temporal_fact` on the new id has no
-        // prior fact to supersede and emits no edge at all. Dropping the edge
-        // in favour of the fact empties `supersedes` outright; a test asserting
-        // both is what caught that.
-        //
-        // Neither result is discarded. `delete_typed_edges_referencing_entity`
-        // has ALREADY run by this point, so a silent failure here leaves the
-        // old entity's edges deleted with nothing recording where they went —
-        // strictly worse than refusing the supersession.
-        if let Err(e) = crate::graph_write::create_supersedes_edge(
-            storage,
-            ctx,
-            new_id,
-            best_match.entity_id,
-            new_id,
-        )
-        .await
-        {
-            tracing::error!(
-                new_id = %new_id, old_id = %best_match.entity_id, removed_edges,
-                error = %e,
-                "smart_ingest: SUPERSEDED but the SUPERSEDES edge failed to write; \
-                 the old entity's edges are already gone and nothing links them"
-            );
-            return Err(e);
-        }
-
-        // And the fact: what this entity now says, and from when. This is the
-        // half that was never written — `temporal_events` held zero rows on a
-        // tenant with 103,664 entities, so the graph could say one entity
-        // replaced another but never what changed.
-        if let Err(e) = crate::temporal::write_temporal_fact(
-            storage,
-            ctx,
-            new_id,
-            content,
-            storage_session,
-            1.0,
-        )
-        .await
-        {
-            tracing::error!(
-                new_id = %new_id, old_id = %best_match.entity_id, error = %e,
-                "smart_ingest: SUPERSEDED and edged, but the temporal fact failed \
-                 to write; the supersession has no recorded content"
-            );
-            return Err(e);
-        }
-        tracing::info!(
-            new_id = %new_id,
-            old_id = %best_match.entity_id,
-            similarity,
-            removed_edges,
-            "smart_ingest: SUPERSEDED"
-        );
+        supersede(storage, ctx, &best_match, &entry).await?;
         return Ok(IngestDecision::Superseded {
             new_entity_id: new_id,
             old_entity_id: best_match.entity_id,
@@ -437,6 +372,62 @@ pub async fn smart_ingest(
         "smart_ingest: CREATED (novel content)"
     );
     Ok(IngestDecision::Created { entity_id })
+}
+
+/// Namespace of [`replacement_id`].
+const REPLACEMENT_NS: Uuid = Uuid::from_u128(0x6c1f_0f5e_84d3_4b6a_9a57_2e0c_d1b8_73f4);
+
+/// The id of the entry named `name` that replaces `old_id`. Derived rather than
+/// random, so an ingest repeated after a partial failure continues the same
+/// replacement instead of starting a second one.
+fn replacement_id(tenant_id: Uuid, old_id: Uuid, name: &str) -> Uuid {
+    let mut key = Vec::with_capacity(32 + name.len());
+    key.extend_from_slice(tenant_id.as_bytes());
+    key.extend_from_slice(old_id.as_bytes());
+    key.extend_from_slice(name.as_bytes());
+    Uuid::new_v5(&REPLACEMENT_NS, &key)
+}
+
+/// Store `new` as the replacement of `old`: the history that links them, then
+/// the entry, and only then remove the old entry's links.
+///
+/// The old entry's own row is never touched. Until the new entry is stored its
+/// links are not either, so a failure up to there loses nothing and the same
+/// ingest completes the replacement. A failure after it is reported as such; by
+/// then the new entry exists, so a repeat updates it.
+async fn supersede<S: Storage + ?Sized>(
+    storage: &S,
+    ctx: &TenantContext,
+    old: &crate::types::EntityEntry,
+    new: &crate::types::EntityEntry,
+) -> anyhow::Result<()> {
+    crate::temporal::record_replacement(
+        storage,
+        ctx,
+        new.entity_id,
+        &new.context_snippet,
+        new.session_id,
+        old,
+    )
+    .await
+    .context("the replacement's history was not recorded; nothing was replaced")?;
+    storage.entity_put(ctx, new).await?;
+    let removed_edges =
+        delete_typed_edges_referencing_entity(storage, ctx, old.session_id, old.entity_id)
+            .await
+            .with_context(|| {
+                format!(
+                    "the new entry {} is stored, but links of the entry it replaces, {}, remain",
+                    new.entity_id, old.entity_id
+                )
+            })?;
+    tracing::info!(
+        new_id = %new.entity_id,
+        old_id = %old.entity_id,
+        removed_edges,
+        "smart_ingest: SUPERSEDED"
+    );
+    Ok(())
 }
 
 async fn delete_typed_edges_referencing_entity<S: Storage + ?Sized>(
@@ -872,6 +863,9 @@ pub fn compute_text_similarity(a: &str, b: &str) -> f64 {
         intersection as f64 / union as f64
     }
 }
+
+#[cfg(test)]
+mod outcome_tests;
 
 #[cfg(test)]
 mod tests {
