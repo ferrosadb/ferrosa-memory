@@ -200,6 +200,102 @@ mod needs_cluster {
         );
     }
 
+    /// Shares that release 0.59.2 stored, over several pages of the driver: the
+    /// sweep deletes the ones whose note the journal says was permanently
+    /// forgotten, keeps the rest, and has nothing to do once the table is gone.
+    #[tokio::test]
+    async fn the_sweep_deletes_stored_shares_of_forgotten_notes_across_pages() {
+        use ferrosa_memory_core::shared_copies::{SharedCopySweep, sweep_forgotten_copies};
+        use ferrosa_memory_core::types::ForgetJournalEntry;
+        const FORGOTTEN: usize = 1100;
+        const UNPROVEN: usize = 50;
+        let cfg = cluster();
+        let keyspace = "forget_shared_copies_live";
+        let storage = bare_storage(&cfg, keyspace).await;
+        let ctx = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "stdio".into(),
+        };
+        let (note, session_id) = (Uuid::new_v4(), Uuid::new_v4());
+        for i in 0..FORGOTTEN + UNPROVEN {
+            let note_id = if i < FORGOTTEN { note } else { Uuid::new_v4() };
+            storage
+                .session()
+                .query_unpaged(
+                    format!(
+                        "INSERT INTO {keyspace}.note_share_entitlements \
+                         (share_id, owner_account_id, note_id, recipient_account_id, \
+                          entitlement_json, revoked) VALUES (?, ?, ?, ?, ?, false)"
+                    ),
+                    (
+                        Uuid::new_v4(),
+                        ctx.tenant_id,
+                        note_id,
+                        Uuid::new_v4(),
+                        "private text",
+                    ),
+                )
+                .await
+                .expect("store a share");
+        }
+        let now = jiff::Timestamp::now();
+        let journal = ForgetJournalEntry {
+            tenant_id: ctx.tenant_id,
+            forget_id: Uuid::new_v4(),
+            target_ids: serde_json::json!([{
+                "object_type": "entity", "object_id": note, "session_id": session_id,
+            }])
+            .to_string(),
+            mode: "hard".into(),
+            step_states: "{}".into(),
+            status: "completed".into(),
+            reason: "live".into(),
+            actor: "tester".into(),
+            created_at: now,
+            updated_at: now,
+            lease_version: None,
+            lease_expires_at: None,
+        };
+        assert!(
+            storage
+                .forget_journal_insert_if_absent(&ctx, &journal)
+                .await
+                .expect("record the forget")
+        );
+
+        let swept = |deleted, unproven| SharedCopySweep {
+            deleted,
+            kept: 0,
+            unproven,
+        };
+        let too_early = sweep_forgotten_copies(&storage, "test")
+            .await
+            .expect("sweep before the backfill");
+        assert_eq!(too_early, swept(0, FORGOTTEN + UNPROVEN));
+        // A server start does this before it serves.
+        ferrosa_memory_core::item_locator::backfill(storage.session(), keyspace)
+            .await
+            .expect("backfill the locator");
+        let first = sweep_forgotten_copies(&storage, "test")
+            .await
+            .expect("sweep");
+        assert_eq!(first, swept(FORGOTTEN, UNPROVEN));
+        let second = sweep_forgotten_copies(&storage, "test")
+            .await
+            .expect("sweep again");
+        assert_eq!(second, swept(0, UNPROVEN));
+
+        storage
+            .session()
+            .query_unpaged(format!("DROP TABLE {keyspace}.note_share_entitlements"), ())
+            .await
+            .expect("drop the table");
+        let third = sweep_forgotten_copies(&storage, "test")
+            .await
+            .expect("a database without the table has nothing to sweep");
+        assert_eq!(third, swept(0, 0));
+    }
+
     /// The journal lease is a conditional update on the `int` fencing token: a
     /// claim from the token the row holds wins, a second claim from the same
     /// token loses and changes nothing, and a claim on a missing row loses. The

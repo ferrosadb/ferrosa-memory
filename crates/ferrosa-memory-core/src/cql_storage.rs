@@ -34,6 +34,7 @@ use crate::remotes::types::{
     ImportBatch, ImportState, MemoryConflict, MemoryFeedback, MemoryProvenance, MemoryRemote,
     RemotePolicyFact, RemoteStub, TeachingItem, TeachingPacket,
 };
+use crate::shared_copies::{NoteShareRow, Page, PageCursor};
 use crate::storage::EdgeCountSnapshot;
 use crate::storage::Storage;
 use crate::types::*;
@@ -3316,6 +3317,63 @@ impl CqlStorage {
                 anyhow::anyhow!("item_locator delete for {} {item_id}: {e}", kind.as_str())
             })?;
         Ok(())
+    }
+}
+
+/// Where earlier releases stored note shares.
+const NOTE_SHARE_TABLE: &str = "note_share_entitlements";
+
+/// Rows asked for per page of the paged forget reads.
+const FORGET_PAGE_ROWS: i32 = 500;
+
+impl CqlStorage {
+    /// Run `cql` for one page, starting at `cursor`, and return the cursor of
+    /// the next page if there is one.
+    async fn query_one_page(
+        &self,
+        cql: String,
+        values: impl scylla::serialize::row::SerializeRow,
+        cursor: Option<PageCursor>,
+    ) -> anyhow::Result<(scylla::LegacyQueryResult, Option<PageCursor>)> {
+        use scylla::statement::{PagingState, query::Query};
+        let mut query = Query::new(cql);
+        query.set_page_size(FORGET_PAGE_ROWS);
+        let state = cursor
+            .map(|cursor| PagingState::new_from_raw_bytes(cursor.0))
+            .unwrap_or_else(PagingState::start);
+        let (page, response) = self.session.query_single_page(query, values, state).await?;
+        let next = match response.into_paging_control_flow() {
+            std::ops::ControlFlow::Break(()) => None,
+            std::ops::ControlFlow::Continue(state) => {
+                Some(PageCursor(state.as_bytes_slice().cloned().ok_or_else(
+                    || anyhow::anyhow!("the server announced another page without a cursor"),
+                )?))
+            }
+        };
+        Ok((page, next))
+    }
+
+    /// Whether the schema lists `table` in this keyspace. Filtered here: some
+    /// Ferrosa builds ignore a `WHERE` on the schema tables.
+    async fn table_exists(&self, table: &str) -> anyhow::Result<bool> {
+        let mut tables = self
+            .session
+            .query_iter(
+                "SELECT keyspace_name, table_name FROM system_schema.tables",
+                (),
+            )
+            .await
+            .with_context(|| format!("checking the schema for {table}"))?;
+        let col_map = build_col_map(tables.get_column_specs());
+        while let Some(row) = tables.next().await {
+            let row = row.with_context(|| format!("checking the schema for {table}"))?;
+            let keyspace: String = cql_get(&row, &col_map, "keyspace_name")?;
+            let name: String = cql_get(&row, &col_map, "table_name")?;
+            if keyspace.eq_ignore_ascii_case(&self.keyspace) && name.eq_ignore_ascii_case(table) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -6780,6 +6838,106 @@ impl Storage for CqlStorage {
         Ok(unfinished)
     }
 
+    async fn forget_journal_page(
+        &self,
+        ctx: &TenantContext,
+        cursor: Option<PageCursor>,
+    ) -> anyhow::Result<Page<ForgetJournalEntry>> {
+        let query = format!(
+            "SELECT tenant_id, forget_id, target_ids, mode, step_states, status, reason, actor, \
+             created_at, updated_at, lease_version, lease_expires_at \
+             FROM {}.forget_journal WHERE tenant_id = ?",
+            self.keyspace
+        );
+        let (page, next) = self
+            .query_one_page(query, (ctx.tenant_id,), cursor)
+            .await
+            .context("reading a page of forget_journal")?;
+        let col_map = build_col_map(page.col_specs());
+        let rows = page
+            .rows_or_empty()
+            .iter()
+            .map(|row| {
+                row_to_forget_journal_entry(row, &col_map)
+                    .map_err(|e| anyhow::anyhow!("forget_journal row is unreadable: {e}"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Page { rows, next })
+    }
+
+    // --- Stored note shares ---
+
+    async fn note_share_page(
+        &self,
+        cursor: Option<PageCursor>,
+    ) -> anyhow::Result<Page<NoteShareRow>> {
+        let query = format!(
+            "SELECT share_id, owner_account_id, note_id FROM {}.{NOTE_SHARE_TABLE}",
+            self.keyspace
+        );
+        let (page, next) = match self.query_one_page(query, (), cursor).await {
+            Ok(page) => page,
+            // Absent only if the schema itself does not list the table. The
+            // error's wording decides nothing.
+            Err(e) if !self.table_exists(NOTE_SHARE_TABLE).await? => {
+                tracing::debug!(error = %e, "{NOTE_SHARE_TABLE} does not exist; no shares to read");
+                return Ok(Page {
+                    rows: Vec::new(),
+                    next: None,
+                });
+            }
+            Err(e) => return Err(e.context(format!("reading a page of {NOTE_SHARE_TABLE}"))),
+        };
+        let col_map = build_col_map(page.col_specs());
+        let rows = page
+            .rows_or_empty()
+            .iter()
+            .map(|row| {
+                Ok(NoteShareRow {
+                    share_id: cql_get(row, &col_map, "share_id")?,
+                    owner: cql_get(row, &col_map, "owner_account_id")?,
+                    note_id: cql_get(row, &col_map, "note_id")?,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Page { rows, next })
+    }
+
+    async fn note_share_delete(&self, share_id: Uuid) -> anyhow::Result<()> {
+        self.session
+            .query_unpaged(
+                format!(
+                    "DELETE FROM {}.{NOTE_SHARE_TABLE} WHERE share_id = ?",
+                    self.keyspace
+                ),
+                (share_id,),
+            )
+            .await
+            .with_context(|| format!("deleting note share {share_id}"))?;
+        // A plain delete can lose to a cell a conditional write stamped later,
+        // and a forget must not report a text gone that is still there.
+        let result = self
+            .session
+            .query_unpaged(
+                format!(
+                    "SELECT entitlement_json FROM {}.{NOTE_SHARE_TABLE} WHERE share_id = ?",
+                    self.keyspace
+                ),
+                (share_id,),
+            )
+            .await
+            .with_context(|| format!("checking that note share {share_id} is gone"))?;
+        let col_map = build_col_map(result.col_specs());
+        for row in result.rows_or_empty() {
+            let text: Option<String> = cql_get(&row, &col_map, "entitlement_json")?;
+            anyhow::ensure!(
+                text.is_none(),
+                "note share {share_id} still holds its stored text after being deleted"
+            );
+        }
+        Ok(())
+    }
+
     // --- Temporal operations ---
 
     async fn temporal_put(&self, ctx: &TenantContext, event: &TemporalEvent) -> anyhow::Result<()> {
@@ -9298,6 +9456,10 @@ impl Storage for CqlStorage {
             }
         }
         Ok(())
+    }
+
+    async fn entity_locator_complete(&self) -> anyhow::Result<bool> {
+        crate::item_locator::entities_backfilled(&self.session, &self.keyspace).await
     }
 
     async fn item_locate(

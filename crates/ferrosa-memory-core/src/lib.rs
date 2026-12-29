@@ -103,6 +103,7 @@ mod security_tests;
 pub mod session;
 pub mod session_scan;
 pub mod session_task;
+pub mod shared_copies;
 pub mod sharing;
 pub mod skill;
 pub mod smart_ingest;

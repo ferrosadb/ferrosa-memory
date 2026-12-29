@@ -30,6 +30,7 @@ use ferrosa_memory_core::remotes::types::{
     ImportBatch, ImportState, MemoryConflict, MemoryFeedback, MemoryProvenance, MemoryRemote,
     RemotePolicyFact, RemoteStub, TeachingItem, TeachingPacket,
 };
+use ferrosa_memory_core::shared_copies::{NoteShareRow, Page, PageCursor};
 use ferrosa_memory_core::storage::Storage;
 use ferrosa_memory_core::transport;
 use ferrosa_memory_core::types::*;
@@ -244,6 +245,8 @@ struct ReconnectingStorage {
     /// Signalled when a connection error is detected, waking the reconnect loop.
     reconnect_signal: tokio::sync::Notify,
     probe_signal: tokio::sync::Notify,
+    /// Signalled each time the storage becomes ready to serve.
+    became_ready: tokio::sync::Notify,
     /// Signalled when a migration run fails, waking `migration_retry_loop`.
     migration_retry_signal: tokio::sync::Notify,
     /// Config needed to reconnect (stashed at creation time).
@@ -293,6 +296,7 @@ impl ReconnectingStorage {
             probe_sequence: AtomicU64::new(0),
             reconnect_signal: tokio::sync::Notify::new(),
             probe_signal: tokio::sync::Notify::new(),
+            became_ready: tokio::sync::Notify::new(),
             migration_retry_signal: tokio::sync::Notify::new(),
             cql_config: config,
             run_migrations_on_connect,
@@ -1804,6 +1808,29 @@ impl Storage for ReconnectingStorage {
         ctx: &TenantContext,
     ) -> anyhow::Result<Vec<ForgetJournalEntry>> {
         delegate!(self, forget_journal_list_unfinished, ctx)
+    }
+
+    async fn forget_journal_page(
+        &self,
+        ctx: &TenantContext,
+        cursor: Option<PageCursor>,
+    ) -> anyhow::Result<Page<ForgetJournalEntry>> {
+        delegate!(self, forget_journal_page, ctx, cursor)
+    }
+
+    async fn note_share_page(
+        &self,
+        cursor: Option<PageCursor>,
+    ) -> anyhow::Result<Page<NoteShareRow>> {
+        delegate!(self, note_share_page, cursor)
+    }
+
+    async fn note_share_delete(&self, share_id: Uuid) -> anyhow::Result<()> {
+        delegate!(self, note_share_delete, share_id)
+    }
+
+    async fn entity_locator_complete(&self) -> anyhow::Result<bool> {
+        delegate!(self, entity_locator_complete)
     }
 
     async fn entity_list_session(
@@ -3410,7 +3437,10 @@ async fn cql_readiness_probe_loop(storage: Arc<ReconnectingStorage>) {
             );
         }
         match readiness_edge(&mut last_readiness, &storage.readiness()) {
-            Some(Ok(())) => tracing::info!("/healthz/ready is now ready"),
+            Some(Ok(())) => {
+                tracing::info!("/healthz/ready is now ready");
+                storage.became_ready.notify_one();
+            }
             Some(Err(reason)) => tracing::warn!(%reason, "/healthz/ready is now not ready"),
             None => {}
         }
@@ -4390,6 +4420,33 @@ async fn tenant_registry_loop(
     }
 }
 
+/// Once the storage is ready, delete what permanent forgets of earlier
+/// releases left in the note-share table, so an upgrade clears it without a
+/// command. One pass per process: forgets made by this release leave nothing.
+/// A failed pass is logged and runs again when the storage next becomes ready,
+/// or on the next start.
+async fn delete_shared_copies_of_forgotten_notes(storage: Arc<ReconnectingStorage>) {
+    loop {
+        storage.became_ready.notified().await;
+        match ferrosa_memory_core::shared_copies::sweep_forgotten_copies(
+            storage.as_ref(),
+            "shared-copy-sweep",
+        )
+        .await
+        {
+            Ok(swept) => {
+                tracing::debug!(?swept, "shared copies of forgotten notes checked");
+                return;
+            }
+            Err(e) => tracing::error!(
+                error = %format!("{e:#}"),
+                "shared copies of notes forgotten by an earlier release were not all deleted; \
+                 the next start or reconnect tries again"
+            ),
+        }
+    }
+}
+
 /// The text `--version` / `--help` should print, or `None` to start the server.
 ///
 /// Pure so it can be tested without spawning a process.
@@ -4606,6 +4663,9 @@ async fn run() -> anyhow::Result<()> {
         "migration_retry_loop",
         migration_retry_loop(Arc::clone(&storage)),
     );
+    tokio::spawn(delete_shared_copies_of_forgotten_notes(Arc::clone(
+        &storage,
+    )));
     storage.reconnect_signal.notify_one();
 
     // Load dynamic type registry from the database (falls back to defaults).
