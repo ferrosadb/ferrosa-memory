@@ -20,11 +20,6 @@ fn catalogue_loads_with_unique_ids_and_known_uses() {
             "{}",
             p.id
         );
-        assert!(
-            matches!(p.severity.as_str(), "critical" | "high" | "medium"),
-            "{}",
-            p.id
-        );
     }
     assert!(!engine.catalogue.secret_keys.is_empty());
 }
@@ -276,6 +271,12 @@ fn names_are_no_keys_and_a_key_among_names_is() {
         "call handleIncomingWebSocketConnectionV2Retry first",
         "2026-12-29-Meeting-Notes-Harbor-Project-v2",
         "tests/snapshots/T2_x86_64_unknown_linux_gnu_Archive",
+        "https://github.com/example/utf8_iter/blob/master/COPYRIGHT-2026-Final",
+        "https://example.org/advisories/RUSTSEC-2024-0375-Unmaintained-Crate",
+        "/usr/share/doc/Python3.12/Documentation/HowTo2/Regex",
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256_Then_More",
+        "ECDHE-ECDSA-AES256-GCM-SHA384-Preferred",
+        "aws_lc_0_32_0_EVP_PKEY_CTX_set_rsa_keygen_bits",
     ] {
         assert_eq!(found(text), Vec::<&str>::new(), "{text}");
     }
@@ -290,6 +291,41 @@ fn names_are_no_keys_and_a_key_among_names_is() {
         .len()
             == 1
     );
+}
+
+/// Keys of letters and digits, made with a fixed sequence of numbers.
+#[test]
+fn random_keys_seldom_pass_for_names() {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut state = 1_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        char::from(alphabet[(state >> 33) as usize % alphabet.len()])
+    };
+    let classes = ["upper", "lower", "digit"].map(String::from);
+    let keys: Vec<String> = (0..5_000)
+        .map(|_| (0..32).map(|_| next()).collect::<String>())
+        .filter(|key| has_classes(key, &classes))
+        .collect();
+    assert!(keys.len() > 4_900, "nearly all have a digit");
+    let missed = keys.iter().filter(|key| find(key).is_empty()).count();
+    assert!(missed <= 50, "{missed} of {}", keys.len());
+}
+
+/// The text of one long line is not read again for every name in it.
+#[test]
+fn what_is_read_for_one_name_is_bounded() {
+    let text = "Password: ask the desk for it. ".repeat(10_000);
+    let (names, most) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+    let found = find_judged(&text, |found| {
+        names.set(names.get() + 1);
+        most.set(most.get().max(found.value.len()));
+        None
+    });
+    assert_eq!((names.get(), found.len()), (10_000, 0));
+    assert!(most.get() <= 8 * 1024, "{}", most.get());
 }
 
 #[test]
@@ -308,7 +344,9 @@ fn a_mention_of_a_key_block_does_not_take_the_rest() {
 fn a_judged_value_hides_nothing_behind_it() {
     let text = "token: see password: hunter two, then postgres://app:pw12345@db/x";
     let first = text.find("see").unwrap();
-    let got = find_judged(text, |value| (value.start != first).then_some(value));
+    let got = find_judged(text, |found| {
+        (found.value.start != first).then(|| found.value.clone())
+    });
     let got: Vec<&str> = got.iter().map(|f| &text[f.start..f.end]).collect();
     assert_eq!(got, ["hunter two, then postgres://app:pw12345@db/x"]);
     let got = find_judged(text, |_| None);

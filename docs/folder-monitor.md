@@ -79,12 +79,34 @@ anything is stored or sent. Not all of them can be. **If a folder holds password
 a form that is not recognized, leave the files out with `.fmemignore`, or do not add
 the folder.**
 
-| Recognized | Not recognized |
+A secret is recognized by its own form or by the name written with it. Such a name
+contains `password`, `passwd`, `passphrase` or `credential`, or has one of these as a
+word: `secret`, `token`, `apikey`, `api key`, `access key`, `private key`,
+`signing key`, `encryption key`, `session key`. `db_password`, `API key` and
+`accessToken` are such names.
+
+| In | Replaced |
 |---|---|
-| Keys of a known form: cloud keys, access tokens, private keys, passwords in addresses (`postgres://user:...@host`), long random strings | |
-| In notes: a value after its name on the same line. `WiFi password: hunter2`, `**Password:** hunter2`, `api token = ...`, `--password ...` | A password on a line of its own, in a table column, or in a sentence without `:` or `=` ("the password is hunter2") |
-| In configuration and logs: every value of a name such as `password`, `secret`, `token`, `api_key` | A value whose name does not say what it is (`pin: 4711`, `code: 4711`) |
-| In source code: text in quotes, and `PASSWORD=...` as a shell reads it | |
+| All files | Keys of a known form: cloud keys, access tokens, private keys, passwords in addresses (`postgres://user:hunter2@host`), random strings of 32 characters or more that mix capitals, small letters and digits |
+| Notes | A value after its name and `:` or `=` on the same line: `WiFi password: hunter2`, `**Password:** hunter2`, `Password for the router: hunter2`, `The password is: hunter2`, `API key = hunter2`, `--password hunter2` |
+| Configuration and logs | Every value with such a name: `db_password: hunter2`, `"password": "hunter2"`, `"passwords": ["hunter2"]`, `<password>hunter2</password>`. In a log, what follows the bare word `token` goes only if it looks like one, because of messages such as "unexpected token: }" |
+| Source code | Text in quotes: `password = "hunter2"`, `password := "hunter2"`, `const password: string = "hunter2"`, `'password' => 'hunter2'`. Without quotes as a shell reads it: `PASSWORD=hunter2` |
+
+**These are stored as they are:**
+
+- a value with another name, or with none: `pw: hunter2`, `pin: 4711`, names in other
+  languages (`Passwort: hunter2`)
+- a password without `:` or `=`: on a line of its own, in a table column, in a
+  sentence (`the password is hunter2`)
+- in notes, a passphrase that reads like a sentence:
+  `Password: the quick brown fox`. If a word such as `is`, `for` or `and` comes later
+  in it, only the words before that go
+- in code, arguments: `login("bob", "hunter2")`
+- in configuration, values in a group whose own names do not say what they are:
+  `passwords: {mail: hunter2}`
+- random strings without a known form or name that lack capitals, small letters or
+  digits, such as hexadecimal ones, which are mostly checksums. Of those that have
+  all three, about 1 in 250 is taken for an ordinary name
 
 In notes and code comments, what follows such a name is kept when it plainly is no
 password: a sentence ("Password: must have at least 12 characters"), a placeholder
