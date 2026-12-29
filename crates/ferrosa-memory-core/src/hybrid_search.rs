@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::importance::{DerivedImportanceInput, compute_derived_importance};
 use crate::storage::Storage;
-use crate::types::TenantContext;
+use crate::types::{EntityEntry, TenantContext};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExpandedChunkContext {
@@ -1136,6 +1136,24 @@ fn workspace_candidate_paths(properties: &serde_json::Value) -> Vec<&str> {
     .collect()
 }
 
+/// The entity at the other end of an edge in `sid`. An entity of a shared type
+/// is stored in the tenant's global session, so that one is read too when the
+/// search covers it.
+async fn linked_entity<S: Storage + ?Sized>(
+    storage: &S,
+    ctx: &TenantContext,
+    sessions: &[Uuid],
+    sid: Uuid,
+    id: Uuid,
+) -> anyhow::Result<Option<EntityEntry>> {
+    let found = storage.entity_get_by_id(ctx, sid, id).await?;
+    let global = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
+    if found.is_some() || sid == global || !sessions.contains(&global) {
+        return Ok(found);
+    }
+    storage.entity_get_by_id(ctx, global, id).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn datalog_frontier_candidates<S: Storage + ?Sized>(
     storage: &S,
@@ -1239,7 +1257,8 @@ async fn datalog_frontier_candidates<S: Storage + ?Sized>(
                     continue;
                 }
 
-                let Some(entity) = storage.entity_get_by_id(ctx, sid, neighbor).await? else {
+                let Some(entity) = linked_entity(storage, ctx, sessions, sid, neighbor).await?
+                else {
                     continue;
                 };
                 if !entity.state.is_retrievable() {
@@ -5083,6 +5102,75 @@ mod tests {
             .expect("frontier should corroborate a weak candidate already seen by ANN");
         assert_eq!(corroborated.source, "datalog_frontier:uses");
         assert!(signals.contains_key(&weak_ann_id));
+    }
+
+    /// A link to an entity of a shared type is followed into the tenant's
+    /// global session, but only when the search covers that session, and never
+    /// to an entity that was forgotten.
+    #[tokio::test]
+    async fn datalog_frontier_follows_a_link_to_a_shared_type() {
+        use crate::storage::mock::MockStorage;
+        use crate::types::{MemoryState, TypedEdge};
+
+        let storage = MockStorage::new();
+        let ctx = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "test".into(),
+        };
+        let (sid, global) = (
+            Uuid::new_v4(),
+            crate::scope::tenant_global_session_uuid(ctx.tenant_id),
+        );
+        let (project, decision) = (Uuid::new_v4(), Uuid::new_v4());
+        for (entity_id, session_id) in [(project, sid), (decision, global)] {
+            storage
+                .entity_put(
+                    &ctx,
+                    &EntityEntry {
+                        tenant_id: ctx.tenant_id,
+                        entity_id,
+                        session_id,
+                        entity_name: format!("entity {entity_id}"),
+                        state: MemoryState::Active,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        storage
+            .typed_edge_put(
+                &ctx,
+                &TypedEdge {
+                    tenant_id: ctx.tenant_id,
+                    session_id: sid,
+                    src_id: project,
+                    edge_type: "uses".into(),
+                    dst_id: decision,
+                    weight: 0.9,
+                    metadata: None,
+                    created_at: jiff::Timestamp::now(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let seeds = [make_result(project, "entity_phonetic", 1.0)];
+        let follow = async |sessions: &[Uuid]| {
+            let (found, _) =
+                datalog_frontier_candidates(&storage, &ctx, sessions, &seeds, 10, None)
+                    .await
+                    .unwrap();
+            found.iter().any(|hit| hit.id == decision)
+        };
+        assert!(follow(&[sid, global]).await);
+        assert!(!follow(&[sid]).await);
+
+        storage
+            .entity_update_state(&ctx, global, decision, MemoryState::Unavailable)
+            .await
+            .unwrap();
+        assert!(!follow(&[sid, global]).await);
     }
 
     #[tokio::test]

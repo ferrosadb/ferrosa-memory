@@ -140,6 +140,14 @@ pub fn decayed_co_occurs_strength(
     ))
 }
 
+/// One end of a typed edge: an entity and the session its row is stored in,
+/// which need not be the edge's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeEnd {
+    pub session_id: Uuid,
+    pub entity_id: Uuid,
+}
+
 impl GraphClient {
     /// Build a graph client without a startup health check.
     ///
@@ -375,19 +383,16 @@ impl GraphClient {
         // Ferrosa graph currently accepts scoped one-hop TYPED_EDGE traversals
         // but rejects variable-length TYPED_EDGE* patterns. Multi-hop path
         // discovery is handled by the MCP chain tool over typed_edge storage.
+        // The related entity may be stored in another session, so only the edge
+        // says which one it is.
+        let tenant = quote_cypher(&tenant_id.to_string());
+        let session = quote_cypher(&session_id.to_string());
+        let entity = quote_cypher(&entity_id.to_string());
         let cypher = format!(
-            "MATCH (start:Entity {{tenant_id: {}, session_id: {}, entity_id: {}}})\
-             -[r:TYPED_EDGE {{tenant_id: {}, session_id: {}}}]->\
-             (related:Entity {{tenant_id: {}, session_id: {}}}) \
+            "MATCH (start:Entity {{tenant_id: {tenant}, session_id: {session}, entity_id: {entity}}})\
+             -[r:TYPED_EDGE {{tenant_id: {tenant}, session_id: {session}}}]->(related:Entity) \
              WHERE {TYPED_EDGE_VISIBLE} \
-             RETURN DISTINCT related.entity_id AS related_id",
-            quote_cypher(&tenant_id.to_string()),
-            quote_cypher(&session_id.to_string()),
-            quote_cypher(&entity_id.to_string()),
-            quote_cypher(&tenant_id.to_string()),
-            quote_cypher(&session_id.to_string()),
-            quote_cypher(&tenant_id.to_string()),
-            quote_cypher(&session_id.to_string()),
+             RETURN DISTINCT r.dst_id AS related_id"
         );
         let resp = self.query(&cypher).await?;
         Ok(extract_string_column(&resp))
@@ -513,22 +518,54 @@ impl GraphClient {
         weight: f64,
         metadata: Option<&str>,
     ) -> anyhow::Result<()> {
+        let end = |entity_id| EdgeEnd {
+            session_id,
+            entity_id,
+        };
+        self.put_typed_edge_between(
+            tenant_id,
+            session_id,
+            end(src_id),
+            edge_type,
+            end(dst_id),
+            weight,
+            metadata,
+        )
+        .await
+    }
+
+    /// [`Self::put_typed_edge`] for ends whose rows may be in other sessions than
+    /// the edge. An end that has no row where `src` or `dst` says gets an empty
+    /// one, so the caller must know where the rows are.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_typed_edge_between(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+        src: EdgeEnd,
+        edge_type: &str,
+        dst: EdgeEnd,
+        weight: f64,
+        metadata: Option<&str>,
+    ) -> anyhow::Result<()> {
         let cypher = build_typed_edge_merge_query(
-            tenant_id, session_id, src_id, edge_type, dst_id, weight, metadata,
+            tenant_id, session_id, src, edge_type, dst, weight, metadata,
         );
         self.execute_mutation(&cypher).await
     }
 
+    /// Delete one edge of `session_id`. The graph reaches it through its source,
+    /// so `src` must name the session that entity is stored in; the target need
+    /// not exist.
     pub async fn delete_typed_edge(
         &self,
         tenant_id: Uuid,
         session_id: Uuid,
-        src_id: Uuid,
+        src: EdgeEnd,
         edge_type: &str,
         dst_id: Uuid,
     ) -> anyhow::Result<()> {
-        let cypher =
-            build_typed_edge_delete_query(tenant_id, session_id, src_id, edge_type, dst_id);
+        let cypher = build_typed_edge_delete_query(tenant_id, session_id, src, edge_type, dst_id);
         self.execute_mutation(&cypher).await
     }
 
@@ -680,6 +717,26 @@ impl GraphClient {
         Ok(())
     }
 
+    /// Mark or unmark one edge of `session_id` on its target's side. For an edge
+    /// whose source is stored in another session, which
+    /// [`Self::set_entity_edges_retracted`] does not reach.
+    pub async fn set_inbound_edge_retracted(
+        &self,
+        tenant_id: Uuid,
+        session_id: Uuid,
+        src: EdgeEnd,
+        edge_type: &str,
+        dst_id: Uuid,
+        mark: Option<Uuid>,
+    ) -> anyhow::Result<()> {
+        let edge = typed_edge_pattern(tenant_id, session_id, src, edge_type, dst_id);
+        self.execute_mutation(&format!(
+            "MATCH {edge} {}",
+            mark_clause("dst_retracted_by", mark)
+        ))
+        .await
+    }
+
     /// Mark or unmark every `SUPERSEDES` edge of an entity's facts.
     pub async fn set_supersedes_retracted(
         &self,
@@ -796,7 +853,7 @@ fn build_entity_edge_mark_queries(
     vec![
         format!(
             "MATCH (a:Entity {{{scope}, entity_id: {entity}}})-[r:TYPED_EDGE {{{scope}}}]->\
-             (b:Entity {{{scope}}}) {}",
+             (b:Entity) {}",
             mark_clause("src_retracted_by", mark)
         ),
         format!(
@@ -906,9 +963,9 @@ fn quote_cypher(value: &str) -> String {
 fn build_typed_edge_merge_query(
     tenant_id: Uuid,
     session_id: Uuid,
-    src_id: Uuid,
+    src: EdgeEnd,
     edge_type: &str,
-    dst_id: Uuid,
+    dst: EdgeEnd,
     weight: f64,
     metadata: Option<&str>,
 ) -> String {
@@ -929,11 +986,11 @@ fn build_typed_edge_merge_query(
          MERGE (a)-[r:TYPED_EDGE {{tenant_id: {}, session_id: {}, edge_type: {}}}]->(b) \
          SET r.weight = {}, r.created_at = {}{} RETURN r",
         quote_cypher(&tenant_id.to_string()),
-        quote_cypher(&session_id.to_string()),
-        quote_cypher(&src_id.to_string()),
+        quote_cypher(&src.session_id.to_string()),
+        quote_cypher(&src.entity_id.to_string()),
         quote_cypher(&tenant_id.to_string()),
-        quote_cypher(&session_id.to_string()),
-        quote_cypher(&dst_id.to_string()),
+        quote_cypher(&dst.session_id.to_string()),
+        quote_cypher(&dst.entity_id.to_string()),
         quote_cypher(&tenant_id.to_string()),
         quote_cypher(&session_id.to_string()),
         quote_cypher(edge_type),
@@ -946,23 +1003,32 @@ fn build_typed_edge_merge_query(
 fn build_typed_edge_delete_query(
     tenant_id: Uuid,
     session_id: Uuid,
-    src_id: Uuid,
+    src: EdgeEnd,
     edge_type: &str,
     dst_id: Uuid,
 ) -> String {
+    let edge = typed_edge_pattern(tenant_id, session_id, src, edge_type, dst_id);
+    format!("MATCH {edge} DELETE r")
+}
+
+/// One typed edge, bound to `r`, by its full key. The target is named on the
+/// edge: named on the node, it would be looked up in one session only.
+fn typed_edge_pattern(
+    tenant_id: Uuid,
+    session_id: Uuid,
+    src: EdgeEnd,
+    edge_type: &str,
+    dst_id: Uuid,
+) -> String {
+    let tenant = quote_cypher(&tenant_id.to_string());
     format!(
-        "MATCH (a:Entity {{tenant_id: {}, session_id: {}, entity_id: {}}})\
-         -[r:TYPED_EDGE {{tenant_id: {}, session_id: {}, edge_type: {}}}]->\
-         (b:Entity {{tenant_id: {}, session_id: {}, entity_id: {}}}) \
-         DELETE r",
-        quote_cypher(&tenant_id.to_string()),
-        quote_cypher(&session_id.to_string()),
-        quote_cypher(&src_id.to_string()),
-        quote_cypher(&tenant_id.to_string()),
+        "(a:Entity {{tenant_id: {tenant}, session_id: {}, entity_id: {}}})\
+         -[r:TYPED_EDGE {{tenant_id: {tenant}, session_id: {}, edge_type: {}, dst_id: {}}}]->\
+         (b:Entity)",
+        quote_cypher(&src.session_id.to_string()),
+        quote_cypher(&src.entity_id.to_string()),
         quote_cypher(&session_id.to_string()),
         quote_cypher(edge_type),
-        quote_cypher(&tenant_id.to_string()),
-        quote_cypher(&session_id.to_string()),
         quote_cypher(&dst_id.to_string()),
     )
 }
@@ -1633,12 +1699,19 @@ mod tests {
         let session_id = Uuid::from_u128(0x2);
         let src_id = Uuid::from_u128(0x3);
         let dst_id = Uuid::from_u128(0x4);
+        let global = Uuid::from_u128(0x9);
         let query = build_typed_edge_merge_query(
             tenant_id,
             session_id,
-            src_id,
+            EdgeEnd {
+                session_id,
+                entity_id: src_id,
+            },
             "related",
-            dst_id,
+            EdgeEnd {
+                session_id: global,
+                entity_id: dst_id,
+            },
             0.75,
             Some("probe"),
         );
@@ -1649,6 +1722,11 @@ mod tests {
         assert!(query.contains("r.metadata = 'probe'"));
         assert!(query.contains(
             "[r:TYPED_EDGE {tenant_id: '00000000-0000-0000-0000-000000000001', session_id: '00000000-0000-0000-0000-000000000002', edge_type: 'related'}]"
+        ));
+        // Each end by its own key: a MERGE under the edge's session would write a
+        // second row for an entity stored elsewhere.
+        assert!(query.contains(
+            "(b:Entity {tenant_id: '00000000-0000-0000-0000-000000000001', session_id: '00000000-0000-0000-0000-000000000009', entity_id: '00000000-0000-0000-0000-000000000004'})"
         ));
         assert!(
             query.contains("r.created_at = "),
@@ -1662,12 +1740,20 @@ mod tests {
         let session_id = Uuid::from_u128(0x2);
         let src_id = Uuid::from_u128(0x3);
         let dst_id = Uuid::from_u128(0x4);
-        let query = build_typed_edge_delete_query(tenant_id, session_id, src_id, "related", dst_id);
-        assert!(query.contains("MATCH (a:Entity"));
-        assert!(query.contains("-[r:TYPED_EDGE"));
-        assert!(query.contains("edge_type: 'related'"));
-        assert!(query.contains("DELETE r"));
-        assert!(!query.contains("RETURN"));
+        let src = EdgeEnd {
+            session_id: Uuid::from_u128(0x9),
+            entity_id: src_id,
+        };
+        let query = build_typed_edge_delete_query(tenant_id, session_id, src, "related", dst_id);
+        assert_eq!(
+            query,
+            "MATCH (a:Entity {tenant_id: '00000000-0000-0000-0000-000000000001', \
+             session_id: '00000000-0000-0000-0000-000000000009', \
+             entity_id: '00000000-0000-0000-0000-000000000003'})\
+             -[r:TYPED_EDGE {tenant_id: '00000000-0000-0000-0000-000000000001', \
+             session_id: '00000000-0000-0000-0000-000000000002', edge_type: 'related', \
+             dst_id: '00000000-0000-0000-0000-000000000004'}]->(b:Entity) DELETE r"
+        );
     }
 
     #[test]

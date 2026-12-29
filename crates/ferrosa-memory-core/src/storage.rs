@@ -1203,7 +1203,9 @@ pub trait Storage: Send + Sync {
 
     /// Update an entity's memory state (promote/demote lifecycle).
     /// The session an entity actually lives in, or `None` if the tenant has
-    /// no such entity.
+    /// no such entity. Stored in several, the tenant's global one wins; a row
+    /// without a name, such as an old edge left behind, never wins over the
+    /// entity itself.
     ///
     /// `entity_get_by_id` needs the session because it is the partition key,
     /// and a caller holding only an id cannot supply it. Every path that had
@@ -4734,14 +4736,16 @@ pub mod mock {
 
         async fn entity_find_session(
             &self,
-            _ctx: &TenantContext,
+            ctx: &TenantContext,
             entity_id: Uuid,
         ) -> anyhow::Result<Option<Uuid>> {
+            let global = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
             let entities = self.entities.lock().await;
             Ok(entities
                 .iter()
-                .find(|e| e.entity_id == entity_id)
-                .map(|e| e.session_id))
+                .filter(|e| e.tenant_id == ctx.tenant_id && e.entity_id == entity_id)
+                .map(|e| e.session_id)
+                .min_by_key(|session_id| *session_id != global))
         }
 
         async fn entity_update_state(
