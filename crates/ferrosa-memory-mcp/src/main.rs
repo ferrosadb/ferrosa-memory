@@ -7903,13 +7903,16 @@ enabled = false
         }
     }
 
-    /// Twice the default stack, on a worker thread.
+    /// Twice the default stack, on a worker thread. The array is lent, not
+    /// given, to `black_box`: without optimization a second copy of it would
+    /// need all of the thread's stack.
     #[test]
     fn a_worker_thread_has_room_for_a_large_search() {
         #[inline(never)]
         fn fill() -> u8 {
-            let frame = std::hint::black_box([1_u8; 4 << 20]);
-            frame[frame.len() - 1]
+            let frame = [1_u8; 4 << 20];
+            let filled = std::hint::black_box(&frame);
+            filled[filled.len() - 1]
         }
         let runtime = super::runtime().unwrap();
         let task = runtime.spawn(async { fill() });
