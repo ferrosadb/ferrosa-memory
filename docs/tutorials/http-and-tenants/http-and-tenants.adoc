@@ -65,6 +65,9 @@ uses that terminal until you stop it.
 include::steps.sh[tag=start]
 ----
 
+It prints one line that names its log file, and then nothing more. The words `no Sentry DSN
+configured` in that line mean that the server sends no error reports to anybody.
+
 Back in the first terminal, wait until it is ready:
 
 [source,bash]
@@ -169,7 +172,7 @@ include::steps.sh[tag=call]
 include::expected/call.txt[]
 ----
 
-`...` stands for lines that are left out here: the name of the server again, and advice to
+`+...+` stands for lines that are left out here: the name of the server again, and advice to
 the agent.
 
 `fmem tools` lists the tools and their arguments:
