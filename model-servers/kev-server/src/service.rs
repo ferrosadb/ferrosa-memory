@@ -3,9 +3,11 @@ use anyhow::Result;
 use model_engine::Error;
 use model_engine::kev::{Kev, Options};
 use model_http::{Failure, Identity, Loaded, Service};
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -22,6 +24,7 @@ pub struct Request {
     model: Option<String>,
     /// A string goes to the model as it is. Other JSON is written out as text.
     state: Value,
+    #[serde(deserialize_with = "distinct")]
     questions: BTreeMap<String, Question>,
 }
 
@@ -30,6 +33,36 @@ pub struct Request {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Question {
     Noul { instructions: String },
+}
+
+/// Read the questions and refuse a key that is there twice. By default the last
+/// one wins, and the other question would get no answer.
+fn distinct<'de, D>(questions: D) -> Result<BTreeMap<String, Question>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Distinct;
+
+    impl<'de> Visitor<'de> for Distinct {
+        type Value = BTreeMap<String, Question>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object with questions")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut questions = BTreeMap::new();
+            while let Some((key, question)) = map.next_entry::<String, _>()? {
+                if questions.contains_key(&key) {
+                    return Err(A::Error::custom(format!("questions holds {key:?} twice")));
+                }
+                questions.insert(key, question);
+            }
+            Ok(questions)
+        }
+    }
+
+    questions.deserialize_map(Distinct)
 }
 
 #[derive(Debug, Serialize)]
@@ -232,6 +265,18 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<Request>(body).is_err());
         }
+    }
+
+    #[test]
+    fn a_question_key_that_is_there_twice_is_refused() {
+        let question = r#"{"type": "noul", "instructions": "Rain?"}"#;
+        let body = |a, b| {
+            format!(r#"{{"state": "x", "questions": {{"{a}": {question}, "{b}": {question}}}}}"#)
+        };
+        let two: Request = serde_json::from_str(&body("a", "b")).unwrap();
+        assert_eq!(two.questions.len(), 2);
+        let error = serde_json::from_str::<Request>(&body("a", "a")).unwrap_err();
+        assert!(error.to_string().contains(r#""a" twice"#), "{error}");
     }
 
     #[test]
