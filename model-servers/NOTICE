@@ -1,0 +1,67 @@
+Model servers for Ferrosa Memory
+Copyright 2026 Ferrosa, Inc.
+
+No model weights are included. The entries below cover code and prompt formats
+that were adapted from other projects, and the models and libraries used.
+
+================================================================================
+Kev
+================================================================================
+
+https://github.com/jaredpalmer/kev
+Copyright 2026 Jared Palmer. Apache License 2.0.
+
+engine/src/kev/text.rs follows Kev's rules for writing a request as tokens:
+the layout of JSON, the escaping of control tokens and the order of the parts.
+engine/src/kev.rs and engine/src/kev/cpu.rs follow its decision head and its
+rounding of probabilities. They are rewritten in Rust.
+
+Models: jaredpalmer/kev-9b, on Qwen3.5-9B-Base by the Qwen team, and the MLX
+build mlx-community/kev-9b-bf16. Apache License 2.0.
+
+================================================================================
+QRRanker
+================================================================================
+
+https://huggingface.co/MindscapeRAG/QRRanker
+Apache License 2.0.
+
+engine/src/qr.rs holds the list of scoring heads from the model's config.json.
+engine/src/qr/prompt.rs holds the model's prompt. The method is described in
+"QRRanker: Query-focused and Memory-aware Reranker for Long Context
+Processing", EMNLP 2026.
+
+Model: MindscapeRAG/QRRanker, on Qwen3-4B-Instruct-2507 by the Qwen team.
+Apache License 2.0.
+
+================================================================================
+MLX, MLX C and MLX LM
+================================================================================
+
+https://github.com/ml-explore
+
+engine/src/kev/recurrent.metal is adapted from mlx_lm/models/gated_delta.py.
+engine/native/with-mlx.sh compiles MLX C and links MLX. All three carry this
+license:
+
+MIT License
+
+Copyright © 2023 Apple Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

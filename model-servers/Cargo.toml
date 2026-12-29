@@ -1,5 +1,5 @@
 [workspace]
-members = ["compat/fxhash", "gliner", "http", "kev-loader"]
+members = ["compat/fxhash", "compat/paste", "engine", "gliner", "http", "kev-loader"]
 resolver = "3"
 
 [workspace.package]
@@ -10,9 +10,11 @@ publish = false
 
 [patch.crates-io]
 fxhash = { path = "compat/fxhash" }
+paste = { path = "compat/paste" }
 
 [workspace.dependencies]
 kev-loader = { path = "kev-loader" }
+model-engine = { path = "engine" }
 model-http = { path = "http" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
