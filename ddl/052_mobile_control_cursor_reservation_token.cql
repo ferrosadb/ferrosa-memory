@@ -1,4 +1,4 @@
--- Ferrosa Memory MCP Server — verifiable mobile cursor block ownership.
+-- Ferrosa Memory MCP Server — verifiable cursor block ownership.
 -- Run after 051_mobile_control_store.cql.
 --
 -- Some Ferrosa versions apply a conditional UPDATE without returning the

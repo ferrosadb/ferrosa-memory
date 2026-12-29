@@ -1,8 +1,8 @@
--- Ferrosa Memory MCP Server — durable mobile control queue and replay log.
+-- Ferrosa Memory MCP Server — durable control queue and replay log.
 -- Run after 050_session_task_workspace_index.cql.
 --
--- These are application-owned coordination tables. The cloud gateway never
--- receives command payloads, results, events, or resume cursors.
+-- These are application-owned coordination tables. The open-source build does
+-- not use them. They stay so that existing databases keep their data.
 
 CREATE TABLE IF NOT EXISTS agent_memory.mobile_control_cursor_state (
     tenant_id uuid,

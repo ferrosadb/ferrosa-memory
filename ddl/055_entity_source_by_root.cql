@@ -29,8 +29,7 @@
 --   * Ferrosa ACCEPTS `WITH CLUSTERING ORDER BY (recorded_at DESC, ...)` and
 --     then returns rows ascending anyway. The clause is not honoured, and it
 --     does not error, so a table declared newest-first quietly serves
---     oldest-first. Reported upstream — see
---     ../ferrosa/specs/bug-clustering-order-desc-ignored.md.
+--     oldest-first. Reported upstream.
 --   * Ferrosa has no multi-column slice: `WHERE (recorded_at, entity_id) < (?, ?)`
 --     is a syntax error, so the natural two-column keyset cursor cannot be
 --     expressed. Single-column `<` and query-time `ORDER BY ... DESC` both

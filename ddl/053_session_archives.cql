@@ -5,8 +5,7 @@
 -- as it looked when the session ended, so it can be read later exactly as the
 -- operator would have seen it live.
 --
--- Application-owned, on the memory server the session was connected to. The
--- gateway never sees any of this.
+-- Application-owned, on the memory server the session was connected to.
 
 CREATE TABLE IF NOT EXISTS agent_memory.session_archives (
     tenant_id uuid,
