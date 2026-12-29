@@ -1,5 +1,5 @@
 [workspace]
-members = ["http"]
+members = ["compat/fxhash", "gliner", "http"]
 resolver = "3"
 
 [workspace.package]
@@ -7,6 +7,9 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
+
+[patch.crates-io]
+fxhash = { path = "compat/fxhash" }
 
 [workspace.dependencies]
 model-http = { path = "http" }
