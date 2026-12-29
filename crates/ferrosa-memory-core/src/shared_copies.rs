@@ -11,7 +11,8 @@
 //! - `delete_copies_of` runs inside every permanent forget, before the
 //!   journal (or the retraction record) that would redo it is closed.
 //! - [`sweep_forgotten_copies`] clears what forgets made by earlier releases
-//!   left behind. It runs once per server start and in the retention sweep.
+//!   left behind. It runs once per server start, after the hard forgets a crash
+//!   interrupted have been finished, and in the retention sweep.
 //!
 //! ## What the sweep needs to see
 //!
@@ -26,17 +27,21 @@
 //!    names, and in every session the item locator lists. The locator is
 //!    written before the row it names, and the sweep deletes nothing until its
 //!    backfill of older rows has completed. A read that fails is an error,
-//!    never an absence, and the check is repeated right before the delete.
+//!    never an absence, a note row that is damaged still counts as the note
+//!    ([`Storage::entity_row_exists`]), and the check is repeated right before
+//!    the delete.
 //!
-//! Every other row stays. Rows whose note is missing without that proof are
-//! counted in a warning.
+//! Every other row stays, and a warning counts the ones that might be leftovers
+//! but have no such proof. A forget, and the recovery of one, delete on the
+//! second condition alone, and stay unfinished while it cannot be decided.
 //!
 //! ## Cost
 //!
 //! The table has no index by note or owner, so each forget and each sweep
-//! streams it once, a page at a time, reading ids only. The journal is read
-//! only for a page that names a missing note. An empty table costs one read,
-//! and a missing one the lookup that proves it missing.
+//! streams it once, a page at a time, reading ids only. The sweep judges up to
+//! `SWEEP_BATCH_ROWS` rows at a time and reads an owner's journal once for each
+//! batch that names a missing note. An empty table costs one read, and a missing
+//! one the lookup that proves it missing.
 //!
 //! Read counters and the read audit hold no note text and are left alone.
 //!
@@ -91,6 +96,10 @@ impl std::ops::AddAssign for SharedCopySweep {
     }
 }
 
+/// Rows the sweep holds, as ids, before it judges them. One read of the journal
+/// serves the whole batch.
+const SWEEP_BATCH_ROWS: usize = 5_000;
+
 /// Progress through a paged read. A backend that hands back the cursor it was
 /// given would never finish, so that is an error.
 #[derive(Default)]
@@ -111,8 +120,9 @@ impl Pages {
     }
 }
 
-/// Whether the tenant still has `note_id` in any session, retracted or not.
-pub(crate) async fn note_exists(
+/// Whether the locator finds `note_id` in any session, retracted or not. `false`
+/// means the note is gone only once the locator is complete.
+async fn note_located(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     note_id: Uuid,
@@ -121,14 +131,34 @@ pub(crate) async fn note_exists(
         // The locator can outlive its row, so the row itself is read.
         if location.kind == ItemKind::Entity
             && storage
-                .entity_get_by_id(ctx, location.session_id, note_id)
+                .entity_row_exists(ctx, location.session_id, note_id)
                 .await?
-                .is_some()
         {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether the tenant has `note_id` in no session at all. An error, not a guess,
+/// while the locator might not list every note.
+pub(crate) async fn note_is_gone(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    note_id: Uuid,
+) -> anyhow::Result<bool> {
+    // Asked first: a backfill that completes in between has located the note.
+    let complete = storage.entity_locator_complete().await?;
+    if note_located(storage, ctx, note_id).await? {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        complete,
+        "note {note_id} is not where it was, and it may have moved: the item locator does \
+         not cover older notes yet. A server start completes it; the forget is finished \
+         after that"
+    );
+    Ok(true)
 }
 
 // ─── During a forget ──────────────────────────────────────────────
@@ -150,7 +180,7 @@ pub(crate) async fn delete_copies_of(
     if notes.is_empty() {
         return Ok(0);
     }
-    let mut still_exists: BTreeMap<Uuid, bool> = BTreeMap::new();
+    let mut judged: BTreeMap<Uuid, bool> = BTreeMap::new();
     let mut deleted = 0usize;
     let mut pages = Pages::default();
     while !pages.finished {
@@ -162,15 +192,15 @@ pub(crate) async fn delete_copies_of(
             if row.owner != Some(ctx.tenant_id) {
                 continue;
             }
-            let exists = match still_exists.get(&note_id) {
-                Some(exists) => *exists,
+            let gone = match judged.get(&note_id) {
+                Some(gone) => *gone,
                 None => {
-                    let exists = note_exists(storage, ctx, note_id).await?;
-                    still_exists.insert(note_id, exists);
-                    exists
+                    let gone = note_is_gone(storage, ctx, note_id).await?;
+                    judged.insert(note_id, gone);
+                    gone
                 }
             };
-            if exists {
+            if !gone {
                 tracing::warn!(
                     share_id = %row.share_id,
                     %note_id,
@@ -219,7 +249,7 @@ struct JournalEvidence {
 /// deletion needs.
 ///
 /// **Continues, then fails loud.** A tenant whose rows cannot be judged is
-/// logged with its error and its rows on that page are kept; the others are
+/// logged with its error and its rows in that batch are kept; the others are
 /// still swept, and the call then returns an error.
 pub async fn sweep_forgotten_copies(
     storage: &(impl Storage + ?Sized),
@@ -229,41 +259,32 @@ pub async fn sweep_forgotten_copies(
     let mut failures = 0usize;
     // Asked once, and only if there is a row to judge.
     let mut located: Option<bool> = None;
+    let mut by_owner: BTreeMap<Uuid, Vec<(Uuid, Uuid)>> = BTreeMap::new();
+    let mut batched = 0usize;
     let mut pages = Pages::default();
     while !pages.finished {
         let page = storage.note_share_page(pages.cursor.clone()).await?;
         if !page.rows.is_empty() && located.is_none() {
             located = Some(storage.entity_locator_complete().await?);
         }
-        let mut by_owner: BTreeMap<Uuid, Vec<(Uuid, Uuid)>> = BTreeMap::new();
         for row in page.rows {
             match (row.owner, row.note_id) {
-                (Some(owner), Some(note_id)) if located == Some(true) => by_owner
-                    .entry(owner)
-                    .or_default()
-                    .push((row.share_id, note_id)),
+                (Some(owner), Some(note_id)) if located == Some(true) => {
+                    batched += 1;
+                    by_owner
+                        .entry(owner)
+                        .or_default()
+                        .push((row.share_id, note_id));
+                }
                 _ => report.unproven += 1,
             }
         }
-        for (owner, rows) in by_owner {
-            let ctx = TenantContext {
-                tenant_id: owner,
-                session_origin: origin.to_string(),
-            };
-            match sweep_owner(storage, &ctx, &rows).await {
-                Ok(swept) => report += swept,
-                Err(e) => {
-                    failures += 1;
-                    tracing::error!(
-                        tenant_id = %owner,
-                        rows = rows.len(),
-                        error = %format!("{e:#}"),
-                        "shared copy sweep: tenant failed; its remaining copies are kept"
-                    );
-                }
-            }
-        }
         pages.advance(page.next)?;
+        if batched >= SWEEP_BATCH_ROWS || pages.finished {
+            let batch = std::mem::take(&mut by_owner);
+            failures += sweep_batch(storage, origin, batch, &mut report).await;
+            batched = 0;
+        }
     }
     if report.deleted > 0 {
         tracing::info!(
@@ -276,20 +297,49 @@ pub async fn sweep_forgotten_copies(
         tracing::warn!(
             unproven = report.unproven,
             locator_backfill_complete = located == Some(true),
-            "shared copy sweep: kept stored note shares whose note is missing but not \
-             recorded as permanently forgotten"
+            "shared copy sweep: kept stored note shares that nothing proves to be left over \
+             from a permanent forget"
         );
     }
     anyhow::ensure!(
         failures == 0,
-        "shared copy sweep: {failures} tenant page(s) failed and keep their copies \
+        "shared copy sweep: {failures} tenant batch(es) failed and keep their copies \
          ({} deleted elsewhere); see logs",
         report.deleted
     );
     Ok(report)
 }
 
-/// Judge one page's rows of one tenant, as `(share_id, note_id)`.
+/// Judge one batch, by owner. Returns how many owners failed.
+async fn sweep_batch(
+    storage: &(impl Storage + ?Sized),
+    origin: &str,
+    by_owner: BTreeMap<Uuid, Vec<(Uuid, Uuid)>>,
+    report: &mut SharedCopySweep,
+) -> usize {
+    let mut failures = 0usize;
+    for (owner, rows) in by_owner {
+        let ctx = TenantContext {
+            tenant_id: owner,
+            session_origin: origin.to_string(),
+        };
+        match sweep_owner(storage, &ctx, &rows).await {
+            Ok(swept) => *report += swept,
+            Err(e) => {
+                failures += 1;
+                tracing::error!(
+                    tenant_id = %owner,
+                    rows = rows.len(),
+                    error = %format!("{e:#}"),
+                    "shared copy sweep: tenant failed; its remaining copies are kept"
+                );
+            }
+        }
+    }
+    failures
+}
+
+/// Judge one tenant's rows of a batch, as `(share_id, note_id)`.
 async fn sweep_owner(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
@@ -297,7 +347,7 @@ async fn sweep_owner(
 ) -> anyhow::Result<SharedCopySweep> {
     let mut missing: BTreeMap<Uuid, JournalEvidence> = BTreeMap::new();
     for note_id in rows.iter().map(|(_, note)| *note).collect::<BTreeSet<_>>() {
-        if !note_exists(storage, ctx, note_id).await? {
+        if !note_located(storage, ctx, note_id).await? {
             missing.insert(note_id, JournalEvidence::default());
         }
     }
@@ -377,17 +427,13 @@ async fn permanently_forgotten(
         return Ok(false);
     }
     for session_id in &evidence.sessions {
-        if storage
-            .entity_get_by_id(ctx, *session_id, note_id)
-            .await?
-            .is_some()
-        {
+        if storage.entity_row_exists(ctx, *session_id, note_id).await? {
             return Ok(false);
         }
     }
     // Again, now that the journal has been read: a scope move in between
     // could have hidden the note from the first check.
-    Ok(!note_exists(storage, ctx, note_id).await?)
+    note_is_gone(storage, ctx, note_id).await
 }
 
 #[cfg(test)]
@@ -437,6 +483,21 @@ mod tests {
         };
         store.entity_put(ctx, &note).await.unwrap();
         note
+    }
+
+    async fn put_fact(store: &MockStorage, ctx: &TenantContext, note: &EntityEntry) {
+        let fact = TemporalEvent {
+            tenant_id: ctx.tenant_id,
+            entity_id: note.entity_id,
+            event_time: jiff::Timestamp::now(),
+            event_id: Uuid::new_v4(),
+            fact_text: "private fact".into(),
+            supersedes_id: None,
+            valid_until: None,
+            source_session: note.session_id,
+            confidence: 1.0,
+        };
+        store.temporal_put(ctx, &fact).await.unwrap();
     }
 
     /// Store a share as release 0.59.2 did.
@@ -718,18 +779,7 @@ mod tests {
             let store = MockStorage::new();
             let tenant = ctx();
             let note = put_note(&store, &tenant, Uuid::new_v4()).await;
-            let fact = TemporalEvent {
-                tenant_id: tenant.tenant_id,
-                entity_id: note.entity_id,
-                event_time: jiff::Timestamp::now(),
-                event_id: Uuid::new_v4(),
-                fact_text: "private fact".into(),
-                supersedes_id: None,
-                valid_until: None,
-                source_session: note.session_id,
-                confidence: 1.0,
-            };
-            store.temporal_put(&tenant, &fact).await.unwrap();
+            put_fact(&store, &tenant, &note).await;
             put_share(&store, tenant.tenant_id, note.entity_id).await;
             put_share(&store, tenant.tenant_id, note.entity_id).await;
 
@@ -802,7 +852,133 @@ mod tests {
         assert_eq!(shares(&store).await, BTreeSet::from([share]));
     }
 
+    // Before the locator backfill a moved note cannot be found, so recovery must
+    // neither take it for gone nor delete its facts and share. It leaves the
+    // forget open and finishes it once the locator is complete.
+    #[tokio::test]
+    async fn recovery_waits_for_the_locator_before_it_judges_a_note_that_is_not_there() {
+        let store = MockStorage::new();
+        let tenant = ctx();
+        let note = put_note(&store, &tenant, Uuid::new_v4()).await;
+        put_fact(&store, &tenant, &note).await;
+        let share = put_share(&store, tenant.tenant_id, note.entity_id).await;
+        let was_in = [(note.entity_id, Uuid::new_v4())];
+        put_journal(&store, &tenant, &was_in, "hard", "in_progress").await;
+
+        for (unlocated, status) in [(true, "in_progress"), (false, "completed")] {
+            store
+                .entity_locator_incomplete
+                .store(unlocated, Ordering::SeqCst);
+            assert_eq!(recover(&store, &tenant).await.is_err(), unlocated);
+            assert_eq!(store.forget_journal.lock().await[0].status, status);
+            assert_eq!(store.entities.lock().await.len(), 1);
+            assert_eq!(store.temporal_events.lock().await.len(), 1);
+            assert_eq!(shares(&store).await, BTreeSet::from([share]));
+        }
+    }
+
+    // Nor can a forget tell whether its note has a second copy elsewhere, so it
+    // keeps the share and does not report success until it can.
+    #[tokio::test]
+    async fn a_hard_forget_before_the_locator_backfill_is_finished_after_it() {
+        let store = MockStorage::new();
+        let tenant = ctx();
+        let note = put_note(&store, &tenant, Uuid::new_v4()).await;
+        put_share(&store, tenant.tenant_id, note.entity_id).await;
+        store
+            .entity_locator_incomplete
+            .store(true, Ordering::SeqCst);
+        let err = forget_notes(&store, &tenant, &[&note], ForgetMode::Hard)
+            .await
+            .expect_err("the text is still stored");
+        assert!(err.to_string().contains("item locator"), "{err}");
+        assert_eq!(shares(&store).await.len(), 1);
+
+        store
+            .entity_locator_incomplete
+            .store(false, Ordering::SeqCst);
+        assert_eq!(recover(&store, &tenant).await.unwrap(), 1);
+        assert!(shares(&store).await.is_empty());
+    }
+
+    // ─── What a server start finishes ─────────────────────────────
+
+    // A server that died between deleting a note and deleting its share finishes
+    // the forget when it starts again, for a tenant that is in no registry. Until
+    // the dead server's lease runs out the start only learns when to look again.
+    // An interrupted retract is not its business.
+    #[tokio::test]
+    async fn a_start_finishes_an_interrupted_hard_forget_once_its_lease_is_out() {
+        let store = MockStorage::new();
+        let (tenant, retracting) = (ctx(), ctx());
+        let note = put_note(&store, &tenant, Uuid::new_v4()).await;
+        put_share(&store, tenant.tenant_id, note.entity_id).await;
+        *store.force_note_share_error.lock().await = Some("server died".into());
+        forget_notes(&store, &tenant, &[&note], ForgetMode::Hard)
+            .await
+            .unwrap_err();
+        *store.force_note_share_error.lock().await = None;
+        let kept = put_note(&store, &retracting, Uuid::new_v4()).await;
+        let target = [(kept.entity_id, kept.session_id)];
+        put_journal(&store, &retracting, &target, "retract", "in_progress").await;
+
+        let again_at = forget::finish_permanent_forgets(&store, "test", jiff::Timestamp::now())
+            .await
+            .unwrap()
+            .expect("the forget may still be running");
+        assert_eq!(shares(&store).await.len(), 1);
+        let done = forget::finish_permanent_forgets(&store, "test", again_at).await;
+        assert_eq!(done.unwrap(), None);
+        assert!(shares(&store).await.is_empty());
+
+        let journal = store.forget_journal.lock().await;
+        let statuses: Vec<_> = journal.iter().map(|entry| entry.status.as_str()).collect();
+        assert_eq!(statuses, ["completed", "in_progress"]);
+        assert_eq!(store.entities.lock().await[0].state, kept.state);
+    }
+
+    // A forget that cannot be finished is reported, and stops neither the other
+    // tenants' nor the sweep of earlier leftovers.
+    #[tokio::test]
+    async fn a_start_reports_a_forget_it_cannot_finish_and_does_the_rest() {
+        let store = MockStorage::new();
+        let (bad, good, old) = (ctx(), ctx(), ctx());
+        for (tenant, status) in [
+            (&bad, "in_progress"),
+            (&good, "in_progress"),
+            (&old, "completed"),
+        ] {
+            let target = [(Uuid::new_v4(), Uuid::new_v4())];
+            put_share(&store, tenant.tenant_id, target[0].0).await;
+            put_journal(&store, tenant, &target, "hard", status).await;
+        }
+        store.forget_journal.lock().await[0].target_ids = "not json".into();
+
+        let err = forget::finish_permanent_forgets(&store, "test", after_lease())
+            .await
+            .expect_err("one forget is still open");
+        assert!(err.to_string().contains("1 tenant(s)"), "{err}");
+        let shares = store.note_shares.lock().await;
+        let owners: Vec<_> = shares.values().map(|share| share.owner).collect();
+        assert_eq!(owners, [Some(bad.tenant_id)]);
+    }
+
     // ─── Leftovers of earlier releases ────────────────────────────
+
+    // The journal is read once for a batch of shares, not once for every page.
+    #[tokio::test]
+    async fn the_sweep_reads_the_journal_once_for_many_pages_of_shares() {
+        let store = MockStorage::new();
+        let tenant = ctx();
+        for _ in 0..20 {
+            put_share(&store, tenant.tenant_id, Uuid::new_v4()).await;
+            let target = [(Uuid::new_v4(), Uuid::new_v4())];
+            put_journal(&store, &tenant, &target, "hard", "completed").await;
+        }
+        assert_eq!(sweep(&store).await, swept(0, 0, 20));
+        assert_eq!(store.note_share_pages.load(Ordering::SeqCst), 10);
+        assert_eq!(store.forget_journal_pages.load(Ordering::SeqCst), 10);
+    }
 
     // The retention sweep deletes what an earlier release's hard forget and
     // purge left, and running it again finds nothing more to do.
@@ -921,7 +1097,10 @@ mod tests {
             .await
             .expect_err("one tenant's copy is still there");
         store.disarm_forget_crash();
-        assert!(err.to_string().contains("1 tenant page(s) failed"), "{err}");
+        assert!(
+            err.to_string().contains("1 tenant batch(es) failed"),
+            "{err}"
+        );
         assert_eq!(shares(&store).await.len(), 1);
         assert_eq!(sweep(&store).await, swept(1, 0, 0));
     }

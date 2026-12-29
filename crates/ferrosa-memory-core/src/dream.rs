@@ -1848,6 +1848,8 @@ mod tests {
                 note_share_page(cursor: Option<crate::shared_copies::PageCursor>) -> anyhow::Result<crate::shared_copies::Page<crate::shared_copies::NoteShareRow>>;
                 note_share_delete(share_id: Uuid) -> anyhow::Result<()>;
                 entity_locator_complete() -> anyhow::Result<bool>;
+                entity_row_exists(ctx: &TenantContext, session_id: Uuid, entity_id: Uuid) -> anyhow::Result<bool>;
+                unfinished_hard_forget_tenants() -> anyhow::Result<std::collections::BTreeSet<Uuid>>;
                 temporal_put(ctx: &TenantContext, event: &TemporalEvent) -> anyhow::Result<()>;
                 temporal_get_current(ctx: &TenantContext, entity_id: Uuid) -> anyhow::Result<Option<TemporalEvent>>;
                 temporal_invalidate(ctx: &TenantContext, entity_id: Uuid, event_id: Uuid) -> anyhow::Result<()>;

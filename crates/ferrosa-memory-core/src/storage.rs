@@ -975,6 +975,18 @@ pub trait Storage: Send + Sync {
         item_id: Uuid,
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<ItemLocation>>> + Send;
 
+    /// Whether an entity is stored at exactly this key, retracted or not. Unlike
+    /// [`Self::entity_get_by_id`], a row too incomplete to be read as an entity
+    /// counts: what is left of it is still the user's. A row that holds none of
+    /// the entity's text does not. A late update to a deleted entity leaves such
+    /// a row behind.
+    fn entity_row_exists(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+
     /// Whether every entity row has its locator row, so that no location means
     /// no entity. False until the backfill of rows older than the locator has
     /// completed.
@@ -1277,6 +1289,12 @@ pub trait Storage: Send + Sync {
         ctx: &TenantContext,
         cursor: Option<PageCursor>,
     ) -> impl std::future::Future<Output = anyhow::Result<Page<ForgetJournalEntry>>> + Send;
+
+    /// The tenants whose journal has a hard forget that is not finished,
+    /// registered or not.
+    fn unfinished_hard_forget_tenants(
+        &self,
+    ) -> impl std::future::Future<Output = anyhow::Result<std::collections::BTreeSet<Uuid>>> + Send;
 
     // --- Stored note shares (the feature is gone, its rows are not) ---
 
@@ -2806,7 +2824,8 @@ pub mod mock {
         pub forget_journal_pages: AtomicUsize,
         /// Test hook: when Some, reading `note_shares` fails with this message.
         pub force_note_share_error: Mutex<Option<String>>,
-        /// Test hook: the locator backfill has not completed yet.
+        /// Test hook: the locator backfill has not run yet, so no entity row
+        /// has a location.
         pub entity_locator_incomplete: std::sync::atomic::AtomicBool,
         pub temporal_events: Mutex<Vec<TemporalEvent>>,
         pub feedback: Mutex<Vec<FeedbackOutcome>>,
@@ -4268,6 +4287,19 @@ pub mod mock {
             Ok(())
         }
 
+        async fn entity_row_exists(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            entity_id: Uuid,
+        ) -> anyhow::Result<bool> {
+            Ok(self.entities.lock().await.iter().any(|e| {
+                e.tenant_id == ctx.tenant_id
+                    && e.session_id == session_id
+                    && e.entity_id == entity_id
+            }))
+        }
+
         async fn entity_locator_complete(&self) -> anyhow::Result<bool> {
             Ok(!self.entity_locator_incomplete.load(Ordering::SeqCst))
         }
@@ -4278,14 +4310,18 @@ pub mod mock {
             item_id: Uuid,
         ) -> anyhow::Result<Vec<ItemLocation>> {
             // The mock holds every row in memory, so the locator is derived from
-            // the rows themselves rather than maintained beside them.
+            // the rows themselves rather than maintained beside them. Before the
+            // backfill, entity rows older than the locator have no location.
+            let unlocated = self.entity_locator_incomplete.load(Ordering::SeqCst);
             let mut found: Vec<ItemLocation> = Vec::new();
             found.extend(
                 self.entities
                     .lock()
                     .await
                     .iter()
-                    .filter(|e| e.tenant_id == ctx.tenant_id && e.entity_id == item_id)
+                    .filter(|e| {
+                        !unlocated && e.tenant_id == ctx.tenant_id && e.entity_id == item_id
+                    })
                     .map(|e| ItemLocation {
                         session_id: e.session_id,
                         kind: crate::types::ItemKind::Entity,
@@ -4735,6 +4771,17 @@ pub mod mock {
                 .collect();
             rows.sort_by_key(|e| e.forget_id);
             Ok(mock_page(rows, |e| e.forget_id))
+        }
+
+        async fn unfinished_hard_forget_tenants(
+            &self,
+        ) -> anyhow::Result<std::collections::BTreeSet<Uuid>> {
+            let journal = self.forget_journal.lock().await;
+            Ok(journal
+                .iter()
+                .filter(|e| e.status != "completed" && e.mode != "retract")
+                .map(|e| e.tenant_id)
+                .collect())
         }
 
         // --- Stored note shares ---

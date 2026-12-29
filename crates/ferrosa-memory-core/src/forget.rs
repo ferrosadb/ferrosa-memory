@@ -679,7 +679,12 @@ fn lease_expiry(entry: &ForgetJournalEntry) -> jiff::Timestamp {
 /// conditional update is what decides a race; this only decides whether to
 /// attempt one.
 fn lease_is_live(entry: &ForgetJournalEntry, now: jiff::Timestamp) -> bool {
-    now < lease_expiry(entry)
+    now < claimable_at(entry)
+}
+
+/// When `entry` counts as abandoned unless its lease is renewed before then.
+fn claimable_at(entry: &ForgetJournalEntry) -> jiff::Timestamp {
+    lease_expiry(entry)
         .checked_add(jiff::Span::new().seconds(FORGET_LEASE_SKEW_MARGIN_SECS))
         .expect("timestamp arithmetic stays in range")
 }
@@ -1129,10 +1134,31 @@ pub async fn recover_unfinished_forgets(
     now: jiff::Timestamp,
 ) -> anyhow::Result<usize> {
     let unfinished = storage.forget_journal_list_unfinished(ctx).await?;
+    let recovery = recover_journals(storage, ctx, unfinished, purge_days, now).await?;
+    Ok(recovery.recovered)
+}
+
+/// What rolling journals forward did.
+struct Recovery {
+    recovered: usize,
+    /// When the last journal still held by its lease can be taken over.
+    held_until: Option<jiff::Timestamp>,
+}
+
+/// [`recover_unfinished_forgets`], for the `unfinished` journals.
+async fn recover_journals(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    unfinished: Vec<ForgetJournalEntry>,
+    purge_days: u32,
+    now: jiff::Timestamp,
+) -> anyhow::Result<Recovery> {
     let mut abandoned = 0usize;
     let mut recovered = 0usize;
+    let mut held_until = None;
     for entry in unfinished {
         if lease_is_live(&entry, now) {
+            held_until = held_until.max(Some(claimable_at(&entry)));
             tracing::info!(
                 forget_id = %entry.forget_id,
                 renewed_at = %entry.updated_at,
@@ -1156,7 +1182,88 @@ pub async fn recover_unfinished_forgets(
         "forget recovery: {left} of {abandoned} abandoned journal(s) could not be rolled \
          forward and remain in_progress ({recovered} recovered); see logs"
     );
-    Ok(recovered)
+    Ok(Recovery {
+        recovered,
+        held_until,
+    })
+}
+
+/// Finish what permanent forgets left undone, for every tenant: roll forward
+/// the hard forgets a crash interrupted, then delete the shared copies left by
+/// earlier releases ([`crate::shared_copies::sweep_forgotten_copies`]). A
+/// server runs this once per start, because nothing else is certain to: the
+/// retention sweep is a separate job, and a user cannot forget again a note
+/// that is already deleted.
+///
+/// Interrupted retracts are left to the retention sweep and to
+/// [`restore`]: they are reversible, and nothing of theirs is lost by waiting.
+///
+/// Returns when to run it again if a hard forget is still held by its lease.
+/// A server that crashed a moment ago leaves one, and only time tells it from a
+/// forget that is still running.
+///
+/// **Continues, then fails loud**, like the two parts it runs.
+pub async fn finish_permanent_forgets(
+    storage: &(impl Storage + ?Sized),
+    origin: &str,
+    now: jiff::Timestamp,
+) -> anyhow::Result<Option<jiff::Timestamp>> {
+    let held_until = recover_hard_forgets(storage, origin, now).await;
+    let swept = crate::shared_copies::sweep_forgotten_copies(storage, origin).await;
+    match (held_until, swept) {
+        (Ok(held_until), Ok(_)) => Ok(held_until),
+        (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
+        (Err(r), Err(s)) => Err(anyhow::anyhow!("{r:#}; and {s:#}")),
+    }
+}
+
+/// Roll forward every tenant's abandoned hard forgets. Returns when the last
+/// one still held by its lease can be taken over.
+async fn recover_hard_forgets(
+    storage: &(impl Storage + ?Sized),
+    origin: &str,
+    now: jiff::Timestamp,
+) -> anyhow::Result<Option<jiff::Timestamp>> {
+    let mut held_until = None;
+    let mut failures = 0usize;
+    for tenant_id in storage.unfinished_hard_forget_tenants().await? {
+        let ctx = TenantContext {
+            tenant_id,
+            session_origin: origin.to_string(),
+        };
+        let recovery = async {
+            let mut unfinished = storage.forget_journal_list_unfinished(&ctx).await?;
+            unfinished.retain(|entry| entry.mode != ForgetMode::Retract.as_str());
+            // The purge window applies to retracts only.
+            recover_journals(storage, &ctx, unfinished, 0, now).await
+        };
+        match recovery.await {
+            Ok(recovery) => {
+                held_until = held_until.max(recovery.held_until);
+                if recovery.recovered > 0 {
+                    tracing::info!(
+                        %tenant_id,
+                        recovered = recovery.recovered,
+                        "forget recovery: interrupted permanent forgets finished"
+                    );
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                tracing::error!(
+                    %tenant_id,
+                    error = %format!("{e:#}"),
+                    "forget recovery: tenant has permanent forgets that are not finished"
+                );
+            }
+        }
+    }
+    anyhow::ensure!(
+        failures == 0,
+        "forget recovery: {failures} tenant(s) have permanent forgets that could not be \
+         finished; see logs"
+    );
+    Ok(held_until)
 }
 
 /// Take an abandoned journal's lease, then roll it forward. Losing the lease
@@ -1266,11 +1373,13 @@ async fn recover_entity_target(
             roll_retract_forward(storage, ctx, target, entry, restorable_until, now).await?;
         }
         ForgetMode::Hard => {
-            let gone = storage
-                .entity_get_by_id(ctx, session_id, object_id)
+            // Facts are stored by note, not by session, so a note that moved
+            // away would lose them. An error here leaves the journal open.
+            if !storage
+                .entity_row_exists(ctx, session_id, object_id)
                 .await?
-                .is_none();
-            if gone && crate::shared_copies::note_exists(storage, ctx, object_id).await? {
+                && !crate::shared_copies::note_is_gone(storage, ctx, object_id).await?
+            {
                 tracing::warn!(
                     entity_id = %object_id,
                     %session_id,
