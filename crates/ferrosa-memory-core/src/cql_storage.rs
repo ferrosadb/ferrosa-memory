@@ -12,6 +12,9 @@
 // we migrate to the new generic deserialization API in a follow-up.
 #![allow(deprecated)]
 
+mod folder_rows;
+pub(crate) use folder_rows::telling_words;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -9725,6 +9728,56 @@ impl Storage for CqlStorage {
         session_id: Option<Uuid>,
     ) -> anyhow::Result<usize> {
         self.count_tenant_rows_with_ctx(ctx, "document_chunks", session_id)
+            .await
+    }
+
+    async fn folder_row_put(
+        &self,
+        ctx: &TenantContext,
+        row: &DocumentChunk,
+        locatable: bool,
+    ) -> anyhow::Result<()> {
+        self.put_folder_row(ctx, row, locatable).await
+    }
+
+    async fn folder_row_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        row_id: Uuid,
+        locatable: bool,
+    ) -> anyhow::Result<()> {
+        self.delete_folder_row(ctx, session_id, row_id, locatable)
+            .await
+    }
+
+    async fn folder_rows_page(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        cursor: Option<PageCursor>,
+    ) -> anyhow::Result<Page<DocumentChunk>> {
+        self.page_folder_rows(ctx, session_id, cursor).await
+    }
+
+    async fn folder_text_search(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        query: &str,
+        k: usize,
+    ) -> anyhow::Result<Vec<DocumentChunk>> {
+        self.search_folder_text(ctx, session_id, query, k).await
+    }
+
+    async fn folder_vector_search(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        embedding: &[f32],
+        k: usize,
+    ) -> anyhow::Result<Vec<DocumentChunk>> {
+        self.search_folder_vectors(ctx, session_id, embedding, k)
             .await
     }
 

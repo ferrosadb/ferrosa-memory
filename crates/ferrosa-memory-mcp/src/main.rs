@@ -2006,6 +2006,54 @@ impl Storage for ReconnectingStorage {
         delegate!(self, document_chunk_count, ctx, session_id)
     }
 
+    async fn folder_row_put(
+        &self,
+        ctx: &TenantContext,
+        row: &DocumentChunk,
+        locatable: bool,
+    ) -> anyhow::Result<()> {
+        delegate!(self, folder_row_put, ctx, row, locatable)
+    }
+
+    async fn folder_row_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        row_id: uuid::Uuid,
+        locatable: bool,
+    ) -> anyhow::Result<()> {
+        delegate!(self, folder_row_delete, ctx, session_id, row_id, locatable)
+    }
+
+    async fn folder_rows_page(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        cursor: Option<ferrosa_memory_core::shared_copies::PageCursor>,
+    ) -> anyhow::Result<ferrosa_memory_core::shared_copies::Page<DocumentChunk>> {
+        delegate!(self, folder_rows_page, ctx, session_id, cursor)
+    }
+
+    async fn folder_text_search(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        query: &str,
+        k: usize,
+    ) -> anyhow::Result<Vec<DocumentChunk>> {
+        delegate!(self, folder_text_search, ctx, session_id, query, k)
+    }
+
+    async fn folder_vector_search(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        embedding: &[f32],
+        k: usize,
+    ) -> anyhow::Result<Vec<DocumentChunk>> {
+        delegate!(self, folder_vector_search, ctx, session_id, embedding, k)
+    }
+
     async fn entity_list_all(&self, ctx: &TenantContext) -> anyhow::Result<Vec<EntityEntry>> {
         delegate!(self, entity_list_all, ctx)
     }
