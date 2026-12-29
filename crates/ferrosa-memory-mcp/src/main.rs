@@ -4515,8 +4515,14 @@ fn cli_meta_output(args: impl IntoIterator<Item = String>) -> Option<String> {
             "--help" | "-h" => {
                 return Some(format!(
                     "{version}\n\n\
-The Ferrosa Memory MCP server. Configuration is the first of: --config, the file\n\
-named by FERROSA_MEMORY_CONFIG, ./ferrosa-memory.toml, ~/.config/ferrosa/memory.toml.\n\
+The Ferrosa Memory MCP server. Configuration is the first of these that exists:\n\
+  --config <path>\n\
+  the file named by FERROSA_MEMORY_CONFIG\n\
+  ./ferrosa-memory.toml\n\
+  ../config/ferrosa-memory.toml, for a program in a folder named bin\n\
+  ~/.ferrosa/config/ferrosa-memory.toml\n\
+  ~/.config/ferrosa/memory.toml, or on macOS\n\
+    ~/Library/Application Support/ferrosa/memory.toml\n\
 A named file that is missing is an error; finding no config at all is an error.\n\
 Unknown arguments are rejected.\n\n\
   --config <path>  config file (also --config=<path>); highest precedence\n\
@@ -5791,7 +5797,14 @@ mod tests {
         for flag in ["--help", "-h"] {
             let output = cli_meta_output(cli_args(&[flag])).expect("help must be handled");
             assert!(output.starts_with("ferrosa-memory-mcp "), "{output}");
-            assert!(output.contains("FERROSA_MEMORY_CONFIG"), "{output}");
+            for location in [
+                "FERROSA_MEMORY_CONFIG",
+                "../config/ferrosa-memory.toml",
+                "~/.ferrosa/config/ferrosa-memory.toml",
+                "Application Support",
+            ] {
+                assert!(output.contains(location), "missing {location}: {output}");
+            }
         }
     }
 
