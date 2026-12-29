@@ -124,6 +124,11 @@ skill_limit = 1
 [viz]
 enabled = false
 
+# Folders added with `fmem monitor <folder>` are read by this server. Set false to
+# read none; what is stored from them stays searchable.
+[monitor]
+enabled = true
+
 # Embeddings let search match by meaning. Optional: with no embedding server, search
 # still matches by words, sound and graph links.
 [embeddings]

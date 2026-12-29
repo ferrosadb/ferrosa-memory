@@ -12,6 +12,7 @@
 //!
 //! Last revised: 2026-11-19
 
+mod folder_monitoring;
 mod graph_outage_backoff;
 
 use std::sync::Arc;
@@ -5120,7 +5121,16 @@ async fn run() -> anyhow::Result<()> {
                 );
             }
 
-            transport::serve_stdio(handler).await?;
+            let folders = folder_monitoring::start(
+                &config,
+                Arc::clone(&storage),
+                Box::new(move || vec![tenant_id]),
+            );
+            let served = transport::serve_stdio(handler).await;
+            if let Some(folders) = folders {
+                folders.stop().await;
+            }
+            served?;
         }
         "http" => {
             tracing::info!("serving on HTTP port {}", config.server.http_port);
@@ -5283,7 +5293,13 @@ async fn run() -> anyhow::Result<()> {
                 }
             });
 
-            http::serve_http_with_readiness_report(
+            let folder_validator = Arc::clone(&auth_validator);
+            let folders = folder_monitoring::start(
+                &config,
+                Arc::clone(&storage),
+                Box::new(move || folder_validator.tenants()),
+            );
+            let served = http::serve_http_with_readiness_report(
                 http::HttpConfig {
                     bind_addr: config.server.bind_addr.clone(),
                     port: config.server.http_port,
@@ -5313,7 +5329,11 @@ async fn run() -> anyhow::Result<()> {
                 closure_validator,
                 Some(Arc::new(move || report_storage.readiness_report())),
             )
-            .await?;
+            .await;
+            if let Some(folders) = folders {
+                folders.stop().await;
+            }
+            served?;
         }
         other => {
             anyhow::bail!("unsupported transport: {other}");
