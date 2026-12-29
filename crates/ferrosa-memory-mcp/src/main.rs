@@ -983,13 +983,41 @@ fn normalize_public_query(query: &str) -> anyhow::Result<String> {
     }
 }
 
-fn stdio_tenant_id(config: &Config) -> uuid::Uuid {
-    config
-        .server
-        .tenant_id
-        .as_ref()
-        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-        .unwrap_or_else(uuid::Uuid::new_v4)
+/// The tenant this process serves, created and saved on the first start.
+///
+/// An HTTP server has none of its own: each caller's credentials name theirs,
+/// so it reports the nil tenant and nothing is saved for it.
+fn process_tenant_id(config: &Config) -> anyhow::Result<uuid::Uuid> {
+    use ferrosa_memory_core::{config as core_config, local_tenant};
+    if config.server.transport == "http" {
+        return Ok(uuid::Uuid::nil());
+    }
+    // `--allow-default-config` can run with no config file. The id then goes
+    // where the default config would be.
+    let config_path = match core_config::locate_config_path() {
+        Ok(path) => path,
+        Err(core_config::ConfigLocateError::NotFound { .. }) => {
+            core_config::default_install_config_path().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no config file and no home directory, so there is nowhere to save a \
+                     tenant id; set [server] tenant_id in a config file"
+                )
+            })?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let saved = local_tenant::saved_path(&config_path);
+    let tenant = local_tenant::resolve(config.server.tenant_id.as_deref(), &saved)?;
+    match tenant.source {
+        // WARN so it shows at the default log level: it should happen once.
+        local_tenant::Source::Created => tracing::warn!(
+            tenant_id = %tenant.id,
+            path = %saved.display(),
+            "first start: created this memory's tenant id; later starts reuse it"
+        ),
+        source => tracing::info!(tenant_id = %tenant.id, ?source, "tenant resolved"),
+    }
+    Ok(tenant.id)
 }
 
 fn parse_session_id(source: &str, raw: &str) -> anyhow::Result<uuid::Uuid> {
@@ -5030,7 +5058,7 @@ async fn run() -> anyhow::Result<()> {
     // exits here rather than serving under a guessed policy.
     ferrosa_memory_core::config::install_enhanced_security_mode(&config)?;
 
-    let tenant_id = stdio_tenant_id(&config);
+    let tenant_id = process_tenant_id(&config)?;
 
     // Resolve repo for intention scoping and session-start identity:
     // CLAUDE_PROJECT_DIR env > empty. Other harnesses can set
@@ -5555,9 +5583,9 @@ async fn run() -> anyhow::Result<()> {
             //
             // One worker PER CONFIGURED TENANT, taken from the auth file.
             //
-            // This used to pass `authenticate_stdio(stdio_tenant_id(&config))`,
-            // and that could never work in HTTP mode. `stdio_tenant_id` falls
-            // back to `Uuid::new_v4()` when `server.tenant_id` is unset, and
+            // This used to pass the stdio tenant, and that could never work in
+            // HTTP mode. That tenant was then a fresh `Uuid::new_v4()` on every
+            // start when `server.tenant_id` was unset, and
             // `validate_shared_http_config` REFUSES to start an HTTP server
             // that sets it ("HTTP transport must not use server.tenant_id
             // fallback"). So the key is guaranteed absent, the fallback always
@@ -6410,21 +6438,12 @@ mod tests {
     }
 
     #[test]
-    fn stdio_tenant_id_uses_configured_value() {
+    fn an_http_server_has_no_tenant_of_its_own() {
         let config = ferrosa_memory_core::config::parse_config(
-            r#"
-[ferrosa]
-contact_points = ["localhost:19042"]
-[server]
-tenant_id = "00000000-0000-0000-0000-000000000123"
-"#,
+            "[ferrosa]\ncontact_points = [\"localhost:19042\"]\n[server]\ntransport = \"http\"\n",
         )
         .unwrap();
-
-        assert_eq!(
-            stdio_tenant_id(&config),
-            uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000123").unwrap()
-        );
+        assert_eq!(process_tenant_id(&config).unwrap(), uuid::Uuid::nil());
     }
 
     #[test]

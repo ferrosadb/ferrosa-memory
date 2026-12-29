@@ -166,6 +166,63 @@ fn config_flag_with_existing_file_starts() {
     assert!(!err.contains("startup error"), "{err}");
 }
 
+/// Start a server on `cfg` from a folder of its own, as each agent session does,
+/// wait until its log says it is serving, and return the tenant it named.
+fn served_tenant(home: &Path, cfg: &Path) -> String {
+    let project = tempfile::tempdir().unwrap();
+    let mut cmd = isolated(home);
+    cmd.current_dir(project.path())
+        .arg("--debug")
+        .arg("--config")
+        .arg(cfg);
+    let mut child = cmd.spawn().expect("spawn ferrosa-memory-mcp");
+    let log = project.path().join("logs").join("memory-mcp.log");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let text = loop {
+        // Absent until the server opens it.
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("serving on stdio") || Instant::now() >= deadline {
+            break text;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    child.kill().expect("kill child");
+    child.wait().expect("reap child");
+    let line = text
+        .lines()
+        .find(|line| line.contains("serving on stdio"))
+        .unwrap_or_else(|| panic!("never served: {text}"));
+    line.split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+        .find(|word| word.len() == 36)
+        .unwrap_or_else(|| panic!("no tenant in: {line}"))
+        .to_owned()
+}
+
+/// Each agent session starts its own server. They must share one memory.
+#[test]
+fn every_start_with_the_same_config_serves_the_same_tenant() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("ferrosa-memory.toml");
+    std::fs::write(&cfg, VALID_CONFIG).unwrap();
+    let first = served_tenant(home.path(), &cfg);
+    assert_eq!(served_tenant(home.path(), &cfg), first);
+    let saved = std::fs::read_to_string(home.path().join("ferrosa-memory.tenant-id")).unwrap();
+    assert_eq!(saved.trim(), first);
+}
+
+#[test]
+fn a_damaged_saved_tenant_stops_the_start() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("ferrosa-memory.toml");
+    std::fs::write(&cfg, VALID_CONFIG).unwrap();
+    std::fs::write(home.path().join("ferrosa-memory.tenant-id"), "junk").unwrap();
+    let mut cmd = isolated(home.path());
+    cmd.arg("--config").arg(&cfg);
+    let out = run_to_exit(cmd);
+    assert_one_line_failure(&out);
+    assert!(stderr_of(&out).contains("ferrosa-memory.tenant-id"));
+}
+
 /// Collect a running child's stderr on a thread, so a slow debug-binary start
 /// under parallel tests cannot race the assertion.
 fn collect_stderr(child: &mut Child) -> Arc<Mutex<Vec<u8>>> {
