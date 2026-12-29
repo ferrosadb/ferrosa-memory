@@ -219,11 +219,11 @@ pub struct SessionState {
     /// Set when `default_session_id` is the server's own stable session
     /// ([`crate::scope::server_owned_session_uuid`]) rather than one an
     /// operator configured or an agent supplied. Searches from this session
-    /// also read the partitions earlier processes stranded (DT-44); see
+    /// also read the partitions earlier processes stranded; see
     /// [`crate::legacy_sessions`].
     pub server_owned_session_id: Option<uuid::Uuid>,
     /// Per-tenant state of the stranded-session discovery, which runs in the
-    /// background and is read lock-free by every search (DT-44). Discovery
+    /// background and is read lock-free by every search. Discovery
     /// runs only once a worker is attached
     /// ([`crate::legacy_sessions::spawn_discovery_worker`]).
     pub legacy_sessions: Arc<crate::legacy_sessions::LegacySessionRegistry>,
@@ -4961,7 +4961,7 @@ async fn handle_retrieve_entities<S: crate::storage::Storage>(
     };
 
     // The server-owned session also reads the partitions earlier processes
-    // stranded (DT-44); any other session reads exactly itself.
+    // stranded; any other session reads exactly itself.
     let (adopted, adoption_note) = adopted_sessions_for(ctx, session, session_id);
     // `find` answers with a bare array, so it has nowhere to carry this note;
     // the log is where an incomplete adoption shows.
@@ -4971,7 +4971,7 @@ async fn handle_retrieve_entities<S: crate::storage::Storage>(
     // `find` reads the same partitions `search` does. It used to read the
     // caller's session alone, so an entry in the tenant-global partition (every
     // global-scope note is written there) could be searched but
-    // never found by name (DT-37). Scope defaults to Both, exactly as for
+    // never found by name. Scope defaults to Both, exactly as for
     // `search`; `scope: "session"` opts back into the caller's session only.
     let scope = parse_hybrid_search_scope(&args)?;
     let mut partitions = crate::hybrid_search::sessions_to_query(session_id, ctx.tenant_id, scope);
@@ -5103,7 +5103,7 @@ async fn handle_retrieve_entities<S: crate::storage::Storage>(
                 "entity_type": e.entity_type,
                 // How well THIS query matched: 1.0 only for an exact name.
                 // `confidence` is the stored belief in the entity itself and
-                // says nothing about the query (DT-37).
+                // says nothing about the query.
                 "score": hit.score,
                 "matched_by": hit.matched_by,
                 "confidence": e.confidence,
@@ -8827,7 +8827,7 @@ async fn handle_manage_authority<S: crate::storage::Storage>(
 }
 
 /// Partitions earlier server processes stranded that `caller_session` reads as
-/// its own, plus a note for the response when that set is incomplete (DT-44).
+/// its own, plus a note for the response when that set is incomplete.
 ///
 /// Only the server-owned default session adopts anything: a configured
 /// session, an agent session or an explicit caller UUID keeps exactly the
@@ -18452,7 +18452,7 @@ mod tests {
     /// `FusionConfig::default()`, which keeps entity_content_fts_weight at
     /// 1.5. Every profile the auto-selector can choose zeroed it, so that test
     /// passed while the shipped path could not see content at all.
-    /// DT-44: an entry stored on 0.4.10 is still listed after the upgrade to
+    /// An entry stored on 0.4.10 is still listed after the upgrade to
     /// 0.4.11, but `search` and `find` never return it.
     ///
     /// Nothing about the index or schema changed between those releases. The
@@ -18812,7 +18812,7 @@ mod tests {
         }
     }
 
-    /// DT-37: the in-app note that starts with "Quillmarrow" was not found by
+    /// The note that starts with "Quillmarrow" was not found by
     /// name. Notes live in the tenant-global partition and `find` read only the
     /// caller's session. Another tenant's note with the same name must stay
     /// invisible.
@@ -18859,7 +18859,7 @@ mod tests {
         );
 
         // A miss is still a miss: the widened scope must not make find answer
-        // with whatever is stored (DT-37, first half).
+        // with whatever is stored.
         let miss = unwrap_tool_result(
             dispatch(
                 "tools/call",

@@ -759,7 +759,7 @@ fn startup_default_session_id(
 /// With no agent session this is [`ferrosa_memory_core::scope::server_owned_session_uuid`], the
 /// same id on every start. It was `Uuid::new_v4()`, which moved the server to
 /// a new, empty partition on every restart and stranded everything stored
-/// before it (DT-44).
+/// before it.
 fn unconfigured_default_session_id(
     external: Option<&str>,
     agent: Option<&str>,
@@ -5004,7 +5004,7 @@ async fn run() -> anyhow::Result<()> {
             spawn_debug_stop_monitor(&config, &session);
             // Searches from the server-owned session read the partitions
             // earlier processes stranded; this discovers them in the
-            // background so no search waits for it (DT-44).
+            // background so no search waits for it.
             ferrosa_memory_core::legacy_sessions::spawn_discovery_worker(
                 Arc::clone(&storage),
                 Arc::clone(&session.legacy_sessions),
@@ -5126,7 +5126,7 @@ async fn run() -> anyhow::Result<()> {
             spawn_debug_stop_monitor(&config, &session);
             // Searches from the server-owned session read the partitions
             // earlier processes stranded; this discovers them in the
-            // background so no search waits for it (DT-44).
+            // background so no search waits for it.
             ferrosa_memory_core::legacy_sessions::spawn_discovery_worker(
                 Arc::clone(&storage),
                 Arc::clone(&session.legacy_sessions),
@@ -5722,7 +5722,7 @@ mod tests {
         assert_eq!(consolidated_state(&overlapping).await, one_run);
     }
 
-    /// DT-44: with no configured session and no agent session — the
+    /// With no configured session and no agent session — the
     /// installed service — every process start must land in the SAME
     /// partition. It minted a random one, so an upgrade restart stranded
     /// everything stored before it.
