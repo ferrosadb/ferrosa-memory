@@ -390,6 +390,35 @@ pub struct EdgeCountSnapshot {
     pub refreshing: bool,
 }
 
+/// A retrieval hit paired with the source's native relevance score.
+///
+/// The score is used to order candidates within that source before RRF; it is
+/// not the final fused `SearchResult.score` scale.
+#[derive(Debug, Clone)]
+pub struct Scored<T> {
+    pub item: T,
+    pub score: f64,
+}
+
+impl<T> Scored<T> {
+    pub fn new(item: T, score: f64) -> Self {
+        Self { item, score }
+    }
+}
+
+/// Report a failed read to the reader of its stream. A reader that has left
+/// cannot be told, so the error is logged instead.
+pub(crate) async fn send_stream_error<T>(
+    tx: &tokio::sync::mpsc::Sender<anyhow::Result<T>>,
+    error: anyhow::Error,
+) {
+    if let Err(unsent) = tx.send(Err(error)).await
+        && let Err(error) = unsent.0
+    {
+        tracing::warn!(error = %format!("{error:#}"), "a stream's reader left before its read failed");
+    }
+}
+
 #[allow(clippy::manual_async_fn)]
 pub trait Storage: Send + Sync {
     /// Check memo cache by content hash.
@@ -608,6 +637,35 @@ pub trait Storage: Send + Sync {
         async { Ok(Vec::new()) }
     }
 
+    /// Whether the engine is known to lack `fts_score()` (ferrosa older than
+    /// 0.40), so the scored full-text legs are answering from the unscored
+    /// fallback. `hybrid_search` reports it in `retrieval_notes`. Only the CQL
+    /// backend can be in this state; the default is `false`.
+    fn fts_score_unavailable(&self) -> impl std::future::Future<Output = bool> + Send {
+        async { false }
+    }
+
+    /// Scored form of [`Storage::entity_find_content_fts`]. The default
+    /// preserves the unscored method's order with rank-derived scores; the CQL
+    /// backend overrides this with native BM25 scores.
+    fn entity_find_content_fts_scored(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        query: &str,
+        k: usize,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<Scored<EntityEntry>>>> + Send {
+        async move {
+            Ok(self
+                .entity_find_content_fts(ctx, session_id, query, k)
+                .await?
+                .into_iter()
+                .enumerate()
+                .map(|(rank, item)| Scored::new(item, 1.0 / (rank as f64 + 1.0)))
+                .collect())
+        }
+    }
+
     /// Bounded lexical fallback: a session's entities whose name or context
     /// snippet contains a query token.
     ///
@@ -770,6 +828,23 @@ pub trait Storage: Send + Sync {
         query: EntityListQuery,
     ) -> impl std::future::Future<Output = anyhow::Result<usize>> + Send;
 
+    /// Dashboard only. Quotas and session-scoped reads require live counts.
+    fn stats_entity_count(
+        &self,
+        ctx: &TenantContext,
+    ) -> impl std::future::Future<Output = crate::stats_health::CountOutcome> + Send {
+        async move {
+            let query = EntityListQuery {
+                session_id: Uuid::nil(),
+                entity_type: None,
+                filters: serde_json::Map::new(),
+                scope: crate::types::EntityListScope::All,
+                limit: 0,
+            };
+            crate::stats_health::classify_count(self.entity_count_matching(ctx, query).await)
+        }
+    }
+
     /// Count folds in a session.
     fn fold_count(
         &self,
@@ -783,12 +858,42 @@ pub trait Storage: Send + Sync {
         ctx: &TenantContext,
     ) -> impl std::future::Future<Output = anyhow::Result<usize>> + Send;
 
+    /// Optional fingerprint of the visible turn and passage rows. None disables retention.
+    fn turn_revision(
+        &self,
+        _ctx: &TenantContext,
+        _session_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<[u8; 32]>>> + Send {
+        async { Ok(None) }
+    }
+
     /// List all entities for a session (for consolidation).
     fn entity_list_session(
         &self,
         ctx: &TenantContext,
         session_id: Uuid,
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<EntityEntry>>> + Send;
+
+    /// List every entity in a session, including internal/unavailable rows.
+    ///
+    /// `entity_list_session` deliberately hides `Unavailable` rows because it
+    /// serves recall. Internal bookkeeping (checkpoints, dream run stats) needs
+    /// the same partition without that filter. The default is correct for
+    /// in-memory backends; CQL overrides it with a paged query.
+    fn entity_list_session_all_states(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<EntityEntry>>> + Send {
+        async move {
+            Ok(self
+                .entity_list_all(ctx)
+                .await?
+                .into_iter()
+                .filter(|entry| entry.session_id == session_id)
+                .collect())
+        }
+    }
 
     /// Upsert a consolidation scene (a durable, summarized entity cluster).
     fn scene_put(
@@ -1012,6 +1117,52 @@ pub trait Storage: Send + Sync {
         chunk: &DocumentChunk,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
+    /// Stream chunk keys. Production uses a paged session cursor. The
+    /// compatibility implementation is for in-memory test stores.
+    fn document_chunk_id_stream(
+        &self,
+        ctx: TenantContext,
+        session: Uuid,
+        document: Uuid,
+        tx: tokio::sync::mpsc::Sender<anyhow::Result<Vec<Uuid>>>,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        async move {
+            match self
+                .document_chunk_ids_for_document(&ctx, session, document)
+                .await
+            {
+                Ok(ids) => {
+                    for page in ids.chunks(128) {
+                        if tx.send(Ok(page.to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    send_stream_error(&tx, e).await;
+                }
+            }
+        }
+    }
+
+    /// Ids of one document's chunks in a session. Reads ids only, over a
+    /// paged cursor on the session partition.
+    fn document_chunk_ids_for_document(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        document_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<Uuid>>> + Send;
+
+    /// Delete one chunk with its lexical and phonetic term rows and its
+    /// locator. Deleting a chunk that does not exist is not an error.
+    fn document_chunk_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        chunk_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+
     /// Get a document chunk by ID.
     fn document_chunk_get(
         &self,
@@ -1019,6 +1170,17 @@ pub trait Storage: Send + Sync {
         session_id: Uuid,
         chunk_id: Uuid,
     ) -> impl std::future::Future<Output = anyhow::Result<Option<DocumentChunk>>> + Send;
+
+    /// Set one stored chunk's vector and nothing else: no other column and
+    /// no term row is rewritten, so a chunk the writer has since grown keeps
+    /// its newer content.
+    fn document_chunk_set_embedding(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        chunk_id: Uuid,
+        embedding: &[f32],
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
     /// Search document chunks by lexical/BM25-style term index.
     fn document_chunk_search_bm25(
@@ -1028,6 +1190,27 @@ pub trait Storage: Send + Sync {
         query: &str,
         k: usize,
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<DocumentChunk>>> + Send;
+
+    /// Scored form of [`Storage::document_chunk_search_bm25`]. The default
+    /// preserves the unscored method's order; the CQL backend overrides this
+    /// with native BM25 scores.
+    fn document_chunk_search_bm25_scored(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        query: &str,
+        k: usize,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<Scored<DocumentChunk>>>> + Send {
+        async move {
+            Ok(self
+                .document_chunk_search_bm25(ctx, session_id, query, k)
+                .await?
+                .into_iter()
+                .enumerate()
+                .map(|(rank, item)| Scored::new(item, 1.0 / (rank as f64 + 1.0)))
+                .collect())
+        }
+    }
 
     /// Search document chunks by phonetic term index.
     fn document_chunk_search_phonetic(
@@ -1169,6 +1352,24 @@ pub trait Storage: Send + Sync {
             }
         }
     }
+
+    /// The ids of one session's folds: a single-partition read, ids only, since
+    /// a consolidation fold carries its whole session's text.
+    fn fold_ids_in_session(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<Uuid>>> + Send;
+
+    /// Empty a fold: its trajectory, summary and embedding go, and it is
+    /// `active` again so a later consolidation may fill it. The row stays, so
+    /// the edges and child folds that name it still resolve.
+    fn fold_clear(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        fold_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
     /// List all folds for a tenant (sync/export use only — uses ALLOW FILTERING).
     fn fold_list_all(
@@ -1423,6 +1624,17 @@ pub trait Storage: Send + Sync {
     /// full-table query suitable for moderate data volumes.
     fn feedback_list_all(
         &self,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<FeedbackOutcome>>> + Send;
+
+    /// The tenant's feedback on `query_ids` in one session, recorded at or
+    /// after `since`. Reads one tenant partition from `since` on and keeps
+    /// only the matching rows.
+    fn feedback_for_queries(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        since: jiff::Timestamp,
+        query_ids: &std::collections::HashSet<Uuid>,
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<FeedbackOutcome>>> + Send;
 
     // --- Session lifecycle ---
@@ -1903,6 +2115,28 @@ pub trait Storage: Send + Sync {
         ctx: &TenantContext,
     ) -> impl std::future::Future<Output = anyhow::Result<usize>> + Send;
 
+    /// Display-only tenant snapshot. Exact callers use derived_cache_count.
+    fn stats_derived_count_snapshot(
+        &self,
+        ctx: &TenantContext,
+    ) -> impl std::future::Future<Output = EdgeCountSnapshot> + Send {
+        async move {
+            let count = match self.derived_cache_count(ctx).await {
+                Ok(count) => Some(count),
+                Err(error) => {
+                    tracing::warn!(%error, "derived fact count unavailable");
+                    None
+                }
+            };
+            EdgeCountSnapshot {
+                count,
+                as_of: count.map(|_| std::time::SystemTime::now()),
+                stale: count.is_none(),
+                refreshing: false,
+            }
+        }
+    }
+
     /// Store TTL tracking entries for derived facts.
     /// Called when facts are written to record their TTL rule and next maintenance window.
     fn derived_cache_ttl_track_put(
@@ -2035,6 +2269,31 @@ pub trait Storage: Send + Sync {
                     let _ = tx.send(Err(e)).await;
                 }
             }
+        }
+    }
+
+    /// Visit visible temporal arcs from packet sources. The caller verifies
+    /// both endpoints against the live packet before exposing a link.
+    fn visit_temporal_links(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        ids: &[Uuid],
+        visit: &mut (dyn FnMut(Uuid, Uuid, f64) + Send),
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send {
+        async move {
+            for &src in ids {
+                for edge in self.typed_edge_list_from(ctx, session_id, src).await? {
+                    if edge.tenant_id == ctx.tenant_id
+                        && edge.session_id == session_id
+                        && edge.src_id == src
+                        && edge.edge_type == "happened_before"
+                    {
+                        visit(src, edge.dst_id, edge.weight);
+                    }
+                }
+            }
+            Ok(())
         }
     }
 
@@ -2228,6 +2487,27 @@ pub trait Storage: Send + Sync {
         k: usize,
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<ContextSegment>>> + Send;
 
+    /// Scored form of [`Storage::context_segment_search_bm25`]. The default
+    /// preserves the unscored method's order; the CQL backend overrides this
+    /// with native BM25 scores.
+    fn context_segment_search_bm25_scored(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        query: &str,
+        k: usize,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<Scored<ContextSegment>>>> + Send {
+        async move {
+            Ok(self
+                .context_segment_search_bm25(ctx, session_id, query, k)
+                .await?
+                .into_iter()
+                .enumerate()
+                .map(|(rank, item)| Scored::new(item, 1.0 / (rank as f64 + 1.0)))
+                .collect())
+        }
+    }
+
     /// ANN context segment search.
     fn context_segment_search_ann(
         &self,
@@ -2249,6 +2529,17 @@ pub trait Storage: Send + Sync {
         &self,
         ctx: &TenantContext,
         edge: &TemporalEdge,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+
+    /// Delete one temporal edge by its full primary key. Deleting an edge that
+    /// does not exist is not an error.
+    fn temporal_edge_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        src_id: Uuid,
+        edge_type: &str,
+        dst_id: Uuid,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
     /// List temporal edges of a type from a source ID.
@@ -2862,8 +3153,48 @@ pub mod mock {
         }
     }
 
+    /// One `entity_name_index` row in the mock (migration 108's shape):
+    /// `(tenant, name, type)` keys the row, `(session, id)` locates it.
+    #[derive(Clone)]
+    pub struct MockNameIndexRow {
+        pub tenant_id: Uuid,
+        pub entity_name: String,
+        pub entity_type: String,
+        pub session_id: Uuid,
+        pub entity_id: Uuid,
+    }
+    impl MockStorage {
+        /// CQL counts every row it reads against the cap, retracted ones too.
+        fn check_session_list_cap(&self, session_id: Uuid, rows: usize) -> anyhow::Result<()> {
+            let cap = self
+                .session_list_cap
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if cap > 0 && rows > cap {
+                anyhow::bail!(
+                    "entity_list_session exceeded {cap} rows for session {session_id}; \
+                     use entity_stream_session for unbounded scans"
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// Spend one injected failure from a test-hook counter: true while any
+    /// remain, decrementing it each time.
+    fn take_one(counter: &std::sync::atomic::AtomicUsize) -> bool {
+        counter
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+    }
+
     #[derive(Default)]
     pub struct MockStorage {
+        pub mock_revision: std::sync::atomic::AtomicU8,
+        pub session_streams: std::sync::atomic::AtomicUsize,
         pub memos: Mutex<Vec<MemoEntry>>,
         pub plans: Mutex<Vec<PlanNode>>,
         pub session_tasks: Mutex<Vec<SessionTask>>,
@@ -2958,6 +3289,10 @@ pub mod mock {
         /// When set, the tenant edge count fails with this message, as the
         /// live count did when its full-table scan outran the driver timeout.
         pub force_edge_count_error: Mutex<Option<String>>,
+        /// Simulate a declined tenant temporal-events count.
+        pub force_temporal_count_error: Mutex<Option<String>>,
+        /// Simulate a declined derived cache count.
+        pub force_derived_count_error: Mutex<Option<String>>,
         /// When set, every `edge_co_occurs` write fails with this message,
         /// as graph writes do while the graph engine is unreachable.
         pub force_edge_co_occurs_error: Mutex<Option<String>>,
@@ -2965,6 +3300,20 @@ pub mod mock {
         /// with this message. Parallel to `force_phonetic_error` so a
         /// test can target one lookup path without disabling the other.
         pub force_exact_name_error: Mutex<Option<String>>,
+        /// Counts calls to `entity_find_by_exact_name_any_session`, the
+        /// cross-session dedup lookup that the CQL layer answers with a
+        /// tenant-wide scan. Tests that a caller avoids the scan read this.
+        pub dedup_any_session_lookups: std::sync::atomic::AtomicU64,
+        /// The name index (migration 108): (tenant, name, type) -> the
+        /// (session, id) the row lives under. The mock's stand-in for the
+        /// point-read tier; the CQL layer answers the same lookup from its
+        /// table. `entity_put` maintains it, so a test that writes rows gets
+        /// the index for free.
+        pub entity_name_index: Mutex<Vec<MockNameIndexRow>>,
+        /// Stand-in for the backfill marker: false (the default) keeps the
+        /// scan fallback for rows a test pushes straight into `entities`;
+        /// true makes an unconfirmed name a definite miss, as in CQL.
+        pub name_index_backfilled: std::sync::atomic::AtomicBool,
         /// Test hook: when Some, `entity_list_all` returns Err with this
         /// message. Used to verify operator endpoints surface list-scan
         /// backpressure instead of converting it into empty successful state.
@@ -2983,6 +3332,25 @@ pub mod mock {
         /// false positives where a client reports success even though the row
         /// is not visible after the write.
         pub silently_drop_entity_put_types: Mutex<Vec<String>>,
+        /// Test hook: entity type -> how many more `entity_put` calls of that
+        /// type fail before writes of it succeed again. Models a commit-log
+        /// stall: writes refused for a moment, then accepted.
+        pub transient_entity_put_failures: Mutex<HashMap<String, usize>>,
+        /// Test hook: how many more `entity_list_session` calls fail before
+        /// they succeed again. Models a read refused during a stall.
+        pub failing_session_lists: std::sync::atomic::AtomicUsize,
+        /// How many times a whole session was materialized in one call
+        /// (`entity_list_session`, `entity_list_session_all_states`).
+        /// `entity_stream_session` is not counted: it hands the partition
+        /// over in bounded chunks.
+        pub session_list_calls: std::sync::atomic::AtomicUsize,
+        /// When nonzero, a whole-session listing of more rows than this
+        /// fails, as CQL's does past `CQL_ENTITY_LIST_MAX_ROWS`. The stream
+        /// has no cap.
+        pub session_list_cap: std::sync::atomic::AtomicUsize,
+        /// Test hook: how many more feedback reads (`feedback_list_all`,
+        /// `feedback_for_queries`) fail before they succeed again.
+        pub failing_feedback_reads: std::sync::atomic::AtomicUsize,
         /// Test hook: fulltext legs that HANG, keyed by leg name
         /// (`entity_content_fts`, `entity_phonetic`, `context_bm25`,
         /// `document_bm25`). A hung leg blocks for the given duration and
@@ -2994,6 +3362,9 @@ pub mod mock {
         /// keyed as above. A query the guard skipped is not counted, so a
         /// test can see a leg being skipped.
         pub fulltext_calls: std::sync::Mutex<HashMap<&'static str, usize>>,
+        /// Test hook: the simulated engine lacks `fts_score()`, as ferrosa
+        /// older than 0.40 does, so the scored legs are on the fallback.
+        pub fts_score_missing: std::sync::atomic::AtomicBool,
         /// The deadline and breaker every fulltext leg runs under.
         pub fulltext_guard: crate::fulltext_guard::FulltextGuard,
         /// Test hook: storage calls that are SLOW but succeed, keyed by leg
@@ -3938,15 +4309,21 @@ pub mod mock {
 
         // --- Entity operations ---
 
-        async fn entity_put(
-            &self,
-            _ctx: &TenantContext,
-            entry: &EntityEntry,
-        ) -> anyhow::Result<()> {
+        async fn entity_put(&self, ctx: &TenantContext, entry: &EntityEntry) -> anyhow::Result<()> {
             if let Some((target_type, msg)) = self.force_entity_put_error.lock().await.as_ref()
                 && entry.entity_type == *target_type
             {
                 anyhow::bail!("{msg}");
+            }
+            if let Some(remaining) = self
+                .transient_entity_put_failures
+                .lock()
+                .await
+                .get_mut(&entry.entity_type)
+                .filter(|remaining| **remaining > 0)
+            {
+                *remaining -= 1;
+                anyhow::bail!("commit log not durable, write not acknowledged (injected)");
             }
             if self
                 .silently_drop_entity_put_types
@@ -3971,7 +4348,30 @@ pub mod mock {
             } else {
                 entities.push(entry.clone());
             }
+            drop(entities);
+            // The name index follows the row (migration 108), keyed as the
+            // table is: (tenant, name, type, session, entity_id). Any row this
+            // entity holds under another name or type is a rename or retype
+            // leftover and goes, as the CQL put deletes the old key.
+            let mut index = self.entity_name_index.lock().await;
+            index.retain(|row| {
+                !(row.tenant_id == ctx.tenant_id
+                    && row.session_id == entry.session_id
+                    && row.entity_id == entry.entity_id)
+            });
+            index.push(MockNameIndexRow {
+                tenant_id: ctx.tenant_id,
+                entity_name: entry.entity_name.clone(),
+                entity_type: entry.entity_type.clone(),
+                session_id: entry.session_id,
+                entity_id: entry.entity_id,
+            });
             Ok(())
+        }
+
+        async fn fts_score_unavailable(&self) -> bool {
+            self.fts_score_missing
+                .load(std::sync::atomic::Ordering::Relaxed)
         }
 
         async fn entity_find_content_fts(
@@ -4061,6 +4461,80 @@ pub mod mock {
                 })
                 .min_by_key(|e| !e.state.is_retrievable())
                 .cloned())
+        }
+
+        /// Counts every call, then answers from the name index (the mock's
+        /// stand-in for migration 108's point read). The scan is the fallback
+        /// only when the index row is missing — a hit must never depend on
+        /// the tenant-wide path the CQL layer can least afford.
+        async fn entity_find_by_exact_name_any_session(
+            &self,
+            ctx: &TenantContext,
+            name: &str,
+            entity_type: &str,
+        ) -> anyhow::Result<Option<EntityEntry>> {
+            self.dedup_any_session_lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let hits: Vec<crate::entity_name_index::NameIndexHit> = self
+                .entity_name_index
+                .lock()
+                .await
+                .iter()
+                .filter(|row| {
+                    row.tenant_id == ctx.tenant_id
+                        && row.entity_name == name
+                        && row.entity_type == entity_type
+                })
+                .map(|row| crate::entity_name_index::NameIndexHit {
+                    session_id: row.session_id,
+                    entity_id: row.entity_id,
+                })
+                .collect();
+            let coverage = if self
+                .name_index_backfilled
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                crate::entity_name_index::IndexCoverage::Complete
+            } else {
+                crate::entity_name_index::IndexCoverage::Pending
+            };
+            // The same resolver the CQL layer runs: confirm every hit, scan
+            // only while the index is incomplete.
+            let resolution = crate::entity_name_index::resolve(
+                ctx.tenant_id,
+                name,
+                entity_type,
+                hits,
+                coverage,
+                |hit| async move {
+                    Ok(self
+                        .entities
+                        .lock()
+                        .await
+                        .iter()
+                        .find(|e| {
+                            e.tenant_id == ctx.tenant_id
+                                && e.session_id == hit.session_id
+                                && e.entity_id == hit.entity_id
+                        })
+                        .cloned())
+                },
+                || async {
+                    if let Some(msg) = self.force_entity_list_all_error.lock().await.as_ref() {
+                        anyhow::bail!("{msg}");
+                    }
+                    Ok(self
+                        .entities
+                        .lock()
+                        .await
+                        .iter()
+                        .filter(|e| e.tenant_id == ctx.tenant_id)
+                        .cloned()
+                        .collect())
+                },
+            )
+            .await?;
+            Ok(resolution.entry)
         }
 
         async fn entity_get_by_id(
@@ -4156,21 +4630,93 @@ pub mod mock {
             Ok(memos.len())
         }
 
+        async fn turn_revision(
+            &self,
+            _: &TenantContext,
+            _: Uuid,
+        ) -> anyhow::Result<Option<[u8; 32]>> {
+            let n = self
+                .mock_revision
+                .load(std::sync::atomic::Ordering::Relaxed);
+            Ok((n != 0).then_some([n; 32]))
+        }
+
         async fn entity_list_session(
             &self,
             ctx: &TenantContext,
             session_id: Uuid,
         ) -> anyhow::Result<Vec<EntityEntry>> {
+            self.session_list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if take_one(&self.failing_session_lists) {
+                anyhow::bail!("injected entity_list_session failure for session {session_id}");
+            }
             let entities = self.entities.lock().await;
-            Ok(entities
+            let rows: Vec<EntityEntry> = entities
                 .iter()
                 .filter(|e| e.tenant_id == ctx.tenant_id && e.session_id == session_id)
-                // Exclude retracted (Unavailable) entities from recall. Mirrors
-                // CqlStorage::entity_list_session; bulk paths (entity_list_all)
-                // intentionally keep all states.
-                .filter(|e| e.state.is_retrievable())
                 .cloned()
+                .collect();
+            self.check_session_list_cap(session_id, rows.len())?;
+            // Exclude retracted (Unavailable) entities from recall. Mirrors
+            // CqlStorage::entity_list_session; bulk paths (entity_list_all)
+            // intentionally keep all states.
+            Ok(rows
+                .into_iter()
+                .filter(|e| e.state.is_retrievable())
                 .collect())
+        }
+
+        async fn entity_list_session_all_states(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+        ) -> anyhow::Result<Vec<EntityEntry>> {
+            self.session_list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let entities = self.entities.lock().await;
+            let rows: Vec<EntityEntry> = entities
+                .iter()
+                .filter(|e| e.tenant_id == ctx.tenant_id && e.session_id == session_id)
+                .cloned()
+                .collect();
+            self.check_session_list_cap(session_id, rows.len())?;
+            Ok(rows)
+        }
+
+        /// Every state, like the CQL stream, in chunks of `chunk_size`. Shares
+        /// `failing_session_lists` with the listing: both are session reads.
+        async fn entity_stream_session(
+            &self,
+            ctx: TenantContext,
+            session_id: Uuid,
+            chunk_size: usize,
+            tx: tokio::sync::mpsc::Sender<anyhow::Result<Vec<EntityEntry>>>,
+        ) {
+            self.session_streams
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if take_one(&self.failing_session_lists) {
+                let refused = anyhow::anyhow!(
+                    "injected entity_stream_session failure for session {session_id}"
+                );
+                if tx.send(Err(refused)).await.is_err() {
+                    tracing::debug!(%session_id, "stream receiver gone before the injected failure");
+                }
+                return;
+            }
+            let rows: Vec<EntityEntry> = self
+                .entities
+                .lock()
+                .await
+                .iter()
+                .filter(|e| e.tenant_id == ctx.tenant_id && e.session_id == session_id)
+                .cloned()
+                .collect();
+            for chunk in rows.chunks(chunk_size.max(1)) {
+                if tx.send(Ok(chunk.to_vec())).await.is_err() {
+                    return;
+                }
+            }
         }
 
         async fn scene_put(
@@ -4423,6 +4969,40 @@ pub mod mock {
             }))
         }
 
+        async fn document_chunk_ids_for_document(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            document_id: Uuid,
+        ) -> anyhow::Result<Vec<Uuid>> {
+            Ok(self
+                .document_chunks
+                .lock()
+                .await
+                .iter()
+                .filter(|c| {
+                    c.tenant_id == ctx.tenant_id
+                        && c.session_id == session_id
+                        && c.document_id == document_id
+                })
+                .map(|c| c.chunk_id)
+                .collect())
+        }
+
+        async fn document_chunk_delete(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            chunk_id: Uuid,
+        ) -> anyhow::Result<()> {
+            self.document_chunks.lock().await.retain(|c| {
+                !(c.tenant_id == ctx.tenant_id
+                    && c.session_id == session_id
+                    && c.chunk_id == chunk_id)
+            });
+            Ok(())
+        }
+
         async fn entity_locator_complete(&self) -> anyhow::Result<bool> {
             Ok(!self.entity_locator_incomplete.load(Ordering::SeqCst))
         }
@@ -4537,6 +5117,26 @@ pub mod mock {
                         && chunk.chunk_id == chunk_id
                 })
                 .cloned())
+        }
+
+        async fn document_chunk_set_embedding(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            chunk_id: Uuid,
+            embedding: &[f32],
+        ) -> anyhow::Result<()> {
+            let mut chunks = self.document_chunks.lock().await;
+            let chunk = chunks
+                .iter_mut()
+                .find(|chunk| {
+                    chunk.tenant_id == ctx.tenant_id
+                        && chunk.session_id == session_id
+                        && chunk.chunk_id == chunk_id
+                })
+                .ok_or_else(|| anyhow::anyhow!("no document chunk {chunk_id} in {session_id}"))?;
+            chunk.chunk_embedding = Some(embedding.to_vec());
+            Ok(())
         }
 
         async fn document_chunk_search_bm25(
@@ -4733,6 +5333,40 @@ pub mod mock {
                 }
             }
             Ok(scan)
+        }
+
+        async fn fold_ids_in_session(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+        ) -> anyhow::Result<Vec<Uuid>> {
+            let folds = self.folds.lock().await;
+            Ok(folds
+                .iter()
+                .filter(|f| f.tenant_id == ctx.tenant_id && f.session_id == session_id)
+                .map(|f| f.fold_id)
+                .collect())
+        }
+
+        async fn fold_clear(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            fold_id: Uuid,
+        ) -> anyhow::Result<()> {
+            let mut folds = self.folds.lock().await;
+            if let Some(f) = folds.iter_mut().find(|f| {
+                f.tenant_id == ctx.tenant_id && f.session_id == session_id && f.fold_id == fold_id
+            }) {
+                f.status = FoldStatus::Active;
+                f.raw_trajectory.clear();
+                f.token_count = 0;
+                f.fold_summary = None;
+                f.fold_embedding = None;
+                f.compression_ratio = None;
+                f.folded_at = None;
+            }
+            Ok(())
         }
 
         async fn fold_list_all(&self, _ctx: &TenantContext) -> anyhow::Result<Vec<FoldEntry>> {
@@ -5089,7 +5723,18 @@ pub mod mock {
                     && entry.session_id == session_id
                     && entry.entity_id == entity_id)
             });
-            Ok(entities.len() != before)
+            let removed = entities.len() != before;
+            drop(entities);
+            if removed {
+                // The name index follows the row out (migration 108).
+                let mut index = self.entity_name_index.lock().await;
+                index.retain(|row| {
+                    !(row.tenant_id == ctx.tenant_id
+                        && row.session_id == session_id
+                        && row.entity_id == entity_id)
+                });
+            }
+            Ok(removed)
         }
 
         // --- Feedback operations ---
@@ -5104,7 +5749,35 @@ pub mod mock {
         }
 
         async fn feedback_list_all(&self) -> anyhow::Result<Vec<FeedbackOutcome>> {
+            if take_one(&self.failing_feedback_reads) {
+                anyhow::bail!("injected feedback read failure");
+            }
             Ok(self.feedback.lock().await.clone())
+        }
+
+        async fn feedback_for_queries(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            since: jiff::Timestamp,
+            query_ids: &std::collections::HashSet<Uuid>,
+        ) -> anyhow::Result<Vec<FeedbackOutcome>> {
+            if take_one(&self.failing_feedback_reads) {
+                anyhow::bail!("injected feedback read failure");
+            }
+            Ok(self
+                .feedback
+                .lock()
+                .await
+                .iter()
+                .filter(|f| {
+                    f.tenant_id == ctx.tenant_id
+                        && f.session_id == session_id
+                        && f.created_at >= since
+                        && query_ids.contains(&f.query_id)
+                })
+                .cloned()
+                .collect())
         }
 
         async fn delete_session(
@@ -5386,6 +6059,9 @@ pub mod mock {
         }
 
         async fn temporal_count(&self, ctx: &TenantContext) -> anyhow::Result<usize> {
+            if let Some(msg) = self.force_temporal_count_error.lock().await.as_ref() {
+                anyhow::bail!("{msg}");
+            }
             let events = self.temporal_events.lock().await;
             Ok(events
                 .iter()
@@ -5956,6 +6632,9 @@ pub mod mock {
         }
 
         async fn derived_cache_count(&self, _ctx: &TenantContext) -> anyhow::Result<usize> {
+            if let Some(msg) = self.force_derived_count_error.lock().await.as_ref() {
+                anyhow::bail!("{msg}");
+            }
             let cache = self.derived_cache.lock().await;
             Ok(cache.values().map(Vec::len).sum())
         }
@@ -6555,6 +7234,24 @@ pub mod mock {
             Ok(())
         }
 
+        async fn temporal_edge_delete(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            src_id: Uuid,
+            edge_type: &str,
+            dst_id: Uuid,
+        ) -> anyhow::Result<()> {
+            self.temporal_edges.lock().await.retain(|e| {
+                !(e.tenant_id == ctx.tenant_id
+                    && e.session_id == session_id
+                    && e.src_id == src_id
+                    && e.edge_type == edge_type
+                    && e.dst_id == dst_id)
+            });
+            Ok(())
+        }
+
         async fn temporal_edge_list_from(
             &self,
             ctx: &TenantContext,
@@ -7014,7 +7711,7 @@ pub mod mock {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
 
         fn test_ctx() -> TenantContext {
@@ -8409,3 +9106,6 @@ pub mod mock {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use mock::MockStorage;

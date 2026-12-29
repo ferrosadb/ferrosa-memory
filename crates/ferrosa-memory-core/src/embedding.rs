@@ -10,7 +10,7 @@
 //! (memo store, fold retrieval, entity retrieval) fail fast with a clear error.
 //! Tools that don't need embeddings (plan_tools, feedback_tools) are unaffected.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::EmbeddingConfig;
@@ -26,29 +26,16 @@ pub enum EmbeddingError {
     BadResponse(String),
     #[error("dimension mismatch: expected {expected}, got {actual}")]
     DimensionMismatch { expected: u32, actual: usize },
-}
-
-/// Ollama embedding request body.
-#[derive(Serialize)]
-struct OllamaEmbedRequest<'a> {
-    model: &'a str,
-    input: &'a str,
+    /// The model rejected the input as longer than its context, and it still
+    /// did not fit after splitting down to the smallest piece the client sends.
+    #[error("embedding input too large: the model rejected it even at {chars} chars: {detail}")]
+    InputTooLarge { chars: usize, detail: String },
 }
 
 /// Ollama embedding response body.
 #[derive(Deserialize)]
 struct OllamaEmbedResponse {
     embeddings: Vec<Vec<f64>>,
-}
-
-/// OpenAI-compatible embedding request body.
-///
-/// llama.cpp (`llama-server`), vLLM, LM Studio and OpenAI itself all accept
-/// this; only Ollama differs.
-#[derive(Serialize)]
-struct OpenAiEmbedRequest<'a> {
-    model: &'a str,
-    input: &'a str,
 }
 
 /// OpenAI-compatible embedding response body.
@@ -60,6 +47,112 @@ struct OpenAiEmbedResponse {
 #[derive(Deserialize)]
 struct OpenAiEmbedDatum {
     embedding: Vec<f64>,
+    /// Which input this is. OpenAI and llama-server send it; a server that
+    /// omits it is taken to answer in input order.
+    #[serde(default)]
+    index: Option<usize>,
+}
+
+/// The vectors of an OpenAI-compatible reply, in input order.
+fn openai_vectors_in_order(mut data: Vec<OpenAiEmbedDatum>) -> Vec<Vec<f64>> {
+    if data.iter().all(|datum| datum.index.is_some()) {
+        data.sort_by_key(|datum| datum.index);
+    }
+    data.into_iter().map(|datum| datum.embedding).collect()
+}
+
+/// A text's embedding and how it was made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbeddedText {
+    pub vector: Vec<f32>,
+    /// Pieces of `max_input_chars` the text splits into.
+    pub pieces: usize,
+    /// Pieces embedded: fewer than `pieces` when the text was longer than
+    /// `MAX_PIECES` pieces and was sampled.
+    pub pieces_embedded: usize,
+}
+
+/// Whether the server takes an array `input`, as far as the client has seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ArrayInput {
+    Unknown = 0,
+    Accepted = 1,
+    Refused = 2,
+}
+
+impl ArrayInput {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Accepted,
+            2 => Self::Refused,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// A failed request, and whether the server refused it for being an array.
+struct GroupFailure {
+    error: EmbeddingError,
+    array_refused: bool,
+}
+
+impl From<EmbeddingError> for GroupFailure {
+    fn from(error: EmbeddingError) -> Self {
+        Self {
+            error,
+            array_refused: false,
+        }
+    }
+}
+
+/// Most pieces of `max_input_chars` one text is embedded from.
+const MAX_PIECES: usize = 8;
+/// Splits one text may spend on failures other than a too-large input. A
+/// down server costs this many extra requests, then the text fails.
+const PIECE_RETRIES: usize = 3;
+/// Hard ceiling on requests for one text, whatever the splitting does.
+const MAX_REQUESTS_PER_TEXT: usize = 4_096;
+
+/// Add `vector` into the running sum.
+fn add_into(sum: &mut Option<Vec<f64>>, vector: Vec<f64>) {
+    match sum {
+        Some(total) => {
+            for (slot, value) in total.iter_mut().zip(vector) {
+                *slot += value;
+            }
+        }
+        None => *sum = Some(vector),
+    }
+}
+
+/// At most `keep` of `pieces`, spread evenly from the first to the last.
+fn spread_evenly(pieces: Vec<String>, keep: usize) -> Vec<String> {
+    let total = pieces.len();
+    let keep = keep.max(1);
+    if total <= keep {
+        return pieces;
+    }
+    let chosen: Vec<usize> = if keep == 1 {
+        vec![total / 2]
+    } else {
+        (0..keep).map(|i| i * (total - 1) / (keep - 1)).collect()
+    };
+    debug_assert!(
+        chosen.windows(2).all(|w| w[0] < w[1]),
+        "indices are distinct"
+    );
+    let mut wanted = chosen.into_iter().peekable();
+    pieces
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, piece)| {
+            (wanted.peek() == Some(&index)).then(|| {
+                wanted.next();
+                piece
+            })
+        })
+        .collect()
 }
 
 /// Which wire protocol a provider speaks.
@@ -154,6 +247,29 @@ impl EmbeddingRecipe {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct TextOptions {
+    pub(crate) document_prefix: String,
+    pub(crate) query_prefix: String,
+    pub(crate) max_input_chars: usize,
+    pub(crate) truncate_dimensions: bool,
+}
+impl From<&EmbeddingConfig> for TextOptions {
+    fn from(c: &EmbeddingConfig) -> Self {
+        Self {
+            document_prefix: c.document_prefix.clone(),
+            query_prefix: c.query_prefix.clone(),
+            max_input_chars: c.max_input_chars,
+            truncate_dimensions: c.truncate_dimensions,
+        }
+    }
+}
+impl Default for TextOptions {
+    fn default() -> Self {
+        Self::from(&EmbeddingConfig::default())
+    }
+}
+
 /// HTTP client for generating text embeddings.
 pub struct EmbeddingClient {
     http: reqwest::Client,
@@ -163,8 +279,63 @@ pub struct EmbeddingClient {
     model: String,
     dimensions: u32,
     max_input_chars: usize,
+    truncate_dimensions: bool,
+    /// [`ArrayInput`] as a u8: whether the server takes an array input.
+    array_input: std::sync::atomic::AtomicU8,
+    /// The largest input, in chars, the model has been seen to accept after
+    /// rejecting a longer one. Starts unbounded; only ever lowered.
+    learned_max_chars: std::sync::atomic::AtomicUsize,
     document_prefix: String,
     query_prefix: String,
+}
+
+/// Keep the first `dimensions` values and restore unit length. A shorter
+/// vector, or one that has no length, stays as it is and fails the check.
+fn shorten(vector: &mut Vec<f64>, dimensions: usize) {
+    if vector.len() <= dimensions {
+        return;
+    }
+    let norm = vector[..dimensions]
+        .iter()
+        .map(|v| v * v)
+        .sum::<f64>()
+        .sqrt();
+    if norm > 0.0 && norm.is_finite() {
+        vector.truncate(dimensions);
+        vector.iter_mut().for_each(|v| *v /= norm);
+    }
+}
+
+/// The smallest piece the client will split an over-long input into. A model
+/// that rejects this much is misconfigured, not merely short of context.
+const MIN_EMBED_PIECE_CHARS: usize = 16;
+
+/// Whether an embedding server's error reply says the input was longer than
+/// the model accepts. llama-server answers 500 "input (N tokens) is too large
+/// to process"; OpenAI-compatible servers answer 400 with "maximum context
+/// length"; some proxies answer 413.
+fn reply_says_input_too_large(status: reqwest::StatusCode, body: &str) -> bool {
+    let size_status = matches!(status.as_u16(), 400 | 413 | 500);
+    let body = body.to_ascii_lowercase();
+    size_status
+        && (body.contains("too large")
+            || body.contains("too long")
+            || body.contains("context length")
+            || body.contains("maximum context"))
+}
+
+/// Split `text` in two near its middle, at whitespace when there is any.
+fn split_in_half(text: &str) -> (String, String) {
+    let chars: Vec<char> = text.chars().collect();
+    let middle = chars.len() / 2;
+    let cut = (0..middle)
+        .rev()
+        .find(|&i| chars[i].is_whitespace())
+        .filter(|&i| i > 0)
+        .unwrap_or(middle.max(1));
+    let left: String = chars[..cut].iter().collect();
+    let right: String = chars[cut..].iter().collect();
+    (left, right)
 }
 
 impl EmbeddingClient {
@@ -174,6 +345,15 @@ impl EmbeddingClient {
             None => Ok(()),
         }
     }
+    /// A client for `config`, or `None` when the operator turned embedding
+    /// off ([`EmbeddingConfig::is_disabled`]). A disabled embedder is the
+    /// designed lexical-only mode, not a client that fails every call.
+    pub fn when_enabled(config: &EmbeddingConfig) -> Option<Self> {
+        (!config.is_disabled())
+            .then(|| Self::new(config))
+            .filter(|c| c.provider != "disabled")
+    }
+
     /// Create a new embedding client from config.
     ///
     /// The HTTP client is configured with a 10-second timeout to fail fast
@@ -226,6 +406,9 @@ impl EmbeddingClient {
             model: config.model.clone(),
             dimensions: config.dimensions,
             max_input_chars: config.max_input_chars,
+            truncate_dimensions: config.truncate_dimensions,
+            array_input: std::sync::atomic::AtomicU8::new(ArrayInput::Unknown as u8),
+            learned_max_chars: std::sync::atomic::AtomicUsize::new(usize::MAX),
             document_prefix: config.document_prefix.clone(),
             query_prefix: config.query_prefix.clone(),
         }
@@ -246,6 +429,89 @@ impl EmbeddingClient {
     /// - [`EmbeddingError::Unavailable`] if the endpoint can't be reached
     /// - [`EmbeddingError::DimensionMismatch`] if the response has wrong dimensions
     pub async fn embed(&self, text: &str, task: EmbeddingTask) -> Result<Vec<f32>, EmbeddingError> {
+        self.embed_text(text, task)
+            .await
+            .map(|embedded| embedded.vector)
+    }
+
+    /// Passage vectors must stay separate. The ordinary multi-piece path
+    /// averages pieces of one document, which would mix unrelated speakers.
+    pub(crate) async fn turn_vectors(
+        &self,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        self.validate_configuration()?;
+        let api = EmbeddingApi::from_provider(&self.provider)
+            .ok_or_else(|| EmbeddingError::RequestFailed("unknown embedding provider".into()))?;
+        let prefix = self.prefix_for(EmbeddingTask::Document);
+        let mut result = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(32) {
+            let fits =
+                |s: &String| s.chars().count() + prefix.chars().count() <= self.max_input_chars;
+            let vectors = if self.array_input() != ArrayInput::Refused && batch.iter().all(fits) {
+                match self.embed_group(api, prefix, batch).await {
+                    Ok(vectors) => Some(vectors),
+                    Err(failure) => {
+                        tracing::warn!(error = %failure.error, texts = batch.len(), "embedding a batch failed; sending its texts one by one");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(vectors) = vectors {
+                result.extend(
+                    vectors
+                        .into_iter()
+                        .map(|v| v.into_iter().map(|x| x as f32).collect::<Vec<_>>()),
+                );
+            } else {
+                for text in batch {
+                    result.push(self.embed(text, EmbeddingTask::Document).await?);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn turn_dimensions(&self) -> usize {
+        self.dimensions as usize
+    }
+
+    /// The model that makes stored passage vectors, `None` for a provider
+    /// this client does not know. Vectors made under another identity are
+    /// never compared.
+    pub(crate) fn turn_model(&self) -> Option<String> {
+        EmbeddingApi::from_provider(&self.provider)?;
+        Some(format!(
+            "{:?}",
+            (
+                &self.provider,
+                &self.base_url,
+                &self.model,
+                self.dimensions,
+                &self.document_prefix
+            )
+        ))
+    }
+
+    /// Embed `text` and say how: how many pieces it splits into and how many
+    /// were embedded. A text over `MAX_PIECES` pieces is
+    /// embedded from that many pieces spread evenly across it.
+    ///
+    /// The pieces go to the server in one request with an array input. A
+    /// server that refuses an array is sent one request per piece from then
+    /// on, logged once. A failed request is split and only its failed part
+    /// resent, so the pieces already embedded are kept.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::embed`].
+    pub async fn embed_text(
+        &self,
+        text: &str,
+        task: EmbeddingTask,
+    ) -> Result<EmbeddedText, EmbeddingError> {
         self.validate_configuration()?;
         // Resolve the protocol BEFORE doing any work: an unknown provider must
         // fail by name rather than quietly behaving like Ollama and producing
@@ -260,42 +526,104 @@ openai_compatible, lmstudio, llamacpp, vllm, synthetic",
         let prefix = self.prefix_for(task);
 
         if api == EmbeddingApi::Synthetic {
-            return Ok(synthetic_embedding(
-                &format!("{prefix}{text}"),
-                self.dimensions,
-            ));
+            return Ok(EmbeddedText {
+                vector: synthetic_embedding(&format!("{prefix}{text}"), self.dimensions),
+                pieces: 1,
+                pieces_embedded: 1,
+            });
         }
 
         // The content budget shrinks by the prefix, because the prefix goes on
-        // EVERY chunk: each chunk is a separate string sent to the model, and a
-        // model that wants an instruction prefix wants it on each one. Chunking
-        // the raw text and prefixing only the first would leave every chunk
-        // after the first unprefixed.
+        // EVERY piece: each piece is a separate string sent to the model, and
+        // a model that wants an instruction prefix wants it on each one.
         //
         // saturating_sub with a floor of 1: a prefix longer than the whole
-        // budget would otherwise produce a zero-width chunk and an infinite
+        // budget would otherwise produce a zero-width piece and an infinite
         // split.
-        let content_budget = self
-            .max_input_chars
-            .saturating_sub(prefix.chars().count())
-            .max(1);
-        let chunks = chunk_text_for_embedding(text, content_budget);
-        let mut accum: Option<Vec<f64>> = None;
-        let mut count = 0usize;
+        let limit = self.max_input_chars.min(
+            self.learned_max_chars
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let content_budget = limit.saturating_sub(prefix.chars().count()).max(1);
+        let all = chunk_text_for_embedding(text, content_budget);
+        let pieces = all.len();
+        let sample = spread_evenly(all, MAX_PIECES);
+        if sample.len() < pieces {
+            tracing::debug!(
+                chars = text.chars().count(),
+                pieces,
+                pieces_embedded = sample.len(),
+                "embedding a long text from pieces spread evenly across it"
+            );
+        }
+        let pieces_embedded = sample.len();
+        let vector = self.embed_pieces(api, prefix, sample).await?;
+        Ok(EmbeddedText {
+            vector,
+            pieces,
+            pieces_embedded,
+        })
+    }
 
-        for chunk in chunks {
-            let embedding = self.embed_one(api, &format!("{prefix}{chunk}")).await?;
-            if let Some(ref mut sum) = accum {
-                for (slot, value) in sum.iter_mut().zip(embedding) {
-                    *slot += value;
-                }
+    /// Embed `pieces` and average their vectors.
+    ///
+    /// Work is a queue of groups. A group is one request; it fails whole, so
+    /// a failed group of several pieces is split in two and each half resent,
+    /// and a failed single piece is halved. Groups that succeeded are never
+    /// resent. Splitting for a too-large input is bounded by the piece sizes;
+    /// splitting for any other failure spends [`PIECE_RETRIES`].
+    async fn embed_pieces(
+        &self,
+        api: EmbeddingApi,
+        prefix: &str,
+        pieces: Vec<String>,
+    ) -> Result<Vec<f32>, EmbeddingError> {
+        assert!(!pieces.is_empty(), "a text always has at least one piece");
+        let mut pending: std::collections::VecDeque<Vec<String>> =
+            if self.array_input() == ArrayInput::Refused {
+                pieces.into_iter().map(|piece| vec![piece]).collect()
             } else {
-                accum = Some(embedding);
+                std::iter::once(pieces).collect()
+            };
+        let mut sum: Option<Vec<f64>> = None;
+        let mut count = 0usize;
+        let mut retries_left = PIECE_RETRIES;
+        let mut requests = 0usize;
+
+        while let Some(group) = pending.pop_front() {
+            requests += 1;
+            if requests > MAX_REQUESTS_PER_TEXT {
+                return Err(EmbeddingError::RequestFailed(format!(
+                    "embedding one text took more than {MAX_REQUESTS_PER_TEXT} requests"
+                )));
             }
-            count += 1;
+            let failure = match self.embed_group(api, prefix, &group).await {
+                Ok(vectors) => {
+                    if group.len() > 1 {
+                        self.note_array_accepted();
+                    }
+                    for vector in vectors {
+                        add_into(&mut sum, vector);
+                        count += 1;
+                    }
+                    continue;
+                }
+                Err(failure) => failure,
+            };
+            if failure.array_refused && group.len() > 1 && self.note_array_refused(&failure.error) {
+                for piece in group.into_iter().rev() {
+                    pending.push_front(vec![piece]);
+                }
+                continue;
+            }
+            let retry =
+                self.split_after_failure(group, prefix, failure.error, &mut retries_left)?;
+            for part in retry.into_iter().rev() {
+                pending.push_front(part);
+            }
         }
 
-        let Some(mut averaged) = accum else {
+        let Some(mut averaged) = sum else {
             return Err(EmbeddingError::BadResponse(
                 "no embedding chunks produced".into(),
             ));
@@ -306,31 +634,146 @@ openai_compatible, lmstudio, llamacpp, vllm, synthetic",
         Ok(averaged.into_iter().map(|v| v as f32).collect())
     }
 
-    async fn embed_one(&self, api: EmbeddingApi, text: &str) -> Result<Vec<f64>, EmbeddingError> {
-        let (url, body) = match api {
-            EmbeddingApi::Ollama => (
-                format!("{}/api/embed", self.base_url.trim_end_matches('/')),
-                serde_json::to_value(OllamaEmbedRequest {
-                    model: &self.model,
-                    input: text,
-                })
-                .map_err(|e| EmbeddingError::BadResponse(e.to_string()))?,
-            ),
-            EmbeddingApi::OpenAiCompatible => (
-                format!("{}/embeddings", openai_api_root(&self.base_url)),
-                serde_json::to_value(OpenAiEmbedRequest {
-                    model: &self.model,
-                    input: text,
-                })
-                .map_err(|e| EmbeddingError::BadResponse(e.to_string()))?,
-            ),
+    /// What to resend after `group` failed with `error`, in order, or the
+    /// error when nothing is worth resending.
+    fn split_after_failure(
+        &self,
+        mut group: Vec<String>,
+        prefix: &str,
+        error: EmbeddingError,
+        retries_left: &mut usize,
+    ) -> Result<Vec<Vec<String>>, EmbeddingError> {
+        let too_large = matches!(error, EmbeddingError::InputTooLarge { .. });
+        let transient = matches!(
+            error,
+            EmbeddingError::Unavailable(_) | EmbeddingError::RequestFailed(_)
+        );
+        if !too_large {
+            if !transient || *retries_left == 0 {
+                return Err(error);
+            }
+            *retries_left -= 1;
+            tracing::warn!(
+                pieces = group.len(),
+                chars = group.iter().map(|p| p.chars().count()).sum::<usize>(),
+                retries_left = *retries_left,
+                error = %error,
+                "embedding request failed; resending only its pieces, split in two"
+            );
+        }
+        if group.len() > 1 {
+            let right = group.split_off(group.len() / 2);
+            return Ok(vec![group, right]);
+        }
+        let piece = group.pop().expect("a group holds at least one piece");
+        let piece_chars = piece.chars().count();
+        if piece_chars <= MIN_EMBED_PIECE_CHARS {
+            return match error {
+                EmbeddingError::InputTooLarge { detail, .. } => {
+                    Err(EmbeddingError::InputTooLarge {
+                        chars: piece_chars,
+                        detail,
+                    })
+                }
+                // Too small to halve: resend it whole.
+                _ => Ok(vec![vec![piece]]),
+            };
+        }
+        if let EmbeddingError::InputTooLarge { detail, .. } = &error {
+            self.lower_learned_limit(piece_chars / 2 + prefix.chars().count(), detail);
+        }
+        let (left, right) = split_in_half(&piece);
+        Ok(vec![vec![left], vec![right]])
+    }
+
+    fn array_input(&self) -> ArrayInput {
+        ArrayInput::from_u8(self.array_input.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn note_array_accepted(&self) {
+        // Only from Unknown: a server once seen to refuse stays refused.
+        let _ = self.array_input.compare_exchange(
+            ArrayInput::Unknown as u8,
+            ArrayInput::Accepted as u8,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Record that the server refused an array input. True when the client
+    /// should resend the group one piece at a time: the server had not
+    /// accepted an array before. Logged once per client.
+    fn note_array_refused(&self, error: &EmbeddingError) -> bool {
+        match self.array_input.compare_exchange(
+            ArrayInput::Unknown as u8,
+            ArrayInput::Refused as u8,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                tracing::warn!(
+                    model = %self.model,
+                    base_url = %self.base_url,
+                    error = %error,
+                    "embedding server refused an array input; sending one request per piece from now on"
+                );
+                true
+            }
+            Err(current) => current == ArrayInput::Refused as u8,
+        }
+    }
+
+    /// Record that the model rejected an input longer than `chars`. Logged
+    /// each time the limit drops, which happens a bounded number of times.
+    fn lower_learned_limit(&self, chars: usize, detail: &str) {
+        let previous = self
+            .learned_max_chars
+            .fetch_min(chars, std::sync::atomic::Ordering::Relaxed);
+        if chars < previous {
+            tracing::warn!(
+                model = %self.model,
+                configured_max_input_chars = self.max_input_chars,
+                learned_max_input_chars = chars,
+                detail,
+                "embedding model rejected an input as too large; splitting inputs to fit its context"
+            );
+        }
+    }
+
+    /// One request for `pieces`: a plain string for one piece, an array for
+    /// several. One vector per piece, in order.
+    async fn embed_group(
+        &self,
+        api: EmbeddingApi,
+        prefix: &str,
+        pieces: &[String],
+    ) -> Result<Vec<Vec<f64>>, GroupFailure> {
+        let inputs: Vec<String> = pieces.iter().map(|p| format!("{prefix}{p}")).collect();
+        let input = match inputs.as_slice() {
+            [one] => serde_json::Value::String(one.clone()),
+            _ => serde_json::Value::from(inputs.clone()),
+        };
+        let url = match api {
+            EmbeddingApi::Ollama => format!("{}/api/embed", self.base_url.trim_end_matches('/')),
+            EmbeddingApi::OpenAiCompatible => {
+                format!("{}/embeddings", openai_api_root(&self.base_url))
+            }
             EmbeddingApi::Synthetic => {
-                return Ok(synthetic_embedding(text, self.dimensions)
-                    .into_iter()
-                    .map(f64::from)
+                return Ok(inputs
+                    .iter()
+                    .map(|text| {
+                        synthetic_embedding(text, self.dimensions)
+                            .into_iter()
+                            .map(f64::from)
+                            .collect()
+                    })
                     .collect());
             }
         };
+        let mut body = serde_json::json!({ "model": self.model, "input": input });
+        if self.truncate_dimensions {
+            body["dimensions"] = self.dimensions.into();
+        }
 
         let resp = self
             .http
@@ -338,51 +781,66 @@ openai_compatible, lmstudio, llamacpp, vllm, synthetic",
             .json(&body)
             .send()
             .await
-            .map_err(|e| EmbeddingError::Unavailable(e.to_string()))?;
+            .map_err(|e| GroupFailure::from(EmbeddingError::Unavailable(e.to_string())))?;
 
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if !status.is_success() {
+            // The body says why; keep a bounded prefix of it.
+            let detail: String = match resp.text().await {
+                Ok(body) => body.chars().take(512).collect(),
+                Err(error) => format!("(error body unreadable: {error})"),
+            };
+            if reply_says_input_too_large(status, &detail) {
+                return Err(GroupFailure::from(EmbeddingError::InputTooLarge {
+                    chars: inputs.iter().map(|i| i.chars().count()).max().unwrap_or(0),
+                    detail,
+                }));
+            }
             // Name the URL: a bare "status 404" is how a doubled /v1 segment
             // went unnoticed on every install.
-            return Err(EmbeddingError::RequestFailed(format!(
-                "status {} from POST {url}",
-                resp.status()
-            )));
-        }
-
-        let embedding =
-            match api {
-                EmbeddingApi::Ollama => {
-                    let parsed: OllamaEmbedResponse = resp
-                        .json()
-                        .await
-                        .map_err(|e| EmbeddingError::BadResponse(e.to_string()))?;
-                    parsed.embeddings.into_iter().next().ok_or_else(|| {
-                        EmbeddingError::BadResponse("empty embeddings array".into())
-                    })?
-                }
-                EmbeddingApi::OpenAiCompatible => {
-                    let parsed: OpenAiEmbedResponse = resp
-                        .json()
-                        .await
-                        .map_err(|e| EmbeddingError::BadResponse(e.to_string()))?;
-                    parsed
-                        .data
-                        .into_iter()
-                        .next()
-                        .map(|datum| datum.embedding)
-                        .ok_or_else(|| EmbeddingError::BadResponse("empty data array".into()))?
-                }
-                EmbeddingApi::Synthetic => unreachable!("handled above"),
-            };
-
-        if embedding.len() != self.dimensions as usize {
-            return Err(EmbeddingError::DimensionMismatch {
-                expected: self.dimensions,
-                actual: embedding.len(),
+            return Err(GroupFailure {
+                array_refused: inputs.len() > 1 && matches!(status.as_u16(), 400 | 415 | 422),
+                error: EmbeddingError::RequestFailed(format!(
+                    "status {status} from POST {url}: {detail}"
+                )),
             });
         }
 
-        Ok(embedding)
+        let mut vectors =
+            match api {
+                EmbeddingApi::Ollama => {
+                    let parsed: OllamaEmbedResponse = resp.json().await.map_err(|e| {
+                        GroupFailure::from(EmbeddingError::BadResponse(e.to_string()))
+                    })?;
+                    parsed.embeddings
+                }
+                EmbeddingApi::OpenAiCompatible => {
+                    let parsed: OpenAiEmbedResponse = resp.json().await.map_err(|e| {
+                        GroupFailure::from(EmbeddingError::BadResponse(e.to_string()))
+                    })?;
+                    openai_vectors_in_order(parsed.data)
+                }
+                EmbeddingApi::Synthetic => unreachable!("handled above"),
+            };
+        if vectors.len() != inputs.len() {
+            return Err(GroupFailure::from(EmbeddingError::BadResponse(format!(
+                "sent {} inputs, got {} embeddings",
+                inputs.len(),
+                vectors.len()
+            ))));
+        }
+        if self.truncate_dimensions {
+            for vector in &mut vectors {
+                shorten(vector, self.dimensions as usize);
+            }
+        }
+        if let Some(wrong) = vectors.iter().find(|v| v.len() != self.dimensions as usize) {
+            return Err(GroupFailure::from(EmbeddingError::DimensionMismatch {
+                expected: self.dimensions,
+                actual: wrong.len(),
+            }));
+        }
+        Ok(vectors)
     }
 
     /// Health check: verify the embedding endpoint is reachable AND the
@@ -753,7 +1211,7 @@ fn is_model_loaded(loaded: &[OllamaLoadedModel], target: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -808,11 +1266,8 @@ mod tests {
 
     #[tokio::test]
     async fn embed_sends_long_inputs_as_bounded_chunks_and_averages_vectors() {
-        let (base_url, requests, handle) = spawn_embedding_server(vec![
-            "{\"embeddings\":[[1.0,3.0]]}",
-            "{\"embeddings\":[[3.0,5.0]]}",
-            "{\"embeddings\":[[5.0,7.0]]}",
-        ]);
+        let (base_url, requests, handle) =
+            spawn_embedding_server(vec!["{\"embeddings\":[[1.0,3.0],[3.0,5.0],[5.0,7.0]]}"]);
         let config = EmbeddingConfig {
             ollama_base_url: base_url,
             dimensions: 2,
@@ -827,12 +1282,436 @@ mod tests {
 
         assert_eq!(embedding, vec![3.0, 5.0]);
         let bodies = requests.lock().unwrap().clone();
-        assert_eq!(bodies.len(), 3);
-        assert!(bodies.iter().all(|body| body.contains("\"input\":")));
+        assert_eq!(bodies.len(), 1, "the pieces go in one array request");
+        assert!(bodies.iter().all(|body| body.contains("\"input\":[")));
         assert!(bodies.iter().any(|body| body.contains("aaaa")));
         assert!(bodies.iter().any(|body| body.contains("bbbb")));
         assert!(bodies.iter().any(|body| body.contains("cccc")));
         handle.join().unwrap();
+    }
+
+    /// A server that embeds inputs up to `limit` chars and answers longer ones
+    /// the way llama-server does: 500 with "input (N tokens) is too large".
+    /// Serves at most `max_requests` connections; records each input.
+    /// Each input the server saw, and whether it fit.
+    pub(crate) type SeenInputs = Arc<Mutex<Vec<(String, bool)>>>;
+
+    pub(crate) fn spawn_context_limited_server(
+        limit: usize,
+        max_requests: usize,
+    ) -> (String, SeenInputs) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let body = read_http_body(&mut stream);
+                let inputs = request_inputs(&body);
+                // Like llama-server: one over-long input fails the request.
+                let fits = inputs.iter().all(|input| input.chars().count() <= limit);
+                captured
+                    .lock()
+                    .unwrap()
+                    .extend(inputs.iter().map(|input| (input.clone(), fits)));
+                let (status, reply) = if fits {
+                    let vectors = vec!["[1.0,1.0]"; inputs.len()].join(",");
+                    ("200 OK", format!("{{\"embeddings\":[{vectors}]}}"))
+                } else {
+                    (
+                        "500 Internal Server Error",
+                        "{\"error\":{\"code\":500,\"message\":\"input (900 tokens) is too large to process. increase the physical batch size (current batch size: 512)\",\"type\":\"server_error\"}}".to_string(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// The `input` of an embedding request: one string, or each of an array.
+    fn request_inputs(body: &str) -> Vec<String> {
+        let request: serde_json::Value = serde_json::from_str(body).unwrap();
+        match &request["input"] {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|item| item.as_str().unwrap().to_string())
+                .collect(),
+            other => vec![other.as_str().unwrap().to_string()],
+        }
+    }
+
+    /// One request a [`spawn_piece_server`] saw.
+    #[derive(Debug, Clone)]
+    pub(crate) struct SeenRequest {
+        pub array: bool,
+        pub inputs: Vec<String>,
+        pub answered: u16,
+    }
+
+    /// An OpenAI-compatible server that records every request. With
+    /// `accepts_arrays` false it answers an array input the way a server
+    /// that only takes a string does (400, "expected a string"). The first
+    /// request with an input containing `refuse_once` gets a 503.
+    pub(crate) fn spawn_piece_server(
+        accepts_arrays: bool,
+        refuse_once: Option<&'static str>,
+        max_requests: usize,
+    ) -> (String, Arc<Mutex<Vec<SeenRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        thread::spawn(move || {
+            let mut refused = false;
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let body = read_http_body(&mut stream);
+                let array =
+                    serde_json::from_str::<serde_json::Value>(&body).unwrap()["input"].is_array();
+                let inputs = request_inputs(&body);
+                let hit = refuse_once
+                    .is_some_and(|marker| inputs.iter().any(|input| input.contains(marker)));
+                let (status, reply) = if array && !accepts_arrays {
+                    (
+                        400,
+                        "{\"error\":\"invalid type: sequence, expected a string\"}".to_string(),
+                    )
+                } else if hit && !refused {
+                    refused = true;
+                    (503, "{\"error\":\"server busy\"}".to_string())
+                } else {
+                    let data: Vec<String> = (0..inputs.len())
+                        .map(|i| format!("{{\"embedding\":[1.0,1.0],\"index\":{i}}}"))
+                        .collect();
+                    (200, format!("{{\"data\":[{}]}}", data.join(",")))
+                };
+                captured.lock().unwrap().push(SeenRequest {
+                    array,
+                    inputs,
+                    answered: status,
+                });
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn piece_client(base_url: String, max_input_chars: usize) -> EmbeddingClient {
+        EmbeddingClient::new(&EmbeddingConfig {
+            provider: "llamacpp".into(),
+            base_url,
+            dimensions: 2,
+            max_input_chars,
+            ..EmbeddingConfig::default()
+        })
+    }
+
+    /// Eight pieces of [`PIECE`] chars each, numbered so each is
+    /// recognisable: "p1-aaa…a " .. "p8-aaa…a ". 40 chars, so a piece is
+    /// long enough to halve.
+    const PIECE: usize = 40;
+
+    fn piece(i: usize) -> String {
+        format!("p{i}-{} ", "a".repeat(PIECE - 4))
+    }
+
+    fn eight_pieces() -> String {
+        (1..=8).map(piece).collect()
+    }
+
+    /// Embedding every piece of a 512 KiB chunk would take ~560 requests. A
+    /// text longer than `MAX_PIECES` pieces is embedded from that many
+    /// pieces, spread evenly over the whole text.
+    #[tokio::test]
+    async fn a_full_size_chunk_is_embedded_from_at_most_eight_pieces() {
+        let (base_url, seen) = spawn_piece_server(false, None, 64);
+        let client = piece_client(base_url, 1_000);
+        let text: String = (0..524_288 / 8)
+            .map(|i| format!("{:07} ", i % 10_000_000))
+            .collect();
+
+        let embedded = client
+            .embed_text(&text, EmbeddingTask::Document)
+            .await
+            .unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        let embedded_inputs: Vec<&String> = seen
+            .iter()
+            .filter(|r| r.answered == 200)
+            .flat_map(|r| &r.inputs)
+            .collect();
+        assert!(
+            seen.iter().filter(|r| !r.array).count() <= 8,
+            "{} requests for one chunk",
+            seen.len()
+        );
+        assert_eq!(embedded_inputs.len(), 8);
+        assert_eq!(embedded.pieces, 525);
+        assert_eq!(embedded.pieces_embedded, 8);
+        // Spread over the whole text: the first piece and the last are in.
+        let pieces = chunk_text_for_embedding(&text, 1_000);
+        assert_eq!(embedded_inputs[0], &pieces[0]);
+        assert_eq!(embedded_inputs[7], pieces.last().unwrap());
+    }
+
+    /// A text within the cap is embedded whole and is not reported sampled.
+    #[tokio::test]
+    async fn a_text_within_the_cap_is_not_sampled() {
+        let (base_url, _seen) = spawn_piece_server(true, None, 4);
+        let embedded = piece_client(base_url, PIECE)
+            .embed_text(&eight_pieces(), EmbeddingTask::Document)
+            .await
+            .unwrap();
+        assert_eq!((embedded.pieces, embedded.pieces_embedded), (8, 8));
+    }
+
+    /// A piece that fails must not cost the pieces already embedded: only
+    /// the failed piece is halved and resent. Before, the whole text failed
+    /// and the backfill's next attempt started from piece 1 again.
+    #[tokio::test]
+    async fn a_failed_piece_is_resent_alone_and_completed_pieces_are_kept() {
+        let (base_url, seen) = spawn_piece_server(false, Some("p5-"), 64);
+        let client = piece_client(base_url, PIECE);
+
+        let vector = client
+            .embed(&eight_pieces(), EmbeddingTask::Document)
+            .await
+            .unwrap();
+
+        assert_eq!(vector, vec![1.0, 1.0]);
+        let seen = seen.lock().unwrap().clone();
+        let singles: Vec<&SeenRequest> = seen.iter().filter(|r| !r.array).collect();
+        for i in 1..=4 {
+            let marker = format!("p{i}-");
+            let sent = singles
+                .iter()
+                .filter(|r| r.inputs[0].contains(&marker))
+                .count();
+            assert_eq!(sent, 1, "piece {i} was sent {sent} times: {seen:?}");
+        }
+        let refused: Vec<&&SeenRequest> = singles.iter().filter(|r| r.answered == 503).collect();
+        assert_eq!(refused.len(), 1, "{seen:?}");
+        // The refused piece came back in two halves, each embedded.
+        let halves: Vec<&String> = singles
+            .iter()
+            .filter(|r| r.answered == 200)
+            .map(|r| &r.inputs[0])
+            .filter(|input| piece(5).contains(input.as_str()) && input.len() < PIECE)
+            .collect();
+        assert_eq!(halves.len(), 2, "{seen:?}");
+    }
+
+    /// The pieces of one text go in one request when the server takes an
+    /// array input (/v1/embeddings does).
+    #[tokio::test]
+    async fn a_capped_chunk_is_one_request_to_a_server_that_takes_arrays() {
+        let (base_url, seen) = spawn_piece_server(true, None, 64);
+        let client = piece_client(base_url, PIECE);
+        let text = eight_pieces().repeat(10);
+
+        let embedded = client
+            .embed_text(&text, EmbeddingTask::Document)
+            .await
+            .unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].array);
+        assert_eq!(seen[0].inputs.len(), 8);
+        assert_eq!(embedded.pieces_embedded, 8);
+    }
+
+    /// A server that refuses an array is detected once; the client sends one
+    /// request per piece from then on and does not retry the array.
+    #[tokio::test]
+    async fn a_server_that_refuses_arrays_is_sent_one_piece_per_request() {
+        let (base_url, seen) = spawn_piece_server(false, None, 64);
+        let client = piece_client(base_url, PIECE);
+        for _ in 0..2 {
+            client
+                .embed(&eight_pieces(), EmbeddingTask::Document)
+                .await
+                .unwrap();
+        }
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.iter().filter(|r| r.array).count(), 1, "{seen:?}");
+        assert_eq!(seen.iter().filter(|r| !r.array).count(), 16, "{seen:?}");
+    }
+
+    /// A server that fails every request costs a bounded number of
+    /// requests, then the text fails by name: no partial average.
+    #[tokio::test]
+    async fn a_failing_server_costs_a_bounded_number_of_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(Mutex::new(0usize));
+        let counted = Arc::clone(&count);
+        thread::spawn(move || {
+            for _ in 0..64 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                read_http_body(&mut stream);
+                *counted.lock().unwrap() += 1;
+                let reply = "{\"error\":\"down\"}";
+                let response = format!(
+                    "HTTP/1.1 503 X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let error = piece_client(format!("http://{addr}"), PIECE)
+            .embed(&eight_pieces(), EmbeddingTask::Document)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, EmbeddingError::RequestFailed(_)), "{error}");
+        assert_eq!(*count.lock().unwrap(), 1 + PIECE_RETRIES);
+    }
+
+    fn read_http_body(stream: &mut std::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "client closed before sending a whole request");
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw).to_string();
+            let Some(split) = text.find("\r\n\r\n") else {
+                continue;
+            };
+            let length = text[..split]
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if raw.len() >= split + 4 + length {
+                return String::from_utf8_lossy(&raw[split + 4..split + 4 + length]).to_string();
+            }
+        }
+    }
+
+    fn words(count: usize) -> String {
+        (0..count)
+            .map(|i| format!("w{i:04}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// The default max_input_chars (6,000) is far above a 512-token model's
+    /// context. Every dream chunk over the real limit came back 500 and was
+    /// stored with no vector. The client must fit the model it is talking to.
+    #[tokio::test]
+    async fn an_input_over_the_model_context_is_split_until_it_fits() {
+        let (base_url, seen) = spawn_context_limited_server(100, 64);
+        let config = EmbeddingConfig {
+            ollama_base_url: base_url,
+            dimensions: 2,
+            ..EmbeddingConfig::default()
+        };
+        assert!(
+            config.max_input_chars > 450,
+            "the test needs the default to overshoot"
+        );
+        let client = EmbeddingClient::new(&config);
+        let text = words(90); // 90 * 6 - 1 = 539 chars
+
+        let vector = client.embed(&text, EmbeddingTask::Document).await.unwrap();
+
+        assert_eq!(vector, vec![1.0, 1.0]);
+        let accepted: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, fits)| *fits)
+            .map(|(input, _)| input.clone())
+            .collect();
+        for word in text.split(' ') {
+            assert!(
+                accepted.iter().any(|piece| piece.contains(word)),
+                "{word} never reached the model in an accepted request"
+            );
+        }
+    }
+
+    /// Once the client has met the model's limit it starts below it, rather
+    /// than paying a rejected request for every later input.
+    #[tokio::test]
+    async fn the_learned_limit_is_kept_for_later_inputs() {
+        let (base_url, seen) = spawn_context_limited_server(100, 64);
+        let config = EmbeddingConfig {
+            ollama_base_url: base_url,
+            dimensions: 2,
+            ..EmbeddingConfig::default()
+        };
+        let client = EmbeddingClient::new(&config);
+        client
+            .embed(&words(90), EmbeddingTask::Document)
+            .await
+            .unwrap();
+        let rejected_before = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, fits)| !fits)
+            .count();
+        assert!(rejected_before > 0);
+
+        client
+            .embed(&words(80), EmbeddingTask::Document)
+            .await
+            .unwrap();
+
+        let rejected_after = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, fits)| !fits)
+            .count();
+        assert_eq!(
+            rejected_before, rejected_after,
+            "the second input was sent over the limit again"
+        );
+    }
+
+    /// An input that cannot fit even when split small is a named error, and
+    /// the client stops after a bounded number of requests.
+    #[tokio::test]
+    async fn an_input_that_never_fits_is_a_named_error_after_bounded_attempts() {
+        let (base_url, seen) = spawn_context_limited_server(0, 64);
+        let config = EmbeddingConfig {
+            ollama_base_url: base_url,
+            dimensions: 2,
+            ..EmbeddingConfig::default()
+        };
+        let error = EmbeddingClient::new(&config)
+            .embed(&words(90), EmbeddingTask::Document)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, EmbeddingError::InputTooLarge { .. }),
+            "{error}"
+        );
+        assert!(seen.lock().unwrap().len() < 32, "unbounded splitting");
     }
 
     // ---- task-instruction prefixes -------------------------------------
@@ -933,11 +1812,8 @@ mod tests {
         // wants an instruction prefix wants it on each one. Prefixing only the
         // first chunk would leave every later chunk off-distribution — and
         // would look correct in any test that only embedded short text.
-        let (base_url, requests, handle) = spawn_embedding_server(vec![
-            "{\"embeddings\":[[1.0,1.0]]}",
-            "{\"embeddings\":[[1.0,1.0]]}",
-            "{\"embeddings\":[[1.0,1.0]]}",
-        ]);
+        let (base_url, requests, handle) =
+            spawn_embedding_server(vec!["{\"embeddings\":[[1.0,1.0],[1.0,1.0],[1.0,1.0]]}"]);
         let config = EmbeddingConfig {
             ollama_base_url: base_url,
             dimensions: 2,
@@ -954,16 +1830,16 @@ mod tests {
             .unwrap();
 
         let bodies = requests.lock().unwrap().clone();
-        assert_eq!(bodies.len(), 3, "expected three chunks, got {bodies:?}");
-        for body in &bodies {
-            assert!(
-                body.contains("doc:"),
-                "every chunk must carry the prefix, this one did not: {body}"
-            );
-        }
-        assert!(bodies.iter().any(|b| b.contains("doc:aaaa")));
-        assert!(bodies.iter().any(|b| b.contains("doc:bbbb")));
-        assert!(bodies.iter().any(|b| b.contains("doc:cccc")));
+        assert_eq!(
+            bodies.len(),
+            1,
+            "expected one array request, got {bodies:?}"
+        );
+        let body = &bodies[0];
+        assert!(
+            body.contains("[\"doc:aaaa\",\"doc:bbbb\",\"doc:cccc\"]"),
+            "every chunk must carry the prefix: {body}"
+        );
         handle.join().unwrap();
     }
 

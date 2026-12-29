@@ -4,7 +4,7 @@
 //! Last revised: 2026-10-20
 //! Last changed: Added CLI-accessible skill and fusion tuning.
 
-use crate::{config::SearchConfig, dispatch::SessionState};
+use crate::{config::SearchConfig, dispatch::SessionState, settings::SearchOptions};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
@@ -13,6 +13,10 @@ pub fn patched(current: &SearchConfig, patch: &Value) -> Result<SearchConfig> {
     let changes = patch.as_object().context("search must be an object")?;
     let mut value = serde_json::to_value(current)?;
     for (key, item) in changes {
+        ensure!(
+            !SearchOptions::is_key(key),
+            "{key} is read at startup: set it in the [search] section of the config file"
+        );
         ensure!(value.get(key).is_some(), "unknown search setting: {key}");
         if key == "fusion" {
             let weights = item.as_object().context("fusion must be an object")?;
@@ -105,6 +109,8 @@ mod tests {
             json!({"skill_min_relevance":-0.1}),
             json!({"skill_limit":1.2}),
             json!({"typo":3}),
+            json!({"keep_snapshot":true}),
+            json!({"wordnet_dir":"/tmp/wordnet"}),
             json!({"fusion":{"typo":1}}),
             json!({"fusion":{"workspace_weight":11}}),
         ] {

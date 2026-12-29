@@ -9,6 +9,10 @@
 //! At most one fact per entity has `valid_until IS NULL` (the current fact).
 //! The batch read-invalidate-write is atomic (FMEA F21/F22).
 
+pub(crate) mod evidence;
+pub(crate) mod relative;
+pub use relative::relative_date_hint;
+
 use uuid::Uuid;
 
 use crate::confidence;

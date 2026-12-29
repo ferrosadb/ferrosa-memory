@@ -115,6 +115,10 @@ fn is_exact(entry: &crate::types::EntityEntry, name: &str, entity_type: &str) ->
 /// definite miss; [`IndexCoverage::Pending`] runs `scan`, whose answer is held
 /// to the same exact name and type (ferrosa's PHONETIC index can return fuzzy
 /// names for an equality predicate).
+///
+/// Forgetting an entry frees its name and leaves its index row. So a forgotten
+/// entry never ends the search either: it is the answer only when no other
+/// entry has the name.
 pub async fn resolve<H, HF, S, SF>(
     tenant_id: Uuid,
     name: &str,
@@ -131,9 +135,14 @@ where
     SF: std::future::Future<Output = anyhow::Result<Vec<crate::types::EntityEntry>>>,
 {
     let mut stale_hits = 0;
+    let mut forgotten = None;
     for hit in confirmation_order(tenant_id, hits) {
         match hydrate(hit.clone()).await? {
             Some(entry) if is_exact(&entry, name, entity_type) => {
+                if !entry.state.is_retrievable() {
+                    forgotten.get_or_insert(entry);
+                    continue;
+                }
                 return Ok(Resolution {
                     entry: Some(entry),
                     stale_hits,
@@ -168,17 +177,24 @@ where
     }
     if coverage == IndexCoverage::Complete {
         return Ok(Resolution {
-            entry: None,
+            entry: forgotten,
             stale_hits,
             scanned: false,
         });
     }
-    let entry = scan()
-        .await?
-        .into_iter()
-        .find(|e| is_exact(e, name, entity_type));
+    let mut live = None;
+    for entry in scan().await? {
+        if !is_exact(&entry, name, entity_type) {
+            continue;
+        }
+        if entry.state.is_retrievable() {
+            live = Some(entry);
+            break;
+        }
+        forgotten.get_or_insert(entry);
+    }
     Ok(Resolution {
-        entry,
+        entry: live.or(forgotten),
         stale_hits,
         scanned: true,
     })
@@ -605,6 +621,35 @@ mod tests {
             found.stale_hits, 1,
             "the deleted global copy was tried first"
         );
+    }
+
+    /// Forgetting leaves the index row, and the name is free: whatever the order
+    /// and wherever the live entry is found, it is the answer.
+    #[tokio::test]
+    async fn a_forgotten_entry_answers_only_when_no_other_has_the_name() {
+        let tenant = Uuid::new_v4();
+        let global = crate::scope::tenant_global_session_uuid(tenant);
+        let mut forgotten = entity(tenant, global, "Foo", "concept");
+        forgotten.state = crate::types::MemoryState::Unavailable;
+        let live = entity(tenant, Uuid::new_v4(), "Foo", "concept");
+        let rows = [forgotten.clone(), live.clone()];
+        let id = |found: Resolution| found.entry.map(|e| e.entity_id);
+
+        let hits = vec![hit(&forgotten), hit(&live)];
+        let found = run(tenant, hits, &rows, IndexCoverage::Complete, None).await;
+        assert_eq!(found.stale_hits, 0, "it is still an entry of this name");
+        assert_eq!(id(found), Some(live.entity_id));
+
+        let hits = vec![hit(&forgotten)];
+        let found = run(tenant, hits.clone(), &rows, IndexCoverage::Complete, None).await;
+        assert_eq!(id(found), Some(forgotten.entity_id));
+
+        let scan = Some(vec![forgotten.clone(), live.clone()]);
+        let found = run(tenant, hits.clone(), &rows, IndexCoverage::Pending, scan).await;
+        assert_eq!(id(found), Some(live.entity_id), "not yet in the index");
+
+        let found = run(tenant, hits, &rows, IndexCoverage::Pending, Some(vec![])).await;
+        assert_eq!(id(found), Some(forgotten.entity_id));
     }
 
     #[tokio::test]

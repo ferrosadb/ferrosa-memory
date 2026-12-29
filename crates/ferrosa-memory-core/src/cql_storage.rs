@@ -40,8 +40,10 @@ use crate::remotes::types::{
 };
 use crate::shared_copies::{NoteShareRow, Page, PageCursor};
 use crate::storage::EdgeCountSnapshot;
-use crate::storage::Storage;
+use crate::storage::{Scored, Storage};
 use crate::types::*;
+
+mod derived_counts;
 
 // ---------------------------------------------------------------------------
 // Compatibility shim: by-name column access for scylla LegacyQueryResult rows
@@ -766,13 +768,29 @@ fn native_fts_select_query(
     )
 }
 
-fn native_entity_name_fts_query(ks: &str, query_text: &str) -> String {
+fn scoped_entity_fts(
+    ks: &str,
+    projection: &str,
+    column: &str,
+    query_text: &str,
+    limit: usize,
+) -> String {
+    let query = cql_string_literal(query_text);
     format!(
-        "SELECT tenant_id, session_id, entity_id, entity_name, entity_type, confidence, state, created_at \
-         FROM {ks}.entity_store \
-         WHERE entity_name = fts_match({query}) \
-         LIMIT {CQL_ENTITY_FTS_CANDIDATES}",
-        query = cql_string_literal(query_text)
+        "SELECT {projection} FROM {ks}.entity_store WHERE tenant_id = ? AND session_id = ? AND {column} = fts_match({query}) LIMIT {limit} ALLOW FILTERING"
+    )
+}
+
+const NAME_SEARCH_COLUMNS: &str =
+    "tenant_id, session_id, entity_id, entity_name, entity_type, confidence, state, created_at";
+
+fn native_entity_name_fts_query(ks: &str, query_text: &str) -> String {
+    scoped_entity_fts(
+        ks,
+        NAME_SEARCH_COLUMNS,
+        "entity_name",
+        query_text,
+        CQL_ENTITY_FTS_CANDIDATES,
     )
 }
 
@@ -814,13 +832,24 @@ fn edge_count_statement(ks: &str, table: &str) -> anyhow::Result<scylla::query::
     Ok(statement)
 }
 
+// Some Ferrosa releases time out on the sparse tenant index of these tables,
+// even for a handful of rows. A closed singleton range keeps the tenant filter
+// server-side while selecting the aggregate scan. Revisit with the index fix.
+fn tenant_indexed_edge_table(table: &str) -> bool {
+    matches!(
+        table,
+        "mentioned_in" | "folded_into" | "supersedes" | "co_occurs_with"
+    )
+}
+
 fn edge_count_query(ks: &str, table: &str) -> anyhow::Result<String> {
-    match table {
-        "co_occurs_with" | "mentioned_in" | "folded_into" | "supersedes" | "typed_edges" => {}
+    let predicate = match table {
+        _ if tenant_indexed_edge_table(table) => "tenant_id >= ? AND tenant_id <= ?",
+        "typed_edges" => "tenant_id = ?",
         other => anyhow::bail!("unsupported edge table for count: {other}"),
-    }
+    };
     Ok(format!(
-        "SELECT count(*) FROM {ks}.{table} WHERE tenant_id = ? ALLOW FILTERING"
+        "SELECT count(*) FROM {ks}.{table} WHERE {predicate} ALLOW FILTERING"
     ))
 }
 
@@ -1127,15 +1156,30 @@ fn parse_alias_scope_kind(s: &str) -> AliasScopeKind {
     }
 }
 
+// Retrieval can tolerate replica lag. Keep this per-statement so writes,
+// authentication and miss confirmation retain their configured consistency.
+fn index_read(cql: String) -> scylla::statement::query::Query {
+    let mut query = scylla::statement::query::Query::new(cql);
+    query.set_consistency(scylla::statement::Consistency::LocalOne);
+    query
+}
+
+// Fixed decimal precision loses bits on small coordinates. Dream hashes
+// the vector before writing it and must see the same f32s on the next read.
 fn render_vector_literal(values: &[f32]) -> String {
-    format!(
-        "[{}]",
-        values
-            .iter()
-            .map(|v| format!("{v:.8}"))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+    use std::fmt::Write;
+    let mut literal = String::from("[");
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            literal.push(',');
+        }
+        write!(&mut literal, "{value}").expect("writing to String");
+        if value.fract() == 0.0 {
+            literal.push_str(".0");
+        }
+    }
+    literal.push(']');
+    literal
 }
 
 fn build_fold_ann_search_query(
@@ -1223,6 +1267,33 @@ fn is_context_stopword(term: &str) -> bool {
             | "your"
     )
 }
+
+fn native_fts_scored_select_query(
+    keyspace: &str,
+    table: &str,
+    projection: &str,
+    column: &str,
+    fts_query: &str,
+    k: usize,
+) -> String {
+    format!(
+        "SELECT {projection}, fts_score({column}) AS fts_score FROM {keyspace}.{table} \
+         WHERE tenant_id = ? AND session_id = ? \
+           AND {column} = fts_match({lit}) \
+         LIMIT {k} ALLOW FILTERING",
+        lit = cql_string_literal(fts_query),
+    )
+}
+
+const DOCUMENT_CHUNK_COLUMNS: &str = "tenant_id, session_id, document_id, chunk_id, ordinal, \
+     source_doc_id, title, section_path, semantic_kind, content, bm25_text, \
+     chunk_embedding, token_count, content_hash, prev_chunk_id, next_chunk_id, \
+     overlap_from_prev, overlap_to_next, metadata, created_at, updated_at";
+
+const CONTEXT_SEGMENT_COLUMNS: &str = "tenant_id, session_id, segment_id, source_session, \
+     source_fold_id, conversation_id, segment_index, start_turn, end_turn, start_time, \
+     end_time, segment_text, segment_summary, bm25_text, segment_embedding, token_count, \
+     content_hash, prev_segment_id, next_segment_id, created_at";
 
 /// Terms the document-term existence precheck may REQUIRE to exist.
 ///
@@ -1367,6 +1438,20 @@ fn context_segment_from_row(
         prev_segment_id: cql_get::<Uuid>(row, col_map, "prev_segment_id").ok(),
         next_segment_id: cql_get::<Uuid>(row, col_map, "next_segment_id").ok(),
         created_at: cql_ts(row, col_map, "created_at").unwrap_or_else(|_| jiff::Timestamp::now()),
+    })
+}
+
+fn feedback_outcome_from_row(row: &Row, col_map: &ColMap) -> anyhow::Result<FeedbackOutcome> {
+    Ok(FeedbackOutcome {
+        tenant_id: cql_get(row, col_map, "tenant_id")?,
+        session_id: cql_get(row, col_map, "session_id")?,
+        query_id: cql_get(row, col_map, "query_id")?,
+        program_type: cql_get(row, col_map, "program_type")?,
+        task_complexity: cql_get(row, col_map, "task_complexity")?,
+        succeeded: cql_get(row, col_map, "succeeded")?,
+        latency_ms: cql_get(row, col_map, "latency_ms")?,
+        token_cost: cql_get(row, col_map, "token_cost")?,
+        created_at: cql_ts(row, col_map, "created_at")?,
     })
 }
 
@@ -1554,6 +1639,60 @@ fn row_to_entity_entry(
     }))
 }
 
+/// Decode a hit of the content index into the columns that search needs.
+/// `None` is a ghost row, a retracted row, or one with a value that cannot be
+/// read. The last is logged: one bad row must not fail every search of its
+/// session, and must not pass as active or as empty text either. Unset
+/// columns are rows of older builds and keep their defaults.
+fn content_hit(
+    ctx: &TenantContext,
+    session_id: Uuid,
+    row: &Row,
+    col_map: &ColMap,
+) -> Option<EntityEntry> {
+    read_content_hit(ctx, session_id, row, col_map).unwrap_or_else(|error| {
+        tracing::warn!(%session_id, error = %format!("{error:#}"), "left a damaged row out of the search results");
+        None
+    })
+}
+
+fn read_content_hit(
+    ctx: &TenantContext,
+    session_id: Uuid,
+    row: &Row,
+    col_map: &ColMap,
+) -> anyhow::Result<Option<EntityEntry>> {
+    let entity_id: Option<Uuid> = cql_get(row, col_map, "entity_id")?;
+    let name: Option<String> = cql_get(row, col_map, "entity_name")?;
+    let kind: Option<String> = cql_get(row, col_map, "entity_type")?;
+    let (Some(entity_id), Some(entity_name), Some(entity_type)) = (entity_id, name, kind) else {
+        return Ok(None);
+    };
+    let state = match cql_get::<Option<String>>(row, col_map, "state")? {
+        Some(state) => serde_json::from_value(state.into())
+            .with_context(|| format!("entity {entity_id} has a state that is not known"))?,
+        None => MemoryState::default(),
+    };
+    if !state.is_retrievable() {
+        return Ok(None);
+    }
+    let snippet: Option<String> = cql_get(row, col_map, "context_snippet")?;
+    let confidence: Option<f32> = cql_get(row, col_map, "confidence")?;
+    let created_at: Option<Timestamp> = cql_ts(row, col_map, "created_at")?;
+    Ok(Some(EntityEntry {
+        tenant_id: ctx.tenant_id,
+        entity_id,
+        session_id,
+        entity_name,
+        entity_type,
+        context_snippet: snippet.unwrap_or_default(),
+        confidence: confidence.map_or(1.0, f64::from),
+        state,
+        created_at: created_at.unwrap_or_default(),
+        ..Default::default()
+    }))
+}
+
 /// Decode a row into a [`ForgetJournalEntry`]. A row missing a key column is
 /// an error, never skipped: a skipped journal is a forget that is never
 /// rolled forward and never reported. `target_ids` and `mode` stay strings
@@ -1617,14 +1756,27 @@ fn stored_state_is_live(state: Option<&str>) -> bool {
     state != Some(MemoryState::Unavailable.to_string().as_str())
 }
 
+/// Exact-name rows the pre-108 scan hydrates at most.
+const SCAN_CANDIDATE_CAP: usize = 8;
+
 /// Fold PHONETIC candidates into at most one byte-exact entity identity, which
 /// is a forgotten entry's only if no other has the name.
+///
+/// Two byte-exact rows under one name are NOT an error here: the same-fact
+/// tier deliberately creates a second entity when a name is
+/// reused for a different fact, so duplicates are a legal state. The fold
+/// selects the LAST exact row in the order the rows arrive, which is the
+/// partition's clustering order (`entity_id`). That is deterministic across
+/// calls and replicas, but it is not the newest row: a v4 entity id carries
+/// no time. The caller reports an ambiguous name with
+/// [`Self::exact_matches`].
 struct ExactEntityNameCandidates<'a> {
     expected_name: &'a str,
     expected_type: &'a str,
     selected: Option<Uuid>,
     /// A forgotten entry of that name, for when there is no other.
     forgotten: Option<Uuid>,
+    exact_matches: usize,
 }
 
 impl<'a> ExactEntityNameCandidates<'a> {
@@ -1634,6 +1786,7 @@ impl<'a> ExactEntityNameCandidates<'a> {
             expected_type,
             selected: None,
             forgotten: None,
+            exact_matches: 0,
         }
     }
 
@@ -1649,25 +1802,23 @@ impl<'a> ExactEntityNameCandidates<'a> {
         }
     }
 
-    fn observe(&mut self, id: Uuid, name: &str, entity_type: &str) -> anyhow::Result<()> {
+    fn observe(&mut self, id: Uuid, name: &str, entity_type: &str) {
         if !self.matches(name, entity_type) {
-            return Ok(());
+            return;
         }
-        if let Some(selected) = self.selected {
-            anyhow::ensure!(
-                selected == id,
-                "ambiguous exact entity name {:?} and type {:?}: distinct IDs {selected} and {id}",
-                self.expected_name,
-                self.expected_type
-            );
-        } else {
-            self.selected = Some(id);
-        }
-        Ok(())
+        // Last exact row in clustering (entity_id) order wins: stable across
+        // calls, not "newest".
+        self.selected = Some(id);
+        self.exact_matches += 1;
     }
 
     fn selected(&self) -> Option<Uuid> {
         self.selected.or(self.forgotten)
+    }
+
+    /// How many byte-exact rows of live entries the fold saw; more than one is ambiguous.
+    fn exact_matches(&self) -> usize {
+        self.exact_matches
     }
 }
 
@@ -1830,7 +1981,7 @@ pub async fn connect_session(
     username: &str,
     password: &str,
 ) -> anyhow::Result<Arc<CqlSession>> {
-    connect_session_inner(config, username, password, false).await
+    connect_session_inner(config, username, password, false, None).await
 }
 
 /// Connect only to the explicitly configured contact points.
@@ -1843,14 +1994,28 @@ pub async fn connect_session_to_configured_nodes(
     username: &str,
     password: &str,
 ) -> anyhow::Result<Arc<CqlSession>> {
-    connect_session_inner(config, username, password, true).await
+    connect_session_inner(config, username, password, true, None).await
 }
 
+/// How often a session that must outlive a silent node asks each connection
+/// for a sign of life.
+const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long the serving session lets a connection stay silent before closing
+/// it. Longer than one missed answer, because Ferrosa answers nothing else on
+/// a connection while it runs an unprepared statement, and this session sends
+/// scans that way.
+const SERVING_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `keepalive` is set for a session that must outlive a silent node: it bounds
+/// how long a connection may stay silent. It has no effect with a single
+/// contact point, where there is no other node to go to.
 async fn connect_session_inner(
     config: &FerrosaCqlConfig,
     username: &str,
     password: &str,
     configured_nodes_only: bool,
+    keepalive: Option<std::time::Duration>,
 ) -> anyhow::Result<Arc<CqlSession>> {
     if config.contact_points.is_empty() {
         anyhow::bail!("no contact points configured");
@@ -1860,6 +2025,15 @@ async fn connect_session_inner(
         .known_nodes(&config.contact_points)
         .user(username, password)
         .connection_timeout(std::time::Duration::from_secs(10));
+    let mut build_seconds = 10;
+    if let Some(keepalive) = keepalive.filter(|_| config.contact_points.len() > 1) {
+        builder = builder
+            .keepalive_interval(KEEPALIVE_INTERVAL)
+            .keepalive_timeout(keepalive);
+        // A silent node holds up the build twice: as the first contact point
+        // and when its connections are opened.
+        build_seconds += 2 * keepalive.as_secs();
+    }
     if configured_nodes_only {
         let filter =
             scylla::transport::host_filter::AllowListHostFilter::new(&config.contact_points)
@@ -1870,10 +2044,11 @@ async fn connect_session_inner(
         builder = builder.ssl_context(Some(ctx));
     }
 
-    let session = tokio::time::timeout(std::time::Duration::from_secs(10), builder.build_legacy())
+    let limit = std::time::Duration::from_secs(build_seconds);
+    let session = tokio::time::timeout(limit, builder.build_legacy())
         .await
         .map_err(|_| crate::startup_retry::SessionBuildTimeout {
-            seconds: 10,
+            seconds: build_seconds,
             hint: if config.tls_ca_path.is_some() {
                 ""
             } else {
@@ -1965,7 +2140,7 @@ pub async fn connect_ddl_session(
 /// the serving role can do (grant verification, readiness probes).
 pub async fn connect_serving_session(config: &FerrosaCqlConfig) -> anyhow::Result<Arc<CqlSession>> {
     let (user, pass) = serving_credentials(config);
-    connect_session(config, user, pass).await
+    connect_session_inner(config, user, pass, false, Some(SERVING_KEEPALIVE)).await
 }
 
 /// Build a short-lived session for schema migrations and GRANTs, assuming the
@@ -2050,6 +2225,8 @@ struct PreparedStatements {
     audit_put: PreparedStatement,
     // Sync/export list queries
     fold_list_all: PreparedStatement,
+    fold_ids_in_session: PreparedStatement,
+    fold_clear: PreparedStatement,
     temporal_list_all: PreparedStatement,
     // Warmth (Sprint 5)
     warmth_get: PreparedStatement,
@@ -2077,6 +2254,13 @@ struct PreparedStatements {
     // Confidence scores
     confidence_put: PreparedStatement,
     confidence_get: PreparedStatement,
+    // Entity name index (migration 108): cross-session exact-name dedup as a
+    // point read instead of a tenant-wide ALLOW FILTERING scan.
+    entity_name_index_put: PreparedStatement,
+    entity_name_index_delete: PreparedStatement,
+    /// The stored row's name and type, read before a put so a rename or
+    /// retype can remove the index row under the old key.
+    entity_identity_get: PreparedStatement,
 }
 
 /// CQL storage backend.
@@ -2088,19 +2272,173 @@ pub struct CqlStorage {
     /// Last known edge count per scope, refreshed in the background so a stats
     /// call never pays for an exact graph count on the request path.
     edge_count_cache: Arc<EdgeCountCache>,
+    entity_count_cache: Arc<EdgeCountCache>,
+    derived_count_cache: Arc<EdgeCountCache>,
     /// Edges of entity content FTS failure, so a missing or broken index is
     /// one WARN when it starts and one when it recovers, not one per search.
     content_fts_edges: Arc<crate::embedding::FailureEdges>,
     /// Deadline and breaker for every native `fts_match` query a search leg
     /// sends. See [`crate::fulltext_guard`].
     fulltext_guard: Arc<crate::fulltext_guard::FulltextGuard>,
+    /// Whether the engine has `fts_score()` (ferrosa 0.40+), with the unscored
+    /// fallback for older engines. See [`crate::fts_score_support`].
+    fts_score: Arc<crate::fts_score_support::FtsScoreSupport>,
     /// The graph API for the graph writes a forget makes (retract marks, the
     /// hard delete's `DETACH DELETE`), for a process that has no
     /// `ReconnectingStorage`: the batch job. Without it those writes fail.
     graph: Option<Arc<crate::graph::GraphClient>>,
+    /// Set once the entity_name_index backfill marker has been seen; never
+    /// cleared (the marker is monotonic). Until then an empty name index is
+    /// not a definite miss and the cross-session dedup scans.
+    name_index_complete: Arc<std::sync::atomic::AtomicBool>,
+    /// Start/stop edges and count of those scans.
+    name_index_scans: Arc<crate::entity_name_index::ScanFallbackEdges>,
+}
+
+/// Prepares through `session` and counts the statements, so the connected
+/// line states how many it prepared.
+struct CountingPreparer<'a> {
+    session: &'a CqlSession,
+    prepared: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingPreparer<'_> {
+    async fn prepare(
+        &self,
+        query: impl Into<scylla::query::Query>,
+    ) -> Result<PreparedStatement, scylla::transport::errors::QueryError> {
+        let statement = self.session.prepare(query).await?;
+        self.prepared
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(statement)
+    }
 }
 
 impl CqlStorage {
+    /// The name and type one entity is indexed under. `None` for a row without
+    /// them, which was never indexed.
+    async fn entity_name_key(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        let query = format!(
+            "SELECT entity_name, entity_type FROM {}.entity_store \
+             WHERE tenant_id = ? AND session_id = ? AND entity_id = ?",
+            self.keyspace
+        );
+        let result = self
+            .session
+            .query_unpaged(query, (ctx.tenant_id, session_id, entity_id))
+            .await
+            .with_context(|| format!("reading the name of entity {entity_id}"))?;
+        let columns = build_col_map(result.col_specs());
+        let rows = result.rows_or_empty();
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let name = cql_get::<Option<String>>(row, &columns, "entity_name")?;
+        let entity_type = cql_get::<Option<String>>(row, &columns, "entity_type")?;
+        Ok(name.zip(entity_type))
+    }
+
+    /// Whether the name index covers every entity, reading the backfill
+    /// marker until it has been seen once.
+    async fn name_index_coverage(&self) -> anyhow::Result<crate::entity_name_index::IndexCoverage> {
+        use crate::entity_name_index::IndexCoverage;
+        use std::sync::atomic::Ordering;
+        if self.name_index_complete.load(Ordering::Relaxed) {
+            return Ok(IndexCoverage::Complete);
+        }
+        if crate::entity_name_index::backfill_marked_complete(&self.session, &self.keyspace).await?
+        {
+            self.name_index_complete.store(true, Ordering::Relaxed);
+            self.name_index_scans.record_complete();
+            return Ok(IndexCoverage::Complete);
+        }
+        Ok(IndexCoverage::Pending)
+    }
+
+    /// The stored `(name, type)` of an entity row, if the row exists.
+    async fn entity_identity(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+    ) -> anyhow::Result<Option<(String, String)>> {
+        let rows = self
+            .session
+            .execute_unpaged(
+                &self.stmts.entity_identity_get,
+                (ctx.tenant_id, session_id, entity_id),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("reading entity {entity_id}'s name before a put: {e}"))?;
+        let col_map = build_col_map(rows.col_specs());
+        let rows = rows.rows_or_empty();
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let name: Option<String> = cql_get(row, &col_map, "entity_name")?;
+        let entity_type: Option<String> = cql_get(row, &col_map, "entity_type")?;
+        Ok(name.zip(entity_type))
+    }
+
+    /// The pre-108 answer: a tenant-wide `ALLOW FILTERING` scan for the name,
+    /// hydrating every row the predicate returns (the caller keeps the exact
+    /// matches; ferrosa's PHONETIC index can return fuzzy names). Used only
+    /// while the name index backfill is incomplete. Live entries come first,
+    /// then at most one that was forgotten.
+    async fn entity_scan_by_exact_name(
+        &self,
+        ctx: &TenantContext,
+        name: &str,
+        entity_type: &str,
+    ) -> anyhow::Result<Vec<EntityEntry>> {
+        let query = format!(
+            "SELECT entity_id, session_id, entity_name, entity_type, state FROM {}.entity_store \
+             WHERE tenant_id = ? AND entity_name = ? AND entity_type = ? \
+             ALLOW FILTERING",
+            self.keyspace
+        );
+        let session = share_typed_session(&self.session);
+        let mut rows = session
+            .query_iter(
+                scylla::statement::query::Query::new(query).with_page_size(128),
+                (ctx.tenant_id, name, entity_type),
+            )
+            .await?
+            .rows_stream::<(Uuid, Uuid, Option<String>, Option<String>, Option<String>)>()?;
+        let mut candidates = Vec::new();
+        let mut forgotten = None;
+        while let Some(row) = rows.next().await {
+            let (entity_id, session_id, row_name, row_type, state) = row?;
+            if row_name.as_deref() != Some(name) || row_type.as_deref() != Some(entity_type) {
+                continue;
+            }
+            if !stored_state_is_live(state.as_deref()) {
+                // However many are forgotten, they must not crowd out a live one.
+                forgotten.get_or_insert((session_id, entity_id));
+                continue;
+            }
+            candidates.push((session_id, entity_id));
+            // The dedup needs one live match; a few spares cover rows
+            // deleted between the scan and the hydration.
+            if candidates.len() >= SCAN_CANDIDATE_CAP {
+                break;
+            }
+        }
+        drop(rows);
+        candidates.extend(forgotten);
+        let mut found = Vec::with_capacity(candidates.len());
+        for (session_id, entity_id) in candidates {
+            if let Some(entry) = self.entity_get_by_id(ctx, session_id, entity_id).await? {
+                found.push(entry);
+            }
+        }
+        Ok(found)
+    }
     /// The tenant registry over this storage's session and keyspace.
     fn tenant_registry(&self) -> crate::tenant_registry::CqlTenantRegistry {
         crate::tenant_registry::CqlTenantRegistry::new(self.session.clone(), self.keyspace.clone())
@@ -2263,54 +2601,58 @@ impl CqlStorage {
     pub async fn connect(config: &FerrosaCqlConfig) -> anyhow::Result<Self> {
         let session = connect_serving_session(config).await?;
         let ks = &config.keyspace;
+        let preparer = CountingPreparer {
+            session: &session,
+            prepared: std::sync::atomic::AtomicUsize::new(0),
+        };
 
         // Prepare all statements
         let stmts = PreparedStatements {
-            memo_get: session
+            memo_get: preparer
                 .prepare(format!(
                     "SELECT result, result_embedding, hit_count, created_at, last_hit_at, expires_at \
                      FROM {ks}.memo_cache WHERE content_hash = ? AND model_version = ? AND tenant_id = ?"
                 ))
                 .await?,
-            memo_touch: session
+            memo_touch: preparer
                 .prepare(format!(
                     "UPDATE {ks}.memo_cache SET hit_count = hit_count + 1, last_hit_at = ? \
                      WHERE content_hash = ? AND model_version = ? AND tenant_id = ?"
                 ))
                 .await?,
-            memo_put: session
+            memo_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.memo_cache \
                      (content_hash, model_version, tenant_id, result, result_embedding, created_at, last_hit_at, hit_count, expires_at) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            plan_put: session
+            plan_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.plan_state \
                      (session_id, tenant_id, depth, subtask_id, parent_subtask, goal_text, status, created_at) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            plan_get: session
+            plan_get: preparer
                 .prepare(format!(
                     "SELECT depth, subtask_id, parent_subtask, goal_text, status, outcome_summary, created_at, completed_at \
                      FROM {ks}.plan_state WHERE session_id = ? AND tenant_id = ?"
                 ))
                 .await?,
-            plan_get_depth: session
+            plan_get_depth: preparer
                 .prepare(format!(
                     "SELECT depth, subtask_id, parent_subtask, goal_text, status, outcome_summary, created_at, completed_at \
                      FROM {ks}.plan_state WHERE session_id = ? AND tenant_id = ? AND depth <= ?"
                 ))
                 .await?,
-            plan_update: session
+            plan_update: preparer
                 .prepare(format!(
                     "UPDATE {ks}.plan_state SET status = ?, outcome_summary = ?, completed_at = ? \
                      WHERE session_id = ? AND tenant_id = ? AND depth = ? AND subtask_id = ?"
                 ))
                 .await?,
-            session_task_put_by_id: session
+            session_task_put_by_id: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.session_tasks_by_id \
                      (tenant_id, session_id, task_id, title, description, status, priority, tags, \
@@ -2318,7 +2660,7 @@ impl CqlStorage {
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            session_task_get_by_id: session
+            session_task_get_by_id: preparer
                 .prepare(format!(
                     "SELECT task_id, title, description, status, priority, tags, parent_task_id, \
                             focus_rank, client, outcome_summary, created_at, updated_at, completed_at \
@@ -2326,97 +2668,97 @@ impl CqlStorage {
                      WHERE tenant_id = ? AND session_id = ? AND task_id = ?"
                 ))
                 .await?,
-            session_task_list_by_session: session
+            session_task_list_by_session: preparer
                 .prepare(format!(
                     "SELECT task_id, title, description, status, priority, tags, parent_task_id, \
                             focus_rank, client, outcome_summary, created_at, updated_at, completed_at \
                      FROM {ks}.session_tasks_by_id WHERE tenant_id = ? AND session_id = ?"
                 ))
                 .await?,
-            session_task_put_by_status: session
+            session_task_put_by_status: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.session_tasks_by_status \
                      (tenant_id, session_id, status, priority, updated_at, task_id, title, parent_task_id, focus_rank) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            session_task_delete_by_status: session
+            session_task_delete_by_status: preparer
                 .prepare(format!(
                     "DELETE FROM {ks}.session_tasks_by_status \
                      WHERE tenant_id = ? AND session_id = ? AND status = ? AND priority = ? AND updated_at = ? AND task_id = ?"
                 ))
                 .await?,
-            session_task_list_by_status: session
+            session_task_list_by_status: preparer
                 .prepare(format!(
                     "SELECT task_id FROM {ks}.session_tasks_by_status \
                      WHERE tenant_id = ? AND session_id = ? AND status = ?"
                 ))
                 .await?,
-            session_task_put_by_workspace: session
+            session_task_put_by_workspace: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.session_tasks_by_workspace \
                      (tenant_id, workspace, status, priority, updated_at, session_id, task_id, title, parent_task_id, focus_rank) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            session_task_delete_by_workspace: session
+            session_task_delete_by_workspace: preparer
                 .prepare(format!(
                     "DELETE FROM {ks}.session_tasks_by_workspace \
                      WHERE tenant_id = ? AND workspace = ? AND status = ? AND priority = ? AND updated_at = ? AND session_id = ? AND task_id = ?"
                 ))
                 .await?,
-            session_task_list_by_workspace: session
+            session_task_list_by_workspace: preparer
                 .prepare(format!(
                     "SELECT session_id, task_id FROM {ks}.session_tasks_by_workspace \
                      WHERE tenant_id = ? AND workspace = ? AND status = ?"
                 ))
                 .await?,
-            session_task_alias_put: session
+            session_task_alias_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.session_task_aliases \
                      (tenant_id, session_id, alias_scope, alias, task_id, created_at, updated_at) \
                      VALUES (?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            session_task_alias_get: session
+            session_task_alias_get: preparer
                 .prepare(format!(
                     "SELECT task_id, created_at, updated_at FROM {ks}.session_task_aliases \
                      WHERE tenant_id = ? AND session_id = ? AND alias_scope = ? AND alias = ?"
                 ))
                 .await?,
-            session_task_focus_delete: session
+            session_task_focus_delete: preparer
                 .prepare(format!(
                     "DELETE FROM {ks}.session_task_focus_stack WHERE tenant_id = ? AND session_id = ?"
                 ))
                 .await?,
-            session_task_focus_put: session
+            session_task_focus_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.session_task_focus_stack \
                      (tenant_id, session_id, stack_index, task_id, reason, created_at) \
                      VALUES (?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            session_task_focus_get: session
+            session_task_focus_get: preparer
                 .prepare(format!(
                     "SELECT stack_index, task_id, reason, created_at \
                      FROM {ks}.session_task_focus_stack WHERE tenant_id = ? AND session_id = ?"
                 ))
                 .await?,
-            session_task_event_put: session
+            session_task_event_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.session_task_events \
                      (tenant_id, session_id, created_at, event_id, task_id, event_type, payload) \
                      VALUES (?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            session_task_policy_get: session
+            session_task_policy_get: preparer
                 .prepare(format!(
                     "SELECT auto_task_detection, auto_resume, max_active_before_subagents, \
                             max_children_before_subagents, confidence_threshold, updated_at \
                      FROM {ks}.session_task_policies WHERE tenant_id = ? AND session_id = ?"
                 ))
                 .await?,
-            session_task_policy_put: session
+            session_task_policy_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.session_task_policies \
                      (tenant_id, session_id, auto_task_detection, auto_resume, max_active_before_subagents, \
@@ -2424,7 +2766,7 @@ impl CqlStorage {
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            fold_put: session
+            fold_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.trajectory_folds \
                      (session_id, fold_id, tenant_id, depth, parent_fold_id, raw_trajectory, \
@@ -2432,27 +2774,27 @@ impl CqlStorage {
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            fold_get: session
+            fold_get: preparer
                 .prepare(format!(
                     "SELECT fold_id, depth, parent_fold_id, raw_trajectory, fold_summary, \
                      fold_embedding, token_count, compression_ratio, status, created_at, folded_at \
                      FROM {ks}.trajectory_folds WHERE session_id = ? AND tenant_id = ? AND fold_id = ?"
                 ))
                 .await?,
-            fold_append: session
+            fold_append: preparer
                 .prepare(format!(
                     "UPDATE {ks}.trajectory_folds SET raw_trajectory = ?, token_count = ? \
                      WHERE session_id = ? AND tenant_id = ? AND fold_id = ?"
                 ))
                 .await?,
-            fold_complete: session
+            fold_complete: preparer
                 .prepare(format!(
                     "UPDATE {ks}.trajectory_folds \
                      SET status = ?, fold_summary = ?, fold_embedding = ?, compression_ratio = ?, folded_at = ? \
                      WHERE session_id = ? AND tenant_id = ? AND fold_id = ?"
                 ))
                 .await?,
-            entity_put: session
+            entity_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.entity_store \
                      (tenant_id, entity_id, session_id, entity_name, entity_type, \
@@ -2460,38 +2802,38 @@ impl CqlStorage {
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            entity_count: session
+            entity_count: preparer
                 .prepare(format!(
                     "SELECT count(*) FROM {ks}.entity_store \
                      WHERE tenant_id = ? AND session_id = ?"
                 ))
                 .await?,
             entity_count_all: session.prepare(entity_count_all_query(ks)).await?,
-            entity_count_by_type_all: session
+            entity_count_by_type_all: preparer
                 .prepare(format!(
                     "SELECT count(*) FROM {ks}.entity_store \
                      WHERE tenant_id = ? AND entity_type = ? ALLOW FILTERING"
                 ))
                 .await?,
-            entity_count_by_type_session: session
+            entity_count_by_type_session: preparer
                 .prepare(format!(
                     "SELECT count(*) FROM {ks}.entity_store \
                      WHERE tenant_id = ? AND session_id = ? AND entity_type = ? ALLOW FILTERING"
                 ))
                 .await?,
-            entity_type_state_count_session: session
+            entity_type_state_count_session: preparer
                 .prepare(format!(
                     "SELECT entity_type, state FROM {ks}.entity_store \
                      WHERE tenant_id = ? AND session_id = ?"
                 ))
                 .await?,
-            entity_type_state_count_all: session
+            entity_type_state_count_all: preparer
                 .prepare(format!(
                     "SELECT entity_type, state FROM {ks}.entity_store \
                      WHERE tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
-            entity_list_session: session
+            entity_list_session: preparer
                 .prepare(format!(
                     "SELECT entity_id, session_id, entity_name, entity_type, source_fold_id, \
                      context_snippet, entity_embedding, confidence, state, created_at, \
@@ -2500,7 +2842,7 @@ impl CqlStorage {
                      FROM {ks}.entity_store WHERE tenant_id = ? AND session_id = ?"
                 ))
                 .await?,
-            entity_text_scan: session
+            entity_text_scan: preparer
                 .prepare(format!(
                     "SELECT entity_id, session_id, entity_name, entity_type, \
                      context_snippet, confidence, state, created_at \
@@ -2508,21 +2850,21 @@ impl CqlStorage {
                 ))
                 .await?,
             entity_list_all: session.prepare(entity_list_all_query(ks)).await?,
-            entity_update_state: session
+            entity_update_state: preparer
                 .prepare(format!(
                     "UPDATE {ks}.entity_store SET state = ? \
                      WHERE tenant_id = ? AND session_id = ? AND entity_id = ?"
                 ))
                 .await?,
-            fold_count: session
+            fold_count: preparer
                 .prepare(format!(
                     "SELECT fold_id FROM {ks}.trajectory_folds WHERE tenant_id = ? AND session_id = ?"
                 ))
                 .await?,
-            memo_count: session
+            memo_count: preparer
                 .prepare(memo_count_query(ks))
                 .await?,
-            temporal_put: session
+            temporal_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.temporal_events \
                      (tenant_id, entity_id, event_time, event_id, fact_text, \
@@ -2530,20 +2872,20 @@ impl CqlStorage {
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            temporal_get_current: session
+            temporal_get_current: preparer
                 .prepare(format!(
                     "SELECT event_time, event_id, fact_text, supersedes_id, source_session, \
                      confidence, valid_until, retracted_by \
                      FROM {ks}.temporal_events WHERE tenant_id = ? AND entity_id = ? LIMIT 10"
                 ))
                 .await?,
-            temporal_invalidate: session
+            temporal_invalidate: preparer
                 .prepare(format!(
                     "UPDATE {ks}.temporal_events SET valid_until = ? \
                      WHERE tenant_id = ? AND entity_id = ? AND event_time = ? AND event_id = ?"
                 ))
                 .await?,
-            feedback_list_all: session
+            feedback_list_all: preparer
                 .prepare(format!(
                     "SELECT tenant_id, session_id, query_id, program_type, task_complexity, \
                      succeeded, latency_ms, token_cost, created_at \
@@ -2553,38 +2895,38 @@ impl CqlStorage {
             // edge_list_* queries use dynamic queries in edge_list_session()
             // because ALLOW FILTERING with prepared statements is unreliable.
             // Entity neighbor queries (spreading activation)
-            edge_mentioned_in_by_entity: session
+            edge_mentioned_in_by_entity: preparer
                 .prepare(format!(
                     "SELECT fold_id, retracted_by \
                      FROM {ks}.mentioned_in WHERE entity_id = ? AND tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
-            edge_co_occurs_by_a: session
+            edge_co_occurs_by_a: preparer
                 .prepare(format!(
                     "SELECT entity_b, a_retracted_by, b_retracted_by \
                      FROM {ks}.co_occurs_with WHERE entity_a = ? AND tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
-            edge_co_occurs_by_b: session
+            edge_co_occurs_by_b: preparer
                 .prepare(format!(
                     "SELECT entity_a, a_retracted_by, b_retracted_by \
                      FROM {ks}.co_occurs_with WHERE entity_b = ? AND tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
-            edge_supersedes_by_new: session
+            edge_supersedes_by_new: preparer
                 .prepare(format!(
                     "SELECT old_event_id, retracted_by \
                      FROM {ks}.supersedes WHERE new_event_id = ? AND tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
-            edge_supersedes_by_old: session
+            edge_supersedes_by_old: preparer
                 .prepare(format!(
                     "SELECT new_event_id, retracted_by \
                      FROM {ks}.supersedes WHERE old_event_id = ? AND tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
             // Intentions (repo-scoped)
-            intention_put: session
+            intention_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.intentions \
                      (tenant_id, repo, intention_id, description, trigger_json, priority, \
@@ -2592,44 +2934,59 @@ impl CqlStorage {
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            intention_list: session
+            intention_list: preparer
                 .prepare(format!(
                     "SELECT intention_id, repo, description, trigger_json, priority, status, \
                      created_at, triggered_at, completed_at \
                      FROM {ks}.intentions WHERE tenant_id = ? AND repo = ?"
                 ))
                 .await?,
-            intention_list_all: session
+            intention_list_all: preparer
                 .prepare(format!(
                     "SELECT intention_id, repo, description, trigger_json, priority, status, \
                      created_at, triggered_at, completed_at \
                      FROM {ks}.intentions WHERE tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
-            intention_update_status: session
+            intention_update_status: preparer
                 .prepare(format!(
                     "UPDATE {ks}.intentions SET status = ?, triggered_at = ?, completed_at = ? \
                      WHERE tenant_id = ? AND repo = ? AND intention_id = ?"
                 ))
                 .await?,
-            tool_usage_put: session
+            tool_usage_put: preparer
                 .prepare(tool_usage_put_query(ks))
                 .await?,
-            tool_usage_query: session
+            tool_usage_query: preparer
                 .prepare(format!(
                     "SELECT tool_name, repo, input_bytes, output_bytes, estimated_tokens, \
                      latency_ms, error, dateOf(call_id) as created_at \
                      FROM {ks}.tool_usage_log WHERE tenant_id = ? AND day = ?"
                 ))
                 .await?,
-            audit_put: session
+            audit_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.audit_log \
                      (tenant_id, audit_id, operation, target_table, target_id, session_id, created_at) \
                      VALUES (?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            fold_list_all: session
+            fold_ids_in_session: preparer
+                .prepare(format!(
+                    "SELECT fold_id FROM {ks}.trajectory_folds \
+                     WHERE session_id = ? AND tenant_id = ?"
+                ))
+                .await?,
+            fold_clear: preparer
+                .prepare(format!(
+                    "UPDATE {ks}.trajectory_folds \
+                     SET status = 'active', raw_trajectory = '', token_count = 0, \
+                     fold_summary = null, fold_embedding = null, compression_ratio = null, \
+                     folded_at = null \
+                     WHERE session_id = ? AND tenant_id = ? AND fold_id = ?"
+                ))
+                .await?,
+            fold_list_all: preparer
                 .prepare(format!(
                     "SELECT session_id, fold_id, depth, parent_fold_id, raw_trajectory, \
                      fold_summary, fold_embedding, token_count, compression_ratio, status, \
@@ -2637,7 +2994,7 @@ impl CqlStorage {
                      FROM {ks}.trajectory_folds WHERE tenant_id = ? ALLOW FILTERING"
                 ))
                 .await?,
-            temporal_list_all: session
+            temporal_list_all: preparer
                 .prepare(format!(
                     "SELECT entity_id, event_time, event_id, fact_text, supersedes_id, \
                      valid_until, source_session, confidence, retracted_by \
@@ -2645,14 +3002,14 @@ impl CqlStorage {
                 ))
                 .await?,
             // Warmth (Sprint 5)
-            warmth_get: session
+            warmth_get: preparer
                 .prepare(format!(
                     "SELECT entity_id, session_id, warmth, pagerank, reputation, last_accessed_at, \
                      access_count, decay_zone, updated_at, decayed_at \
                      FROM {ks}.entity_warmth WHERE tenant_id = ? AND entity_id = ?"
                 ))
                 .await?,
-            warmth_put: session
+            warmth_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.entity_warmth \
                      (tenant_id, entity_id, session_id, warmth, pagerank, reputation, last_accessed_at, \
@@ -2660,20 +3017,20 @@ impl CqlStorage {
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            warmth_list_session: session
+            warmth_list_session: preparer
                 .prepare(format!(
                     "SELECT entity_id, session_id, warmth, pagerank, reputation, last_accessed_at, \
                      access_count, decay_zone, updated_at, decayed_at \
                      FROM {ks}.entity_warmth WHERE session_id = ?"
                 ))
                 .await?,
-            warmth_delete: session
+            warmth_delete: preparer
                 .prepare(format!(
                     "DELETE FROM {ks}.entity_warmth WHERE tenant_id = ? AND entity_id = ?"
                 ))
                 .await?,
             // Rules (Sprint 5)
-            rule_put_by_id: session
+            rule_put_by_id: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.rules_by_id \
                      (tenant_id, rule_id, version, name, family, state, rule_body, \
@@ -2681,108 +3038,126 @@ impl CqlStorage {
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            rule_put_by_family: session
+            rule_put_by_family: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.rules_by_family \
                      (tenant_id, family, state, rule_id, version, updated_at) \
                      VALUES (?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            rule_put_active_by_state: session
+            rule_put_active_by_state: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.rules_active_by_state \
                      (tenant_id, state, family, rule_id, version, updated_at) \
                      VALUES (?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            rule_get: session
+            rule_get: preparer
                 .prepare(format!(
                     "SELECT rule_id, version, name, family, state, rule_body, \
                      rule_weight, incremental, created_at, updated_at \
                      FROM {ks}.rules_by_id WHERE tenant_id = ? AND rule_id = ? LIMIT 1"
                 ))
                 .await?,
-            rule_get_version: session
+            rule_get_version: preparer
                 .prepare(format!(
                     "SELECT rule_id, version, name, family, state, rule_body, \
                      rule_weight, incremental, created_at, updated_at \
                      FROM {ks}.rules_by_id WHERE tenant_id = ? AND rule_id = ? AND version = ? LIMIT 1"
                 ))
                 .await?,
-            rule_list_family: session
+            rule_list_family: preparer
                 .prepare(format!(
                     "SELECT rule_id, version \
                      FROM {ks}.rules_by_family WHERE tenant_id = ? AND family = ? AND state = ?"
                 ))
                 .await?,
-            rule_list_active: session
+            rule_list_active: preparer
                 .prepare(format!(
                     "SELECT family, rule_id, version \
                      FROM {ks}.rules_active_by_state WHERE tenant_id = ? AND state = ?"
                 ))
                 .await?,
             // Derived cache (Sprint 5)
-            derived_cache_get: session
+            derived_cache_get: preparer
                 .prepare(derived_cache_get_query(ks, None))
                 .await?,
-            derived_cache_put: session
+            derived_cache_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.derived_cache_by_query \
                      (tenant_id, cache_key, seq, src_id, pred, dst_id, confidence, rule_id, computed_at) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            derived_cache_clear: session
+            derived_cache_clear: preparer
                 .prepare(format!(
                     "DELETE FROM {ks}.derived_cache_by_query WHERE tenant_id = ? AND cache_key = ?"
                 ))
                 .await?,
             // TTL tracking (Sprint 6)
-            derived_cache_ttl_track_put: session
+            derived_cache_ttl_track_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.derived_cache_ttl_track \
                      (tenant_id, cache_key, seq, src_id, pred, dst_id, ttl_seconds, rule_id, computed_at, next_maintenance) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            derived_cache_ttl_track_get: session
+            derived_cache_ttl_track_get: preparer
                 .prepare(format!(
                     "SELECT ttl_seconds, next_maintenance FROM {ks}.derived_cache_ttl_track \
                      WHERE tenant_id = ? AND cache_key = ? AND seq = ?"
                 ))
                 .await?,
             // Provenance (Sprint 5)
-            provenance_put: session
+            provenance_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.derivation_provenance \
                      (tenant_id, derived_edge_id, seq, parent_src, parent_pred, parent_dst, parent_kind) \
                      VALUES (?, ?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            provenance_get: session
+            provenance_get: preparer
                 .prepare(format!(
                     "SELECT seq, parent_src, parent_pred, parent_dst, parent_kind \
                      FROM {ks}.derivation_provenance WHERE tenant_id = ? AND derived_edge_id = ?"
                 ))
                 .await?,
-            confidence_put: session
+            confidence_put: preparer
                 .prepare(format!(
                     "INSERT INTO {ks}.confidence_scores \
                      (entity_id, fact_hash, confidence, source_count, last_confirmed_at, contradiction_count) \
                      VALUES (?, ?, ?, ?, ?, ?)"
                 ))
                 .await?,
-            confidence_get: session
+            confidence_get: preparer
                 .prepare(format!(
                     "SELECT confidence, source_count, last_confirmed_at, contradiction_count \
                      FROM {ks}.confidence_scores WHERE entity_id = ? AND fact_hash = ?"
                 ))
                 .await?,
+            entity_name_index_put: preparer
+                .prepare(crate::entity_name_index::insert_cql(ks))
+                .await
+                .context(
+                    "cannot use the table entity_name_index of migration 108. Where the server \
+                     does not run migrations, apply ddl/108, ddl/114 and the grants in \
+                     ddl/100_roles.cql before starting this version",
+                )?,
+            entity_identity_get: preparer
+                .prepare(format!(
+                    "SELECT entity_name, entity_type FROM {ks}.entity_store \
+                     WHERE tenant_id = ? AND session_id = ? AND entity_id = ?"
+                ))
+                .await?,
+            entity_name_index_delete: preparer
+                .prepare(crate::entity_name_index::delete_cql(ks))
+                .await?,
         };
 
+        let prepared = preparer.prepared.load(std::sync::atomic::Ordering::Acquire);
         tracing::info!(
             keyspace = ks,
-            statements = 46,
+            statements = prepared,
             "CQL storage connected, all statements prepared"
         );
 
@@ -2791,8 +3166,13 @@ impl CqlStorage {
             stmts,
             keyspace: ks.to_string(),
             edge_count_cache: Arc::new(EdgeCountCache::default()),
+            entity_count_cache: Arc::default(),
+            derived_count_cache: Arc::new(EdgeCountCache::default()),
             content_fts_edges: Arc::new(crate::embedding::FailureEdges::default()),
+            name_index_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            name_index_scans: Arc::new(crate::entity_name_index::ScanFallbackEdges::default()),
             fulltext_guard: Arc::new(crate::fulltext_guard::FulltextGuard::default()),
+            fts_score: Arc::new(crate::fts_score_support::FtsScoreSupport::default()),
             graph: None,
         })
     }
@@ -3145,14 +3525,7 @@ impl CqlStorage {
         embedding: &[f32],
         updated_at: jiff::Timestamp,
     ) -> anyhow::Result<()> {
-        let vec_literal: String = format!(
-            "[{}]",
-            embedding
-                .iter()
-                .map(|v| format!("{v:.8}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        let vec_literal = render_vector_literal(embedding);
         let embedding_q = format!(
             "UPDATE {ks}.entity_store SET entity_embedding = {vec_literal} \
              WHERE tenant_id = ? AND session_id = ? AND entity_id = ?",
@@ -3800,7 +4173,7 @@ impl Storage for CqlStorage {
         if let Some(row) = rows.into_iter().next() {
             let result: String = cql_get(&row, &col_map, "result")?;
             let hit_count: i64 = cql_get(&row, &col_map, "hit_count")?;
-            let created_at: jiff::Timestamp = cql_ts(&row, &col_map, "created_at")?;
+            let created_at = cql_ts::<jiff::Timestamp>(&row, &col_map, "created_at")?;
 
             Ok(Some(MemoEntry {
                 content_hash: content_hash.to_string(),
@@ -4362,7 +4735,7 @@ impl Storage for CqlStorage {
                 ctx.tenant_id,
                 entry.depth,
                 entry.parent_fold_id,
-                entry.raw_trajectory.clone(),
+                entry.raw_trajectory.as_str(),
                 entry.token_count,
                 status,
                 CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
@@ -4486,7 +4859,7 @@ impl Storage for CqlStorage {
         // as Blob and produces warning-noisy fallback on live smoke tests.
         let (query, _bind_count) = build_fold_ann_search_query(&self.keyspace, query_embedding, k);
         let (col_map, rows) =
-            match query_paged_rows!(self.session, query, (session_id, ctx.tenant_id)) {
+            match query_paged_rows!(self.session, index_read(query), (session_id, ctx.tenant_id)) {
                 Ok((col_map, rows)) => (col_map, rows),
                 Err(e) => {
                     tracing::warn!(error = %e, "ANN query failed, falling back to LIMIT");
@@ -4524,6 +4897,11 @@ impl Storage for CqlStorage {
     async fn entity_put(&self, ctx: &TenantContext, entry: &EntityEntry) -> anyhow::Result<()> {
         self.item_locator_put(ctx, entry.entity_id, entry.session_id, ItemKind::Entity)
             .await?;
+        // The stored name before this put: a rename or retype leaves an index
+        // row under the old key, which must go once the row carries the new one.
+        let previous = self
+            .entity_identity(ctx, entry.session_id, entry.entity_id)
+            .await?;
         // Base INSERT with required fields only — avoids Option serialization
         // issues with Ferrosa's VECTOR columns.
         self.exec_prepared_rows(
@@ -4540,6 +4918,47 @@ impl Storage for CqlStorage {
             ),
         )
         .await?;
+        // Migration 108's index row, AFTER the row it names: an index row must
+        // never point at a row that was never written. A failure here fails the
+        // put; the lookup confirms every hit against the row, so the
+        // half-written state is a miss for this name, never a wrong answer.
+        self.session
+            .execute_unpaged(
+                &self.stmts.entity_name_index_put,
+                (
+                    ctx.tenant_id,
+                    entry.entity_name.clone(),
+                    entry.entity_type.clone(),
+                    entry.session_id,
+                    entry.entity_id,
+                    CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
+                ),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("entity_name_index write for {}: {e}", entry.entity_id))?;
+        if let Some((old_name, old_type)) = crate::entity_name_index::stale_key_after_put(
+            previous.as_ref().map(|(n, t)| (n.as_str(), t.as_str())),
+            entry,
+        ) {
+            self.session
+                .execute_unpaged(
+                    &self.stmts.entity_name_index_delete,
+                    (
+                        ctx.tenant_id,
+                        old_name,
+                        old_type,
+                        entry.session_id,
+                        entry.entity_id,
+                    ),
+                )
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "removing entity {}'s index row under its old name: {e}",
+                        entry.entity_id
+                    )
+                })?;
+        }
 
         // Set optional fields via UPDATE (CQL upsert semantics).
         if let Some(fold_id) = entry.source_fold_id {
@@ -4562,13 +4981,7 @@ impl Storage for CqlStorage {
         }
         if let Some(ref emb) = entry.entity_embedding {
             // Ferrosa requires a CQL literal [f32, f32, ...] for VECTOR columns.
-            let vec_literal: String = format!(
-                "[{}]",
-                emb.iter()
-                    .map(|v| format!("{v:.8}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
+            let vec_literal = render_vector_literal(emb);
             let q = format!(
                 "UPDATE {ks}.entity_store SET entity_embedding = {vec_literal} \
                  WHERE tenant_id = ? AND session_id = ? AND entity_id = ?",
@@ -4661,13 +5074,7 @@ impl Storage for CqlStorage {
         }
 
         if let Some(ref emb) = entry.description_embedding {
-            let vec_literal: String = format!(
-                "[{}]",
-                emb.iter()
-                    .map(|v| format!("{v:.8}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
+            let vec_literal = render_vector_literal(emb);
             let q = format!(
                 "UPDATE {ks}.entity_store SET description_embedding = {vec_literal} \
                  WHERE tenant_id = ? AND session_id = ? AND entity_id = ?",
@@ -4795,11 +5202,11 @@ impl Storage for CqlStorage {
         // only trace was a `warn!` in logs nobody reads while search quietly
         // returned nothing. An error propagates now; a miss is still a miss.
         if let Some(fts_query) = native_fts_query_text(name) {
-            let query = native_entity_name_fts_query(&self.keyspace, &fts_query);
+            let query = index_read(native_entity_name_fts_query(&self.keyspace, &fts_query));
             let (col_map, rows) = self
                 .fulltext_guard
                 .run(crate::fulltext_guard::FulltextLeg::EntityName, async move {
-                    query_paged_rows!(self.session, query, ())
+                    query_paged_rows!(self.session, query, (ctx.tenant_id, session_id))
                 })
                 .await
                 .map_err(|e| {
@@ -4870,18 +5277,29 @@ impl Storage for CqlStorage {
         // returning nothing for something just ingested is indistinguishable
         // from having nothing to say about it.
         //
-        // So an empty index answer is CONFIRMED against the base table before
-        // it is believed. This is not the compatibility scan the old comment
-        // forbade — entity_list_session is a partition read on
-        // (tenant_id, session_id), bounded by one session rather than a
-        // tenant-sized sweep — and it runs only when the index found nothing,
-        // so an index that is current and matching never pays for it.
+        // Confirm a miss at the usual read consistency. Stream only name
+        // metadata and retain matches, just as on the indexed path. This
+        // preserves substring matches that the term analyzer cannot express.
         if scored.is_empty() {
-            for entry in self.entity_list_session(ctx, session_id).await? {
-                if !entry.state.is_retrievable() {
-                    continue;
-                }
-                if let Some(rank) = phonetic_rank(&lower, &entry.entity_name) {
+            let sql = format!(
+                "SELECT {NAME_SEARCH_COLUMNS} FROM {}.entity_store WHERE tenant_id = ? AND session_id = ?",
+                self.keyspace
+            );
+            let mut iter = self
+                .session
+                .query_iter(sql, (ctx.tenant_id, session_id))
+                .await?;
+            let columns = build_col_map(iter.get_column_specs());
+            while let Some(row) = iter.next().await {
+                let row = row?;
+                // A row without a name is a ghost row, not a match.
+                if let Some(name) = cql_get::<Option<String>>(&row, &columns, "entity_name")?
+                    && let Some(rank) = phonetic_rank(&lower, &name)
+                    && let Some(entry) = row_to_entity_entry(ctx, &row, &columns)?
+                    && entry.session_id == session_id
+                    && cql_get::<Uuid>(&row, &columns, "tenant_id")? == ctx.tenant_id
+                    && entry.state.is_retrievable()
+                {
                     scored.push((rank, entry));
                 }
             }
@@ -4904,14 +5322,25 @@ impl Storage for CqlStorage {
         // Native FTS on the entity content body (idx_entity_context_snippet_fts,
         // ddl/043). Include the snippet so a content hit remains useful even
         // when embedding-based ranking is unavailable.
-        let cql = format!(
-            "SELECT tenant_id, session_id, entity_id, entity_name, entity_type, context_snippet, confidence, state, created_at \
+        let scoped = crate::settings::current().search.scoped_text;
+        let cql = if scoped {
+            scoped_entity_fts(
+                &self.keyspace,
+                "tenant_id, session_id, entity_id, entity_name, entity_type, context_snippet, confidence, state, created_at",
+                "context_snippet",
+                &fts_query,
+                k,
+            )
+        } else {
+            format!(
+                "SELECT tenant_id, session_id, entity_id, entity_name, entity_type, context_snippet, confidence, state, created_at \
              FROM {}.entity_store \
              WHERE context_snippet = fts_match({lit}) \
              LIMIT {k}",
-            self.keyspace,
-            lit = cql_string_literal(&fts_query),
-        );
+                self.keyspace,
+                lit = cql_string_literal(&fts_query),
+            )
+        };
         // A failure is returned, not flattened to "no match": hybrid_search
         // treats a failed content index as a reason to run its bounded scan,
         // which an empty Ok would suppress whenever ANN had candidates.
@@ -4919,7 +5348,13 @@ impl Storage for CqlStorage {
             .fulltext_guard
             .run(
                 crate::fulltext_guard::FulltextLeg::EntityContent,
-                async move { query_paged_rows!(self.session, cql, ()) },
+                async move {
+                    if scoped {
+                        query_paged_rows!(self.session, cql, (ctx.tenant_id, session_id))
+                    } else {
+                        query_paged_rows!(self.session, cql, ())
+                    }
+                },
             )
             .await
         {
@@ -4955,38 +5390,81 @@ impl Storage for CqlStorage {
             {
                 continue;
             }
-            let (Ok(entity_id), Ok(entity_name), Ok(entity_type)) = (
-                cql_get::<Uuid>(&row, &col_map, "entity_id"),
-                cql_get::<String>(&row, &col_map, "entity_name"),
-                cql_get::<String>(&row, &col_map, "entity_type"),
-            ) else {
-                continue;
-            };
-            let state: MemoryState = cql_get::<String>(&row, &col_map, "state")
-                .ok()
-                .and_then(|s| serde_json::from_str(&format!("\"{s}\"")).ok())
-                .unwrap_or_default();
-            // Exclude retracted (Unavailable) entities from recall.
-            if !state.is_retrievable() {
-                continue;
-            }
-            let created_at = cql_ts(&row, &col_map, "created_at").unwrap_or_default();
-            let context_snippet =
-                cql_get::<String>(&row, &col_map, "context_snippet").unwrap_or_default();
-            out.push(EntityEntry {
-                tenant_id: ctx.tenant_id,
-                entity_id,
-                session_id,
-                entity_name,
-                entity_type,
-                context_snippet,
-                confidence: f64::from(cql_get::<f32>(&row, &col_map, "confidence").unwrap_or(1.0)),
-                state,
-                created_at,
-                ..Default::default()
-            });
+            out.extend(content_hit(ctx, session_id, &row, &col_map));
         }
         Ok(out)
+    }
+
+    async fn entity_find_content_fts_scored(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        query: &str,
+        k: usize,
+    ) -> anyhow::Result<Vec<Scored<EntityEntry>>> {
+        let scored = || async {
+            let Some(fts_query) = native_fts_query_text(query) else {
+                return Ok(Vec::new());
+            };
+            let scoped = crate::settings::current().search.scoped_text;
+            let cql = if scoped {
+                scoped_entity_fts(
+                    &self.keyspace,
+                    "tenant_id, session_id, entity_id, entity_name, entity_type, context_snippet, confidence, state, created_at, fts_score(context_snippet) AS fts_score",
+                    "context_snippet",
+                    &fts_query,
+                    k,
+                )
+            } else {
+                format!(
+                    "SELECT tenant_id, session_id, entity_id, entity_name, entity_type, context_snippet, confidence, state, created_at, fts_score(context_snippet) AS fts_score \
+             FROM {}.entity_store \
+             WHERE context_snippet = fts_match({lit}) \
+             LIMIT {k}",
+                    self.keyspace,
+                    lit = cql_string_literal(&fts_query),
+                )
+            };
+            let (col_map, rows) = self
+                .fulltext_guard
+                .run(
+                    crate::fulltext_guard::FulltextLeg::EntityContent,
+                    async move {
+                        if scoped {
+                            query_paged_rows!(self.session, cql, (ctx.tenant_id, session_id))
+                        } else {
+                            query_paged_rows!(self.session, cql, ())
+                        }
+                    },
+                )
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                if cql_get::<Uuid>(&row, &col_map, "tenant_id").ok() != Some(ctx.tenant_id)
+                    || cql_get::<Uuid>(&row, &col_map, "session_id").ok() != Some(session_id)
+                {
+                    continue;
+                }
+                let Some(entry) = content_hit(ctx, session_id, &row, &col_map) else {
+                    continue;
+                };
+                let score = cql_get::<f64>(&row, &col_map, "fts_score")?;
+                if !score.is_finite() {
+                    return Err(anyhow::anyhow!("fts_score returned a non-finite value"));
+                }
+                out.push(Scored::new(entry, score));
+            }
+            Ok(out)
+        };
+        self.fts_score
+            .run("entity_content_fts", scored, || {
+                self.entity_find_content_fts(ctx, session_id, query, k)
+            })
+            .await
+    }
+
+    async fn fts_score_unavailable(&self) -> bool {
+        self.fts_score.is_missing()
     }
 
     async fn entity_find_by_exact_name(
@@ -5018,7 +5496,7 @@ impl Storage for CqlStorage {
         while let Some(row) = rows.next().await {
             let (id, candidate_name, candidate_type, state) = row?;
             if stored_state_is_live(state.as_deref()) {
-                candidates.observe(id, &candidate_name, &candidate_type)?;
+                candidates.observe(id, &candidate_name, &candidate_type);
             } else {
                 candidates.observe_forgotten(id, &candidate_name, &candidate_type);
             }
@@ -5027,6 +5505,17 @@ impl Storage for CqlStorage {
         let Some(entity_id) = candidates.selected() else {
             return Ok(None);
         };
+        if candidates.exact_matches() > 1 {
+            tracing::info!(
+                name,
+                entity_type,
+                %session_id,
+                exact_matches = candidates.exact_matches(),
+                %entity_id,
+                "entity_find_by_exact_name: ambiguous name, several entities share it; \
+                 chose the last in entity_id order"
+            );
+        }
         let entry = self
             .entity_get_by_id(ctx, session_id, entity_id)
             .await?
@@ -5048,42 +5537,41 @@ impl Storage for CqlStorage {
         name: &str,
         entity_type: &str,
     ) -> anyhow::Result<Option<EntityEntry>> {
-        // Same exact-name idempotency key as entity_find_by_exact_name, but
-        // intentionally omits session_id so smart_ingest can suppress obvious
-        // cross-session duplicates without broadening fuzzy/ANN matching. The
-        // PHONETIC index answers equality with names that only sound the same,
-        // so every candidate's name is compared here.
-        let query = format!(
-            "SELECT entity_id, session_id, entity_name, entity_type, state FROM {}.entity_store \
-             WHERE tenant_id = ? AND entity_name = ? AND entity_type = ? \
-             ALLOW FILTERING",
-            self.keyspace
-        );
-        let session = share_typed_session(&self.session);
-        let mut rows = session
-            .query_iter(
-                scylla::statement::query::Query::new(query).with_page_size(128),
-                (ctx.tenant_id, name, entity_type),
-            )
-            .await?
-            .rows_stream::<(Uuid, Uuid, String, String, Option<String>)>()?;
-        let mut forgotten = None;
-        while let Some(row) = rows.next().await {
-            let (entity_id, session_id, candidate_name, candidate_type, state) = row?;
-            if candidate_name != name || candidate_type != entity_type {
-                continue;
-            }
-            if stored_state_is_live(state.as_deref()) {
-                return self.entity_get_by_id(ctx, session_id, entity_id).await;
-            }
-            forgotten.get_or_insert((session_id, entity_id));
+        // Migration 108's point read: one partition, keyed by the lookup
+        // (tenant, name, type). Every hit is confirmed against entity_store;
+        // the tenant-wide ALLOW FILTERING scan runs only while
+        // the backfill marker is absent, when an empty index is not yet
+        // evidence that the name is absent.
+        let (col_map, rows) = query_paged_rows!(
+            self.session,
+            crate::entity_name_index::lookup_cql(&self.keyspace),
+            (ctx.tenant_id, name, entity_type)
+        )
+        .map_err(|e| anyhow::anyhow!("entity_name_index lookup for {name:?}: {e}"))?;
+        let mut hits: Vec<crate::entity_name_index::NameIndexHit> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            hits.push(crate::entity_name_index::NameIndexHit {
+                session_id: cql_get::<Uuid>(row, &col_map, "session_id")
+                    .map_err(|e| anyhow::anyhow!("entity_name_index row for {name:?}: {e}"))?,
+                entity_id: cql_get::<Uuid>(row, &col_map, "entity_id")
+                    .map_err(|e| anyhow::anyhow!("entity_name_index row for {name:?}: {e}"))?,
+            });
         }
-        match forgotten {
-            Some((session_id, entity_id)) => {
-                self.entity_get_by_id(ctx, session_id, entity_id).await
-            }
-            None => Ok(None),
-        }
+        let coverage = self.name_index_coverage().await?;
+        let resolution = crate::entity_name_index::resolve(
+            ctx.tenant_id,
+            name,
+            entity_type,
+            hits,
+            coverage,
+            |hit| self.entity_get_by_id(ctx, hit.session_id, hit.entity_id),
+            || async {
+                self.name_index_scans.record_scan();
+                self.entity_scan_by_exact_name(ctx, name, entity_type).await
+            },
+        )
+        .await?;
+        Ok(resolution.entry)
     }
 
     async fn entity_get_by_id(
@@ -5117,15 +5605,29 @@ impl Storage for CqlStorage {
             return Ok(Vec::new());
         }
 
-        // Scylla's SerializeRow trait doesn't support dynamic-length parameter lists.
-        // Issue individual point lookups and merge — all are primary-key reads, O(1) each.
-        let mut results = Vec::new();
-        for &eid in entity_ids {
-            if let Some(entry) = self.entity_get_by_id(ctx, session_id, eid).await? {
-                results.push(entry);
+        // Scylla's SerializeRow trait doesn't support a dynamic-length `IN`
+        // parameter list, and ferrosa currently returns no rows for an
+        // `IN (...)` literal list on this clustering key. Keep the correct
+        // point-read semantics but issue them concurrently in a bounded
+        // window; this is the difference between a serial 200-round-trip
+        // scan and one small batch.
+        const CONCURRENT_POINT_READS: usize = 32;
+        let mut found: HashMap<Uuid, EntityEntry> = HashMap::new();
+        let mut reads = futures_util::stream::iter(entity_ids.iter().copied())
+            .map(|entity_id| async move {
+                let entry = self.entity_get_by_id(ctx, session_id, entity_id).await;
+                (entity_id, entry)
+            })
+            .buffer_unordered(CONCURRENT_POINT_READS);
+        while let Some((entity_id, entry)) = reads.next().await {
+            if let Some(entry) = entry? {
+                found.insert(entity_id, entry);
             }
         }
-        Ok(results)
+        Ok(entity_ids
+            .iter()
+            .filter_map(|id| found.get(id).cloned())
+            .collect())
     }
 
     async fn entity_search_ann(
@@ -5137,14 +5639,7 @@ impl Storage for CqlStorage {
     ) -> anyhow::Result<Vec<EntityEntry>> {
         // cdrs-tokio can't serialize VECTOR type — use CQL literal for the query vector.
         // Ferrosa also requires literal integer for LIMIT in ANN queries.
-        let vec_literal: String = format!(
-            "[{}]",
-            query_embedding
-                .iter()
-                .map(|v| format!("{v:.8}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        let vec_literal = render_vector_literal(query_embedding);
         // The embedding comes back with each neighbour so a caller can tell
         // how NEAR it is: ANN answers with the k nearest rows however far
         // away they are, and a nearest neighbour is not a match.
@@ -5161,7 +5656,7 @@ impl Storage for CqlStorage {
         #[allow(deprecated)]
         let ann_result = self
             .session
-            .query_unpaged(query, (ctx.tenant_id, session_id))
+            .query_unpaged(index_read(query), (ctx.tenant_id, session_id))
             .await
             .map_err(|e| {
                 tracing::warn!(error = %e, "entity ANN query failed");
@@ -5225,6 +5720,66 @@ impl Storage for CqlStorage {
             (ctx.tenant_id, session_id),
         )
         .await
+    }
+
+    async fn stats_entity_count(&self, ctx: &TenantContext) -> crate::stats_health::CountOutcome {
+        use crate::stats_health::CountOutcome;
+        use std::time::{Instant, SystemTime};
+
+        let tenant_id = ctx.tenant_id;
+        let scope = EdgeCountScope {
+            tenant_id,
+            session_id: None,
+        };
+        let cache = self.entity_count_cache.clone();
+        let (mut sample, start) = cache.snapshot_or_start_refresh(scope, Instant::now());
+        if start {
+            let storage = self.clone();
+            let refreshed = Arc::clone(&cache);
+            let recount = tokio::spawn(async move {
+                let mut stmt = storage.stmts.entity_count_all.clone();
+                stmt.set_request_timeout(Some(EDGE_COUNT_REQUEST_TIMEOUT));
+                match storage
+                    .count_entities_via_aggregate(stmt, (tenant_id,))
+                    .await
+                {
+                    Ok(n) => {
+                        refreshed.record_success(scope, n, Instant::now(), SystemTime::now());
+                    }
+                    Err(error) => {
+                        refreshed.record_failure(scope, Instant::now());
+                        tracing::warn!(%error, "entity recount failed, retaining previous sample");
+                    }
+                }
+            });
+            // Nothing to show yet, so this caller waits. A caller that gives
+            // up leaves the count running for the next one.
+            if sample.count.is_none() {
+                if let Err(error) = recount.await {
+                    cache.record_failure(scope, Instant::now());
+                    tracing::error!(%error, "the entity recount stopped");
+                }
+                sample = cache.snapshot_or_start_refresh(scope, Instant::now()).0;
+            }
+        }
+        let reason = if sample.refreshing {
+            "entity count refreshing"
+        } else {
+            "entity recount failed, retry pending"
+        };
+        match sample.count {
+            Some(count) if !sample.stale => CountOutcome::Known(count),
+            Some(count) => CountOutcome::Stale {
+                count,
+                age_secs: sample
+                    .as_of
+                    .and_then(|t| t.elapsed().ok())
+                    .unwrap_or_default()
+                    .as_secs(),
+                error: reason.into(),
+            },
+            None => CountOutcome::Unavailable(reason.into()),
+        }
     }
 
     async fn entity_count_matching(
@@ -5336,6 +5891,48 @@ impl Storage for CqlStorage {
         Ok(count.max(0) as usize)
     }
 
+    // Reads the write time of every cell, so updates and deletions by other
+    // clients count. It is as fresh as the replica that answers: with reads at
+    // ONE on a cluster of several nodes, a change can be missed until that
+    // replica has it. The TTL of the kept snapshot bounds how long.
+    async fn turn_revision(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+    ) -> anyhow::Result<Option<[u8; 32]>> {
+        use sha2::{Digest, Sha256};
+        let sql=format!("SELECT entity_id, {} FROM {}.entity_store WHERE tenant_id = ? AND session_id = ?",
+         "entity_name entity_type context_snippet entity_embedding state properties updated_at scope content_hash confidence created_at tags description source_fold_id ingested_by_session".split_whitespace().enumerate().map(|(i,c)|format!("writetime({c}) AS w{i}")).collect::<Vec<_>>().join(", "),self.keyspace);
+        let mut iter = self
+            .session
+            .query_iter(sql, (ctx.tenant_id, session_id))
+            .await?;
+        let mut digest = Sha256::new();
+        while let Some(row) = iter.next().await {
+            let row = row?;
+            let Some(CqlValue::Uuid(id)) = &row.columns[0] else {
+                return Ok(None);
+            };
+            digest.update(id.as_bytes());
+            let mut seen = false;
+            for cell in &row.columns[1..] {
+                match cell {
+                    Some(CqlValue::BigInt(t)) => {
+                        digest.update([1]);
+                        digest.update(t.to_be_bytes());
+                        seen = true;
+                    }
+                    None => digest.update([0]),
+                    _ => return Ok(None),
+                }
+            }
+            if !seen {
+                return Ok(None);
+            }
+        }
+        Ok(Some(digest.finalize().into()))
+    }
+
     async fn entity_list_session(
         &self,
         ctx: &TenantContext,
@@ -5355,6 +5952,20 @@ impl Storage for CqlStorage {
         // here rather than inside collect_entity_entries_from_paged_iter.
         entries.retain(|e| e.state.is_retrievable());
         Ok(entries)
+    }
+
+    async fn entity_list_session_all_states(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+    ) -> anyhow::Result<Vec<EntityEntry>> {
+        self.collect_entity_entries_from_paged_iter(
+            ctx,
+            self.stmts.entity_list_session.clone(),
+            (ctx.tenant_id, session_id),
+            "entity_list_session_all_states",
+        )
+        .await
     }
 
     async fn entity_text_scan_bounded(
@@ -6206,6 +6817,37 @@ impl Storage for CqlStorage {
         }
     }
 
+    async fn fold_ids_in_session(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        let mut iter = self
+            .session
+            .execute_iter(
+                self.stmts.fold_ids_in_session.clone(),
+                (session_id, ctx.tenant_id),
+            )
+            .await?;
+        let col_map = build_col_map(iter.get_column_specs());
+        let mut ids = Vec::new();
+        while let Some(row) = iter.next().await {
+            ids.push(cql_get(&row?, &col_map, "fold_id")?);
+        }
+        Ok(ids)
+    }
+
+    async fn fold_clear(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        fold_id: Uuid,
+    ) -> anyhow::Result<()> {
+        self.exec_prepared_rows(&self.stmts.fold_clear, (session_id, ctx.tenant_id, fold_id))
+            .await?;
+        Ok(())
+    }
+
     async fn fold_list_all(&self, ctx: &TenantContext) -> anyhow::Result<Vec<FoldEntry>> {
         let mut iter = self
             .session
@@ -6420,6 +7062,18 @@ impl Storage for CqlStorage {
         // left in one would outlive the delete.
         if !self.entity_row_exists(ctx, session_id, entity_id).await? {
             return Ok(false);
+        }
+        // The name index row goes first: it holds the name, and only the entity
+        // row says which key it has. After a failure here the delete can run
+        // again; in the other order nothing would find the name that is left.
+        if let Some((name, entity_type)) = self.entity_name_key(ctx, session_id, entity_id).await? {
+            self.session
+                .execute_unpaged(
+                    &self.stmts.entity_name_index_delete,
+                    (ctx.tenant_id, name, entity_type, session_id, entity_id),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("entity_name_index delete for {entity_id}: {e}"))?;
         }
         let query = format!(
             "DELETE FROM {}.entity_store WHERE tenant_id = ? AND session_id = ? AND entity_id = ?",
@@ -7196,29 +7850,44 @@ impl Storage for CqlStorage {
                     "feedback_list_all exceeded {CQL_FEEDBACK_LIST_MAX_ROWS} rows; add a scoped feedback query for unbounded scans"
                 );
             }
-            let tenant_id: Uuid = cql_get(&row, &col_map, "tenant_id")?;
-            let session_id: Uuid = cql_get(&row, &col_map, "session_id")?;
-            let query_id: Uuid = cql_get(&row, &col_map, "query_id")?;
-            let program_type: String = cql_get(&row, &col_map, "program_type")?;
-            let task_complexity: String = cql_get(&row, &col_map, "task_complexity")?;
-            let succeeded: bool = cql_get(&row, &col_map, "succeeded")?;
-            let latency_ms: i32 = cql_get(&row, &col_map, "latency_ms")?;
-            let token_cost: i32 = cql_get(&row, &col_map, "token_cost")?;
-            let created_at: jiff::Timestamp = cql_ts(&row, &col_map, "created_at")?;
-
-            outcomes.push(FeedbackOutcome {
-                tenant_id,
-                session_id,
-                query_id,
-                program_type,
-                task_complexity,
-                succeeded,
-                latency_ms,
-                token_cost,
-                created_at,
-            });
+            outcomes.push(feedback_outcome_from_row(&row, &col_map)?);
         }
 
+        Ok(outcomes)
+    }
+
+    async fn feedback_for_queries(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        since: jiff::Timestamp,
+        query_ids: &std::collections::HashSet<Uuid>,
+    ) -> anyhow::Result<Vec<FeedbackOutcome>> {
+        if query_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One tenant partition, from `since` on, over a paged cursor. Only
+        // rows naming one of `query_ids` are kept, so memory is bounded by
+        // the caller's id set, not by the tenant's feedback volume.
+        let query = format!(
+            "SELECT tenant_id, session_id, query_id, program_type, task_complexity, \
+             succeeded, latency_ms, token_cost, created_at FROM {}.feedback_outcomes \
+             WHERE tenant_id = ? AND created_at >= ?",
+            self.keyspace
+        );
+        let mut iter = self
+            .session
+            .query_iter(query, (ctx.tenant_id, CqlTimestamp(since.as_millisecond())))
+            .await?;
+        let col_map = build_col_map(iter.get_column_specs());
+        let mut outcomes = Vec::new();
+        while let Some(row) = iter.next().await {
+            let row = row?;
+            let outcome = feedback_outcome_from_row(&row, &col_map)?;
+            if outcome.session_id == session_id && query_ids.contains(&outcome.query_id) {
+                outcomes.push(outcome);
+            }
+        }
         Ok(outcomes)
     }
 
@@ -7363,10 +8032,15 @@ impl Storage for CqlStorage {
             futures_util::future::try_join_all(tables.iter().map(|&(bucket, table)| async move {
                 let statement = edge_count_statement(&self.keyspace, table)?;
                 #[allow(deprecated)]
-                let result = self
-                    .session
-                    .query_unpaged(statement, (ctx.tenant_id,))
-                    .await?;
+                let result = if tenant_indexed_edge_table(table) {
+                    self.session
+                        .query_unpaged(statement, (ctx.tenant_id, ctx.tenant_id))
+                        .await?
+                } else {
+                    self.session
+                        .query_unpaged(statement, (ctx.tenant_id,))
+                        .await?
+                };
                 let col_map = build_col_map(result.col_specs());
                 let rows = result.rows_or_empty();
                 let count = match rows.first() {
@@ -8664,6 +9338,12 @@ impl Storage for CqlStorage {
         cache_key: &str,
         facts: &[DerivedFact],
     ) -> anyhow::Result<()> {
+        // Publish the partition before its first row. A failed write can leave
+        // an empty partition in the directory, which correctly counts as zero.
+        if !facts.is_empty() {
+            self.register_derived_key(ctx.tenant_id, "key", cache_key)
+                .await?;
+        }
         let now = jiff::Timestamp::now();
 
         for (idx, fact) in facts.iter().enumerate() {
@@ -8750,6 +9430,10 @@ impl Storage for CqlStorage {
             });
         }
         Ok(results)
+    }
+
+    async fn stats_derived_count_snapshot(&self, ctx: &TenantContext) -> EdgeCountSnapshot {
+        self.derived_snapshot(ctx)
     }
 
     async fn derived_cache_count(&self, ctx: &TenantContext) -> anyhow::Result<usize> {
@@ -9238,6 +9922,46 @@ impl Storage for CqlStorage {
         }
     }
 
+    async fn visit_temporal_links(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        ids: &[Uuid],
+        visit: &mut (dyn FnMut(Uuid, Uuid, f64) + Send),
+    ) -> anyhow::Result<()> {
+        // Only typed UUIDs enter the IN list. Keep the tenant and session
+        // partition bound and stream just the columns needed for verification.
+        for group in ids.chunks(64) {
+            let keys = group
+                .iter()
+                .map(Uuid::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let query = format!(
+                "SELECT src_id, dst_id, weight, src_retracted_by, dst_retracted_by \
+                 FROM {}.typed_edges WHERE tenant_id = ? AND session_id = ? \
+                 AND src_id IN ({keys}) AND edge_type = 'happened_before' ALLOW FILTERING",
+                self.keyspace
+            );
+            let mut rows = self
+                .session
+                .query_iter(query, (ctx.tenant_id, session_id))
+                .await?;
+            let cols = build_col_map(rows.get_column_specs());
+            while let Some(row) = rows.next().await {
+                let row = row?;
+                if !typed_edge_is_retracted(&row, &cols)? {
+                    visit(
+                        cql_get(&row, &cols, "src_id")?,
+                        cql_get(&row, &cols, "dst_id")?,
+                        cql_get(&row, &cols, "weight")?,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn typed_edge_list_from(
         &self,
         ctx: &TenantContext,
@@ -9520,14 +10244,7 @@ impl Storage for CqlStorage {
             .await?;
 
         if let Some(embedding) = &chunk.chunk_embedding {
-            let vec_literal = render_vector_literal(embedding);
-            let q = format!(
-                "UPDATE {ks}.document_chunks SET chunk_embedding = {vec_literal} \
-                 WHERE tenant_id = ? AND session_id = ? AND chunk_id = ?",
-                ks = self.keyspace
-            );
-            self.session
-                .query_unpaged(q, (ctx.tenant_id, chunk.session_id, chunk.chunk_id))
+            self.document_chunk_set_embedding(ctx, chunk.session_id, chunk.chunk_id, embedding)
                 .await?;
         }
 
@@ -9625,6 +10342,118 @@ impl Storage for CqlStorage {
             }
         }
         Ok(false)
+    }
+
+    async fn document_chunk_id_stream(
+        &self,
+        ctx: TenantContext,
+        session_id: Uuid,
+        document_id: Uuid,
+        tx: tokio::sync::mpsc::Sender<anyhow::Result<Vec<Uuid>>>,
+    ) {
+        let result = async {
+            // One `(tenant_id, session_id)` partition on a paged cursor; only the
+            // two id columns are read.
+            let query = format!(
+                "SELECT chunk_id, document_id FROM {}.document_chunks \
+             WHERE tenant_id = ? AND session_id = ?",
+                self.keyspace
+            );
+            let mut iter = self
+                .session
+                .query_iter(query, (ctx.tenant_id, session_id))
+                .await?;
+            let col_map = build_col_map(iter.get_column_specs());
+            let mut ids = Vec::new();
+            while let Some(row) = iter.next().await {
+                if tx.is_closed() {
+                    return anyhow::Ok(());
+                }
+                let row = row?;
+                let row_document: Uuid = cql_get(&row, &col_map, "document_id")?;
+                if row_document == document_id {
+                    ids.push(cql_get(&row, &col_map, "chunk_id")?);
+                    if ids.len() == 128 && tx.send(Ok(std::mem::take(&mut ids))).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            if !ids.is_empty() {
+                let _ = tx.send(Ok(ids)).await;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            crate::storage::send_stream_error(&tx, e).await;
+        }
+    }
+
+    async fn document_chunk_ids_for_document(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        document_id: Uuid,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let load = self.document_chunk_id_stream(ctx.clone(), session_id, document_id, tx);
+        let collect = async move {
+            let mut ids = Vec::new();
+            while let Some(page) = rx.recv().await {
+                ids.extend(page?);
+            }
+            anyhow::Ok(ids)
+        };
+        tokio::join!(load, collect).1
+    }
+
+    async fn document_chunk_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        chunk_id: Uuid,
+    ) -> anyhow::Result<()> {
+        let Some(chunk) = self.document_chunk_get(ctx, session_id, chunk_id).await? else {
+            return Ok(());
+        };
+        // The term rows are keyed by term, so they are found from the same
+        // tokenization `document_chunk_put` wrote them with.
+        let term_q = format!(
+            "DELETE FROM {ks}.document_terms \
+             WHERE tenant_id = ? AND session_id = ? AND term = ? AND chunk_id = ?",
+            ks = self.keyspace
+        );
+        let phonetic_q = format!(
+            "DELETE FROM {ks}.document_phonetic_terms \
+             WHERE tenant_id = ? AND session_id = ? AND phonetic_code = ? AND chunk_id = ?",
+            ks = self.keyspace
+        );
+        let terms: std::collections::BTreeSet<String> = tokenize_context_terms(&chunk.bm25_text)
+            .into_iter()
+            .collect();
+        for term in terms {
+            if let Some(code) = phonetic_index_code(&term) {
+                self.session
+                    .query_unpaged(
+                        phonetic_q.clone(),
+                        (ctx.tenant_id, session_id, code, chunk_id),
+                    )
+                    .await?;
+            }
+            self.session
+                .query_unpaged(term_q.clone(), (ctx.tenant_id, session_id, term, chunk_id))
+                .await?;
+        }
+        let q = format!(
+            "DELETE FROM {ks}.document_chunks \
+             WHERE tenant_id = ? AND session_id = ? AND chunk_id = ?",
+            ks = self.keyspace
+        );
+        self.session
+            .query_unpaged(q, (ctx.tenant_id, session_id, chunk_id))
+            .await?;
+        self.item_locator_delete(ctx, chunk_id, session_id, ItemKind::DocumentChunk)
+            .await
     }
 
     async fn entity_locator_complete(&self) -> anyhow::Result<bool> {
@@ -9757,6 +10586,55 @@ impl Storage for CqlStorage {
             .collect()
     }
 
+    async fn document_chunk_search_bm25_scored(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        query: &str,
+        k: usize,
+    ) -> anyhow::Result<Vec<Scored<DocumentChunk>>> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let scored = || async {
+            let Some(fts_query) = native_fts_query_text(query) else {
+                return Ok(Vec::new());
+            };
+            let q = native_fts_scored_select_query(
+                &self.keyspace,
+                "document_chunks",
+                DOCUMENT_CHUNK_COLUMNS,
+                "bm25_text",
+                &fts_query,
+                k,
+            );
+            let (col_map, rows) = self
+                .fulltext_guard
+                .run(
+                    crate::fulltext_guard::FulltextLeg::DocumentBm25,
+                    async move { query_paged_rows!(self.session, q, (ctx.tenant_id, session_id)) },
+                )
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let score = cql_get::<f64>(&row, &col_map, "fts_score")?;
+                if !score.is_finite() {
+                    return Err(anyhow::anyhow!("fts_score returned a non-finite value"));
+                }
+                out.push(Scored::new(
+                    document_chunk_from_row(ctx, &row, &col_map)?,
+                    score,
+                ));
+            }
+            Ok(out)
+        };
+        self.fts_score
+            .run("document_bm25", scored, || {
+                self.document_chunk_search_bm25(ctx, session_id, query, k)
+            })
+            .await
+    }
+
     async fn document_chunk_search_phonetic(
         &self,
         ctx: &TenantContext,
@@ -9797,6 +10675,25 @@ impl Storage for CqlStorage {
         Ok(chunks)
     }
 
+    async fn document_chunk_set_embedding(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        chunk_id: Uuid,
+        embedding: &[f32],
+    ) -> anyhow::Result<()> {
+        let vec_literal = render_vector_literal(embedding);
+        let q = format!(
+            "UPDATE {ks}.document_chunks SET chunk_embedding = {vec_literal} \
+             WHERE tenant_id = ? AND session_id = ? AND chunk_id = ?",
+            ks = self.keyspace
+        );
+        self.session
+            .query_unpaged(q, (ctx.tenant_id, session_id, chunk_id))
+            .await?;
+        Ok(())
+    }
+
     async fn document_chunk_search_ann(
         &self,
         ctx: &TenantContext,
@@ -9812,7 +10709,8 @@ impl Storage for CqlStorage {
             ks = self.keyspace,
             k = k
         );
-        let (col_map, rows) = query_paged_rows!(self.session, q, (ctx.tenant_id, session_id))?;
+        let (col_map, rows) =
+            query_paged_rows!(self.session, index_read(q), (ctx.tenant_id, session_id))?;
         rows.into_iter()
             .map(|row| document_chunk_from_row(ctx, &row, &col_map))
             .collect()
@@ -9949,12 +10847,65 @@ impl Storage for CqlStorage {
             .fulltext_guard
             .run(
                 crate::fulltext_guard::FulltextLeg::ContextBm25,
-                async move { query_paged_rows!(self.session, q, (ctx.tenant_id, session_id)) },
+                async move {
+                    query_paged_rows!(self.session, index_read(q), (ctx.tenant_id, session_id))
+                },
             )
             .await?;
         rows.into_iter()
             .map(|row| context_segment_from_row(ctx, &row, &col_map))
             .collect()
+    }
+
+    async fn context_segment_search_bm25_scored(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        query: &str,
+        k: usize,
+    ) -> anyhow::Result<Vec<Scored<ContextSegment>>> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let scored = || async {
+            let Some(fts_query) = native_fts_query_text(query) else {
+                return Ok(Vec::new());
+            };
+            let q = native_fts_scored_select_query(
+                &self.keyspace,
+                "context_segments",
+                CONTEXT_SEGMENT_COLUMNS,
+                "bm25_text",
+                &fts_query,
+                k,
+            );
+            let (col_map, rows) = self
+                .fulltext_guard
+                .run(
+                    crate::fulltext_guard::FulltextLeg::ContextBm25,
+                    async move {
+                        query_paged_rows!(self.session, index_read(q), (ctx.tenant_id, session_id))
+                    },
+                )
+                .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let score = cql_get::<f64>(&row, &col_map, "fts_score")?;
+                if !score.is_finite() {
+                    return Err(anyhow::anyhow!("fts_score returned a non-finite value"));
+                }
+                out.push(Scored::new(
+                    context_segment_from_row(ctx, &row, &col_map)?,
+                    score,
+                ));
+            }
+            Ok(out)
+        };
+        self.fts_score
+            .run("context_bm25", scored, || {
+                self.context_segment_search_bm25(ctx, session_id, query, k)
+            })
+            .await
     }
 
     async fn context_segment_search_ann(
@@ -9972,8 +10923,11 @@ impl Storage for CqlStorage {
             ks = self.keyspace,
             k = k
         );
-        let (col_map, rows) = match query_paged_rows!(self.session, q, (ctx.tenant_id, session_id))
-        {
+        let (col_map, rows) = match query_paged_rows!(
+            self.session,
+            index_read(q),
+            (ctx.tenant_id, session_id)
+        ) {
             Ok((col_map, rows)) => (col_map, rows),
             Err(e) => {
                 tracing::warn!(error = %e, "context segment ANN query failed, falling back to session scan");
@@ -10024,6 +10978,34 @@ impl Storage for CqlStorage {
                     edge.ordinal,
                     edge.metadata.clone(),
                     cql_ts_value(edge.created_at),
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn temporal_edge_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        src_id: Uuid,
+        edge_type: &str,
+        dst_id: Uuid,
+    ) -> anyhow::Result<()> {
+        let q = format!(
+            "DELETE FROM {ks}.temporal_edges \
+             WHERE tenant_id = ? AND session_id = ? AND src_id = ? AND edge_type = ? AND dst_id = ?",
+            ks = self.keyspace
+        );
+        self.session
+            .query_unpaged(
+                q,
+                (
+                    ctx.tenant_id,
+                    session_id,
+                    src_id,
+                    edge_type.to_owned(),
+                    dst_id,
                 ),
             )
             .await?;
@@ -11380,6 +12362,29 @@ mod cql_storage_tests {
     }
 
     #[test]
+    fn sparse_edge_counts_avoid_the_timing_out_single_index_plan() {
+        for table in [
+            "mentioned_in",
+            "folded_into",
+            "supersedes",
+            "co_occurs_with",
+        ] {
+            let statement = edge_count_statement("agent_memory", table).unwrap();
+            assert_eq!(
+                statement.contents,
+                format!(
+                    "SELECT count(*) FROM agent_memory.{table} WHERE tenant_id >= ? AND tenant_id <= ? ALLOW FILTERING"
+                )
+            );
+        }
+        let typed = edge_count_statement("agent_memory", "typed_edges").unwrap();
+        assert_eq!(
+            typed.contents,
+            "SELECT count(*) FROM agent_memory.typed_edges WHERE tenant_id = ? ALLOW FILTERING"
+        );
+    }
+
+    #[test]
     fn observability_count_queries_use_server_side_aggregates() {
         let memo_count = memo_count_query("agent_memory");
         let memo_hits = memo_total_hits_query("agent_memory");
@@ -11809,8 +12814,65 @@ mod cql_storage_tests {
     }
 
     #[test]
+    fn native_fts_scored_queries_project_bm25_score() {
+        let query = native_fts_scored_select_query(
+            "agent_memory",
+            "document_chunks",
+            DOCUMENT_CHUNK_COLUMNS,
+            "bm25_text",
+            "distributed database",
+            7,
+        );
+        assert!(
+            query.contains("fts_score(bm25_text) AS fts_score"),
+            "scored FTS must project the engine BM25 score: {query}"
+        );
+        assert!(
+            query.contains("bm25_text = fts_match('distributed database')"),
+            "scored FTS must retain the match predicate: {query}"
+        );
+        assert!(query.contains("LIMIT 7"));
+    }
+
+    #[test]
+    fn scoped_lexical_queries_preserve_scope_and_consistency() {
+        for sql in [
+            native_entity_name_fts_query("ks", "name"),
+            native_fts_scored_select_query(
+                "ks",
+                "context_segments",
+                CONTEXT_SEGMENT_COLUMNS,
+                "bm25_text",
+                "search",
+                4,
+            ),
+            native_fts_select_query("ks", "context_segments", "bm25_text", "search", 4),
+        ] {
+            assert!(sql.contains("tenant_id = ? AND session_id = ?"));
+            assert_eq!(
+                index_read(sql).get_consistency(),
+                Some(scylla::statement::Consistency::LocalOne)
+            );
+        }
+        let names = native_entity_name_fts_query("ks", "name");
+        assert!(!names.contains("embedding"));
+        assert!(names.contains("state"));
+    }
+
+    #[test]
+    fn scoped_entity_fts_filters_inside_limit() {
+        let sql = scoped_entity_fts("ks", "entity_id", "entity_name", "a'b", 13);
+        assert!(sql.contains(
+            "tenant_id = ? AND session_id = ? AND entity_name = fts_match('a''b') LIMIT 13"
+        ));
+    }
+
+    #[test]
     fn native_fts_query_literals_escape_single_quotes() {
         let query = native_entity_name_fts_query("agent_memory", "bob's parser");
+        assert!(
+            query.contains("WHERE tenant_id = ? AND session_id = ? AND entity_name = fts_match(")
+        );
 
         assert!(
             query.contains("entity_name = fts_match('bob''s parser')"),
@@ -11988,7 +13050,7 @@ mod cql_storage_tests {
             "the scan must stop by scan_rows_for_text's budget rules"
         );
         let prepare = source
-            .find("entity_text_scan: session")
+            .find("entity_text_scan: preparer")
             .expect("entity_text_scan must be prepared");
         let statement = &source[prepare..prepare + source[prepare..].find(".await?").unwrap()];
         assert!(
@@ -12433,11 +13495,35 @@ mod cql_storage_tests {
     }
 
     #[test]
+    fn index_read_requests_local_one_only_for_retrieval() {
+        use scylla::statement::{Consistency, query::Query};
+        let (text, _) = build_fold_ann_search_query("agent_memory", &[1.0, 0.0], 7);
+        let query = index_read(text.clone());
+        assert_eq!(query.contents, text);
+        assert_eq!(query.get_consistency(), Some(Consistency::LocalOne));
+        assert_eq!(
+            Query::new("SELECT * FROM agent_memory.entity_store").get_consistency(),
+            None
+        );
+    }
+
+    #[test]
+    fn vector_literals_preserve_dream_fingerprints() {
+        let values = [1.0_f32, -0.0000000032, 0.0012345678, -0.0, 0.125];
+        let literal = render_vector_literal(&values);
+        let parsed: Vec<f32> = serde_json::from_str(&literal).unwrap();
+        assert_eq!(parsed.len(), values.len());
+        for (stored, original) in parsed.iter().zip(values) {
+            assert_eq!(stored.to_bits(), original.to_bits());
+        }
+    }
+
+    #[test]
     fn fold_ann_search_query_uses_vector_literal_not_blob_parameter() {
         let (query, bind_count) = build_fold_ann_search_query("agent_memory", &[0.25, -1.5], 7);
 
         assert!(
-            query.contains("ORDER BY fold_embedding ANN OF [0.25000000,-1.50000000] LIMIT 7"),
+            query.contains("ORDER BY fold_embedding ANN OF [0.25,-1.5] LIMIT 7"),
             "fold ANN query should render a vector literal: {query}"
         );
         assert!(
@@ -12768,12 +13854,8 @@ mod exact_entity_name_candidates_tests {
     fn two_fuzzy_only_names_yield_no_selected_id() {
         let mut candidates = ExactEntityNameCandidates::new("Roberta", "person");
 
-        candidates
-            .observe(Uuid::from_u128(1), "Robert", "person")
-            .expect("a fuzzy-only candidate is harmless");
-        candidates
-            .observe(Uuid::from_u128(2), "Rupert", "person")
-            .expect("another fuzzy-only candidate is harmless");
+        candidates.observe(Uuid::from_u128(1), "Robert", "person");
+        candidates.observe(Uuid::from_u128(2), "Rupert", "person");
 
         assert_eq!(candidates.selected(), None);
     }
@@ -12783,16 +13865,10 @@ mod exact_entity_name_candidates_tests {
         let exact_id = Uuid::from_u128(3);
         let mut candidates = ExactEntityNameCandidates::new("Roberta", "person");
 
-        candidates
-            .observe(Uuid::from_u128(1), "Robert", "person")
-            .expect("a fuzzy-only candidate is harmless");
-        candidates
-            .observe(Uuid::from_u128(2), "Rupert", "person")
-            .expect("another fuzzy-only candidate is harmless");
+        candidates.observe(Uuid::from_u128(1), "Robert", "person");
+        candidates.observe(Uuid::from_u128(2), "Rupert", "person");
         assert_eq!(candidates.selected(), None);
-        candidates
-            .observe(exact_id, "Roberta", "person")
-            .expect("the later exact candidate must be admitted");
+        candidates.observe(exact_id, "Roberta", "person");
 
         assert_eq!(candidates.selected(), Some(exact_id));
     }
@@ -12802,13 +13878,9 @@ mod exact_entity_name_candidates_tests {
         let exact_id = Uuid::from_u128(3);
         let mut candidates = ExactEntityNameCandidates::new("Roberta", "person");
 
-        candidates
-            .observe(Uuid::from_u128(4), "Roberta", "organization")
-            .expect("an exact name of another type is harmless");
+        candidates.observe(Uuid::from_u128(4), "Roberta", "organization");
         assert_eq!(candidates.selected(), None);
-        candidates
-            .observe(exact_id, "Roberta", "person")
-            .expect("the candidate with the expected name and type must be admitted");
+        candidates.observe(exact_id, "Roberta", "person");
 
         assert_eq!(candidates.selected(), Some(exact_id));
     }
@@ -12818,16 +13890,10 @@ mod exact_entity_name_candidates_tests {
         let exact_id = Uuid::from_u128(3);
         let mut candidates = ExactEntityNameCandidates::new("Roberta", "person");
 
-        candidates
-            .observe(exact_id, "Roberta", "person")
-            .expect("the first exact candidate must be admitted");
+        candidates.observe(exact_id, "Roberta", "person");
         assert_eq!(candidates.selected(), Some(exact_id));
-        candidates
-            .observe(exact_id, "Roberta", "person")
-            .expect("repeating the same exact UUID must not be ambiguous");
-        candidates
-            .observe(exact_id, "Roberta", "person")
-            .expect("further repetitions of that UUID remain idempotent");
+        candidates.observe(exact_id, "Roberta", "person");
+        candidates.observe(exact_id, "Roberta", "person");
 
         assert_eq!(candidates.selected(), Some(exact_id));
     }
@@ -12842,25 +13908,79 @@ mod exact_entity_name_candidates_tests {
         candidates.observe_forgotten(Uuid::from_u128(2), "Roberta", "person");
         candidates.observe_forgotten(Uuid::from_u128(4), "Robert", "person");
         assert_eq!(candidates.selected(), Some(Uuid::from_u128(1)));
-        candidates.observe(live, "Roberta", "person").unwrap();
+        candidates.observe(live, "Roberta", "person");
         assert_eq!(candidates.selected(), Some(live));
     }
 
+    /// Distinct UUIDs under one exact name are the state the same-fact tier
+    /// creates on purpose (a reused name for a different fact):
+    /// the fold selects deterministically instead of refusing. This test pins
+    /// the REPLACED contract — the old fold errored here, which turned every
+    /// later ingest of that name into a failed dedup lookup.
     #[test]
-    fn distinct_ids_with_same_exact_name_and_type_return_error() {
+    fn distinct_ids_with_same_exact_name_and_type_select_deterministically() {
         let first_id = Uuid::from_u128(3);
         let second_id = Uuid::from_u128(5);
         let mut candidates = ExactEntityNameCandidates::new("Roberta", "person");
 
-        candidates
-            .observe(first_id, "Roberta", "person")
-            .expect("the first exact candidate must be admitted");
+        candidates.observe(first_id, "Roberta", "person");
         assert_eq!(candidates.selected(), Some(first_id));
 
-        let result = candidates.observe(second_id, "Roberta", "person");
-        assert!(
-            result.is_err(),
-            "distinct UUIDs with the same exact name and type must report ambiguity"
+        candidates.observe(second_id, "Roberta", "person");
+        assert_eq!(
+            candidates.selected(),
+            Some(second_id),
+            "the last exact row in clustering order wins, never an error"
         );
+        assert_eq!(
+            candidates.exact_matches(),
+            2,
+            "the fold counts exact matches so an ambiguous name can be reported"
+        );
+    }
+}
+
+#[cfg(test)]
+mod content_hit_tests {
+    use super::*;
+
+    fn hit(state: Option<CqlValue>, snippet: Option<CqlValue>) -> Option<EntityEntry> {
+        let columns = [
+            ("entity_id", Some(CqlValue::Uuid(Uuid::from_u128(1)))),
+            ("entity_name", Some(CqlValue::Text("turn".into()))),
+            ("entity_type", Some(CqlValue::Text("message".into()))),
+            ("state", state),
+            ("context_snippet", snippet),
+            ("confidence", None),
+            ("created_at", None),
+        ];
+        let names = columns.iter().enumerate();
+        let col_map = names.map(|(i, (name, _))| ((*name).into(), i)).collect();
+        let row = Row {
+            columns: columns.into_iter().map(|(_, value)| value).collect(),
+        };
+        let ctx = TenantContext {
+            tenant_id: Uuid::from_u128(2),
+            session_origin: "test".into(),
+        };
+        content_hit(&ctx, Uuid::from_u128(3), &row, &col_map)
+    }
+
+    #[test]
+    fn unset_columns_keep_the_defaults_of_older_rows() {
+        let entry = hit(None, None).unwrap();
+        assert_eq!(entry.state, MemoryState::Active);
+        assert_eq!(entry.context_snippet, "");
+        assert!((entry.confidence - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_retracted_or_damaged_row_is_no_hit() {
+        let text = |s: &str| Some(CqlValue::Text(s.into()));
+        assert!(hit(text("dormant"), text("hello")).is_some());
+        assert!(hit(text("unavailable"), text("hello")).is_none());
+        // A state of a newer build, and a text of the wrong type.
+        assert!(hit(text("sealed"), text("hello")).is_none());
+        assert!(hit(text("active"), Some(CqlValue::Int(1))).is_none());
     }
 }

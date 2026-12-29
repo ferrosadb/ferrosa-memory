@@ -105,7 +105,7 @@ pub struct VocabularyTerm {
 
 /// The server-authored vocabulary used by the first composition slice.
 pub fn vocabulary() -> Vec<VocabularyTerm> {
-    vec![
+    let mut terms = vec![
         term(
             "ferrosa:Document",
             "Document",
@@ -204,7 +204,26 @@ pub fn vocabulary() -> Vec<VocabularyTerm> {
             "An organization membership relationship.",
             "ORG",
         ),
-    ]
+    ];
+    for (key, d) in crate::ontology_reasoning::registry::definitions() {
+        let id = &d.ids[0];
+        let label = key.replace('_', " ");
+        let mut entry = term(
+            id,
+            &label,
+            "relation",
+            &format!("{} → {} ({label})", d.domain, d.range),
+            id.split_once(':').unwrap().0,
+        );
+        entry.alt_labels.extend(d.ids.iter().skip(1).cloned());
+        entry.alt_labels.push(key.clone());
+        if let Some(existing) = terms.iter_mut().find(|v| v.id == *id) {
+            existing.alt_labels.extend(entry.alt_labels);
+        } else {
+            terms.push(entry);
+        }
+    }
+    terms
 }
 
 /// Project vocabulary resources from a verified ontology package into the

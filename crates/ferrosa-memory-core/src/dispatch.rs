@@ -35,7 +35,9 @@ use crate::context_segment::{
 };
 use crate::transport::{INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND};
 
+pub(crate) mod reasoning;
 pub mod registry;
+mod rerank;
 pub mod tool_catalog;
 mod tool_schemas;
 pub use tool_schemas::{ToolDef, tool_definitions};
@@ -263,6 +265,9 @@ pub struct SessionState {
     pub ollama_base_url: String,
     /// Model name for NER entity extraction via Ollama.
     pub ner_model: String,
+    pub ontology_retrieval: bool,
+    /// Clients for the external model servers in `[models]`.
+    pub models: Arc<crate::models::Models>,
     /// Model name for text embedding (default nomic-embed-text-v2-moe).
     pub embed_model: String,
     /// Expected embedding dimensions (default 768).
@@ -271,6 +276,8 @@ pub struct SessionState {
     pub embed_api_key_file: Option<std::path::PathBuf>,
     /// Deadline for embedding requests, validated by the embedding client.
     pub embed_request_timeout_seconds: u64,
+    /// Preserve chunk limits and task prefixes across ingestion, Dream and search.
+    pub embed_text_options: crate::embedding::TextOptions,
     /// Whether search-time query embeddings are currently failing, so an
     /// outage is logged at WARN once when it starts and once when it ends,
     /// rather than once per search or not at all.
@@ -291,6 +298,12 @@ pub struct SessionState {
     pub search: Arc<Mutex<crate::config::SearchConfig>>,
     /// Serializes persistence of tuned settings so concurrent edits cannot lose settings.
     pub config_edits: Arc<Mutex<()>>,
+    /// Shares only overlapping entity scans for opt-in entity multihop.
+    pub entity_multihop_cache: Arc<crate::entity_multihop::EntityScanCache>,
+    /// Weak reference to an in-flight tenant/session Nomic turn index.
+    pub turn_cache: Arc<crate::entity_multihop::TurnCache>,
+    /// Short-TTL cache of System 1 query-shape retrieval plans.
+    pub query_plan_cache: Arc<crate::entity_multihop::QueryPlanCache>,
     /// Immutable startup snapshot used by the `system_describe` management tool.
     pub system_info: Arc<crate::system_describe::SystemInfo>,
     /// Forget-feature configuration (`[forget]` section): purge window,
@@ -337,11 +350,14 @@ impl Default for SessionState {
             embed_provider: "ollama".to_string(),
             ollama_base_url: "http://127.0.0.1:11434".to_string(),
             ner_model: "qwen3.5:27b".to_string(),
+            ontology_retrieval: false,
+            models: crate::models::current(),
             embed_model: "nomic-embed-text-v2-moe".to_string(),
             embed_dimensions: 768,
             embed_api_key_file: crate::config::EmbeddingConfig::default().api_key_file,
             embed_request_timeout_seconds: crate::config::EmbeddingConfig::default()
                 .request_timeout_seconds,
+            embed_text_options: Default::default(),
             query_embedding_edges: Arc::new(crate::embedding::FailureEdges::default()),
             entity_types: crate::cql_storage::CqlStorage::default_entity_types(),
             edge_types: Vec::new(),
@@ -351,6 +367,9 @@ impl Default for SessionState {
             retrieval_default_limit: Arc::new(AtomicUsize::new(DEFAULT_RETRIEVAL_LIMIT)),
             search: Arc::new(Mutex::new(crate::config::SearchConfig::default())),
             config_edits: Arc::new(Mutex::new(())),
+            entity_multihop_cache: Arc::new(crate::entity_multihop::EntityScanCache::default()),
+            turn_cache: Arc::default(),
+            query_plan_cache: Arc::new(crate::entity_multihop::QueryPlanCache::default()),
             system_info: Arc::new(crate::system_describe::SystemInfo::default()),
             forget: Arc::new(Mutex::new(crate::config::ForgetConfig::default())),
             // Fixed, deterministic key for tests; production overrides this with
@@ -1583,10 +1602,22 @@ fn wrap_tool_result(
             }
         }
     }
-    serde_json::json!({
+    // A tool that did only part of its work says so in `partial_failure`.
+    // The report stays whole, so the caller can resend what failed, but the
+    // call is an error: a client that reads only the flag must not mistake a
+    // partial write as complete.
+    let partial = value.get("partial_failure").is_some_and(Value::is_object);
+    if partial && let Some(structured) = structured_content.as_object_mut() {
+        structured.insert("is_error".to_string(), Value::Bool(true));
+    }
+    let mut result = serde_json::json!({
         "content": [{"type": "text", "text": text}],
         "structuredContent": structured_content
-    })
+    });
+    if partial {
+        result["isError"] = Value::Bool(true);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -3209,7 +3240,8 @@ fn embedding_provider_is_disabled(provider: &str) -> bool {
         || provider.eq_ignore_ascii_case("none")
 }
 
-fn embedding_provider_requires_url(provider: &str) -> bool {
+pub(crate) fn embedding_provider_requires_url(provider: &str) -> bool {
+    let provider = provider.trim();
     !provider.eq_ignore_ascii_case("synthetic")
 }
 
@@ -3241,28 +3273,18 @@ fn build_ingest_embedding_client(
             ollama_base_url: session.ollama_base_url.clone(),
             model,
             dimensions: session.embed_dimensions,
-            max_input_chars: crate::config::EmbeddingConfig::default().max_input_chars,
+            max_input_chars: session.embed_text_options.max_input_chars,
+            truncate_dimensions: session.embed_text_options.truncate_dimensions,
             ner_model: String::new(),
-            // KNOWN GAP: SessionState carries no prefix fields, so a
-            // session-scoped client cannot inherit the operator's configured
-            // prefixes and falls back to the defaults (empty) the same way
-            // max_input_chars above does.
-            //
-            // A session that overrides the embedding provider therefore writes
-            // UNPREFIXED vectors while the main path writes prefixed ones, and
-            // the two are not comparable. That is the mixing problem this whole
-            // change exists to prevent, reintroduced through a side door.
-            //
-            // Left explicit rather than hidden: plumbing prefixes through
-            // SessionState is tracked separately, and the provenance work will
-            // make such vectors detectable rather than invisible.
-            document_prefix: crate::config::EmbeddingConfig::default().document_prefix,
-            query_prefix: crate::config::EmbeddingConfig::default().query_prefix,
+            document_prefix: session.embed_text_options.document_prefix.clone(),
+            query_prefix: session.embed_text_options.query_prefix.clone(),
         },
     ))
 }
 
-fn session_embedding_client(session: &SessionState) -> Option<crate::embedding::EmbeddingClient> {
+pub(crate) fn session_embedding_client(
+    session: &SessionState,
+) -> Option<crate::embedding::EmbeddingClient> {
     build_ingest_embedding_client(session, None)
 }
 
@@ -3305,6 +3327,10 @@ struct DocumentIndexStats {
     chunks_indexed: usize,
     chunk_embeddings_computed: usize,
     chunk_embeddings_failed: usize,
+    /// Chunks stored without a vector because no embedder is configured for
+    /// the session. A choice, not a failure, but counted and reported so it
+    /// is never mistaken for a store that embeds (R-EMB).
+    chunks_without_embedder: usize,
     /// Entity proposals the chunks produced and stored, awaiting a decision.
     entity_proposals: usize,
     /// Proposals that could not be stored. Counted rather than swallowed: the
@@ -3378,6 +3404,9 @@ async fn index_document_entity_chunks<S: crate::storage::Storage>(
 
     for (idx, chunk) in chunks.iter().enumerate() {
         let mut embedding = None;
+        if embedding_client.is_none() {
+            stats.chunks_without_embedder += 1;
+        }
         if let Some(client) = embedding_client {
             match client
                 .embed(&chunk.text, crate::embedding::EmbeddingTask::Document)
@@ -3711,6 +3740,7 @@ async fn ingest_entities_request<S: crate::storage::Storage>(
     let mut document_chunks_indexed = 0usize;
     let mut document_chunk_embeddings_computed = 0usize;
     let mut document_chunk_embeddings_failed = 0usize;
+    let mut document_chunks_without_embedder = 0usize;
     let mut document_index_failed = Vec::new();
     let mut turn_chain_edges_created = 0usize;
     let mut sources_recorded = 0usize;
@@ -4059,8 +4089,7 @@ async fn ingest_entities_request<S: crate::storage::Storage>(
                 )
                 .await
                 {
-                    Ok(true) => turn_chain_edges_created += 2,
-                    Ok(false) => {}
+                    Ok(written) => turn_chain_edges_created += written,
                     Err(err) => {
                         tracing::warn!(
                             entity_id = %entry.entity_id,
@@ -4089,6 +4118,7 @@ async fn ingest_entities_request<S: crate::storage::Storage>(
                 document_chunks_indexed += stats.chunks_indexed;
                 document_chunk_embeddings_computed += stats.chunk_embeddings_computed;
                 document_chunk_embeddings_failed += stats.chunk_embeddings_failed;
+                document_chunks_without_embedder += stats.chunks_without_embedder;
             }
             Err(err) => {
                 document_index_failed.push(serde_json::json!({
@@ -4255,6 +4285,14 @@ async fn ingest_entities_request<S: crate::storage::Storage>(
         ));
     }
 
+    if document_chunks_without_embedder != 0 {
+        tracing::warn!(
+            chunks = document_chunks_without_embedder,
+            session_id = %request.session_id,
+            "document chunks stored without vectors: no embedder is configured for this session, so vector recall cannot find them"
+        );
+    }
+
     let audit_result = crate::audit::log_write(
         storage,
         ctx,
@@ -4274,7 +4312,13 @@ async fn ingest_entities_request<S: crate::storage::Storage>(
         })?;
     }
 
-    Ok(serde_json::json!({
+    let failed_items = entity_failed.len()
+        + edge_failed.len()
+        + embeddings_failed.len()
+        + document_index_failed.len()
+        + document_chunk_embeddings_failed
+        + source_failed.len();
+    let mut report = serde_json::json!({
         "entities": {
             "inserted": entity_inserted,
             "updated": entity_updated,
@@ -4299,6 +4343,7 @@ async fn ingest_entities_request<S: crate::storage::Storage>(
             "chunks_indexed": document_chunks_indexed,
             "chunk_embeddings_computed": document_chunk_embeddings_computed,
             "chunk_embeddings_failed": document_chunk_embeddings_failed,
+            "chunks_without_embedder": document_chunks_without_embedder,
             "failed": document_index_failed,
             "hint": "Document chunks are semantic and linked with prev/next IDs. Search results may suggest chunk_ctx expansion when adjacent context matters."
         },
@@ -4323,7 +4368,20 @@ async fn ingest_entities_request<S: crate::storage::Storage>(
             ]
         },
         "duration_ms": started.elapsed().as_millis() as u64,
-    }))
+    });
+    if failed_items != 0 {
+        // Once per batch: the per-item reasons are in the report.
+        tracing::warn!(
+            failed_items,
+            session_id = %request.session_id,
+            "ingest stored only part of the batch; answering isError with the full report"
+        );
+        report["partial_failure"] = serde_json::json!({
+            "failed_items": failed_items,
+            "message": "some items were not stored or not embedded; resend the ids listed under each failed array",
+        });
+    }
+    Ok(report)
 }
 
 async fn handle_batch_update_entities<S: crate::storage::Storage>(
@@ -6037,7 +6095,10 @@ async fn handle_smart_ingest<S: crate::storage::Storage>(
         model: session.ner_model.clone(),
     };
 
-    let config = crate::smart_ingest::IngestConfig::default();
+    let config = crate::smart_ingest::IngestConfig {
+        models: Some(session.models.clone()),
+        ..Default::default()
+    };
     let decision = crate::smart_ingest::smart_ingest(
         storage,
         ctx,
@@ -6793,6 +6854,13 @@ async fn handle_explore_connections<S: crate::storage::Storage>(
     let limit = optional_retrieval_limit(&args, &["limit"], session)?;
 
     let results = match traversal {
+        "entity_profile" => {
+            let id = require_uuid(&args, "entity_id")?;
+            let sid = require_uuid(&args, "session_id")?;
+            return crate::dream_pipeline::profiles::inspect(storage, ctx, sid, id, limit)
+                .await
+                .map_err(|error| unverified_sources("entity profile", &error));
+        }
         "fold_ancestors" => {
             let graph = session
                 .graph
@@ -7392,11 +7460,7 @@ fn apply_llm_judge_authority(
             None => true,
         },
     );
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    results.sort_by(crate::hybrid_search::cmp_search_results);
 }
 
 fn judge_scores_for_response(scores: &[Option<i64>]) -> Vec<Value> {
@@ -8351,6 +8415,22 @@ struct QueryDecompositionReport {
     queries: Vec<QueryVariantDiagnostic>,
 }
 
+// Overlap independent searches without multiplying the database fanout by
+// every possible variant. Ordered delivery preserves the primary query,
+// rank-fusion tie breaks and the first error in caller order.
+const VARIANT_CONCURRENCY: usize = 3;
+
+async fn ordered_variant_searches<T, E, F>(jobs: Vec<F>) -> Result<Vec<T>, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    use futures_util::{StreamExt, TryStreamExt};
+    futures_util::stream::iter(jobs)
+        .buffered(VARIANT_CONCURRENCY)
+        .try_collect()
+        .await
+}
+
 struct QueryVariantSearchOutput {
     query: String,
     output: crate::hybrid_search::SearchOutput,
@@ -8681,13 +8761,14 @@ fn merge_query_variant_outputs(
         });
     }
 
-    let results = scores
+    let mut results = scores
         .into_values()
         .map(|(score, mut result)| {
             result.score = score;
             result
         })
         .collect::<Vec<_>>();
+    results.sort_by(crate::hybrid_search::cmp_search_results);
     let results = collapse_duplicate_variant_documents(results)
         .into_iter()
         .take(limit)
@@ -8939,6 +9020,61 @@ fn report_search_timings(
     }
 }
 
+const MAX_EVENT_TURNS: usize = crate::hybrid_search::MAX_TURN_CANDIDATES;
+
+fn hybrid_page_max() -> usize {
+    if crate::entity_multihop::turns::on(crate::settings::TurnFeature::Events) {
+        MAX_EVENT_TURNS
+    } else {
+        MAX_RETRIEVAL_LIMIT
+    }
+}
+
+// Only the turn reader can consume the larger page. All upstream searches,
+// normal fallback pages, and other tools retain the existing cap.
+fn event_page_limit(args: &Value, maximum: usize) -> Result<Option<usize>, (i32, String)> {
+    let Some(n) = args.get("limit").and_then(Value::as_u64) else {
+        return Ok(None);
+    };
+    if n <= MAX_RETRIEVAL_LIMIT as u64 {
+        return Ok(None);
+    }
+    if n > maximum as u64 {
+        return Err((
+            INVALID_PARAMS,
+            format!("limit must be between {MIN_RETRIEVAL_LIMIT} and {maximum}"),
+        ));
+    }
+    if args.get("offset").and_then(Value::as_u64).unwrap_or(0) != 0
+        || parse_hybrid_search_scope(args)? != crate::hybrid_search::SearchScope::SessionOnly
+    {
+        return Err((
+            INVALID_PARAMS,
+            "Extended turn context requires session-only scope and offset zero".into(),
+        ));
+    }
+    Ok(Some(n as usize))
+}
+
+/// Sources behind a result could not be read again. The caller learns
+/// only what failed; the cause goes to the log, because storage errors can
+/// carry other sessions' ids or text.
+fn unverified_sources(what: &str, error: &anyhow::Error) -> (i32, String) {
+    tracing::warn!(what, error = %format!("{error:#}"), "could not read the sources behind a result");
+    (INTERNAL_ERROR, format!("Unable to verify {what}"))
+}
+
+/// The combined ranking did not finish. The caller learns which server is at
+/// fault; anything else goes to the log only.
+fn ranking_failed(error: &anyhow::Error) -> (i32, String) {
+    tracing::warn!(error = %format!("{error:#}"), "combined ranking failed");
+    let cause = error
+        .downcast_ref::<crate::models::ModelError>()
+        .map(|error| format!(": {}", error.plain()));
+    let message = format!("Combined ranking failed{}", cause.unwrap_or_default());
+    (INTERNAL_ERROR, message)
+}
+
 async fn handle_hybrid_search<S: crate::storage::Storage>(
     args: Value,
     storage: &S,
@@ -8946,30 +9082,58 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
     session: &SessionState,
 ) -> Result<Value, (i32, String)> {
     let search_started = tokio::time::Instant::now();
+    let _interactive = crate::dream_pipeline::pacing::interactive();
     let mut steps = crate::hybrid_search::LegTimings::default();
     let explicit_session_id = optional_uuid(&args, "session_id")?;
+    let mut args = args;
+    let mode = args
+        .as_object_mut()
+        .and_then(|m| m.remove("retrieval_mode"));
     let judge_session_id = explicit_session_id.or(session.default_session_id);
     let session_id = explicit_session_id.unwrap_or(uuid::Uuid::nil());
     let query = require_str(&args, "query")?;
+    let answer_requested = match args.get("grounded_answer") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if args["grounded"] == true => true,
+        _ => {
+            return Err((
+                INVALID_PARAMS,
+                "grounded_answer requires grounded=true".into(),
+            ));
+        }
+    };
     let mut embedding = optional_f32_array(&args, "embedding")?;
     let mut base_embedding_status = if embedding.is_some() {
         "provided".to_string()
     } else {
         "unavailable".to_string()
     };
-    let limit = optional_retrieval_limit(&args, &["limit"], session)?;
+    let extended = event_page_limit(&args, hybrid_page_max())?;
+    let limit = if extended.is_some() {
+        MAX_RETRIEVAL_LIMIT
+    } else {
+        optional_retrieval_limit(&args, &["limit"], session)?
+    };
     let offset = args
         .get("offset")
         .and_then(|v| v.as_u64())
         .unwrap_or(0)
         .min(49) as usize;
     let search_limit = (limit + offset).min(50);
-    let candidate_limit = args
+    let requested_candidates = args
         .get("candidate_limit")
         .and_then(Value::as_u64)
-        .map(|value| value as usize)
-        .filter(|value| *value > 0)
-        .map(|value| value.min(50));
+        .filter(|value| *value > 0);
+    if requested_candidates
+        .is_some_and(|n| n > MAX_EVENT_TURNS as u64 || (n > 50 && extended.is_none()))
+    {
+        return Err((
+            INVALID_PARAMS,
+            "candidate_limit above 50 requires an extended session turn page and cannot exceed 400"
+                .into(),
+        ));
+    }
+    let candidate_limit = requested_candidates.map(|n| n as usize);
     let min_score = args
         .get("min_score")
         .and_then(Value::as_f64)
@@ -9038,7 +9202,77 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
         .get("query_embed_variants")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let caller_query_variants = optional_string_array(&args, "query_variants")?;
+    let mut caller_query_variants = optional_string_array(&args, "query_variants")?;
+    let grounded = args
+        .get("grounded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let routing = match mode.as_ref() {
+        None => "",
+        Some(Value::String(s))
+            if grounded && matches!(s.as_str(), "auto" | "system1" | "system2") =>
+        {
+            s.as_str()
+        }
+        _ => {
+            return Err((
+                INVALID_PARAMS,
+                "retrieval_mode requires grounded session search and auto, system1 or system2"
+                    .into(),
+            ));
+        }
+    };
+    let mut route = reasoning::Route::default();
+    let mut early_authority = None;
+    let mut plan = if grounded {
+        if filter.scope != crate::hybrid_search::SearchScope::SessionOnly
+            || session_id.is_nil()
+            || query.len() > 2048
+            || offset != 0
+            || query_decomposition_mode == "llm"
+        {
+            return Err((INVALID_PARAMS, "Grounded search requires explicit session, session scope, first page, local planning and query <= 2048 bytes".into()));
+        }
+        let planning = crate::ontology_reasoning::planner::Plan::build(query);
+        let mut plan = if routing.is_empty() {
+            planning.await
+        } else {
+            // These session scores do not depend on the chosen route or hop budget.
+            let scores = steps.time(
+                "authority_score_load",
+                authority_within_budget(
+                    AUTHORITY_LOAD_BUDGET,
+                    load_authority_score_maps(storage, ctx, session_id, filter.scope),
+                ),
+            );
+            route = reasoning::choose(routing, query);
+            let (built, loaded) = tokio::join!(planning, scores);
+            early_authority = Some(loaded);
+            built
+        };
+        plan.answering = answer_requested;
+        plan.adaptive = args
+            .get("grounded_adaptive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        plan.hops = match args.get("grounded_hops").map(Value::as_u64) {
+            None => 2,
+            Some(Some(n @ 1..=16)) => n as usize,
+            _ => return Err((INVALID_PARAMS, "grounded_hops must be 1..16".into())),
+        };
+        if route.fast {
+            plan.hops = 1;
+            plan.adaptive = false;
+            filter.candidate_limit = filter.candidate_limit.map(|n| n.min(MAX_RETRIEVAL_LIMIT));
+        }
+        if route.deep {
+            caller_query_variants.extend(plan.perspectives());
+        }
+        caller_query_variants.extend(plan.variants());
+        Some(plan)
+    } else {
+        None
+    };
     let mut query_generator_status = "not_requested".to_string();
     let mut query_variants = build_query_variants(
         query,
@@ -9049,7 +9283,11 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
         },
         query_task,
         &caller_query_variants,
-        query_variant_limit,
+        if route.fast {
+            query_variant_limit.min(1)
+        } else {
+            query_variant_limit
+        },
     )?;
     if query_decomposition_mode == "llm" {
         let judge_config = session.judge_config.lock().await.clone();
@@ -9192,15 +9430,19 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
     // Authority scores are best-effort ranking signals, so they run under their
     // own budget: an unbounded load used to be able to consume the whole search
     // (`authority score load failed ... Request took longer than 30000ms`).
-    let authority = steps
-        .time(
-            "authority_score_load",
-            authority_within_budget(
-                AUTHORITY_LOAD_BUDGET,
-                load_authority_score_maps(storage, ctx, session_id, filter.scope),
-            ),
-        )
-        .await;
+    let authority = if let Some(loaded) = early_authority {
+        loaded
+    } else {
+        steps
+            .time(
+                "authority_score_load",
+                authority_within_budget(
+                    AUTHORITY_LOAD_BUDGET,
+                    load_authority_score_maps(storage, ctx, session_id, filter.scope),
+                ),
+            )
+            .await
+    };
     // `authority_within_budget` logs why; the response says so too, so a
     // ranking without authority signals cannot pass for one with them.
     let authority_note = authority.is_none().then(|| {
@@ -9213,63 +9455,99 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
     let pagerank_scores_ref = (!pagerank_scores.is_empty()).then_some(&pagerank_scores);
     let reputation_scores_ref = (!reputation_scores.is_empty()).then_some(&reputation_scores);
 
-    let mut query_outputs = Vec::with_capacity(query_variants.len());
-    let mut leg_timings_ms: std::collections::BTreeMap<String, u64> =
-        std::collections::BTreeMap::new();
+    let variant_start = tokio::time::Instant::now();
+    let ann = crate::hybrid_search::VariantAnn::new();
+    let shared_ann = (!query_embed_variants && query_variants.len() > 1).then_some(&ann);
+    let mut jobs = Vec::with_capacity(query_variants.len());
     for (idx, variant_query) in query_variants.iter().enumerate() {
-        let mut variant_embedding = embedding.clone();
-        let mut embedding_status = if idx == 0 {
-            base_embedding_status.clone()
-        } else if variant_embedding.is_some() {
-            "reused".into()
-        } else {
-            "unavailable".into()
-        };
-        if idx > 0
-            && query_embed_variants
-            && let Some(client) = embedding_client.as_ref()
-        {
-            let outcome = steps
-                .time(
-                    "query_embedding",
-                    client.embed(variant_query, crate::embedding::EmbeddingTask::Query),
-                )
-                .await;
-            note_query_embedding_outcome(session, variant_query, &outcome);
-            match outcome {
-                Ok(emb) => {
-                    variant_embedding = Some(emb);
-                    embedding_status = "generated".into();
+        let (embedding, base_embedding_status, embedding_client) =
+            (&embedding, &base_embedding_status, &embedding_client);
+        let (fusion_config, pre_merge_filter) = (&fusion_config, &pre_merge_filter);
+        jobs.push(async move {
+            let mut embedding_time = None;
+            let generated;
+            let mut variant_embedding = embedding.as_deref();
+            let mut embedding_status = if idx == 0 {
+                base_embedding_status.clone()
+            } else if variant_embedding.is_some() {
+                "reused".into()
+            } else {
+                "unavailable".into()
+            };
+            if idx > 0
+                && query_embed_variants
+                && let Some(client) = embedding_client.as_ref()
+            {
+                let started = tokio::time::Instant::now();
+                let outcome = client
+                    .embed(variant_query, crate::embedding::EmbeddingTask::Query)
+                    .await;
+                embedding_time = Some(started.elapsed());
+                note_query_embedding_outcome(session, variant_query, &outcome);
+                match outcome {
+                    Ok(emb) => {
+                        generated = emb;
+                        variant_embedding = Some(&generated);
+                        embedding_status = "generated".into();
+                    }
+                    Err(_) => embedding_status = "failed".into(),
                 }
-                Err(_) => embedding_status = "failed".into(),
             }
-        }
 
-        let output = crate::hybrid_search::hybrid_search_with_diagnostics(
-            storage,
-            ctx,
-            session_id,
-            variant_query,
-            variant_embedding.as_deref(),
-            search_limit,
-            None,
-            pagerank_scores_ref,
-            reputation_scores_ref,
-            &fusion_config,
-            Some(&pre_merge_filter),
-        )
-        .await
-        .map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
-        // Legs of every query variant, summed: a decomposed query pays each
-        // leg once per variant.
-        for (leg, ms) in &output.diagnostics.timings_ms {
+            let variant_wall = tokio::time::Instant::now();
+            let output = crate::hybrid_search::search_variant(
+                storage,
+                ctx,
+                crate::hybrid_search::Variant {
+                    session_id,
+                    query: variant_query,
+                    embedding: variant_embedding,
+                    limit: search_limit,
+                    warmth_scores: None,
+                    pagerank_scores: pagerank_scores_ref,
+                    reputation_scores: reputation_scores_ref,
+                    config: fusion_config,
+                    filter: Some(pre_merge_filter),
+                    shared: shared_ann,
+                },
+            )
+            .await
+            .map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
+            // The variants overlap. Keep individual durations so the slowest
+            // branch can be inspected without summing concurrent work.
+            tracing::debug!(
+                wall_us = variant_wall.elapsed().as_micros() as u64,
+                legs = ?output.diagnostics.timings_ms,
+                "hybrid variant timing"
+            );
+            Ok::<_, (i32, String)>((
+                QueryVariantSearchOutput {
+                    query: variant_query.clone(),
+                    output,
+                    embedding_status,
+                },
+                embedding_time,
+            ))
+        });
+    }
+    let variants = ordered_variant_searches(jobs).await?;
+    let variant_elapsed = variant_start.elapsed();
+    tracing::debug!(
+        variants = variants.len(),
+        elapsed_ms = variant_start.elapsed().as_millis() as u64,
+        "hybrid query variants completed"
+    );
+    let mut query_outputs = Vec::with_capacity(variants.len());
+    let mut leg_timings_ms = std::collections::BTreeMap::<String, u64>::new();
+    for (variant, embedding_time) in variants {
+        if let Some(duration) = embedding_time {
+            steps.add("query_embedding", duration);
+        }
+        // Leg totals measure aggregate work. Parallel legs can overlap in wall time.
+        for (leg, ms) in &variant.output.diagnostics.timings_ms {
             *leg_timings_ms.entry(leg.clone()).or_insert(0) += ms;
         }
-        query_outputs.push(QueryVariantSearchOutput {
-            query: variant_query.clone(),
-            output,
-            embedding_status,
-        });
+        query_outputs.push(variant);
     }
     let candidate_fanout = query_outputs
         .first()
@@ -9335,7 +9613,11 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
         )
         .await?;
 
-    let rerank_override = args.get("rerank").and_then(Value::as_bool);
+    let rerank_override = if route.fast {
+        Some(false)
+    } else {
+        args.get("rerank").and_then(Value::as_bool)
+    };
     let rerank_candidate_override = args
         .get("rerank_candidates")
         .and_then(Value::as_u64)
@@ -9435,14 +9717,273 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
             .iter()
             .any(|result| result.id == skill.entity_id)
     });
+    let entity_multihop_config = crate::entity_multihop::EntityMultiHopConfig {
+        enabled: args
+            .get("entity_multihop")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        ..Default::default()
+    };
+    let ontology_enabled = args
+        .get("entity_multihop")
+        .and_then(Value::as_bool)
+        .unwrap_or(session.ontology_retrieval)
+        && filter.scope != crate::hybrid_search::SearchScope::GlobalOnly
+        && filter.workspace_cwd.is_none()
+        && offset == 0
+        && filter.min_score.is_none()
+        && filter.memory_kinds.is_none();
+    let eligible = ontology_enabled
+        && entity_multihop_config.enabled
+        && filter.scope == crate::hybrid_search::SearchScope::SessionOnly
+        && filter.tags.is_none()
+        && filter.entity_types.is_none()
+        && (candidate_limit.is_none() || extended.is_some())
+        && rerank_override != Some(true);
+    if extended.is_some() && !eligible {
+        return Err((
+            INVALID_PARAMS,
+            "Extended context requires an eligible first-page turn search".into(),
+        ));
+    }
+    let prepared = if eligible
+        && let (Some(client), Some(vector)) = (embedding_client.as_ref(), embedding.as_deref())
+    {
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            Box::pin(session.turn_cache.prepare(
+                storage,
+                ctx,
+                session_id,
+                entity_multihop_config.max_scan,
+                Some((client, vector.len())),
+            )),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(%session_id, "reading the session's turns took over 60 seconds; using standard results");
+            None
+        });
+        steps.add("turn_prepare", started.elapsed());
+        if result.is_none() {
+            retrieval_notes.push("Turn index unavailable. Using standard results.".into());
+        }
+        result
+    } else {
+        None
+    };
+    tracing::debug!(eligible,prepared=prepared.is_some(),status=%base_embedding_status,"turn preparation");
+    let snapshot = prepared.as_ref().map(|(snapshot, _)| snapshot.as_ref());
+    let mut original = prepared.as_ref().map(|_| all_results.clone());
+    let turn_rerank = prepared.is_some();
+    let reader_limit = if route.fast {
+        limit.min(16)
+    } else {
+        extended.unwrap_or(limit)
+    };
+    let mut pool = turn_rerank.then(|| all_results.clone());
+    let multihop_started = tokio::time::Instant::now();
+    let lookup = crate::entity_multihop::Lookup {
+        storage,
+        ctx,
+        session_id,
+        query,
+    };
+    let (all_results, entity_multihop_report) = crate::entity_multihop::expand(
+        lookup,
+        crate::entity_multihop::Expansion {
+            baseline: all_results,
+            limit,
+            config: &entity_multihop_config,
+            cache: Some(session.entity_multihop_cache.as_ref()),
+            plan_cache: Some(session.query_plan_cache.as_ref()),
+            pool: pool.as_mut(),
+            query_embedding: embedding.as_deref().filter(|_| !turn_rerank),
+            snapshot,
+        },
+    )
+    .await;
+    let multihop_elapsed = multihop_started.elapsed();
+    let mut all_results = all_results;
+    let mut evidence = std::collections::BTreeMap::new();
+    if ontology_enabled {
+        let ontology = if turn_rerank || grounded {
+            crate::ontology_reasoning::retrieve_evidence(
+                storage,
+                ctx,
+                session_id,
+                query,
+                limit.saturating_mul(4),
+                &mut evidence,
+                plan.as_mut(),
+            )
+            .await
+        } else {
+            crate::ontology_reasoning::retrieve(storage, ctx, session_id, query).await
+        };
+        match ontology {
+            Ok(rows) if !rows.is_empty() => {
+                if let Some(pool) = &mut pool {
+                    pool.extend(rows.iter().map(|row| {
+                        let mut hit = crate::entity_multihop::entry_to_result(row);
+                        hit.source = "ontology_multihop".into();
+                        if let Some(triples) = evidence.get(&row.entity_id) {
+                            hit.hint =
+                                Some(serde_json::json!({"verified_claims":triples}).to_string());
+                        }
+                        hit
+                    }));
+                }
+                let mut ontology_config = entity_multihop_config.clone();
+                // Protect three quarters of a short result page.
+                ontology_config.baseline_keep = ontology_config
+                    .baseline_keep
+                    .min(limit.saturating_mul(3).div_ceil(4));
+                all_results = crate::entity_multihop::merge_ontology(
+                    all_results,
+                    &rows,
+                    limit,
+                    &ontology_config,
+                );
+            }
+            Err(error) => retrieval_notes.push(format!("Ontology evidence unavailable: {error}")),
+            _ => {}
+        }
+    }
+    let mut synthesized = crate::dream_pipeline::synthesis::Expansion::default();
+    let mut profile_links = Vec::new();
+    if route.deep
+        && let (Some(s), Some(candidates)) = (snapshot, pool.as_mut())
+    {
+        let began = tokio::time::Instant::now();
+        match Box::pin(crate::dream_pipeline::profiles::expand(
+            storage, ctx, session_id, s, candidates,
+        ))
+        .await
+        {
+            Ok(paths) => profile_links = paths,
+            Err(e) => tracing::warn!(%e,"Dream profiles unavailable"),
+        }
+        match Box::pin(crate::dream_pipeline::synthesis::expand(
+            storage, ctx, session_id, s, query, candidates,
+        ))
+        .await
+        {
+            Ok(n) => synthesized = n,
+            Err(e) => tracing::warn!(%e,"Dream synthesis unavailable"),
+        }
+        steps.add("synthesis", began.elapsed());
+    }
+    let mut turn_report = None;
+    if let Some((snapshot, cold)) = prepared.as_ref()
+        && let Some(vector) = embedding.as_deref()
+        && let Some(candidates) = pool.take()
+    {
+        let started = tokio::time::Instant::now();
+        let ranked = snapshot.ranked(lookup, vector, &candidates, reader_limit);
+        match tokio::time::timeout(std::time::Duration::from_secs(5), Box::pin(ranked)).await {
+            Ok(Some((hits, mut report))) => {
+                report["session_scans"] = serde_json::json!(usize::from(*cold));
+                all_results = hits;
+                turn_report = Some(report);
+            }
+            _ => {
+                tracing::warn!("turn snapshot ranking unavailable");
+                session.turn_cache.invalidate(snapshot).await;
+                if let Some(page) = original.take() {
+                    all_results = page;
+                }
+                retrieval_notes.push(
+                    "Speaker evidence changed or unavailable. Using original results.".into(),
+                );
+            }
+        }
+        steps.add("turn_rerank", started.elapsed());
+    }
+    // Release the conversation before relevance and reader inference, including
+    // when the ranking timeout selected the original page.
+    let combined =
+        if !route.fast && session.models.reranker.is_some() && grounded && extended.is_some() {
+            Some(prepared.as_ref().map(|(s, _)| s.clone()).ok_or((
+                INTERNAL_ERROR,
+                "Combined ranking needs a session snapshot".to_owned(),
+            ))?)
+        } else {
+            None
+        };
+    drop((original, prepared));
+    let limit = if turn_report.is_some() {
+        reader_limit
+    } else {
+        limit
+    };
     let results: Vec<_> = all_results.into_iter().skip(offset).take(limit).collect();
+    let auto_query_id = uuid::Uuid::new_v4();
+    let mut packet = None;
+    let mut revisions = std::collections::BTreeMap::new();
+    let mut results = results;
+    if let Some(plan) = plan {
+        let packet_started = tokio::time::Instant::now();
+        let (response, sources) = crate::ontology_reasoning::planner::respond(
+            storage,
+            ctx,
+            session_id,
+            auto_query_id,
+            &plan,
+            &results,
+            &evidence,
+        )
+        .await
+        .map_err(|error| unverified_sources("grounded sources", &error))?;
+        let (response, sources) = if let Some(snapshot) = combined
+            && let Some(reranker) = session.models.reranker.as_ref()
+        {
+            let report = turn_report
+                .as_mut()
+                .ok_or((INTERNAL_ERROR, "Missing turn ranking".to_owned()))?;
+            let (hits, stats) = Box::pin(rerank::combined::apply(
+                reranker,
+                query,
+                &snapshot,
+                report,
+                &response,
+                limit.min(MAX_RETRIEVAL_LIMIT),
+            ))
+            .await
+            .map_err(|error| ranking_failed(&error))?;
+            drop(snapshot);
+            results = hits;
+            let mut expanded = plan;
+            expanded.ranked = true;
+            let (mut packet, verified) = crate::ontology_reasoning::planner::respond(
+                storage,
+                ctx,
+                session_id,
+                auto_query_id,
+                &expanded,
+                &results,
+                &evidence,
+            )
+            .await
+            .map_err(|error| unverified_sources("combined sources", &error))?;
+            packet["combined_ranking"] = stats;
+            (packet, verified)
+        } else {
+            (response, sources)
+        };
+        results.retain(|r| sources.contains_key(&r.id));
+        revisions = sources;
+        steps.add("grounded_packet", packet_started.elapsed());
+        packet = Some(response);
+    }
     let result_count = results.len();
     let result_ids: Vec<uuid::Uuid> = results.iter().map(|result| result.id).collect();
 
     // Auto-record outcome for episodic feedback loop.
     // Success if any results were found; failure on empty.
     let auto_outcome_succeeded = result_count > 0;
-    let auto_query_id = uuid::Uuid::new_v4();
+
     // The search's own latency so far. This used to be measured from an
     // instant taken right here, so every recorded outcome said ~0 ms.
     let auto_latency_ms = i32::try_from(search_started.elapsed().as_millis()).unwrap_or(i32::MAX);
@@ -9468,7 +10009,6 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
     {
         tracing::warn!(error = %format!("{e:#}"), "search outcome was not recorded");
     }
-    // Best-effort warmth boost for returned entities, one round trip each.
     let warmth_started = tokio::time::Instant::now();
     let mut warmth_failure: Option<String> = None;
     for result in &results {
@@ -9488,7 +10028,7 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
         steps.add("warmth_boost", warmth_started.elapsed());
     }
     if let Some(cause) = warmth_failure {
-        tracing::warn!(error = %cause, "warmth boost failed for at least one search result");
+        tracing::warn!(error=%cause,"warmth boost failed for at least one search result");
     }
     {
         let mut last_retrieval = session.last_retrieval.lock().await;
@@ -9539,6 +10079,73 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
         );
     }
 
+    if let Some(mut packet) = packet {
+        if route.fast || route.deep {
+            let elapsed = search_started.elapsed();
+            route.decision["retrieval_ms"] = serde_json::json!(elapsed.as_millis());
+            route.decision["under_2s"] =
+                serde_json::json!(elapsed < std::time::Duration::from_secs(2));
+            route.decision["synthesis_candidates"] = serde_json::json!(synthesized.appended);
+            if route.deep {
+                let retained = packet["results"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|hit| hit["id"].as_str()?.parse::<uuid::Uuid>().ok())
+                    .filter(|id| synthesized.novel.contains(id))
+                    .count();
+                route.decision["synthesis"] = serde_json::json!(synthesized);
+                route.decision["synthesis"]["novel"] = serde_json::json!(synthesized.novel.len());
+                route.decision["synthesis"]["retained"] = serde_json::json!(retained);
+            }
+            route.decision["source_limit"] = serde_json::json!(filter.candidate_limit);
+            route.decision["reader_limit"] = serde_json::json!(reader_limit);
+            route.decision["bounded_inference"] = serde_json::json!(route.inference);
+            packet["routing"] = route.decision;
+            if route.deep {
+                packet["evidence_groups"] = reasoning::groups(&packet);
+                if let Some(rows) = packet["results"].as_array() {
+                    profile_links.retain(|link| {
+                        ["source", "target"]
+                            .iter()
+                            .all(|key| rows.iter().any(|r| r["id"] == link[*key]))
+                    });
+                    packet["profile_links"] = serde_json::Value::Array(profile_links);
+                }
+            }
+        }
+        tracing::debug!(
+            total_us = search_started.elapsed().as_micros() as u64,
+            variants_us = variant_elapsed.as_micros() as u64,
+            multihop_us = multihop_elapsed.as_micros() as u64,
+            steps = ?steps.to_ms(),
+            "grounded search timing"
+        );
+        if answer_requested {
+            packet["answer"] = crate::ontology_reasoning::planner::reader::answer(
+                storage,
+                ctx,
+                session_id,
+                session,
+                query,
+                &packet,
+                &revisions,
+            )
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    reason=crate::ontology_reasoning::planner::reader::failure_kind(&err),
+                    "grounded reader abstained"
+                );
+                serde_json::json!({"abstained":true,"claims":[],"status":"reader_unavailable","reason":crate::ontology_reasoning::planner::reader::failure_kind(&err)})
+            });
+        }
+        if route.fast || route.deep {
+            packet["routing"]["response_ms"] =
+                serde_json::json!(search_started.elapsed().as_millis());
+        }
+        return Ok(packet);
+    }
     // Keep only bounded final-result metadata; source payloads stay in place.
     let context_hints_started = tokio::time::Instant::now();
     let mut context_hint_indices = Vec::new();
@@ -9629,6 +10236,7 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
         "retrieval_notes": retrieval_notes,
         "timings_ms": timings_ms,
         "query_decomposition": query_decomposition_report,
+        "entity_multihop": entity_multihop_report,
         "chunk_expansion": chunk_expansion_report,
         "fusion": {
             "profile": fusion_profile,
@@ -9641,6 +10249,12 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
         if let Some(location) = folder_hits.locations.get(id) {
             response["results"][index]["location"] = location.clone();
         }
+    }
+    if let Some(mut report) = turn_report {
+        if let Some(map) = report.as_object_mut() {
+            map.remove("combined_scores");
+        }
+        response["turn_rerank"] = report;
     }
     for (index, id) in context_hint_indices {
         response["results"][index]["next_calls"] = serde_json::json!([{
@@ -9769,6 +10383,7 @@ fn build_enrich_run_config(args: &Value, session: &SessionState) -> crate::enric
         embed_dimensions: session.embed_dimensions,
         embed_api_key_file: session.embed_api_key_file.clone(),
         embed_request_timeout_seconds: session.embed_request_timeout_seconds,
+        embed_text_options: session.embed_text_options.clone(),
     }
 }
 
@@ -9955,6 +10570,18 @@ async fn handle_get_stats<S: crate::storage::Storage>(
     ctx: &crate::types::TenantContext,
     session: &SessionState,
 ) -> Result<Value, (i32, String)> {
+    if args["view"] == "relationships" {
+        let hash = args["workspace_hash"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| (INVALID_PARAMS, "workspace_hash required".to_string()))?;
+        if !crate::ontology_reasoning::evidence_graph::enabled() {
+            return Ok(serde_json::json!({"relationships":[]}));
+        }
+        return crate::ontology_reasoning::evidence_graph::turns::recent(storage, ctx, hash)
+            .await
+            .map_err(|e| (INTERNAL_ERROR, e.to_string()));
+    }
     // Default stats are tenant-wide so node/entity counts and edge counts use
     // the same scope. A supplied session ID does not select a read scope
     // unless scope=session is explicit; this prevents silent filtering.
@@ -9987,19 +10614,7 @@ async fn handle_get_stats<S: crate::storage::Storage>(
     let entity_outcome = if session_scoped {
         crate::stats_health::classify_count(storage.entity_count(ctx, session_id).await)
     } else {
-        let matching = storage
-            .entity_count_matching(
-                ctx,
-                crate::types::EntityListQuery {
-                    session_id,
-                    entity_type: None,
-                    filters: serde_json::Map::new(),
-                    scope: crate::types::EntityListScope::All,
-                    limit: 0,
-                },
-            )
-            .await;
-        crate::stats_health::classify_count(matching)
+        storage.stats_entity_count(ctx).await
     };
     // A count that was not taken is `null`, never 0: a caller reading only the
     // number must not see an empty store (2026-09-29, 254k edges read as 0).
@@ -10018,7 +10633,11 @@ async fn handle_get_stats<S: crate::storage::Storage>(
         .await
         .unwrap_or(0);
 
-    let temporal_fact_count = storage.temporal_count(ctx).await.unwrap_or(0);
+    let (derived, temporal) = tokio::join!(
+        storage.stats_derived_count_snapshot(ctx),
+        storage.temporal_count(ctx)
+    );
+    let temporal_outcome = crate::stats_health::classify_count(temporal);
     // Session scope sums three separate counts and has no single refusal to
     // report; tenant scope is the path that was returning a refused count as 0.
     let edge_outcome: crate::stats_health::CountOutcome;
@@ -10142,14 +10761,21 @@ async fn handle_get_stats<S: crate::storage::Storage>(
         // Whether those numbers can be believed. A caller that reads
         // `entity_count: 0` has no way to tell "there is nothing" from "the
         // server refused to count" without this.
-        "counts_complete": entity_outcome.is_answered() && edge_outcome.is_answered(),
+        "counts_complete": entity_outcome.is_answered() && edge_outcome.is_answered() && temporal_outcome.is_answered()
+            && derived.count.is_some() && !derived.stale,
         "entity_count_status": entity_outcome.to_string(),
         "edge_count_status": edge_outcome.to_string(),
         "fold_count": active_fold_count + folded_count + archived_fold_count,
         "active_fold_count": active_fold_count,
         "folded_count": folded_count,
         "archived_fold_count": archived_fold_count,
-        "temporal_fact_count": temporal_fact_count,
+        "derived_fact_count": derived.count,
+        "derived_fact_count_scope": "tenant",
+        "derived_fact_count_refreshing": derived.refreshing,
+        "derived_fact_count_stale": derived.stale,
+        "derived_fact_count_age_secs": derived.as_of.and_then(|t| t.elapsed().ok()).map(|age| age.as_secs()),
+        "temporal_fact_count": temporal_outcome.value(),
+        "temporal_fact_count_status": temporal_outcome.to_string(),
         "edge_count": edge_count,
         "intention_count": intention_count,
         "retrieval_default_limit": retrieval_default_limit(session),
@@ -13673,6 +14299,34 @@ mod pool_consumer_tests {
         );
     }
 
+    #[test]
+    fn session_embedding_keeps_the_configured_recipe() {
+        let cfg = crate::config::EmbeddingConfig {
+            provider: "openai_compatible".into(),
+            model: "Qwen3-Embedding-0.6B".into(),
+            query_prefix: "retrieve: ".into(),
+            document_prefix: "passage: ".into(),
+            ..Default::default()
+        };
+        let session = SessionState {
+            embed_provider: cfg.provider.clone(),
+            embed_model: cfg.model.clone(),
+            embed_dimensions: cfg.dimensions,
+            ollama_base_url: cfg.ollama_base_url.clone(),
+            embed_text_options: (&cfg).into(),
+            ..synthetic_session()
+        };
+        let expected = crate::embedding::EmbeddingClient::new(&cfg)
+            .turn_model()
+            .unwrap();
+        assert_eq!(
+            session_embedding_client(&session)
+                .unwrap()
+                .turn_model()
+                .unwrap(),
+            expected
+        );
+    }
     #[tokio::test]
     async fn session_embedding_missing_token_fails_closed_even_with_model_override() {
         let dir = tempfile::tempdir().unwrap();
@@ -13748,6 +14402,32 @@ mod tests {
     use crate::storage::mock::MockStorage;
     use crate::types::{TenantContext, TypedEdge};
     use uuid::Uuid;
+
+    #[test]
+    fn event_page_is_bounded_and_session_only() {
+        for n in [200, 300, 400] {
+            let request = serde_json::json!({"scope":"session","limit":n});
+            assert_eq!(
+                event_page_limit(&request, MAX_EVENT_TURNS).unwrap(),
+                Some(n)
+            );
+        }
+        let too_many = serde_json::json!({"scope":"session","limit":401});
+        assert!(event_page_limit(&too_many, MAX_EVENT_TURNS).is_err());
+        let mut args = serde_json::json!({"scope":"session","limit":100});
+        assert_eq!(event_page_limit(&args, 100).unwrap(), Some(100));
+        assert!(event_page_limit(&args, 50).is_err());
+        args["limit"] = 101.into();
+        assert!(event_page_limit(&args, 100).is_err());
+        args["limit"] = 60.into();
+        args["offset"] = 1.into();
+        assert!(event_page_limit(&args, 100).is_err());
+        args["offset"] = 0.into();
+        args["scope"] = "both".into();
+        assert!(event_page_limit(&args, 100).is_err());
+        args["limit"] = 50.into();
+        assert_eq!(event_page_limit(&args, 100).unwrap(), None);
+    }
 
     #[cfg(feature = "subscription-fixture")]
     #[test]
@@ -17155,6 +17835,80 @@ mod tests {
         assert_eq!(store.typed_edges.lock().await.len(), 1);
     }
 
+    /// R-EMB: a document indexed with no embedder says so, chunk by chunk,
+    /// instead of reporting 0 computed / 0 failed like a store that embeds;
+    /// with one, every chunk is embedded and none is reported missing.
+    #[tokio::test]
+    async fn document_chunks_stored_without_an_embedder_are_reported() {
+        async fn index(session: &SessionState) -> (Value, MockStorage) {
+            let store = MockStorage::new();
+            let ctx = test_ctx();
+            let result = dispatch(
+                "tools/call",
+                serde_json::json!({
+                    "name": "ingest_entities",
+                    "arguments": {
+                        "tenant_id": ctx.tenant_id.to_string(),
+                        "session_id": Uuid::new_v4().to_string(),
+                        "entities": [{
+                            "id": Uuid::new_v4().to_string(),
+                            "name": "Doc",
+                            "entity_type": "document",
+                            "context": "# Parsers\n\nThe zqparserx keyword lives in this paragraph."
+                        }],
+                        "options": {"embed_missing": false}
+                    }
+                }),
+                &store,
+                &ctx,
+                session,
+            )
+            .await
+            .expect("ingest");
+            (unwrap_tool_result(result)["document_index"].clone(), store)
+        }
+        let unembedded = SessionState {
+            ollama_base_url: String::new(),
+            entity_types: vec!["document".into()],
+            ..SessionState::default()
+        };
+        let (report, store) = index(&unembedded).await;
+        let indexed = report["chunks_indexed"].as_u64().expect("chunks_indexed");
+        assert!(indexed > 0, "{report}");
+        assert_eq!(report["chunks_without_embedder"], indexed, "{report}");
+        assert_eq!(report["chunk_embeddings_computed"], 0, "{report}");
+        assert!(
+            store
+                .document_chunks
+                .lock()
+                .await
+                .iter()
+                .all(|c| c.chunk_embedding.is_none())
+        );
+
+        let embedded = SessionState {
+            embed_provider: "synthetic".into(),
+            embed_model: "synthetic-ci".into(),
+            embed_dimensions: 768,
+            entity_types: vec!["document".into()],
+            ..SessionState::default()
+        };
+        let (report, store) = index(&embedded).await;
+        assert_eq!(report["chunks_without_embedder"], 0, "{report}");
+        assert_eq!(
+            report["chunk_embeddings_computed"], report["chunks_indexed"],
+            "{report}"
+        );
+        assert!(
+            store
+                .document_chunks
+                .lock()
+                .await
+                .iter()
+                .all(|c| c.chunk_embedding.as_ref().is_some_and(|v| v.len() == 768))
+        );
+    }
+
     #[tokio::test]
     async fn ingest_entities_chains_conversation_turns() {
         // The Hermes harness ingests turns as entity_type="conversation_turn".
@@ -17269,6 +18023,273 @@ mod tests {
             "unexpected failure reason: {}",
             failed[0]
         );
+    }
+
+    /// A batch where some items were not stored must not read as success.
+    ///
+    /// `ingest_many` answered `isError: false` with the failures listed only
+    /// inside the body; every caller that checked the flag believed the whole
+    /// batch was stored.
+    #[tokio::test]
+    async fn ingest_many_with_an_unstored_item_answers_is_error_with_the_full_report() {
+        let store = MockStorage::new();
+        store
+            .silently_drop_entity_put_types
+            .lock()
+            .await
+            .push("section".into());
+        let ctx = test_ctx();
+        let session = SessionState {
+            ollama_base_url: String::new(),
+            entity_types: vec!["section".into(), "concept".into()],
+            ..SessionState::default()
+        };
+        let dropped = Uuid::parse_str("aaaaaaaa-0000-0000-0000-000000000002").unwrap();
+        let kept = Uuid::parse_str("aaaaaaaa-0000-0000-0000-000000000003").unwrap();
+        let response = dispatch(
+            "tools/call",
+            serde_json::json!({
+                "name": "ingest_many",
+                "arguments": {
+                    "tenant_id": ctx.tenant_id.to_string(),
+                    "session_id": Uuid::nil().to_string(),
+                    "entities": [
+                        {"id": dropped.to_string(), "name": "Lost", "entity_type": "section",
+                         "context": "This write is dropped by storage."},
+                        {"id": kept.to_string(), "name": "Kept", "entity_type": "concept",
+                         "context": "This write is stored."}
+                    ],
+                    "options": {"embed_missing": false, "on_conflict": "update"}
+                }
+            }),
+            &store,
+            &ctx,
+            &session,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            response["isError"], true,
+            "partial ingest read as success: {response}"
+        );
+        let structured = &response["structuredContent"];
+        assert_eq!(structured["is_error"], true, "{structured}");
+        assert_eq!(
+            structured["partial_failure"]["failed_items"], 1,
+            "{structured}"
+        );
+        // The report is kept whole, so a caller can resend exactly what failed.
+        assert_eq!(structured["entities"]["inserted"], 1, "{structured}");
+        assert_eq!(
+            structured["entities"]["failed"][0]["id"],
+            dropped.to_string()
+        );
+    }
+
+    /// A batch where everything was stored still answers success.
+    #[tokio::test]
+    async fn ingest_many_with_every_item_stored_is_not_an_error() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session = SessionState {
+            ollama_base_url: String::new(),
+            entity_types: vec!["concept".into()],
+            ..SessionState::default()
+        };
+        let response = dispatch(
+            "tools/call",
+            serde_json::json!({
+                "name": "ingest_many",
+                "arguments": {
+                    "tenant_id": ctx.tenant_id.to_string(),
+                    "session_id": Uuid::nil().to_string(),
+                    "entities": [{"id": "aaaaaaaa-0000-0000-0000-000000000004",
+                                  "name": "Kept", "entity_type": "concept",
+                                  "context": "This write is stored."}],
+                    "options": {"embed_missing": false}
+                }
+            }),
+            &store,
+            &ctx,
+            &session,
+        )
+        .await
+        .unwrap();
+        assert_ne!(response["isError"], true, "{response}");
+        assert!(
+            response["structuredContent"]
+                .get("partial_failure")
+                .is_none()
+        );
+    }
+
+    /// Resending a whole batch after a partial failure stores nothing twice.
+    ///
+    /// A partial batch now answers `isError`. A client that reacts by resending
+    /// the entire batch (older fmem, the hermes provider, an installed turn hook)
+    /// must not duplicate the items that were stored the first time: entities,
+    /// typed edges, document chunks and turn-chain edges are all keyed by ids the
+    /// request determines, so the resend overwrites rather than appends.
+    #[tokio::test]
+    async fn resending_a_partially_stored_batch_duplicates_nothing() {
+        let store = MockStorage::new();
+        store
+            .transient_entity_put_failures
+            .lock()
+            .await
+            .insert("document".into(), 1);
+        let ctx = test_ctx();
+        let session = SessionState {
+            ollama_base_url: String::new(),
+            entity_types: vec!["turn".into(), "document".into()],
+            ..SessionState::default()
+        };
+        let session_id = Uuid::parse_str("bbbbbbbb-0000-0000-0000-000000000001").unwrap();
+        let turn = |n: u8| format!("bbbbbbbb-0000-0000-0000-00000000001{n}");
+        let doc = "bbbbbbbb-0000-0000-0000-000000000020";
+        let batch = serde_json::json!({
+            "name": "ingest_many",
+            "arguments": {
+                "tenant_id": ctx.tenant_id.to_string(),
+                "session_id": session_id.to_string(),
+                "entities": [
+                    {"id": turn(1), "name": "t1", "entity_type": "turn", "context": "first turn"},
+                    {"id": doc, "name": "notes", "entity_type": "document",
+                     "context": "# Notes\n\nA paragraph that is indexed as a chunk.\n\n## More\n\nA second section."},
+                    {"id": turn(2), "name": "t2", "entity_type": "turn", "context": "second turn"},
+                    {"id": turn(3), "name": "t3", "entity_type": "turn", "context": "third turn"}
+                ],
+                "edges": [
+                    {"src_id": turn(1), "dst_id": doc, "edge_type": "references"}
+                ],
+                "options": {"embed_missing": false}
+            }
+        });
+
+        let first = dispatch("tools/call", batch.clone(), &store, &ctx, &session)
+            .await
+            .unwrap();
+        assert_eq!(first["isError"], true, "the document write failed: {first}");
+
+        let resent = dispatch("tools/call", batch, &store, &ctx, &session)
+            .await
+            .unwrap();
+        assert_ne!(
+            resent["isError"], true,
+            "the resend stored everything: {resent}"
+        );
+
+        let entities = store.entities.lock().await;
+        assert_eq!(entities.len(), 4, "one row per entity id: {entities:?}");
+        let mut ids: Vec<_> = entities.iter().map(|e| e.entity_id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 4);
+        drop(entities);
+
+        let typed = store.typed_edges.lock().await;
+        assert_eq!(
+            typed.iter().filter(|e| e.edge_type == "references").count(),
+            1,
+            "{typed:?}"
+        );
+        drop(typed);
+
+        let chunks = store.document_chunks.lock().await;
+        let mut chunk_ids: Vec<_> = chunks.iter().map(|c| c.chunk_id).collect();
+        assert!(
+            !chunk_ids.is_empty(),
+            "the document was chunked on the resend"
+        );
+        let before = chunk_ids.len();
+        chunk_ids.sort();
+        chunk_ids.dedup();
+        assert_eq!(chunk_ids.len(), before, "no chunk stored twice");
+        drop(chunks);
+
+        // Three turns inserted once: two links, each a next/previous pair.
+        let chain = store.temporal_edges.lock().await;
+        assert_eq!(chain.len(), 4, "{chain:?}");
+    }
+
+    /// A resent batch whose middle turn failed the first time keeps the chain
+    /// in conversation order.
+    ///
+    /// The first send stored t1 and t3 (t2 failed); the resend inserts t2 last.
+    /// Linked by insert time it went after t3, giving t1 -> t3 -> t2.
+    /// The turns' own `captured_at_ms` puts it between them.
+    #[tokio::test]
+    async fn a_resent_middle_turn_is_spliced_into_the_chain_in_order() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session = SessionState {
+            ollama_base_url: String::new(),
+            entity_types: vec!["turn".into()],
+            ..SessionState::default()
+        };
+        let session_id = Uuid::parse_str("cccccccc-0000-0000-0000-000000000001").unwrap();
+        let id =
+            |n: u8| Uuid::parse_str(&format!("cccccccc-0000-0000-0000-00000000001{n}")).unwrap();
+        let turn = |n: u8| {
+            serde_json::json!({
+                "id": id(n).to_string(), "name": format!("t{n}"), "entity_type": "turn",
+                "context": format!("turn {n}"),
+                "attrs": {"captured_at_ms": 1_700_000_000_000_i64 + i64::from(n) * 1000}
+            })
+        };
+        let send = |entities: Vec<Value>| {
+            serde_json::json!({
+                "name": "ingest_many",
+                "arguments": {
+                    "tenant_id": ctx.tenant_id.to_string(),
+                    "session_id": session_id.to_string(),
+                    "entities": entities,
+                    "options": {"embed_missing": false}
+                }
+            })
+        };
+
+        // What the first send left behind when t2's write failed.
+        let first = dispatch(
+            "tools/call",
+            send(vec![turn(1), turn(3)]),
+            &store,
+            &ctx,
+            &session,
+        )
+        .await
+        .unwrap();
+        assert_ne!(first["isError"], true, "{first}");
+        let resent = dispatch(
+            "tools/call",
+            send(vec![turn(1), turn(2), turn(3)]),
+            &store,
+            &ctx,
+            &session,
+        )
+        .await
+        .unwrap();
+        assert_ne!(resent["isError"], true, "{resent}");
+
+        let chain = crate::turn_chain::walk_turn_chain_forward(&store, &ctx, session_id, id(1), 10)
+            .await
+            .unwrap();
+        let order: Vec<_> = chain.iter().map(|e| e.entity_name.clone()).collect();
+        assert_eq!(order, ["t1", "t2", "t3"], "chain out of conversation order");
+
+        // One neighbour per direction, as conversation.rs validates.
+        let edges = store.temporal_edges.lock().await;
+        for turn_id in [id(1), id(2), id(3)] {
+            for edge_type in ["next_turn", "previous_turn"] {
+                let n = edges
+                    .iter()
+                    .filter(|e| e.src_id == turn_id && e.edge_type == edge_type)
+                    .count();
+                assert!(n <= 1, "{turn_id} has {n} {edge_type} edges: {edges:?}");
+            }
+        }
+        assert_eq!(edges.len(), 4, "{edges:?}");
     }
 
     /// Ingest records WHERE an entity came from, so it can be tiered.
@@ -17933,6 +18954,362 @@ mod tests {
         assert_eq!(done["task"]["status"], "completed");
     }
 
+    // --- dedup scan avoidance: derived hook names must not pay for lookups ---
+    //
+    // RED as written: MockStorage has no cross-session dedup counter and no
+    // counting override for `entity_find_by_exact_name_any_session`, and
+    // `smart_ingest` issues that lookup for every named entity including the
+    // hook's derived `turn:`/`notify:` names — so the counter assertion fails
+    // on behaviour, not on a missing symbol.
+
+    // --- dedup scan avoidance step 2: the cross-session lookup must be a
+    // point read against the name index, never a tenant scan ---
+    //
+    // RED as written: MockStorage's entity_find_by_exact_name_any_session
+    // answers by scanning its entity vec (the mock's stand-in for the CQL
+    // layer's ALLOW FILTERING scan), and ignores force_entity_list_all_error
+    // — so with the scan path broken the lookup still answers, and the
+    // index-backed assertion below cannot distinguish "answered from the
+    // index" from "answered by the scan it must not run".
+
+    #[tokio::test]
+    async fn any_session_dedup_answers_without_the_scan_path() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        // The row lives in another session; the lookup must find it through
+        // the (tenant, name, type) key alone.
+        let other_session = Uuid::new_v4();
+        let row = test_entity(&ctx, other_session, "x1", "concept", serde_json::json!({}));
+        store.entity_put(&ctx, &row).await.unwrap();
+
+        // Break the scan path the old implementation used. An index-backed
+        // lookup must not care.
+        *store.force_entity_list_all_error.lock().await = Some("tenant-wide scan is down".into());
+
+        let found = store
+            .entity_find_by_exact_name_any_session(&ctx, &row.entity_name, &row.entity_type)
+            .await
+            .expect("the index-backed lookup must answer without the scan path");
+        let found = found.expect("the cross-session row must be found by name");
+        assert_eq!(found.entity_id, row.entity_id);
+        assert_eq!(found.session_id, other_session);
+    }
+
+    #[tokio::test]
+    async fn derived_turn_names_skip_dedup_lookups() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session = SessionState::default();
+        let sid = Uuid::new_v4();
+
+        // Each body shares no word with the other: the word-overlap gate
+        // below the dedup must see novel content, so the verdict under test
+        // is the dedup lookup. (Two bodies built from one template shared
+        // most words and were Skipped as redundant.)
+        let bodies = [
+            "compaction scheduler leader election raft heartbeat timeout tuning",
+            "tidal buoy telemetry coastal erosion survey grant paperwork",
+        ];
+        for (turn_id, body) in [
+            (format!("{sid}:1"), bodies[0]),
+            (format!("{sid}:2"), bodies[1]),
+        ] {
+            let result = dispatch(
+                "tools/call",
+                serde_json::json!({
+                    "name": "ingest",
+                    "arguments": {
+                        "session_id": sid.to_string(),
+                        // Each body must be dissimilar enough to the other
+                        // that the verdict under test is the dedup lookup,
+                        // not the similarity gate below it.
+                        "content": body,
+                        "entity_type": "conversation",
+                        "entity_name": format!("turn:{turn_id}"),
+                    }
+                }),
+                &store,
+                &ctx,
+                &session,
+            )
+            .await
+            .unwrap();
+            let action = unwrap_tool_result(result)["action"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                action == "Created" || action == "Superseded",
+                "a derived name must reach the create/supersede path, got {action}"
+            );
+        }
+
+        // The hook's names are unique by construction: no lookup can find a
+        // match worth its scan, so none may run.
+        let lookups = store
+            .dedup_any_session_lookups
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            lookups, 0,
+            "derived turn:/notify: names must not trigger the cross-session dedup scan"
+        );
+        let entities = store.entities.lock().await;
+        assert_eq!(entities.len(), 2, "both turns must still be stored");
+    }
+
+    #[tokio::test]
+    async fn derived_name_lookalikes_are_not_skipped() {
+        // Negative control: the fast path keys on the exact derived shapes.
+        // A name that merely starts with "turn" must still dedup, so the
+        // counter must move for these.
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session = SessionState::default();
+        let sid = Uuid::new_v4();
+
+        // Disjoint vocabularies, so no ingest is gated as similar to another.
+        for (name, content) in [
+            ("turnx:abc", "lighthouse keeper logbook fog signal"),
+            ("turn:", "sourdough starter hydration rye flour"),
+            ("notifyx:abc", "violin bow rosin horsehair tension"),
+            ("notify:", "glacier moraine crevasse ice core"),
+        ] {
+            let result = dispatch(
+                "tools/call",
+                serde_json::json!({
+                    "name": "ingest",
+                    "arguments": {
+                        "session_id": sid.to_string(),
+                        "content": content,
+                        "entity_type": "concept",
+                        "entity_name": name,
+                    }
+                }),
+                &store,
+                &ctx,
+                &session,
+            )
+            .await
+            .unwrap();
+            assert_eq!(unwrap_tool_result(result)["action"], "Created");
+        }
+
+        let lookups = store
+            .dedup_any_session_lookups
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            lookups > 0,
+            "lookalike names must still run the cross-session dedup lookup"
+        );
+    }
+
+    // --- name index review fixes (fix/086-name-index) ---
+
+    /// A rename leaves the old name behind in the index unless the write path
+    /// removes it, and the cross-session dedup then hands the renamed entity
+    /// to an ingest of the OLD name: that ingest overwrites "Bar" with a fact
+    /// about "Foo".
+    #[tokio::test]
+    async fn a_renamed_entity_is_not_found_by_its_old_name_across_sessions() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session = SessionState::default();
+        let (first_session, second_session) = (Uuid::new_v4(), Uuid::new_v4());
+
+        let created = ingest_named(
+            &store,
+            &ctx,
+            &session,
+            first_session,
+            "Foo",
+            "Foo is the build server in rack four.",
+        )
+        .await;
+        assert_eq!(created["action"], "Created");
+        let entity_id = created["entity_id"].as_str().unwrap().to_string();
+        // The row lives in the session the ingest resolved for its scope,
+        // which need not be the caller's; the rename addresses it there.
+        let stored_session = store
+            .entities
+            .lock()
+            .await
+            .iter()
+            .find(|e| e.entity_id.to_string() == entity_id)
+            .expect("the created entity")
+            .session_id;
+
+        let renamed = dispatch(
+            "tools/call",
+            serde_json::json!({
+                "name": "batch_update_entities",
+                "arguments": {
+                    "session_id": stored_session.to_string(),
+                    "entities": [{ "entity_id": entity_id, "entity_name": "Bar" }]
+                }
+            }),
+            &store,
+            &ctx,
+            &session,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unwrap_tool_result(renamed)["updated"], 1);
+
+        let again = ingest_named(
+            &store,
+            &ctx,
+            &session,
+            second_session,
+            "Foo",
+            "Foo is a cat that sleeps on the keyboard.",
+        )
+        .await;
+        assert_eq!(
+            again["action"], "Created",
+            "no entity is named Foo any more: the old-name index row must be gone"
+        );
+        let entities = store.entities.lock().await;
+        let bar = entities
+            .iter()
+            .find(|e| e.entity_id.to_string() == entity_id)
+            .expect("Bar still exists");
+        assert_eq!(bar.entity_name, "Bar");
+        assert_eq!(bar.context_snippet, "Foo is the build server in rack four.");
+    }
+
+    /// Two entities may share a name in one session (the
+    /// different-fact verdict creates exactly that). Deleting one must leave the other
+    /// findable: the index row is keyed down to the entity id.
+    #[tokio::test]
+    async fn deleting_one_of_two_same_name_entities_in_a_session_keeps_the_other() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let sid = Uuid::new_v4();
+        let mut first = test_entity(&ctx, sid, "x1", "concept", serde_json::json!({}));
+        first.entity_name = "Twin".into();
+        let mut second = test_entity(&ctx, sid, "x2", "concept", serde_json::json!({}));
+        second.entity_name = "Twin".into();
+        store.entity_put(&ctx, &first).await.unwrap();
+        store.entity_put(&ctx, &second).await.unwrap();
+        assert_eq!(
+            store.entity_name_index.lock().await.len(),
+            2,
+            "one index row per entity, not per (name, type, session)"
+        );
+
+        assert!(
+            store
+                .entity_delete(&ctx, sid, first.entity_id)
+                .await
+                .unwrap()
+        );
+        *store.force_entity_list_all_error.lock().await = Some("scan must not answer".into());
+        let found = store
+            .entity_find_by_exact_name_any_session(&ctx, "Twin", "concept")
+            .await
+            .unwrap()
+            .expect("the surviving twin is found through the index");
+        assert_eq!(found.entity_id, second.entity_id);
+    }
+
+    /// Once the backfill marker exists, a name the index cannot confirm does
+    /// not exist: the lookup answers without the tenant-wide scan.
+    #[tokio::test]
+    async fn after_the_backfill_an_unindexed_name_is_a_miss_without_the_scan() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        store
+            .name_index_backfilled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *store.force_entity_list_all_error.lock().await = Some("the scan must not run".into());
+        let found = store
+            .entity_find_by_exact_name_any_session(&ctx, "Nobody", "concept")
+            .await
+            .expect("a definite miss is an answer, not a scan error");
+        assert!(found.is_none());
+    }
+
+    fn decision_session(url: &str) -> SessionState {
+        let config = crate::models::ModelsConfig {
+            decision: crate::models::EndpointConfig {
+                base_url: url.into(),
+                model: "m".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        SessionState {
+            models: Arc::new(crate::models::Models::from_config(&config).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_combined_ranking_names_the_server_but_not_its_address() {
+        let url = crate::models::Stub::closed_port().await;
+        let config = crate::models::ModelsConfig {
+            reranker: crate::models::EndpointConfig {
+                base_url: url.clone(),
+                model: "m".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let models = crate::models::Models::from_config(&config).unwrap();
+        let reranker = models.reranker.unwrap();
+        let error = reranker.scores("q", &["d".into()]).await.unwrap_err();
+        assert!(error.to_string().contains(&url), "{error}");
+        assert_eq!(
+            ranking_failed(&error.into()).1,
+            "Combined ranking failed: the reranker server is unreachable"
+        );
+        let other = ranking_failed(&anyhow::anyhow!("row of another session"));
+        assert_eq!(other.1, "Combined ranking failed");
+    }
+
+    /// The fmem Stop hook waits on this ingest. A decision server that never
+    /// answers must not hold it past the budget.
+    #[tokio::test]
+    async fn a_silent_decision_server_fails_open_inside_the_stop_hook_budget() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let stub = crate::models::Stub::start(|_| crate::models::Answer::Hang).await;
+        let session = decision_session(&stub.url);
+        let sid = Uuid::new_v4();
+        ingest_named(&store, &ctx, &session, sid, "Slow", "first fact").await;
+
+        let started = std::time::Instant::now();
+        let second = ingest_named(&store, &ctx, &session, sid, "Slow", "second fact").await;
+        let waited = started.elapsed();
+        assert_eq!(second["action"], "Updated", "a late answer fails open");
+        assert_eq!(stub.seen().len(), 1, "the question was asked");
+        assert!(
+            waited < std::time::Duration::from_secs(4),
+            "the ingest waited {waited:?}; the budget is 2 s"
+        );
+    }
+
+    /// The question carries both texts; a long entity must not ship its whole
+    /// body to the decision server on every ingest.
+    #[tokio::test]
+    async fn the_same_fact_question_truncates_both_texts() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let stub = stub_same_fact(0.95).await;
+        let session = decision_session(&stub.url);
+        let sid = Uuid::new_v4();
+        let long = "lorem ipsum dolor ".repeat(6_000);
+        ingest_named(&store, &ctx, &session, sid, "Long", &long).await;
+        let second = ingest_named(&store, &ctx, &session, sid, "Long", &long).await;
+        assert_eq!(second["action"], "Updated");
+        let sizes: Vec<_> = stub.seen().iter().map(|r| r.bytes).collect();
+        assert!(!sizes.is_empty(), "the question was asked");
+        assert!(
+            sizes.iter().all(|&n| n < 20_000),
+            "request bodies were {sizes:?} bytes for two ~108 KB texts"
+        );
+    }
+
     #[tokio::test]
     async fn smart_ingest_creates_on_new_content() {
         let store = MockStorage::new();
@@ -17954,6 +19331,88 @@ mod tests {
         let result = unwrap_tool_result(result);
         assert_eq!(result["action"], "Created");
         assert!(result["entity_id"].is_string());
+    }
+
+    /// A decision server with one fixed same-fact probability.
+    async fn stub_same_fact(probability: f64) -> crate::models::Stub {
+        crate::models::Stub::json(serde_json::json!({
+            "answers": {"same_fact": {"type": "noul", "noul": probability}},
+        }))
+        .await
+    }
+
+    async fn ingest_named(
+        store: &MockStorage,
+        ctx: &TenantContext,
+        session: &SessionState,
+        sid: Uuid,
+        name: &str,
+        content: &str,
+    ) -> serde_json::Value {
+        let params = serde_json::json!({
+            "name": "ingest",
+            "arguments": {
+                "session_id": sid.to_string(),
+                "content": content,
+                "entity_type": "concept",
+                "entity_name": name,
+            }
+        });
+        unwrap_tool_result(
+            dispatch("tools/call", params, store, ctx, session)
+                .await
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_same_fact_yes_updates_the_entity() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let stub = stub_same_fact(0.95).await;
+        let session = decision_session(&stub.url);
+        let sid = Uuid::new_v4();
+        let name = "Fact Entity";
+        let first = "The compaction scheduler runs every 15 minutes on the leader node.";
+        let first = ingest_named(&store, &ctx, &session, sid, name, first).await;
+        assert_eq!(first["action"], "Created", "first ingest creates");
+        let second = "A different fact entirely about coastal erosion monitoring buoys.";
+        let second = ingest_named(&store, &ctx, &session, sid, name, second).await;
+        assert_eq!(second["action"], "Updated");
+        assert_eq!(stub.seen().len(), 1, "the question was asked once");
+        assert_eq!(stub.seen()[0].path, "/v1/systemone");
+    }
+
+    #[tokio::test]
+    async fn a_same_fact_no_creates_a_new_entity_instead_of_overwriting() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let stub = stub_same_fact(0.05).await;
+        let session = decision_session(&stub.url);
+        let sid = Uuid::new_v4();
+        let name = "Shared Name Entity";
+        let first = "First fact about distributed ledger checkpoints.";
+        let first = ingest_named(&store, &ctx, &session, sid, name, first).await;
+        assert_eq!(first["action"], "Created");
+        let second = "Second fact about tidal energy forecasts.";
+        let second = ingest_named(&store, &ctx, &session, sid, name, second).await;
+        assert_eq!(second["action"], "Created", "must not overwrite");
+        let entities = store.entities.lock().await;
+        let same = entities.iter().filter(|e| e.entity_name == name).count();
+        assert_eq!(same, 2, "both entities must coexist");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_decision_server_keeps_the_exact_name_update() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session = decision_session(&crate::models::Stub::closed_port().await);
+        let sid = Uuid::new_v4();
+        let name = "Fail Open Entity";
+        let first = ingest_named(&store, &ctx, &session, sid, name, "A stored fact.").await;
+        assert_eq!(first["action"], "Created");
+        let second = ingest_named(&store, &ctx, &session, sid, name, "A refreshed fact.").await;
+        assert_eq!(second["action"], "Updated");
     }
 
     #[tokio::test]
@@ -19276,6 +20735,53 @@ mod tests {
         }
     }
 
+    /// A search that ran on the unscored full-text fallback (engine without
+    /// `fts_score`) says so in `retrieval_notes`; one on a capable engine does
+    /// not. The fallback still returns the real match, not the entity scan.
+    #[tokio::test(start_paused = true)]
+    async fn missing_fts_score_is_disclosed_in_retrieval_notes() {
+        let store = MockStorage::new();
+        store
+            .content_fts_indexed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let ctx = test_ctx();
+        let probe = put_content_probe(&store, &ctx).await;
+        let session = embeddings_off_session();
+
+        let (_, capable) = timed_search(&store, &ctx, &session).await;
+        assert!(
+            !retrieval_notes(&capable)
+                .iter()
+                .any(|n| n.contains(crate::fts_score_support::FTS_SCORE_MISSING_NOTE)),
+            "a capable engine must not be reported degraded: {capable:#}"
+        );
+
+        store
+            .fts_score_missing
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (_, degraded) = timed_search(&store, &ctx, &session).await;
+        let notes = retrieval_notes(&degraded);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(crate::fts_score_support::FTS_SCORE_MISSING_NOTE)),
+            "the unscored fallback must be named in retrieval_notes: {notes:?}"
+        );
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n.contains(CONTENT_INDEX_DEGRADED_NOTE)),
+            "the fallback is not the entity-store scan: {notes:?}"
+        );
+        let results = degraded["results"].as_array().cloned().unwrap_or_default();
+        assert!(
+            results
+                .iter()
+                .any(|r| r["id"].as_str() == Some(&probe.to_string())),
+            "the fallback search must still find the stored text: {degraded:#}"
+        );
+    }
+
     /// The skip is bounded: once the cooldown has passed the leg is probed
     /// again, and a leg that answers is used and stops being reported.
     #[tokio::test(start_paused = true)]
@@ -19482,6 +20988,91 @@ mod tests {
         assert_eq!(error.0, INVALID_PARAMS);
         assert!(error.1.contains("must have 3 dimensions"));
         assert!(error.1.contains("got 2"));
+    }
+
+    #[tokio::test]
+    async fn ontology_multihop_uses_a_bridge_and_respects_scope_and_opt_out() {
+        let store = MockStorage::default();
+        let ctx = test_ctx();
+        let mut session = SessionState {
+            embed_dimensions: 3,
+            ontology_retrieval: true,
+            ..Default::default()
+        };
+        // Isolate the ontology opt-in from the general reranker.
+        session.judge_config.lock().await.enabled = false;
+        let sid = Uuid::new_v4();
+        let profile = serde_json::from_value(
+            serde_json::json!({"forms":{"feeds":["feed"],"routes":["route"]}}),
+        )
+        .unwrap();
+        let mut entries = vec![];
+        for text in [
+            "Aster routes Cedar.",
+            r#"{"@id":"Aster","route":"Cedar"}"#,
+            "Cedar feeds Delta.",
+            r#"{"@id":"Cedar","feed":"Delta"}"#,
+        ] {
+            entries.push(crate::types::EntityEntry {
+                tenant_id: ctx.tenant_id,
+                entity_id: Uuid::new_v4(),
+                session_id: sid,
+                context_snippet: text.into(),
+                entity_type: "document".into(),
+                ..Default::default()
+            });
+        }
+        // Mock ANN returns the first k entries regardless of the query.
+        // Keep the proof outside its fanout so this actually tests the join.
+        store
+            .entities
+            .lock()
+            .await
+            .extend((0..30).map(|i| crate::types::EntityEntry {
+                tenant_id: ctx.tenant_id,
+                session_id: sid,
+                entity_id: Uuid::new_v4(),
+                entity_type: "document".into(),
+                context_snippet: format!("Unrelated {i}"),
+                ..Default::default()
+            }));
+        store.entities.lock().await.extend(entries.iter().cloned());
+        assert_eq!(
+            crate::ontology_reasoning::publish(&store, &ctx, sid, Some(&profile), &entries)
+                .await
+                .unwrap(),
+            2
+        );
+        // This stub speaks the ingest protocol. Its answers must never
+        // be interpreted as query relevance probabilities.
+        let stub = stub_same_fact(0.95).await;
+        session.models = decision_session(&stub.url).models;
+        for (scope, disabled, expected) in [
+            ("session", false, true),
+            ("global", false, false),
+            ("session", true, false),
+        ] {
+            let mut args = serde_json::json!({"session_id":sid,"scope":scope,"query":"Aster","limit":10,"embedding":[0.1,0.2,0.3]});
+            if disabled {
+                args["entity_multihop"] = false.into();
+            }
+            let params = serde_json::json!({"name":"hybrid_search","arguments":args});
+            let r = unwrap_tool_result(
+                dispatch("tools/call", params, &store, &ctx, &session)
+                    .await
+                    .unwrap(),
+            );
+            let rows = r["results"].as_array().unwrap();
+            assert!(rows.len() <= 10);
+            assert_eq!(
+                rows.iter()
+                    .any(|r| r["source"] == "ontology_multihop" && r.to_string().contains("Delta")),
+                expected,
+                "{r}"
+            );
+        }
+
+        assert!(stub.seen().is_empty());
     }
 
     #[tokio::test]
@@ -20564,6 +22155,28 @@ mod tests {
             result["_hint"].as_str().unwrap().contains("`search`"),
             "expected _hint suggesting another public search for broader recall"
         );
+    }
+
+    #[tokio::test]
+    async fn nap_route_metadata_survives_grounded_dispatch() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session = embeddings_off_session();
+        let sid = Uuid::new_v4();
+        for (mode, hops) in [("system1", 1), ("system2", 2)] {
+            let args = serde_json::json!({"name":"hybrid_search","arguments":{
+                "session_id":sid,"scope":"session","grounded":true,
+                "query":"Would a musician enjoy this?","retrieval_mode":mode,
+                "grounded_adaptive":true,"rerank":false,"query_decomposition":"none"}});
+            let packet = unwrap_tool_result(
+                dispatch("tools/call", args, &store, &ctx, &session)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(packet["routing"]["selected"], mode, "{packet}");
+            assert_eq!(packet["plan"]["hops"], hops);
+            assert_eq!(packet["routing"]["bounded_inference"], mode == "system2");
+        }
     }
 
     #[tokio::test]
@@ -21783,6 +23396,49 @@ mod tests {
         assert_eq!(result["entity_count"], 3, "a taken count is still a number");
     }
 
+    #[tokio::test]
+    async fn get_stats_keeps_derived_and_temporal_facts_independent() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session = SessionState::default();
+        *store.force_derived_count_error.lock().await = Some("read timeout".into());
+        let failed = tenant_stats(&store, &ctx, &session).await;
+        assert_eq!(
+            failed.get("derived_fact_count"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(failed["temporal_fact_count"], 0);
+        assert_eq!(failed["counts_complete"], false);
+        *store.force_derived_count_error.lock().await = None;
+        let recovered = tenant_stats(&store, &ctx, &session).await;
+        assert_eq!(recovered["derived_fact_count"], 0);
+        assert_eq!(recovered["counts_complete"], true);
+    }
+
+    #[tokio::test]
+    async fn get_stats_distinguishes_temporal_timeout_from_confirmed_zero() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session = SessionState::default();
+        *store.force_temporal_count_error.lock().await = Some("read timeout".into());
+        let failed = tenant_stats(&store, &ctx, &session).await;
+        assert_eq!(
+            failed.get("temporal_fact_count"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(failed["counts_complete"], false);
+        assert!(
+            failed["temporal_fact_count_status"]
+                .as_str()
+                .unwrap()
+                .contains("read timeout")
+        );
+        *store.force_temporal_count_error.lock().await = None;
+        let recovered = tenant_stats(&store, &ctx, &session).await;
+        assert_eq!(recovered["temporal_fact_count"], 0);
+        assert_eq!(recovered["counts_complete"], true);
+    }
+
     /// The tenant edge count scans whole tables, so it is served from the
     /// cache between calls, with its age.
     #[tokio::test]
@@ -22391,6 +24047,7 @@ mod tests {
         {
             let mut config = session.judge_config.lock().await;
             config.enabled = false;
+            config.provider = "ollama".into();
             config.base_url.clear();
         }
         let candidate = |id| {
@@ -22445,6 +24102,7 @@ mod tests {
         {
             let mut judge = session.judge_config.lock().await;
             judge.enabled = true;
+            judge.provider = "ollama".into();
             judge.base_url = String::new(); // unreachable judge -> rerank errors -> skip
         }
         let sid = Uuid::new_v4();
@@ -22582,6 +24240,46 @@ mod tests {
         assert!(content.contains("tool result: FMT_NOW_CLEAN"));
         assert!(!content.contains("parentUuid"));
         assert!(!content.contains("user[0]"));
+    }
+
+    #[tokio::test]
+    async fn query_variants_overlap_with_bounded_fanout_and_stable_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let jobs = (0..8)
+            .map(|i| {
+                let (active, peak) = (&active, &peak);
+                async move {
+                    peak.fetch_max(active.fetch_add(1, SeqCst) + 1, SeqCst);
+                    tokio::task::yield_now().await;
+                    if i == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    active.fetch_sub(1, SeqCst);
+                    Ok::<_, ()>(i)
+                }
+            })
+            .collect();
+        assert_eq!(
+            ordered_variant_searches(jobs).await.unwrap(),
+            (0..8).collect::<Vec<_>>()
+        );
+        assert_eq!(peak.load(SeqCst), VARIANT_CONCURRENCY);
+        assert!(peak.load(SeqCst) > 1);
+    }
+
+    #[tokio::test]
+    async fn query_variants_preserve_first_error_in_input_order() {
+        let jobs = (0..3)
+            .map(|i| async move {
+                if i == 0 {
+                    tokio::task::yield_now().await;
+                }
+                Err::<(), _>(i)
+            })
+            .collect();
+        assert_eq!(ordered_variant_searches(jobs).await, Err(0));
     }
 
     #[test]

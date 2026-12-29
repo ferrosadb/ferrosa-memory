@@ -19,6 +19,9 @@
 //!
 //! Shared library for the Ferrosa Memory MCP system.
 
+// The `search` tool schema is one `json!` literal deeper than the default 128.
+#![recursion_limit = "256"]
+
 pub mod artifact;
 pub mod audit;
 pub mod auth;
@@ -44,21 +47,28 @@ pub mod datalog;
 pub mod datalog_filter_expr;
 pub mod debug_stop;
 pub mod dedup;
+pub mod derived_copies;
 pub mod discovery;
 pub mod dispatch;
 pub mod doctor_bundle;
 pub mod document_chunking;
 pub mod dream;
+pub mod dream_embedding;
+pub mod dream_pipeline;
 pub mod edge_count_cache;
 pub mod embedding;
 pub mod enhanced_security;
 pub mod enrich;
 pub mod entity;
+pub mod entity_extraction;
+pub mod entity_multihop;
+pub mod entity_name_index;
 pub mod expert_system;
 pub mod feedback;
 pub mod fold;
 pub mod folder_monitor;
 pub mod forget;
+pub mod fts_score_support;
 pub mod fulltext_guard;
 pub mod graph;
 pub mod graph_write;
@@ -68,6 +78,7 @@ pub mod importance;
 pub mod intention;
 pub mod item_locator;
 pub mod knowledge;
+pub mod knowledge_lifecycle;
 pub mod legacy_sessions;
 pub mod local_tenant;
 pub mod mcp_cli;
@@ -76,10 +87,13 @@ pub mod metrics;
 pub mod migration;
 pub mod migration_backfill;
 pub mod migration_backfill_cql;
+pub mod models;
 pub mod ner;
 pub mod ner_proposal;
 pub mod node_auth;
 pub mod ontology;
+pub mod ontology_discovery;
+pub mod ontology_reasoning;
 pub mod pagerank;
 pub mod plan;
 pub mod poll_backoff;
@@ -95,6 +109,7 @@ pub mod repair;
 pub mod router;
 pub mod rule_palette;
 pub mod rules_view;
+pub mod same_fact;
 pub mod scope;
 pub mod scope_move;
 pub mod search_fanout;
@@ -105,6 +120,7 @@ mod security_tests;
 pub mod session;
 pub mod session_scan;
 pub mod session_task;
+pub mod settings;
 pub mod shared_copies;
 pub mod sharing;
 pub mod skill;

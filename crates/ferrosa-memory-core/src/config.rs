@@ -64,6 +64,12 @@ pub struct Config {
     pub consolidation: ConsolidationConfig,
     #[serde(default)]
     pub monitor: MonitorConfig,
+    /// The model servers Dream and search call over HTTP.
+    #[serde(default)]
+    pub models: crate::models::ModelsConfig,
+    /// Durable Dream pipeline. Off by default.
+    #[serde(default)]
+    pub dream: DreamConfig,
 }
 
 /// Folders kept in memory ([`crate::folder_monitor`]). Which ones is not a
@@ -475,6 +481,12 @@ pub struct SearchConfig {
     /// See `[search.fusion]` in the example config for the full key list.
     #[serde(default)]
     pub fusion: FusionTuningConfig,
+    /// Settings read once at startup, written in the same section.
+    #[serde(flatten)]
+    pub options: crate::settings::SearchOptions,
+    /// Keys of the section that name no setting. The server logs them.
+    #[serde(flatten, skip_serializing)]
+    pub unknown: std::collections::BTreeMap<String, toml::Value>,
 }
 
 impl Default for SearchConfig {
@@ -487,6 +499,8 @@ impl Default for SearchConfig {
             rerank_min_score_coverage: default_rerank_min_score_coverage(),
             rerank_batch_size: default_rerank_batch_size(),
             fusion: FusionTuningConfig::default(),
+            options: crate::settings::SearchOptions::default(),
+            unknown: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -905,6 +919,62 @@ impl Default for MemoryConfig {
     }
 }
 
+/// Durable dream pipeline: long-running decomposition, resolution, temporal
+/// and spatial materialization, relationship creation, and index building.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DreamConfig {
+    /// Split the local extraction prefix from idle-time enrichment.
+    #[serde(default = "default_true")]
+    pub nap_enabled: bool,
+    /// Build private topic and speaker indexes for source-backed deep recall.
+    #[serde(default = "default_true")]
+    pub synthesis: bool,
+    /// How long the server must be idle before the phases after extraction run.
+    #[serde(default = "default_dream_idle_seconds")]
+    pub idle_seconds: u64,
+    /// Run the durable dream pipeline instead of the per-request
+    /// consolidation worker. Off by default: it reads every stored session
+    /// and sends source text to the servers configured in `[models]` and
+    /// `[embeddings]`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// How often the worker looks for queued sessions.
+    #[serde(default = "default_dream_poll_seconds")]
+    pub poll_seconds: u64,
+    /// How long a session stays claimed by a worker that stopped renewing it.
+    #[serde(default = "default_dream_lease_seconds")]
+    pub lease_seconds: u64,
+    /// Optional JSON ontology manifest for extraction phases.
+    #[serde(default)]
+    pub ontology_path: String,
+}
+
+fn default_dream_idle_seconds() -> u64 {
+    8
+}
+
+fn default_dream_poll_seconds() -> u64 {
+    60
+}
+fn default_dream_lease_seconds() -> u64 {
+    300
+}
+
+impl Default for DreamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_seconds: default_dream_poll_seconds(),
+            lease_seconds: default_dream_lease_seconds(),
+            nap_enabled: true,
+            synthesis: true,
+            idle_seconds: default_dream_idle_seconds(),
+            ontology_path: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbeddingConfig {
     /// Explicit private file containing the caller's local bearer token.
@@ -941,6 +1011,11 @@ pub struct EmbeddingConfig {
     /// chunking prevents retry loops from turning a too-large text into CPU burn.
     #[serde(default = "default_embedding_max_input_chars")]
     pub max_input_chars: usize,
+    /// The model is trained to be cut short: ask the server for `dimensions`,
+    /// and cut and renormalise a longer reply. Without it a reply of another
+    /// length is an error.
+    #[serde(default)]
+    pub truncate_dimensions: bool,
     #[serde(default = "default_ner_model")]
     pub ner_model: String,
     /// Prefix prepended to text being STORED, before embedding.
@@ -966,6 +1041,16 @@ pub struct EmbeddingConfig {
 }
 
 impl EmbeddingConfig {
+    /// Whether the operator turned embedding off: an empty provider, or
+    /// `disabled` / `none`, the same rule the MCP ingest path applies to a
+    /// session's provider.
+    pub fn is_disabled(&self) -> bool {
+        let provider = self.provider.trim();
+        provider.is_empty()
+            || provider.eq_ignore_ascii_case("disabled")
+            || provider.eq_ignore_ascii_case("none")
+    }
+
     /// The embedding endpoint to call, whichever setting supplied it.
     ///
     /// `base_url` is the general setting; `ollama_base_url` predates
@@ -993,6 +1078,7 @@ impl Default for EmbeddingConfig {
             model: default_embed_model(),
             dimensions: default_dimensions(),
             max_input_chars: default_embedding_max_input_chars(),
+            truncate_dimensions: false,
             ner_model: default_ner_model(),
             // Empty by default: a model that wants no prefix (gte, bge-m3) is
             // unaffected, and one that does (nomic, e5) is configured for.
@@ -2178,6 +2264,32 @@ mod tests {
         }
     }
 
+    /// `fmem tune` rewrites the whole section, so it must write back the
+    /// startup settings it cannot change.
+    #[test]
+    fn saving_tuned_settings_keeps_the_startup_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let text = "[ferrosa]\ncontact_points = [\"h:9042\"]\n\n[search]\nskill_limit = 3\n\
+            wordnet_dir = \"/data/wordnet\"\nkeep_snapshot = true\n\
+            turn_features = [\"events\", \"bridge\"]\nsource_dates = false\n\n\
+            [search.fusion]\nworkspace_weight = 2.0\n";
+        std::fs::write(&path, text).unwrap();
+        let before = parse_config(text).unwrap();
+        write_managed_config_block(
+            &path,
+            &before.judge,
+            &before.search,
+            &before.retrieval,
+            &before.forget,
+        )
+        .unwrap();
+        let after = parse_config(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after.search.options.keep_snapshot);
+        assert_eq!(after.search.fusion.workspace_weight, Some(2.0));
+        assert_eq!(after.search, before.search);
+    }
+
     #[test]
     fn parse_minimal_config() {
         let toml = r#"
@@ -3064,5 +3176,59 @@ reuse_factor = 1.5
         assert_eq!(config.promotion.size_budget_rows, 50000);
         assert_eq!(config.promotion.window_days, 14);
         assert!((config.promotion.reuse_factor - 1.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn dream_is_off_until_enabled() {
+        let base = "[ferrosa]\ncontact_points = ['localhost:9042']\n";
+        assert!(!DreamConfig::default().enabled);
+        let enabled = |section: &str| {
+            parse_config(&format!("{base}{section}"))
+                .unwrap()
+                .dream
+                .enabled
+        };
+        assert!(!enabled(""));
+        assert!(!enabled("[dream]"));
+        assert!(!enabled("[dream]\npoll_seconds = 30"));
+        assert!(enabled("[dream]\nenabled = true"));
+        assert!(!enabled("[dream]\nenabled = false"));
+    }
+
+    #[test]
+    fn dream_release_defaults_and_existing_overrides() {
+        let base = "[ferrosa]\ncontact_points = ['localhost:9042']\n";
+        for section in ["", "[dream]", "[dream]\npoll_seconds = 30"] {
+            let cfg = parse_config(&format!("{base}{section}")).unwrap().dream;
+            assert!(cfg.nap_enabled && cfg.synthesis);
+            assert_eq!(cfg.idle_seconds, 8);
+            assert_eq!(
+                cfg.poll_seconds,
+                if section.contains("poll_seconds") {
+                    30
+                } else {
+                    60
+                }
+            );
+        }
+        let cfg = parse_config(&format!(
+            "{base}[dream]\nnap_enabled=false\nsynthesis=false\nidle_seconds=90"
+        ))
+        .unwrap()
+        .dream;
+        assert!(!cfg.nap_enabled && !cfg.synthesis);
+        assert_eq!(cfg.idle_seconds, 90);
+    }
+
+    #[test]
+    fn model_servers_are_off_by_default_and_reject_unknown_keys() {
+        let base = "[ferrosa]\ncontact_points = ['localhost:9042']\n";
+        let models =
+            |section: &str| parse_config(&format!("{base}{section}")).map(|config| config.models);
+        assert_eq!(models("").unwrap(), crate::models::ModelsConfig::default());
+        let section = "[models.reader]\nbase_url = 'https://m.example'\nmodel = 'm'\n";
+        assert_eq!(models(section).unwrap().reader.model, "m");
+        assert!(models("[models.reader]\nurl = 'https://m.example'\n").is_err());
+        assert!(models("[models.vision]\nmodel = 'm'\n").is_err());
     }
 }
