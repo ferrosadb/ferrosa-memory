@@ -255,8 +255,10 @@ curl -s http://127.0.0.1:8793/v1/rerank -H 'content-type: application/json' -d '
   {"status":"ready","model":"qrranker","backend":"metal","revision":"sha256:2a3ac26b8bc75eac-bcaf871750830078"}
   ```
 - **Connections.** At most 64 more than `--queue` may be open. A further one is
-  closed without an answer. The log says when that starts and when it is over. A
-  connection is also closed after 10 s without a complete request header.
+  closed without an answer. The log says when that starts and when it is over.
+  Each one carries one request. A caller has 10 s for the header, 10 s for the
+  body and 30 s to receive the reply. This does not keep out a caller that opens
+  new connections all the time.
 - **Names.** Without `--token-file` a request has to be addressed to `localhost`
   or `127.0.0.1`. Any other `Host` is a 403, so that a web page cannot reach the
   server under a name of its own.

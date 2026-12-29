@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use support::{Running, refused};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 const TOKEN: &str = "0123456789abcdef";
 
@@ -62,18 +63,42 @@ async fn a_token_is_needed_for_answers_and_not_for_health() {
         .bearer_auth(TOKEN)
         .header("host", "models.example");
     assert_eq!(right.send().await.unwrap().status(), 200);
+    let health = server.client.get(server.path("/healthz"));
+    let health = health.header("host", "models.example").send().await;
+    assert_eq!(health.unwrap().status(), 200);
     server.stop().await.unwrap();
 }
 
 /// Send these bytes and no more, and return all of the reply.
 async fn raw(server: &Running, bytes: &str) -> String {
     let address = server.url.strip_prefix("http://").unwrap();
-    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(bytes.as_bytes()).await.unwrap();
     stream.shutdown().await.unwrap();
     let mut reply = String::new();
     stream.read_to_string(&mut reply).await.unwrap();
     reply
+}
+
+#[tokio::test]
+async fn callers_that_never_read_leave_room_for_others() {
+    let file = token_file();
+    let server = Running::ready(1, Some(file.path())).await;
+    let address = server.url.strip_prefix("http://").unwrap();
+    let questions = "GET /healthz HTTP/1.1\r\n\r\n".repeat(20);
+    let mut deaf = Vec::new();
+    // More than may be open at once.
+    for _ in 0..70 {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(questions.as_bytes()).await.unwrap();
+        stream.readable().await.unwrap(); // It has an answer, and leaves it there.
+        deaf.push(stream);
+    }
+    // Not the client of the server, which could have a connection already.
+    let request = reqwest::Client::new().post(server.path("/v1/fake"));
+    let request = request.bearer_auth(TOKEN).json(&json!({"text": "hello"}));
+    assert_eq!(request.send().await.unwrap().status(), 200);
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -96,6 +121,9 @@ async fn malformed_and_oversized_requests_never_reach_the_model() {
         .post(json!({"text": "x"}))
         .header("host", "a.example");
     refused(renamed.send().await.unwrap(), 403, "host_not_allowed").await;
+    let health = server.client.get(server.path("/healthz"));
+    let renamed = health.header("host", "a.example").send().await.unwrap();
+    refused(renamed, 403, "host_not_allowed").await;
     let head = "POST /v1/fake HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
         content-type: application/json\r\n";
     for (rest, status) in [
@@ -209,4 +237,22 @@ async fn stopping_finishes_the_running_request_and_refuses_the_waiting_one() {
     assert_eq!(running.await.unwrap().status(), 200);
     refused(waiting.await.unwrap(), 503, "stopping").await;
     server.server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_body() {
+    let server = Running::ready(1, None).await;
+    let address = server.url.strip_prefix("http://").unwrap();
+    let mut half = TcpStream::connect(address).await.unwrap();
+    // The server says "continue" when it waits for the body.
+    let head = "POST /v1/fake HTTP/1.1\r\nhost: localhost\r\nexpect: 100-continue\r\n\
+        content-type: application/json\r\ncontent-length: 9\r\n\r\n";
+    half.write_all(head.as_bytes()).await.unwrap();
+    let mut go_on = [0; 25];
+    half.read_exact(&mut go_on).await.unwrap();
+    assert_eq!(&go_on, b"HTTP/1.1 100 Continue\r\n\r\n");
+    server.stop().await.unwrap();
+    let mut reply = String::new();
+    half.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
 }
