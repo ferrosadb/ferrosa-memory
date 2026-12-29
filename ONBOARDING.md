@@ -695,6 +695,8 @@ model = "qwen2.5-coder:7b"
 timeout_seconds = 60
 ```
 
+After `fmem tune set` has saved settings, `[judge]`, `[search]`, `[retrieval]` and `[forget]` are in a block marked `ferrosa-memory managed` at the end of the config. Edit them there and nowhere else (a repeated table stops the server from starting), with the server stopped or restarted right after.
+
 Live judge reranking is on by default when the configured local or remote model endpoint is available. If the model is absent or cold, retrieval still succeeds with fused baseline ranking and reports the failure in rerank diagnostics; set `enabled = false` on hosts where live judge calls are not desired. Judge failures or no-decisions should be recorded as abstentions (`"-"`), while agent/user feedback should use `+1` and `-1` scores so the reranker can learn by workspace and retrieval channel.
 
 Useful eval commands:
