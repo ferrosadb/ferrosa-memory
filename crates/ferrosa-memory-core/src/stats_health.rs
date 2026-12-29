@@ -158,7 +158,7 @@ pub fn stats_hint(entity: &CountOutcome, edge: &CountOutcome, healthy: &str) -> 
                 .to_string()
         }
         (Some(_), Some(0)) => {
-            "Entities exist but no connections. Run run_consolidation to discover relationships."
+            "Entities exist but no connections. Use the consolidate tool to discover relationships."
                 .to_string()
         }
         _ => healthy.to_string(),
@@ -177,12 +177,12 @@ pub fn connectivity_hint(entity: &CountOutcome, edge: &CountOutcome) -> Option<&
     };
     if *entities > 0 && *edges == 0 {
         Some(
-            "Entities exist but no connections. Use create_edge to link related entities — \
+            "Entities exist but no connections. Use the edge tool to link related entities — \
              connected facts are knowledge, isolated facts are data.",
         )
     } else if *entities > 20 && *edges < 5 {
         Some(
-            "Many entities but few connections. Run run_consolidation to discover \
+            "Many entities but few connections. Use the consolidate tool to discover \
              CO_OCCURS relationships automatically.",
         )
     } else {
