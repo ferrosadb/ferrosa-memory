@@ -41,6 +41,7 @@ curl -fsSL https://ollama.com/install.sh | sh
 # end::ollama-linux[]
 
 # tag::ollama-pull[]
+curl -fs --retry 60 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:11434/api/tags
 ollama pull nomic-embed-text-v2-moe
 # end::ollama-pull[]
 
