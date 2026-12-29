@@ -58,8 +58,7 @@ CREATE TABLE IF NOT EXISTS agent_memory.knowledge_item (
 --
 -- Clustered ascending by version so the history reads in the order it happened
 -- and a range read gets a prefix. Not DESC: this engine accepts
--- CLUSTERING ORDER BY ... DESC and then ignores it (see 055 and
--- ../ferrosa/specs/bug-clustering-order-desc-ignored.md), so declaring a
+-- CLUSTERING ORDER BY ... DESC and then ignores it (see 055), so declaring a
 -- direction it will not honour would be a lie in the schema. Readers that want
 -- newest-first say ORDER BY at query time, which IS honoured.
 CREATE TABLE IF NOT EXISTS agent_memory.knowledge_version (

@@ -6,7 +6,7 @@
 -- on the journal. A crash mid-forget is recovered by re-running the sweep.
 --
 -- (Accord transactions are not used: the LWT->Accord path in Ferrosa is a stub
--- that does not persist mutations — see ../ferrosa/specs/bug-accord-lwt-acks-phantom-write.md.)
+-- that does not persist mutations.)
 
 CREATE TABLE IF NOT EXISTS agent_memory.forget_journal (
     tenant_id    uuid,

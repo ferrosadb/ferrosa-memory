@@ -1,8 +1,8 @@
--- Ferrosa Memory MCP Server — the Review inbox's order, as an index.
+-- Ferrosa Memory MCP Server — the claim review order, as an index.
 -- Run after 079_co_occurs_decay.cql.
 --
--- The Review inbox lists claims by priority descending, then newest first,
--- then id (specs/review-inbox D2, I5), and pages through them with a cursor.
+-- A review list shows claims by priority descending, then newest first,
+-- then id, and pages through them with a cursor.
 -- Neither table in 056 can serve that: knowledge_by_state is banded by
 -- priority and ordered by creation within a band, so two priorities in one
 -- band interleave by age; knowledge_by_expiry is ordered by expiry. Sorting a
@@ -14,7 +14,7 @@
 -- review_key is {inverted_priority:010}-{inverted_created_millis:013}-{id}:
 -- an ASCENDING read is the review order, and a cursor is one key. Inverted
 -- rather than declared DESC because this engine accepts CLUSTERING ORDER BY
--- DESC and ignores it (056; ../ferrosa/specs/bug-clustering-order-desc-ignored.md).
+-- DESC and ignores it (see 056).
 --
 -- expires_at rides on the row so a view can tell a lapsed claim from an open
 -- one without reading the item: expiry is derived at read time (I3), and

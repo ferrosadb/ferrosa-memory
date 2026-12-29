@@ -1,9 +1,8 @@
--- The acting user on audit rows (enterprise memory tenants, phase M2).
+-- The acting user on audit rows.
 --
--- A gateway request is authenticated as the gateway, but it acts for a user
--- named in a signed assertion. Every write it makes appends one audit_log row
--- carrying that user, their device, the actor kind and the assertion's jti and
--- issuer, so a compromised or buggy gateway leaves a signed trail.
+-- A service that writes on behalf of a user can name that user in a signed
+-- assertion. These columns hold the user, their device, the actor kind and the
+-- assertion's jti and issuer. The open-source build leaves them null.
 --
 -- Additive only: existing rows keep null actor columns, and tenant-principal
 -- and stdio writes go on writing exactly the columns they wrote before.

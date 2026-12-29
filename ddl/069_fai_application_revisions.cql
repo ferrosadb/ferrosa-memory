@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS agent_memory.application_revision_head (
     PRIMARY KEY ((tenant_id, application_id))
 );
 
--- Tenant-scoped application directory for discovery in the native app and fai.
+-- Tenant-scoped application directory for discovery.
 -- The revision tables partition by tenant AND application for revision reads;
 -- this separate table makes listing all applications a bounded tenant query.
 CREATE TABLE IF NOT EXISTS agent_memory.application_catalog_by_tenant (

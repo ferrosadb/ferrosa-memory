@@ -9,8 +9,6 @@
 -- to echo it into the daemon log. If the roles are missing, the
 -- GRANTs below fail loudly, which is the right outcome: memory must not
 -- create a superuser with a known password.
---
--- See specs/decisions/design-cql-role-auth-rollout.md Sprint B.
 
 -- Application grants — ferrosa_user can read everything in agent_memory
 -- but write only to application-owned tables. The graph-owned tables
@@ -111,9 +109,8 @@ GRANT MODIFY ON agent_memory.mem_profiles           TO ferrosa_user;
 GRANT MODIFY ON agent_memory.retrieval_traces       TO ferrosa_user;
 GRANT MODIFY ON agent_memory.foresight_facts        TO ferrosa_user;
 
--- Direct mobile control (migrations 051-052): server-owned cursor allocation,
--- replay log, and idempotent typed-command results. The gateway never reads
--- these tables; only the local Ferrosa Memory runtime does.
+-- Control tables (migrations 051-052): server-owned cursor allocation, replay
+-- log, and idempotent typed-command results.
 GRANT MODIFY ON agent_memory.mobile_control_cursor_state TO ferrosa_user;
 GRANT MODIFY ON agent_memory.mobile_control_events       TO ferrosa_user;
 GRANT MODIFY ON agent_memory.mobile_control_commands     TO ferrosa_user;
@@ -165,24 +162,20 @@ GRANT MODIFY ON agent_memory.artifact_tag      TO ferrosa_user;
 GRANT MODIFY ON agent_memory.artifact_reviewer TO ferrosa_user;
 GRANT MODIFY ON agent_memory.artifact_approval TO ferrosa_user;
 
--- Account-scoped launch blueprints (migration 067): the listener answers
--- blueprint_put on the serving path, so the runtime role must be able to
--- write the row. Without this an auth-enabled deployment fails on the first
--- blueprint the operator saves rather than at migration time.
+-- Account-scoped launch blueprints (migration 067). The open-source build does
+-- not write them. The grant stays so that existing databases do not change.
 GRANT MODIFY ON agent_memory.account_blueprints TO ferrosa_user;
 
--- FAI application revisions (migration 069): CqlStorage writes the revision,
--- the head pointer and the tenant catalog on the serving path, so the runtime
--- role must be able to write all three. Without these an auth-enabled
--- deployment fails on the first application revision it persists.
+-- Application revisions (migration 069): the revision, the head pointer and the
+-- tenant catalog. The open-source build does not write them. The grants stay so
+-- that existing databases do not change.
 GRANT MODIFY ON agent_memory.entity_proposals               TO ferrosa_user;
 GRANT MODIFY ON agent_memory.application_revision_by_id    TO ferrosa_user;
 GRANT MODIFY ON agent_memory.application_revision_head     TO ferrosa_user;
 GRANT MODIFY ON agent_memory.application_catalog_by_tenant TO ferrosa_user;
 
 -- Tenant registry (migration 073): every replica adopts its auth-file tenants
--- into the registry at startup, and the gateway registers new tenants through
--- POST /admin/tenants, both as the runtime role. Without these grants adoption
+-- into the registry at startup as the runtime role. Without these grants adoption
 -- fails on an auth-enabled deployment and no registered tenant gets a worker.
 GRANT MODIFY ON agent_memory.tenant_registry          TO ferrosa_user;
 GRANT MODIFY ON agent_memory.tenant_registry_adoption TO ferrosa_user;

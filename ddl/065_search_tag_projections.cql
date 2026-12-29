@@ -1,4 +1,4 @@
--- Indexed exact-tag projections for the listener's cross-bucket search.
+-- Indexed exact-tag projections for cross-bucket search.
 --
 -- Tags on entity_store are JSON text and artifact_tag is keyed by artifact,
 -- so neither can answer a tenant-wide tag lookup without a scan. These
