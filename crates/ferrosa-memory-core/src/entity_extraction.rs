@@ -220,13 +220,15 @@ impl NerEntityExtractor {
     }
 }
 
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    if needle.is_empty() {
-        return None;
-    }
-    haystack
-        .to_ascii_lowercase()
-        .find(&needle.to_ascii_lowercase())
+/// Whether `text` has `term` as whole words, in any letter case.
+fn mentions_term(text: &str, term: &str) -> bool {
+    let (text, term) = (text.to_ascii_lowercase(), term.to_ascii_lowercase());
+    !term.is_empty()
+        && text.match_indices(&term).any(|(start, found)| {
+            let before = text[..start].chars().next_back();
+            let after = text[start + found.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
 }
 
 pub(crate) fn parse_source_timestamp(value: &str) -> Option<jiff::Timestamp> {
@@ -323,15 +325,14 @@ impl EntityExtractor for NerEntityExtractor {
         }
         // Dictionary NER: ontology labels and declared synonyms catch concepts
         // that the capitalized-span pass cannot see (and stay within the
-        // ontology's vocabulary).
-        for term in &self.vocabulary {
+        // ontology's vocabulary). Only a class names a thing. The label of a
+        // relation or property is how a sentence says it: "is a", "sold".
+        for term in self.vocabulary.iter().filter(|term| term.kind == "class") {
             for label in std::iter::once(&term.label).chain(term.alt_labels.iter()) {
                 if label.trim().len() < 3 {
                     continue;
                 }
-                if find_ascii_case_insensitive(content, label).is_some()
-                    && seen.insert(label.to_ascii_lowercase())
-                {
+                if mentions_term(content, label) && seen.insert(label.to_ascii_lowercase()) {
                     candidates.push((label.clone(), term.id.clone()));
                 }
             }
@@ -1610,6 +1611,24 @@ mod tests {
                 .iter()
                 .any(|fact| fact.source_ids == vec!["s1:1".to_string()])
         );
+    }
+
+    /// The labels of relations are how a sentence says something, not things
+    /// it names, and a term is found as a word, not inside one.
+    #[tokio::test]
+    async fn plain_words_do_not_become_names() {
+        let mut extractor = NerEntityExtractor::from_declared_vocabulary().unwrap();
+        extractor.max_entities = 100;
+        let ontology = production_job().ontology;
+        for (text, names) in [
+            ("Quillon is a sailor. We sold our boat.", &["Quillon"][..]),
+            ("She documented the source of the title.", &[]),
+            ("I keep the document in Lisbon.", &["Lisbon", "Document"]),
+        ] {
+            let found = extractor.extract(text, &ontology).await.unwrap().entities;
+            let found: Vec<_> = found.iter().map(|entity| entity.name.as_str()).collect();
+            assert_eq!(found, names, "{text}");
+        }
     }
 
     #[tokio::test]
