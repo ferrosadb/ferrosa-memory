@@ -140,7 +140,7 @@ jobs:
       # nextest's default profile leaves out every needs_<requirement> module.
       - name: Tests (default profile)
         run: cargo nextest run --workspace --all-features --locked --no-fail-fast
-      # Real ICE, DTLS and SCTP over the runner's loopback interface.
+      # Real HTTP connections over the runner's loopback interface.
       - name: Tests (needs_loopback_net profile)
         run: cargo nextest run --workspace --all-features --locked --no-fail-fast --profile needs_loopback_net
 

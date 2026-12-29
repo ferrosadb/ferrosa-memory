@@ -29,7 +29,6 @@ coverage/
 
 # Local worktrees and scratch state (never part of a release)
 .wt-*/
-specs/.grill-state
 
 # Runtime state written by the memory MCP server into the checkout it is run
 # from. sessions.json and the artifact-upload markers are per-machine state,
