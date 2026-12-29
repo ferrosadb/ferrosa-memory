@@ -17,32 +17,25 @@
 //!
 //! ## Ordering semantics
 //!
-//! Turns are ordered by **wall-clock insertion order** (`created_at` on the
-//! `EntityEntry`).  The "most recent prior turn" is the turn with the largest
-//! `created_at` strictly less than the newly-inserted turn's `created_at`,
-//! across all turns in the same `(tenant_id, session_id)` partition.
+//! Turns are ordered by **their own order**: `captured_at_ms` in the entity's
+//! properties, which the turn hook stamps when the turn happens. A turn that
+//! carries none falls back to `created_at` (insert time), and the edge metadata
+//! says `order=created_at` so such a chain is identifiable.
 //!
-//! **Rationale**: `captured_at_ms` lives in the JSON `properties` blob and
-//! would require a full table scan plus client-side sort.  `created_at` is a
-//! first-class column that the storage layer already sorts on in
-//! `entity_list_matching`.  Because turns arrive in real time (the hook fires
-//! immediately after a turn completes), insertion order reliably reflects
-//! conversation order.  This is documented here rather than buried in code so
-//! that a future migration to `captured_at_ms` ordering has a clear decision
-//! record.
+//! Insert time used to be the only order. It misplaced a turn whenever turns
+//! were written out of order: when an `ingest_many` batch partially failed (it
+//! answers `isError`) and the client resent it, the middle turn
+//! that failed was inserted last and linked after the newest turn, giving
+//! t1 -> t3 -> t2.
 //!
 //! ## Out-of-order arrival
 //!
-//! Out-of-order turns (a later captured_at arriving before an earlier one)
-//! will link by insertion order, not captured time.  The resulting chain
-//! reflects the order in which the server saw the turns, not the strict
-//! wall-clock conversation order.  This is acceptable because:
-//!
-//! - Out-of-order arrival is rare (the hook fires synchronously per turn).
-//! - The `captured_at_ms` property is preserved on each entity for consumers
-//!   that need strict conversation ordering.
-//! - Corrupting the chain by re-linking would be worse than an occasional
-//!   inversion.
+//! A turn that arrives after a later one is spliced in: the predecessor's
+//! stale `next_turn` (and its mirror `previous_turn`) is deleted and the new
+//! turn is linked to both neighbours, so every turn keeps at most one
+//! neighbour per direction, which `conversation.rs` validates. Neighbours are
+//! looked for in a bounded page of the 50 most recently written turns of the
+//! session; a resend rewrites its stored turns, which puts them in that page.
 //!
 //! ## Idempotency
 //!
@@ -82,11 +75,33 @@ pub fn is_turn_type(entity_type: &str) -> bool {
     TURN_TYPES.contains(&entity_type)
 }
 
-/// Write `next_turn` / `previous_turn` temporal edges linking `new_turn` to
-/// the most recently inserted prior turn in the same session, if one exists.
+/// Where a turn sits in its conversation, and what that position came from.
 ///
-/// Returns `Ok(true)` if edges were written, `Ok(false)` if no prior turn
-/// was found (first turn in session).
+/// A turn that carries `captured_at_ms` (the turn hook stamps it when the turn
+/// happens) is placed by it. One that carries nothing is placed by insert time,
+/// the only order the server has for it; the edge metadata records which was
+/// used, so a chain built from insert time is visible as such.
+fn turn_order(entry: &EntityEntry) -> (jiff::Timestamp, &'static str) {
+    entry
+        .properties
+        .get("captured_at_ms")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map(|ts| (ts, "captured_at_ms"))
+        .unwrap_or((entry.created_at, "created_at"))
+}
+
+/// Link `new_turn` into its session's `next_turn` / `previous_turn` chain at
+/// the place its own order puts it.
+///
+/// The predecessor is the turn with the latest order strictly before the new
+/// turn; the successor is the one with the earliest order strictly after it.
+/// When the predecessor already pointed at a turn that belongs after the new
+/// one (a resent batch whose middle turn failed the first time), that link is
+/// removed and the new turn is spliced between them, so the chain keeps one
+/// neighbour per direction.
+///
+/// Returns the number of edges written; 0 for the first turn in a session.
 ///
 /// Errors are non-fatal from the caller's perspective: the caller logs them
 /// but does not fail the ingest.
@@ -95,80 +110,106 @@ pub async fn link_turn_to_predecessor<S: Storage + ?Sized>(
     ctx: &TenantContext,
     session_id: Uuid,
     new_turn: &EntityEntry,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<usize> {
     debug_assert!(
         is_turn_type(&new_turn.entity_type),
         "link_turn_to_predecessor called with non-turn entity: {}",
         new_turn.entity_type
     );
 
-    // List prior turns of the SAME turn-like type in this session partition,
-    // then find the most recent one created strictly before the new turn. We
-    // filter by the new turn's own type so a `conversation_turn` chain links to
-    // `conversation_turn` predecessors (and `turn` to `turn`) rather than
-    // missing them under the limit when a session mixes families.
-    //
-    // `entity_list_matching` returns results sorted descending by
-    // updated_at/created_at (see storage.rs ~line 362), so the first hit
-    // with created_at < new_turn.created_at is exactly what we need.
+    // Prior turns of the SAME turn-like type in this session partition, a
+    // bounded page of the most recently written. A resend rewrites its stored
+    // turns, so their neighbours are inside this page.
     let query = EntityListQuery {
         session_id,
         entity_type: Some(new_turn.entity_type.clone()),
         filters: Default::default(),
         scope: EntityListScope::Session,
-        // We only need the immediate predecessor; fetch a small page.
-        // We use 50 (the max allowed by entity_list_matching callers) to
-        // handle clock skew where updated_at == created_at ordering may
-        // put the new entity anywhere in the list on a re-check, though in
-        // practice we expect it to be first.
         limit: 50,
     };
-
     let candidates = storage.entity_list_matching(ctx, query).await?;
 
-    // The list is descending by updated_at/created_at.  We skip the new
-    // turn itself (same entity_id) and find the first candidate whose
-    // `created_at` is strictly earlier.
-    let predecessor = candidates
+    let (new_order, order_source) = turn_order(new_turn);
+    let others = candidates
         .iter()
-        .find(|e| e.entity_id != new_turn.entity_id && e.created_at < new_turn.created_at);
+        .filter(|e| e.entity_id != new_turn.entity_id)
+        .map(|e| (turn_order(e).0, e));
+    let predecessor = others
+        .clone()
+        .filter(|(order, _)| *order < new_order)
+        .max_by_key(|(order, e)| (*order, e.entity_id))
+        .map(|(_, e)| e);
+    let successor = others
+        .filter(|(order, _)| *order > new_order)
+        .min_by_key(|(order, e)| (*order, e.entity_id))
+        .map(|(_, e)| e);
 
-    let Some(prev) = predecessor else {
-        return Ok(false);
-    };
+    let metadata = format!("session_id={session_id};order={order_source}");
+    let mut written = 0;
+    if let Some(prev) = predecessor {
+        // A link from the predecessor to a turn that belongs after the new one
+        // is the gap the new turn fills; drop it rather than leave two.
+        for stale in storage
+            .temporal_edge_list_from(ctx, session_id, prev.entity_id, "next_turn")
+            .await?
+        {
+            if stale.dst_id != new_turn.entity_id {
+                storage
+                    .temporal_edge_delete(
+                        ctx,
+                        session_id,
+                        prev.entity_id,
+                        "next_turn",
+                        stale.dst_id,
+                    )
+                    .await?;
+                storage
+                    .temporal_edge_delete(
+                        ctx,
+                        session_id,
+                        stale.dst_id,
+                        "previous_turn",
+                        prev.entity_id,
+                    )
+                    .await?;
+            }
+        }
+        written += put_pair(storage, ctx, session_id, prev, new_turn, &metadata).await?;
+    }
+    if let Some(next) = successor {
+        written += put_pair(storage, ctx, session_id, new_turn, next, &metadata).await?;
+    }
+    Ok(written)
+}
 
+/// Write `earlier --next_turn--> later` and `later --previous_turn--> earlier`.
+async fn put_pair<S: Storage + ?Sized>(
+    storage: &S,
+    ctx: &TenantContext,
+    session_id: Uuid,
+    earlier: &EntityEntry,
+    later: &EntityEntry,
+    metadata: &str,
+) -> anyhow::Result<usize> {
     let now = jiff::Timestamp::now();
-
-    // next_turn: prev → new  (ordinal = 0, single edge per src+type pair)
-    let next_edge = TemporalEdge {
+    let edge = |src: &EntityEntry, edge_type: &str, dst: &EntityEntry| TemporalEdge {
         tenant_id: ctx.tenant_id,
         session_id,
-        src_id: prev.entity_id,
-        edge_type: "next_turn".into(),
-        dst_id: new_turn.entity_id,
-        relation_time: new_turn.created_at,
+        src_id: src.entity_id,
+        edge_type: edge_type.into(),
+        dst_id: dst.entity_id,
+        relation_time: turn_order(dst).0,
         ordinal: 0,
-        metadata: format!("session_id={}", session_id),
+        metadata: metadata.to_owned(),
         created_at: now,
     };
-
-    // previous_turn: new → prev
-    let prev_edge = TemporalEdge {
-        tenant_id: ctx.tenant_id,
-        session_id,
-        src_id: new_turn.entity_id,
-        edge_type: "previous_turn".into(),
-        dst_id: prev.entity_id,
-        relation_time: prev.created_at,
-        ordinal: 0,
-        metadata: format!("session_id={}", session_id),
-        created_at: now,
-    };
-
-    storage.temporal_edge_put(ctx, &next_edge).await?;
-    storage.temporal_edge_put(ctx, &prev_edge).await?;
-
-    Ok(true)
+    storage
+        .temporal_edge_put(ctx, &edge(earlier, "next_turn", later))
+        .await?;
+    storage
+        .temporal_edge_put(ctx, &edge(later, "previous_turn", earlier))
+        .await?;
+    Ok(2)
 }
 
 /// Walk the `next_turn` chain forward from `start_turn_id`, returning up to
@@ -297,7 +338,10 @@ mod tests {
         let linked = link_turn_to_predecessor(&storage, &ctx, sid, &t2)
             .await
             .expect("link should succeed");
-        assert!(linked, "conversation_turn should link to its predecessor");
+        assert!(
+            linked > 0,
+            "conversation_turn should link to its predecessor"
+        );
 
         let edges = storage.temporal_edges.lock().await;
         let next = edges
@@ -324,7 +368,7 @@ mod tests {
         let linked = link_turn_to_predecessor(&storage, &ctx, sid, &t1)
             .await
             .expect("link should succeed");
-        assert!(!linked, "first turn should produce no edges");
+        assert!(linked == 0, "first turn should produce no edges");
 
         let edges = storage.temporal_edges.lock().await;
         assert!(edges.is_empty(), "no edges expected for first turn");
@@ -344,7 +388,7 @@ mod tests {
         let linked = link_turn_to_predecessor(&storage, &ctx, sid, &t2)
             .await
             .expect("link should succeed");
-        assert!(linked, "should have found predecessor");
+        assert!(linked > 0, "should have found predecessor");
 
         let edges = storage.temporal_edges.lock().await;
         assert_eq!(edges.len(), 2, "expected next_turn + previous_turn");
@@ -446,7 +490,7 @@ mod tests {
             .await
             .expect("link should succeed");
         assert!(
-            !linked,
+            linked == 0,
             "turn in session B must not link to turn in session A"
         );
 
@@ -499,7 +543,7 @@ mod tests {
             .await
             .expect("link should succeed");
         assert!(
-            !linked,
+            linked == 0,
             "equal timestamps are not a strict predecessor relationship"
         );
 

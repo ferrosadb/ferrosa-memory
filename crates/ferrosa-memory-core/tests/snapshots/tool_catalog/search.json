@@ -5,8 +5,8 @@
     "inputSchema": {
       "properties": {
         "candidate_limit": {
-          "description": "Per-source candidate fanout before fusion. Defaults to min(limit*2, 50); lower it to reduce retrieval work.",
-          "maximum": 50,
+          "description": "Per-source fanout before fusion. Defaults to min(limit*2, 50). Above 50 requires an eligible session turn limit above 50.",
+          "maximum": 400,
           "minimum": 1,
           "type": "integer"
         },
@@ -76,6 +76,10 @@
           },
           "type": "array"
         },
+        "entity_multihop": {
+          "description": "Enable bounded speaker/entity-centric multi-hop expansion. Detects speakers named by the query, selects session-diverse evidence from their full message history, and reserves slots after the baseline top-N. Read-only; no LLM. Opt-in; default false.",
+          "type": "boolean"
+        },
         "fusion_profile": {
           "description": "Named source-weight profile. Defaults to auto, which cheaply routes query intent to a fast effective profile. Use explicit profiles for deterministic ablations; use all/phonetic profiles for recall-heavy runs.",
           "enum": [
@@ -95,13 +99,32 @@
           "description": "Optional numeric source weight overrides, e.g. {\"document_bm25\":2.5,\"document_ann\":1.5,\"document_phonetic\":0}.",
           "type": "object"
         },
+        "grounded": {
+          "description": "Session-only evidence page. Provide session_id and scope=session. Use entity_multihop for Dream proofs. Returns sources, not conclusions.",
+          "type": "boolean"
+        },
+        "grounded_adaptive": {
+          "description": "Keep the fixed source packet, then selectively include cross-session evidence and connected sources when topical support is distributed.",
+          "type": "boolean"
+        },
+        "grounded_answer": {
+          "description": "With grounded=true, ask the configured reader to answer from this packet. Reads selected turns chronologically with derived calendar hints. Eligible session turn searches support up to 400 ranked candidates within the reader byte budget. Returns the answer with the source ids the reader named for it, or abstains.",
+          "type": "boolean"
+        },
+        "grounded_hops": {
+          "default": 2,
+          "description": "Maximum Dream relationship distance for grounded retrieval. Stop at a fixed point.",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
         "include_cross_session": {
           "description": "Compatibility flag, overridden by an explicit scope. When scope is omitted: the default already spans session+global; pass false to restrict to the current session, true to force both.",
           "type": "boolean"
         },
         "limit": {
-          "description": "Max results to return (default: 10)",
-          "maximum": 50,
+          "description": "Max results to return (default: 10). Above 50 needs an eligible session turn search.",
+          "maximum": 400,
           "minimum": 1,
           "type": "integer"
         },
@@ -180,6 +203,15 @@
           "maximum": 50,
           "minimum": 2,
           "type": "integer"
+        },
+        "retrieval_mode": {
+          "description": "Grounded session retrieval. Auto reads the question, system1 favors latency, system2 expands perspective and profile evidence.",
+          "enum": [
+            "auto",
+            "system1",
+            "system2"
+          ],
+          "type": "string"
         },
         "scope": {
           "description": "session=current session only; global=tenant global plus legacy nil session; both=session+global. Default both, so curated global/skill corpus is retrievable; pass session to restrict to the current session.",

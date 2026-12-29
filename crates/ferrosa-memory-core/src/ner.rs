@@ -38,9 +38,13 @@ pub async fn llm_classify_entity(
     context: &str,
 ) -> String {
     match llm_classify_inner(http, ollama_base_url, model, entity_name, context).await {
-        Ok(t) => t,
+        Ok(t) => {
+            note_ner_llm_outcome(model, ollama_base_url, None);
+            t
+        }
         Err(e) => {
-            tracing::debug!(entity = entity_name, error = %e, "LLM NER failed, using heuristic");
+            // Designed fallback, reported on its edges by note_ner_llm_outcome.
+            note_ner_llm_outcome(model, ollama_base_url, Some(&e));
             crate::smart_ingest::infer_entity_type(entity_name).to_string()
         }
     }
@@ -281,23 +285,87 @@ pub async fn extract_entity_from_content(
         return (heuristic_name, final_type);
     }
 
+    // No NER model configured: the LLM tier is off, and the heuristic name
+    // is the designed result, not a fallback.
+    if model.trim().is_empty() {
+        let final_type = apply_type_override(caller_type, &heuristic_type);
+        return (heuristic_name, final_type);
+    }
+
     // Tier 3: LLM extraction (heuristic failed — got a sentence fragment)
     match llm_extract_entity(http, ollama_base_url, model, content).await {
         Ok((name, extracted_type)) => {
+            note_ner_llm_outcome(model, ollama_base_url, None);
             let final_type = apply_type_override(caller_type, &extracted_type);
-            tracing::info!(name = %name, extracted_type, final_type, "LLM entity extraction succeeded");
+            tracing::debug!(name = %name, extracted_type, final_type, "LLM entity extraction succeeded");
             (name, final_type)
         }
         Err(e) => {
-            tracing::debug!(error = %e, "LLM entity extraction failed, using heuristic result");
+            // Designed fallback: ingest keeps the heuristic name. Observable:
+            // the outage's start and end are logged (see note_ner_llm_outcome).
+            note_ner_llm_outcome(model, ollama_base_url, Some(&e));
             let final_type = apply_type_override(caller_type, &heuristic_type);
             (heuristic_name, final_type)
         }
     }
 }
 
+/// Models whose last NER call failed. Keyed by model so one configured
+/// model's outage is one episode; capped because models come from config.
+/// Lock-free: the success path is a load and a lookup, no allocation.
+static NER_LLM_FAILING: std::sync::LazyLock<arc_swap::ArcSwap<std::collections::BTreeSet<String>>> =
+    std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(std::collections::BTreeSet::new()));
+const NER_LLM_FAILING_CAP: usize = 64;
+
+/// Report the edges of an NER LLM outage: one WARN when calls start
+/// failing, one INFO when they recover, nothing for each call in between.
+/// `rcu` returns the set it replaced, so exactly one racing caller sees
+/// each transition. Past the cap a failing model is not remembered, so it
+/// warns on every call: noisy, never silent.
+fn note_ner_llm_outcome(model: &str, base_url: &str, error: Option<&anyhow::Error>) {
+    let was_failing = NER_LLM_FAILING.load().contains(model);
+    match error {
+        Some(error) if !was_failing => {
+            let previous = NER_LLM_FAILING.rcu(|set| {
+                let mut next = (**set).clone();
+                if next.len() < NER_LLM_FAILING_CAP {
+                    next.insert(model.to_string());
+                }
+                next
+            });
+            if !previous.contains(model) {
+                tracing::warn!(
+                    error = "ner_llm_unreachable",
+                    model,
+                    base_url,
+                    cause = %error,
+                    "entity-extraction LLM is configured but failing; ingest uses heuristic \
+                     entity names until it recovers"
+                );
+            }
+        }
+        None if was_failing => {
+            let previous = NER_LLM_FAILING.rcu(|set| {
+                let mut next = (**set).clone();
+                next.remove(model);
+                next
+            });
+            if previous.contains(model) {
+                tracing::info!(
+                    event = "ner_llm_recovered",
+                    model,
+                    base_url,
+                    "entity-extraction LLM recovered"
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Classify an entity using heuristics first, falling back to LLM for
-/// ambiguous ("concept") cases.
+/// ambiguous ("concept") cases. With no NER model configured the LLM tier
+/// is off and the heuristic answer stands.
 pub async fn classify_entity(
     http: &reqwest::Client,
     ollama_base_url: &str,
@@ -306,7 +374,7 @@ pub async fn classify_entity(
     context: &str,
 ) -> String {
     let heuristic = crate::smart_ingest::infer_entity_type(entity_name);
-    if heuristic != "concept" {
+    if heuristic != "concept" || model.trim().is_empty() {
         return heuristic.to_string();
     }
 
@@ -880,5 +948,133 @@ mod tests {
         let result = truncate_for_prompt(text, 15);
         // Should break at word boundary, not mid-word
         assert_eq!(result, "hello world...");
+    }
+
+    /// Content whose heuristic name is the 8-word truncation fallback, so
+    /// extraction reaches the LLM tier.
+    const FRAGMENT: &str = "the quick brown fox jumps over the lazy dog again and again";
+
+    /// A local endpoint that counts requests and answers each with `reply`.
+    async fn endpoint(
+        reply: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 16 * 1024];
+                let _read = stream.read(&mut buf).await;
+                let _sent = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        (url, calls)
+    }
+
+    /// An address nothing listens on: bind, read the port, drop the socket.
+    async fn refused_url() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        url
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!(" {}={value:?}", field.name()));
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), text.0));
+        }
+    }
+
+    impl Captured {
+        fn at(&self, level: tracing::Level, needle: &str) -> usize {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(l, text)| *l == level && text.contains(needle))
+                .count()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_ner_model_means_off_and_makes_no_llm_call() {
+        let (url, calls) =
+            endpoint("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n").await;
+        let http = reqwest::Client::new();
+        let (name, _) = extract_entity_from_content(&http, &url, "", FRAGMENT, "note").await;
+        assert_eq!(name, heuristic_extract_entity(FRAGMENT).0);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an unconfigured NER model must not be called"
+        );
+    }
+
+    /// RED before the fix: the failure was logged at debug only, so an
+    /// operator saw nothing while every ingest fell back to the heuristic.
+    #[tokio::test]
+    async fn an_unreachable_ner_model_is_reported_on_its_edges_not_silently() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let captured = Captured::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+        let http = reqwest::Client::new();
+        let refused = refused_url().await;
+        let ok_reply = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 55\r\n\r\n\
+                        {\"response\":\"{\\\"name\\\":\\\"Priya\\\",\\\"type\\\":\\\"person\\\"}\"}";
+        let (ok_url, _) = endpoint(ok_reply).await;
+
+        let (name, _) =
+            extract_entity_from_content(&http, &refused, "edge-test-model", FRAGMENT, "note").await;
+        assert_eq!(
+            name,
+            heuristic_extract_entity(FRAGMENT).0,
+            "fallback keeps ingest working"
+        );
+        assert_eq!(captured.at(tracing::Level::WARN, "ner_llm_unreachable"), 1);
+
+        extract_entity_from_content(&http, &refused, "edge-test-model", FRAGMENT, "note").await;
+        assert_eq!(
+            captured.at(tracing::Level::WARN, "ner_llm_unreachable"),
+            1,
+            "a standing outage is reported once, not per ingest"
+        );
+
+        let (name, _) =
+            extract_entity_from_content(&http, &ok_url, "edge-test-model", FRAGMENT, "note").await;
+        assert_eq!(name, "Priya");
+        assert_eq!(captured.at(tracing::Level::INFO, "ner_llm_recovered"), 1);
+
+        extract_entity_from_content(&http, &refused, "edge-test-model", FRAGMENT, "note").await;
+        assert_eq!(
+            captured.at(tracing::Level::WARN, "ner_llm_unreachable"),
+            2,
+            "a new outage after recovery is a new edge"
+        );
     }
 }

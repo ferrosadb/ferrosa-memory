@@ -52,8 +52,9 @@ pub async fn start_fold_as(
     fold_id: Uuid,
     depth: i32,
     parent_fold_id: Option<Uuid>,
-    initial_context: &str,
+    initial_context: impl Into<String>,
 ) -> anyhow::Result<()> {
+    let initial_context = initial_context.into();
     let token_count = initial_context.split_whitespace().count() as i32;
 
     let entry = FoldEntry {
@@ -62,7 +63,7 @@ pub async fn start_fold_as(
         tenant_id: ctx.tenant_id,
         depth,
         parent_fold_id,
-        raw_trajectory: initial_context.to_string(),
+        raw_trajectory: initial_context,
         fold_summary: None,
         fold_embedding: None,
         token_count,

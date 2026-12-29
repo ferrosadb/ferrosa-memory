@@ -1,11 +1,11 @@
 [
   {
     "name": "explore",
-    "description": "Traverses the knowledge graph. Supports 4 traversal types:\n- fold_ancestors: walk the fold hierarchy upward from a fold\n- related_entities: find entities connected within N hops\n- entities_in_fold: list all entities mentioned in a fold\n- supersession_chain: follow temporal supersession links from a fact\n\nCALL WHEN: You need to understand relationships between entities or folds, or trace how facts evolved over time.\nRequires a graph connection to be configured.\nCost: ~10-50ms depending on traversal depth.",
+    "description": "Traverses the knowledge graph. Supports 5 traversal types:\n- fold_ancestors: walk the fold hierarchy upward from a fold\n- related_entities: find entities connected within N hops\n- entities_in_fold: list all entities mentioned in a fold\n- supersession_chain: follow temporal supersession links from a fact\n- entity_profile: the names Dream found in a source and possible matches in other sources\n\nCALL WHEN: You need to understand relationships between entities or folds, or trace how facts evolved over time.\nRequires a graph connection to be configured.\nCost: ~10-50ms depending on traversal depth.",
     "inputSchema": {
       "properties": {
         "entity_id": {
-          "description": "Entity or event ID (required for related_entities, supersession_chain)",
+          "description": "Entity or event ID (required for related_entities, entity_profile, supersession_chain)",
           "format": "uuid",
           "type": "string"
         },
@@ -32,7 +32,8 @@
             "fold_ancestors",
             "related_entities",
             "entities_in_fold",
-            "supersession_chain"
+            "supersession_chain",
+            "entity_profile"
           ],
           "type": "string"
         }

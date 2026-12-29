@@ -393,7 +393,10 @@ impl FulltextGuard {
             Ok(Ok(value)) => (true, Ok(value), String::new()),
             Ok(Err(e)) => {
                 let cause = format!("{e:#}");
-                (false, Err(e), cause)
+                // A scoped score rejection proves the index answered. Keep the
+                // error for the caller, which retries without the score column.
+                let answered = crate::fts_score_support::incomplete_scored_match(&cause);
+                (answered, Err(e), cause)
             }
             Err(_) => {
                 let err = FulltextUnavailable::NoAnswer {
@@ -426,6 +429,24 @@ impl FulltextGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_scoped_score_rejection_still_allows_match_retry() {
+        let guard = FulltextGuard::default();
+        let result: anyhow::Result<()> = guard
+            .run(FulltextLeg::ContextBm25, async {
+                tokio::time::sleep(SLOW_FAILURE).await;
+                anyhow::bail!(
+                    "fts_score() with a post-filter that drops rows requires a complete scored match set"
+                )
+            })
+            .await;
+        assert!(result.unwrap_err().to_string().contains("post-filter"));
+        guard
+            .run(FulltextLeg::ContextBm25, async { Ok(()) })
+            .await
+            .unwrap();
+    }
 
     fn at(start: Instant, secs: u64) -> Instant {
         start + Duration::from_secs(secs)

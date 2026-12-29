@@ -7,6 +7,28 @@
 //! [`TestClusterConfig::from_env_or_panic`], which FAILS naming the missing
 //! variable: a cluster test with no cluster is a setup error, never a pass.
 
+/// The one keyspace that live tests needing only "a migrated schema" share,
+/// across every test binary.
+///
+/// Migrating a fresh keyspace through every registered migration takes
+/// minutes, and the `migration-drift` group (max-threads = 1) would repeat it
+/// back to back for every binary with a keyspace of its own. Sharing one pays
+/// for the migration once: the first test to run migrates it, and every later
+/// `run_migrations` finds it current.
+///
+/// Rules for a test that uses it:
+/// - its binary is in nextest's `migration-drift` group, so no two processes
+///   migrate it at once (`every_migration_running_binary_is_serialized_by_the_nextest_group`
+///   enforces this for every binary that calls `run_migrations`);
+/// - it isolates its rows by fresh tenant, account, session or run ids, and
+///   never asserts on rows it did not write;
+/// - it never drops, truncates or rewinds the keyspace.
+///
+/// A test whose subject IS a migration upgrade, a drift repair or a
+/// keyspace-wide backfill must not share rows or schema with anyone: it builds
+/// a keyspace of its own.
+pub const SHARED_MIGRATED_KEYSPACE: &str = "fmem_live_shared";
+
 /// Connection details for the isolated test Ferrosa cluster.
 ///
 /// Defaults target the `docker-compose.test.yml` topology at

@@ -1452,18 +1452,18 @@ fn graph_traversal_tools() -> &'static [ToolFactory] {
     &[|_types: &Value| {
         ToolDef {
             name: "explore_connections".into(),
-            description: "Traverses the knowledge graph. Supports 4 traversal types:\n- fold_ancestors: walk the fold hierarchy upward from a fold\n- related_entities: find entities connected within N hops\n- entities_in_fold: list all entities mentioned in a fold\n- supersession_chain: follow temporal supersession links from a fact\n\nCALL WHEN: You need to understand relationships between entities or folds, or trace how facts evolved over time.\nRequires a graph connection to be configured.\nCost: ~10-50ms depending on traversal depth.".into(),
+            description: "Traverses the knowledge graph. Supports 5 traversal types:\n- fold_ancestors: walk the fold hierarchy upward from a fold\n- related_entities: find entities connected within N hops\n- entities_in_fold: list all entities mentioned in a fold\n- supersession_chain: follow temporal supersession links from a fact\n- entity_profile: the names Dream found in a source and possible matches in other sources\n\nCALL WHEN: You need to understand relationships between entities or folds, or trace how facts evolved over time.\nRequires a graph connection to be configured.\nCost: ~10-50ms depending on traversal depth.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "traversal": {
                         "type": "string",
-                        "enum": ["fold_ancestors", "related_entities", "entities_in_fold", "supersession_chain"],
+                        "enum": ["fold_ancestors", "related_entities", "entities_in_fold", "supersession_chain", "entity_profile"],
                         "description": "The type of graph traversal to perform"
                     },
-                    "entity_id": { "type": "string", "format": "uuid", "description": "Entity or event ID (required for related_entities, supersession_chain)" },
+                    "entity_id": { "type": "string", "format": "uuid", "description": "Entity or event ID (required for related_entities, entity_profile, supersession_chain)" },
                     "fold_id": { "type": "string", "format": "uuid", "description": "Fold ID (required for fold_ancestors, entities_in_fold)" },
-                    "session_id": { "type": "string", "description": "Session ID (required for fold_ancestors, related_entities, entities_in_fold)" },
+                    "session_id": { "type": "string", "description": "Session ID (required for fold_ancestors, related_entities, entity_profile, entities_in_fold)" },
                     "max_depth": { "type": "integer", "minimum": 1, "maximum": 5, "description": "Maximum traversal depth (default: 2)" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum results to return (default: 10)" }
                 },
@@ -1492,13 +1492,13 @@ fn hybrid_search_tools() -> &'static [ToolFactory] {
                         },
                         "skill_min_relevance": {"type":"number", "minimum":0, "maximum":1, "description":"Override the server skill relevance threshold for this call. Only skills strictly above it are reserved."},
                         "skill_limit": {"type":"integer", "minimum":0, "maximum":20, "description":"Override reserved skill count for this call; 0 disables reservation. Server default 1."},
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max results to return (default: 10)" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": super::hybrid_page_max(), "description": "Max results to return (default: 10). Above 50 needs an eligible session turn search." },
                         "offset": { "type": "integer", "minimum": 0, "maximum": 49, "description": "Skip this many fused results for pagination. Use offset=5 after scoring the first 5 as irrelevant." },
                         "candidate_limit": {
                             "type": "integer",
                             "minimum": 1,
-                            "maximum": 50,
-                            "description": "Per-source candidate fanout before fusion. Defaults to min(limit*2, 50); lower it to reduce retrieval work."
+                            "maximum": super::hybrid_page_max(),
+                            "description": "Per-source fanout before fusion. Defaults to min(limit*2, 50). Above 50 requires an eligible session turn limit above 50."
                         },
                         "min_score": {
                             "type": "number",
@@ -1548,6 +1548,11 @@ fn hybrid_search_tools() -> &'static [ToolFactory] {
                             "type": "object",
                             "description": "Optional numeric source weight overrides, e.g. {\"document_bm25\":2.5,\"document_ann\":1.5,\"document_phonetic\":0}."
                         },
+                        "grounded_answer": {"type":"boolean","description":"With grounded=true, ask the configured reader to answer from this packet. Reads selected turns chronologically with derived calendar hints. Eligible session turn searches support up to 400 ranked candidates within the reader byte budget. Returns the answer with the source ids the reader named for it, or abstains."},
+                        "retrieval_mode":{"type":"string","enum":["auto","system1","system2"],"description":"Grounded session retrieval. Auto reads the question, system1 favors latency, system2 expands perspective and profile evidence."},
+                        "grounded_adaptive": {"type":"boolean","description":"Keep the fixed source packet, then selectively include cross-session evidence and connected sources when topical support is distributed."},
+                        "grounded_hops": {"type":"integer","minimum":1,"maximum":16,"default":2,"description":"Maximum Dream relationship distance for grounded retrieval. Stop at a fixed point."},
+                        "grounded": {"type":"boolean","description":"Session-only evidence page. Provide session_id and scope=session. Use entity_multihop for Dream proofs. Returns sources, not conclusions."},
                         "query_decomposition": {
                             "type": "string",
                             "enum": ["none", "heuristic", "llm"],
@@ -1625,7 +1630,11 @@ fn hybrid_search_tools() -> &'static [ToolFactory] {
                             "minimum": 2,
                             "maximum": 50,
                             "description": "Override how many top candidates the judge reranker sees. Keep small for token economy; evals may use 25."
-                        }
+                        },
+                    "entity_multihop": {
+                        "type": "boolean",
+                        "description": "Enable bounded speaker/entity-centric multi-hop expansion. Detects speakers named by the query, selects session-diverse evidence from their full message history, and reserves slots after the baseline top-N. Read-only; no LLM. Opt-in; default false."
+                    }
                     },
                     "required": ["query"]
                 }),
@@ -1742,6 +1751,8 @@ fn stats_tools() -> &'static [ToolFactory] {
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
+                        "view":{"type":"string","description":"relationships returns live Dream links for workspace_hash"},
+                        "workspace_hash":{"type":"string","description":"SHA-256 of selected workspace"},
                         "session_id": { "type": "string", "description": "Session UUID required when scope=session. Supplying it alone does not change the tenant-wide default." },
                         "scope": { "type": "string", "enum": ["tenant", "session"], "description": "tenant is the default; session scopes all counts to the supplied session_id." }
                     },

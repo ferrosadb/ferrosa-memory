@@ -32,7 +32,7 @@ use ferrosa_memory_core::remotes::types::{
     RemotePolicyFact, RemoteStub, TeachingItem, TeachingPacket,
 };
 use ferrosa_memory_core::shared_copies::{NoteShareRow, Page, PageCursor};
-use ferrosa_memory_core::storage::Storage;
+use ferrosa_memory_core::storage::{Scored, Storage};
 use ferrosa_memory_core::transport;
 use ferrosa_memory_core::types::*;
 use tokio::sync::RwLock;
@@ -3070,6 +3070,233 @@ impl Storage for ReconnectingStorage {
             .delete_supersedes_edge(ctx.tenant_id, new_event_id, old_event_id)
             .await
     }
+
+    async fn fts_score_unavailable(&self) -> bool {
+        match self.current_cql().await {
+            Some(cql) => cql.fts_score_unavailable().await,
+            None => false,
+        }
+    }
+
+    async fn entity_find_content_fts_scored(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        query: &str,
+        k: usize,
+    ) -> anyhow::Result<Vec<Scored<EntityEntry>>> {
+        delegate!(
+            self,
+            entity_find_content_fts_scored,
+            ctx,
+            session_id,
+            query,
+            k
+        )
+    }
+
+    async fn stats_entity_count(
+        &self,
+        ctx: &TenantContext,
+    ) -> ferrosa_memory_core::stats_health::CountOutcome {
+        match self.current_cql().await {
+            Some(cql) => cql.stats_entity_count(ctx).await,
+            None => ferrosa_memory_core::stats_health::CountOutcome::Unavailable(
+                NOT_CONNECTED_MSG.to_string(),
+            ),
+        }
+    }
+
+    async fn turn_revision(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+    ) -> anyhow::Result<Option<[u8; 32]>> {
+        delegate!(self, turn_revision, ctx, session_id)
+    }
+
+    async fn entity_list_session_all_states(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+    ) -> anyhow::Result<Vec<EntityEntry>> {
+        delegate!(self, entity_list_session_all_states, ctx, session_id)
+    }
+
+    async fn document_chunk_id_stream(
+        &self,
+        ctx: TenantContext,
+        session: uuid::Uuid,
+        document: uuid::Uuid,
+        tx: tokio::sync::mpsc::Sender<anyhow::Result<Vec<uuid::Uuid>>>,
+    ) {
+        match self.current_cql().await {
+            Some(cql) => {
+                cql.document_chunk_id_stream(ctx, session, document, tx)
+                    .await
+            }
+            None => {
+                if tx
+                    .send(Err(anyhow::anyhow!(NOT_CONNECTED_MSG)))
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!("the reader of a storage stream left before its error");
+                }
+            }
+        }
+    }
+
+    async fn document_chunk_ids_for_document(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        document_id: uuid::Uuid,
+    ) -> anyhow::Result<Vec<uuid::Uuid>> {
+        delegate!(
+            self,
+            document_chunk_ids_for_document,
+            ctx,
+            session_id,
+            document_id
+        )
+    }
+
+    async fn document_chunk_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        chunk_id: uuid::Uuid,
+    ) -> anyhow::Result<()> {
+        delegate!(self, document_chunk_delete, ctx, session_id, chunk_id)
+    }
+
+    async fn document_chunk_set_embedding(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        chunk_id: uuid::Uuid,
+        embedding: &[f32],
+    ) -> anyhow::Result<()> {
+        delegate!(
+            self,
+            document_chunk_set_embedding,
+            ctx,
+            session_id,
+            chunk_id,
+            embedding
+        )
+    }
+
+    async fn document_chunk_search_bm25_scored(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        query: &str,
+        k: usize,
+    ) -> anyhow::Result<Vec<Scored<DocumentChunk>>> {
+        delegate!(
+            self,
+            document_chunk_search_bm25_scored,
+            ctx,
+            session_id,
+            query,
+            k
+        )
+    }
+
+    async fn fold_ids_in_session(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        delegate!(self, fold_ids_in_session, ctx, session_id)
+    }
+
+    async fn fold_clear(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        fold_id: Uuid,
+    ) -> anyhow::Result<()> {
+        delegate!(self, fold_clear, ctx, session_id, fold_id)
+    }
+
+    async fn feedback_for_queries(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        since: jiff::Timestamp,
+        query_ids: &std::collections::HashSet<uuid::Uuid>,
+    ) -> anyhow::Result<Vec<FeedbackOutcome>> {
+        delegate!(
+            self,
+            feedback_for_queries,
+            ctx,
+            session_id,
+            since,
+            query_ids
+        )
+    }
+
+    async fn stats_derived_count_snapshot(
+        &self,
+        ctx: &TenantContext,
+    ) -> ferrosa_memory_core::storage::EdgeCountSnapshot {
+        match self.current_cql().await {
+            Some(cql) => cql.stats_derived_count_snapshot(ctx).await,
+            None => ferrosa_memory_core::storage::EdgeCountSnapshot {
+                stale: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    async fn visit_temporal_links(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        ids: &[uuid::Uuid],
+        visit: &mut (dyn FnMut(uuid::Uuid, uuid::Uuid, f64) + Send),
+    ) -> anyhow::Result<()> {
+        delegate!(self, visit_temporal_links, ctx, session_id, ids, visit)
+    }
+
+    async fn context_segment_search_bm25_scored(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        query: &str,
+        k: usize,
+    ) -> anyhow::Result<Vec<Scored<ContextSegment>>> {
+        delegate!(
+            self,
+            context_segment_search_bm25_scored,
+            ctx,
+            session_id,
+            query,
+            k
+        )
+    }
+
+    async fn temporal_edge_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: uuid::Uuid,
+        src_id: uuid::Uuid,
+        edge_type: &str,
+        dst_id: uuid::Uuid,
+    ) -> anyhow::Result<()> {
+        delegate!(
+            self,
+            temporal_edge_delete,
+            ctx,
+            session_id,
+            src_id,
+            edge_type,
+            dst_id
+        )
+    }
 }
 
 /// Backoff schedule for CQL reconnection: 1s, 2s, 4s, 8s, 16s, then 30s.
@@ -4679,6 +4906,14 @@ async fn run() -> anyhow::Result<()> {
     }
 
     let config = load_startup_config(&cli)?;
+    // A half-specified model role is a startup error. A role that is not
+    // configured is off, and what needs it says so when it is asked.
+    let models = Arc::new(ferrosa_memory_core::models::Models::from_config(
+        &config.models,
+    )?);
+    let settings = ferrosa_memory_core::settings::Settings::from_config(&config)?;
+    ferrosa_memory_core::settings::install(settings)?;
+    ferrosa_memory_core::models::install(Arc::clone(&models))?;
     let registry_policy = RegistryPolicy::from_env()?;
 
     if config.server.transport == "http" {
@@ -5043,6 +5278,9 @@ async fn run() -> anyhow::Result<()> {
                 embed_provider: config.embeddings.provider.clone(),
                 embed_api_key_file: config.embeddings.api_key_file.clone(),
                 embed_request_timeout_seconds: config.embeddings.request_timeout_seconds,
+                embed_text_options: (&config.embeddings).into(),
+                models: Arc::clone(&models),
+                ontology_retrieval: config.dream.enabled && !config.dream.ontology_path.is_empty(),
                 ollama_base_url: config.embeddings.resolved_base_url().to_owned(),
                 ner_model: config.embeddings.ner_model.clone(),
                 embed_model: config.embeddings.model.clone(),
@@ -5174,6 +5412,9 @@ async fn run() -> anyhow::Result<()> {
                 embed_provider: config.embeddings.provider.clone(),
                 embed_api_key_file: config.embeddings.api_key_file.clone(),
                 embed_request_timeout_seconds: config.embeddings.request_timeout_seconds,
+                embed_text_options: (&config.embeddings).into(),
+                models: Arc::clone(&models),
+                ontology_retrieval: config.dream.enabled && !config.dream.ontology_path.is_empty(),
                 ollama_base_url: config.embeddings.resolved_base_url().to_owned(),
                 ner_model: config.embeddings.ner_model.clone(),
                 embed_model: config.embeddings.model.clone(),

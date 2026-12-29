@@ -7,6 +7,8 @@
 //!    b. Unfolded entities (ingested without a fold context, e.g. via `smart_ingest`)
 //! 3. Insight Generation — identify clusters (3+ co-occurring entities)
 
+mod spool;
+use crate::dream_pipeline::scratch::ScratchDb;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -33,6 +35,14 @@ pub struct DreamResult {
     pub warmth_decayed: usize,
     /// Predicates promoted to durable materialization during this cycle.
     pub promoted_predicates: Vec<String>,
+    /// Fact assertions examined by the knowledge lifecycle phase.
+    pub assertions_examined: usize,
+    /// Duplicate assertion rows merged into an existing assertion.
+    pub assertions_deduplicated: usize,
+    /// Assertions superseded by a later valid assertion.
+    pub assertions_superseded: usize,
+    /// Same-time opposite assertions retained as uncertainty.
+    pub assertion_conflicts: usize,
 }
 
 /// Similarity threshold for creating CO_OCCURS edges (Jaccard on word sets).
@@ -77,7 +87,7 @@ async fn persist_scene(
 const SCENE_SUMMARY_NAME_CAP: usize = 8;
 
 /// Build a bounded, lexically-searchable scene summary from member names.
-fn scene_summary(members: &[&crate::types::EntityEntry]) -> String {
+pub(crate) fn scene_summary(members: &[&crate::types::EntityEntry]) -> String {
     let names: Vec<&str> = members.iter().map(|e| e.entity_name.as_str()).collect();
     let total = members.len();
     if names.len() > SCENE_SUMMARY_NAME_CAP {
@@ -96,7 +106,7 @@ fn scene_summary(members: &[&crate::types::EntityEntry]) -> String {
 /// Returns `None` when no member carried an embedding; ignores any whose
 /// dimensionality disagrees with the first embedded member (defensive — all
 /// share one model in practice).
-fn mean_embedding(members: &[&crate::types::EntityEntry]) -> Option<Vec<f32>> {
+pub(crate) fn mean_embedding(members: &[&crate::types::EntityEntry]) -> Option<Vec<f32>> {
     let mut sum: Vec<f32> = Vec::new();
     let mut count = 0usize;
     for e in members {
@@ -136,6 +146,20 @@ async fn persist_profile(
     if scenes.is_empty() {
         return;
     }
+    if let Err(e) = storage
+        .profile_put(ctx, &session_profile(ctx, session_id, scenes))
+        .await
+    {
+        tracing::warn!(error = %e, "failed to persist session profile");
+    }
+}
+
+/// The profile [`persist_profile`] writes for these scenes.
+pub(crate) fn session_profile(
+    ctx: &TenantContext,
+    session_id: Uuid,
+    scenes: &[crate::types::MemScene],
+) -> crate::types::MemProfile {
     let is_workspacey = |s: &str| {
         let l = s.to_ascii_lowercase();
         ["workspace", "repo", "branch", "task", "cluster"]
@@ -151,7 +175,7 @@ async fn persist_profile(
         parts = scenes.iter().map(|s| s.summary.as_str()).collect();
     }
     parts.truncate(30); // bound injected size; scene summaries are short
-    let profile = crate::types::MemProfile {
+    crate::types::MemProfile {
         tenant_id: ctx.tenant_id,
         session_id,
         summary: format!(
@@ -161,9 +185,6 @@ async fn persist_profile(
         ),
         scene_count: scenes.len() as i32,
         updated_at: jiff::Timestamp::now(),
-    };
-    if let Err(e) = storage.profile_put(ctx, &profile).await {
-        tracing::warn!(error = %e, "failed to persist session profile");
     }
 }
 
@@ -195,13 +216,14 @@ pub async fn run_consolidation_at(
     session_id: Uuid,
     as_of: jiff::Timestamp,
 ) -> anyhow::Result<DreamResult> {
-    let entities = storage.entity_list_session(ctx, session_id).await?;
+    let mut members = spool::Members::read(storage, ctx, session_id).await?;
+    let entities = &members.rows;
     let entity_count = entities.len();
 
     // Partition into folded (grouped by fold_id) and unfolded.
     let mut fold_groups: HashMap<Uuid, Vec<&crate::types::EntityEntry>> = HashMap::new();
     let mut unfolded: Vec<&crate::types::EntityEntry> = Vec::new();
-    for entity in &entities {
+    for entity in entities {
         if let Some(fold_id) = entity.source_fold_id {
             fold_groups.entry(fold_id).or_default().push(entity);
         } else {
@@ -212,24 +234,27 @@ pub async fn run_consolidation_at(
     let mut connections_created = 0;
     let mut edges = Vec::new();
 
-    // Pass 1: within-fold comparison (existing behaviour).
-    create_edges_for_groups(
-        fold_groups.values(),
-        storage,
-        ctx,
-        session_id,
-        &mut connections_created,
-        &mut edges,
-    )
-    .await;
-
-    // Pass 2: unfolded entities — compare most-recent pairs by text similarity.
-    // Sort by created_at descending so the cap keeps the freshest entities.
     unfolded.sort_by_key(|e| std::cmp::Reverse(e.created_at));
     unfolded.truncate(UNFOLDED_PAIR_CAP);
-    if unfolded.len() >= 2 {
+    let groups = fold_groups.values().chain(std::iter::once(&unfolded));
+    if let Some(db) = &members.disk {
+        let ids = groups
+            .filter(|g| g.len() > 1)
+            .map(|g| g.iter().map(|e| e.entity_id).collect())
+            .collect();
+        spool::compare(
+            db,
+            ids,
+            storage,
+            ctx,
+            session_id,
+            &mut connections_created,
+            &mut edges,
+        )
+        .await?;
+    } else {
         create_edges_for_groups(
-            std::iter::once(&unfolded),
+            groups,
             storage,
             ctx,
             session_id,
@@ -303,8 +328,10 @@ pub async fn run_consolidation_at(
     // An empty session is not folded: a fold with no members is a row that
     // answers no question.
     if !entities.is_empty() {
-        fold_session(storage, ctx, session_id, &entities).await;
+        fold_session(storage, ctx, session_id, entities, members.disk.as_ref()).await;
+        members.clear_missing(storage, ctx, session_id).await?;
     }
+    drop(members);
 
     // Phase 4: Datalog batch inference — derive facts from the updated graph
     let derived_facts_count = match crate::datalog::load_session_facts(storage, ctx, session_id)
@@ -320,13 +347,14 @@ pub async fn run_consolidation_at(
             let datalog_config = crate::config::DatalogConfig::default();
             // A refused rule set fails this phase by name rather than
             // "deriving nothing".
-            let (_all_facts, derived) = crate::datalog::evaluate(
+            let (all_facts, mut derived) = crate::datalog::evaluate(
                 &rules,
                 &facts,
                 datalog_config.max_iterations,
                 datalog_config.max_facts,
             )
             .map_err(|error| anyhow::anyhow!("consolidation Datalog phase refused: {error}"))?;
+            drop((all_facts, facts));
             let count = derived.len();
             if !derived.is_empty() {
                 // `derived_cache_by_query` is UUID-keyed, but the Datalog engine
@@ -339,12 +367,9 @@ pub async fn run_consolidation_at(
                 // `is_cacheable` also excludes any derivation resting on an
                 // absence: negation is non-monotonic, so a later base fact can
                 // falsify it and this cache has no way to take it back.
-                let cacheable: Vec<crate::types::DerivedFact> = derived
-                    .iter()
-                    .filter(|f| f.is_cacheable())
-                    .cloned()
-                    .collect();
-                let skipped = derived.len() - cacheable.len();
+                derived.retain(|f| f.is_cacheable());
+                let cacheable = derived;
+                let skipped = count - cacheable.len();
                 if skipped > 0 {
                     tracing::debug!(
                         skipped,
@@ -422,6 +447,22 @@ pub async fn run_consolidation_at(
         }
     };
 
+    // Phase 8: source-grounded knowledge lifecycle. Assertions are ordinary
+    // entities, so dedupe/supersession/uncertainty here is part of the same
+    // ingest/retrieval/feedback/forgetting system, not a parallel store.
+    let lifecycle_report =
+        match crate::knowledge_lifecycle::reconcile_entities(storage, ctx, session_id).await {
+            Ok(report) => report,
+            Err(error) => {
+                tracing::warn!(
+                    %session_id,
+                    %error,
+                    "consolidation: knowledge lifecycle reconciliation failed"
+                );
+                crate::knowledge_lifecycle::LifecycleReport::default()
+            }
+        };
+
     Ok(DreamResult {
         entities_processed: entity_count,
         connections_created,
@@ -431,6 +472,10 @@ pub async fn run_consolidation_at(
         pagerank_updated,
         warmth_decayed,
         promoted_predicates,
+        assertions_examined: lifecycle_report.assertions_seen,
+        assertions_deduplicated: lifecycle_report.deduplicated,
+        assertions_superseded: lifecycle_report.superseded,
+        assertion_conflicts: lifecycle_report.conflicts,
     })
 }
 
@@ -474,6 +519,7 @@ async fn fold_session(
     ctx: &TenantContext,
     session_id: Uuid,
     entities: &[crate::types::EntityEntry],
+    disk: Option<&ScratchDb>,
 ) {
     let member_refs: Vec<&crate::types::EntityEntry> = entities.iter().collect();
     let fold_id = consolidation_fold_id(ctx.tenant_id, session_id, &member_refs);
@@ -486,9 +532,25 @@ async fn fold_session(
     };
     let folded = match existing {
         Some(fold) if fold.status == crate::types::FoldStatus::Folded => true,
+        // Emptied by a forget, and the same members are back (a restore):
+        // write its text again, under the parent it already has.
+        Some(fold) if fold.raw_trajectory.is_empty() => {
+            let parent = fold.parent_fold_id;
+            write_session_fold(
+                storage,
+                ctx,
+                session_id,
+                fold_id,
+                parent,
+                &member_refs,
+                disk,
+            )
+            .await
+                && complete_session_fold(storage, ctx, session_id, fold_id, &member_refs).await
+        }
         Some(_) => complete_session_fold(storage, ctx, session_id, fold_id, &member_refs).await,
         None => {
-            start_session_fold(storage, ctx, session_id, fold_id, &member_refs).await
+            start_session_fold(storage, ctx, session_id, fold_id, &member_refs, disk).await
                 && complete_session_fold(storage, ctx, session_id, fold_id, &member_refs).await
         }
     };
@@ -523,33 +585,52 @@ async fn start_session_fold(
     session_id: Uuid,
     fold_id: Uuid,
     members: &[&crate::types::EntityEntry],
+    disk: Option<&ScratchDb>,
 ) -> bool {
-    // Successive consolidations of one session chain, newest onto the
-    // previous — a real parent relationship rather than an invented
-    // hierarchy, and what puts rows in `folded_into`. The fold never parents
-    // itself: an overlapping run may have written it already.
-    let folds = match storage.fold_list_all(ctx).await {
-        Ok(folds) => folds,
-        Err(e) => {
-            // Folding without the parent would record a broken chain as if
-            // it were the session's first fold.
-            tracing::warn!(%session_id, error = %e, "consolidation: fold_list_all failed; session not folded this run");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let read = storage.fold_stream_all(ctx.clone(), 32, tx);
+    let consume = async move {
+        let mut latest = None;
+        while let Some(page) = rx.recv().await {
+            for f in page? {
+                if f.session_id == session_id
+                    && f.tenant_id == ctx.tenant_id
+                    && f.fold_id != fold_id
+                    && latest.is_none_or(|(at, _)| f.created_at >= at)
+                {
+                    latest = Some((f.created_at, f.fold_id));
+                }
+            }
+        }
+        anyhow::Ok(latest.map(|(_, id)| id))
+    };
+    let parent = match tokio::join!(read, consume).1 {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::warn!(%session_id,%error,"fold parent scan failed");
             return false;
         }
     };
-    let parent_fold_id = folds
-        .into_iter()
-        .filter(|f| {
-            f.session_id == session_id && f.tenant_id == ctx.tenant_id && f.fold_id != fold_id
-        })
-        .max_by_key(|f| f.created_at)
-        .map(|f| f.fold_id);
-    let raw: String = members
-        .iter()
-        .map(|e| e.context_snippet.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    match crate::fold::start_fold_as(storage, ctx, session_id, fold_id, 0, parent_fold_id, &raw)
+    write_session_fold(storage, ctx, session_id, fold_id, parent, members, disk).await
+}
+
+async fn write_session_fold(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    session_id: Uuid,
+    fold_id: Uuid,
+    parent_fold_id: Option<Uuid>,
+    members: &[&crate::types::EntityEntry],
+    disk: Option<&ScratchDb>,
+) -> bool {
+    let raw = match spool::trajectory(disk, members).await {
+        Ok(raw) => raw,
+        Err(error) => {
+            tracing::warn!(%session_id,%error,"fold spool read failed");
+            return false;
+        }
+    };
+    match crate::fold::start_fold_as(storage, ctx, session_id, fold_id, 0, parent_fold_id, raw)
         .await
     {
         Ok(()) => true,
@@ -606,10 +687,6 @@ async fn create_edges_for_groups<'a, I, S>(
     I: Iterator<Item = &'a Vec<&'a crate::types::EntityEntry>>,
     S: Storage + ?Sized,
 {
-    // One line per pass, not one per pair: during a graph outage every pair
-    // fails the same way (584 lines in under two hours on 2026-10-05).
-    let mut failed = 0usize;
-    let mut first_error: Option<String> = None;
     let mut groups = groups;
     let mut group = groups.next();
     let (mut i, mut j) = (0, 1);
@@ -638,6 +715,20 @@ async fn create_edges_for_groups<'a, I, S>(
             }
         }
     });
+    write_pairs(pairs, storage, ctx, session_id, connections_created, edges).await;
+}
+async fn write_pairs(
+    pairs: impl Iterator<Item = (Uuid, Uuid, f32)>,
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    session_id: Uuid,
+    connections_created: &mut usize,
+    edges: &mut Vec<(Uuid, Uuid)>,
+) {
+    // One line per pass, not one per pair: during a graph outage every pair
+    // fails the same way (hundreds of lines in under two hours).
+    let mut failed = 0usize;
+    let mut first_error: Option<String> = None;
     // Generate pairs lazily and overlap at most eight graph writes. Ordered
     // buffering preserves the edge vector and first error in input order.
     let writes = stream::iter(pairs)
@@ -1821,6 +1912,9 @@ mod tests {
                 item_locate(ctx: &TenantContext, item_id: Uuid) -> anyhow::Result<Vec<ItemLocation>>;
                 document_chunk_put(ctx: &TenantContext, chunk: &DocumentChunk) -> anyhow::Result<()>;
                 document_chunk_get(ctx: &TenantContext, session_id: Uuid, chunk_id: Uuid) -> anyhow::Result<Option<DocumentChunk>>;
+                document_chunk_ids_for_document(ctx: &TenantContext, session_id: Uuid, document_id: Uuid) -> anyhow::Result<Vec<Uuid>>;
+                document_chunk_delete(ctx: &TenantContext, session_id: Uuid, chunk_id: Uuid) -> anyhow::Result<()>;
+                document_chunk_set_embedding(ctx: &TenantContext, session_id: Uuid, chunk_id: Uuid, embedding: &[f32]) -> anyhow::Result<()>;
                 document_chunk_search_bm25(ctx: &TenantContext, session_id: Uuid, query: &str, k: usize) -> anyhow::Result<Vec<DocumentChunk>>;
                 document_chunk_search_phonetic(ctx: &TenantContext, session_id: Uuid, query: &str, k: usize) -> anyhow::Result<Vec<DocumentChunk>>;
                 document_chunk_search_ann(ctx: &TenantContext, session_id: Uuid, query_embedding: &[f32], k: usize) -> anyhow::Result<Vec<DocumentChunk>>;
@@ -1833,6 +1927,8 @@ mod tests {
                 entity_list_all(ctx: &TenantContext) -> anyhow::Result<Vec<EntityEntry>>;
                 entity_stream_all(ctx: TenantContext, chunk_size: usize, tx: tokio::sync::mpsc::Sender<anyhow::Result<Vec<EntityEntry>>>) -> ();
                 entity_stream_session(ctx: TenantContext, session_id: Uuid, chunk_size: usize, tx: tokio::sync::mpsc::Sender<anyhow::Result<Vec<EntityEntry>>>) -> ();
+                fold_ids_in_session(ctx: &TenantContext, session_id: Uuid) -> anyhow::Result<Vec<Uuid>>;
+                fold_clear(ctx: &TenantContext, session_id: Uuid, fold_id: Uuid) -> anyhow::Result<()>;
                 fold_list_all(ctx: &TenantContext) -> anyhow::Result<Vec<FoldEntry>>;
                 fold_stream_all(ctx: TenantContext, chunk_size: usize, tx: tokio::sync::mpsc::Sender<anyhow::Result<Vec<FoldEntry>>>) -> ();
                 temporal_list_all(ctx: &TenantContext) -> anyhow::Result<Vec<TemporalEvent>>;
@@ -1861,6 +1957,7 @@ mod tests {
                 temporal_invalidate(ctx: &TenantContext, entity_id: Uuid, event_id: Uuid) -> anyhow::Result<()>;
                 feedback_put(ctx: &TenantContext, outcome: &FeedbackOutcome) -> anyhow::Result<()>;
                 feedback_list_all() -> anyhow::Result<Vec<FeedbackOutcome>>;
+                feedback_for_queries(ctx: &TenantContext, session_id: Uuid, since: jiff::Timestamp, query_ids: &std::collections::HashSet<Uuid>) -> anyhow::Result<Vec<FeedbackOutcome>>;
                 delete_session(ctx: &TenantContext, session_id: Uuid) -> anyhow::Result<usize>;
                 edge_folded_into(ctx: &TenantContext, source_fold_id: Uuid, target_fold_id: Uuid, session_id: Uuid) -> anyhow::Result<()>;
                 edge_mentioned_in(ctx: &TenantContext, entity_id: Uuid, fold_id: Uuid, session_id: Uuid) -> anyhow::Result<()>;
@@ -1940,6 +2037,7 @@ mod tests {
                 context_segment_search_ann(ctx: &TenantContext, session_id: Uuid, query_embedding: &[f32], k: usize) -> anyhow::Result<Vec<ContextSegment>>;
                 context_segment_count(ctx: &TenantContext, session_id: Option<Uuid>) -> anyhow::Result<usize>;
                 temporal_edge_put(ctx: &TenantContext, edge: &TemporalEdge) -> anyhow::Result<()>;
+                temporal_edge_delete(ctx: &TenantContext, session_id: Uuid, src_id: Uuid, edge_type: &str, dst_id: Uuid) -> anyhow::Result<()>;
                 temporal_edge_list_from(ctx: &TenantContext, session_id: Uuid, src_id: Uuid, edge_type: &str) -> anyhow::Result<Vec<TemporalEdge>>;
                 temporal_edge_count(ctx: &TenantContext, session_id: Option<Uuid>) -> anyhow::Result<usize>;
                 temporal_edge_stream_session(ctx: TenantContext, session_id: Uuid, chunk_size: usize, tx: tokio::sync::mpsc::Sender<anyhow::Result<Vec<TemporalEdge>>>) -> ();

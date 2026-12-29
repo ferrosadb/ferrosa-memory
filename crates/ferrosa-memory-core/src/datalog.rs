@@ -16,6 +16,7 @@
 //! - [`load_session_facts`] — load session data as canonical Datalog predicates
 //! - [`query_predicate`] — query-time derivation with caching
 
+pub(crate) mod temporal;
 use std::collections::HashMap;
 
 use ordered_float::OrderedFloat;
@@ -3005,6 +3006,7 @@ const BUILTIN_RULES_TEXT: &[&str] = &[
     "task_relevant(X, Y) :- related_to(X, Y).",
     "bridge_memory(X, Z) :- task_relevant(X, Y), reachable(Y, Z), X != Z.",
     "bridge_memory(X, Z) :- task_relevant(X, Y), related(Y, Z), X != Z.",
+    "happened_after(Y, X) :- happened_before(X, Y), X != Y.",
 ];
 
 pub fn builtin_rules() -> Vec<DatalogRule> {
@@ -3015,11 +3017,16 @@ pub fn builtin_rules() -> Vec<DatalogRule> {
 }
 
 pub fn synthetic_builtin_rule_entries(tenant_id: Uuid) -> Vec<RuleEntry> {
+    builtin_entries(tenant_id, BUILTIN_RULES_TEXT)
+}
+
+fn builtin_entries(tenant_id: Uuid, texts: &[impl AsRef<str>]) -> Vec<RuleEntry> {
     let now = jiff::Timestamp::now();
-    BUILTIN_RULES_TEXT
+    texts
         .iter()
         .enumerate()
         .filter_map(|(idx, rule_body)| {
+            let rule_body = rule_body.as_ref();
             let parsed = parse_rule(rule_body).ok()?;
             Some(RuleEntry {
                 tenant_id,
@@ -3028,7 +3035,7 @@ pub fn synthetic_builtin_rule_entries(tenant_id: Uuid) -> Vec<RuleEntry> {
                 name: format!("builtin-{}-{}", parsed.head.predicate, idx + 1),
                 family: parsed.head.predicate.clone(),
                 state: RuleState::Active,
-                rule_body: (*rule_body).to_string(),
+                rule_body: rule_body.to_string(),
                 rule_weight: 1.0,
                 incremental: false,
                 created_at: now,
@@ -3312,6 +3319,46 @@ pub fn dependency_closure(rules: &[DatalogRule], predicates: &[&str]) -> Vec<Dat
         .collect()
 }
 
+// These compare recorded message times, not events mentioned in the text.
+// Callers with a known time can join on the linear recorded_* facts directly.
+const TIME_JOINS: &[(&str, &str)] = &[
+    ("same_time", "recorded_at"),
+    ("same_day", "recorded_day"),
+    ("same_week", "recorded_week"),
+    ("same_month", "recorded_month"),
+    ("same_year", "recorded_year"),
+];
+
+// The evaluator checks its budget after constructing a round. Refuse
+// oversized time joins before allocating a whole year's worth of pairs.
+fn check_time_join_budget(
+    rules: &[DatalogRule],
+    facts: &FactSet,
+    budget: usize,
+) -> anyhow::Result<()> {
+    for &(head, key) in TIME_JOINS {
+        if !rules.iter().any(|r| r.head.predicate == head) {
+            continue;
+        }
+        let mut counts = HashMap::<&Term, usize>::new();
+        let mut pairs = 0usize;
+        for row in facts.get(key).into_iter().flatten() {
+            if let [_, value] = row.as_slice() {
+                let count = counts.entry(value).or_default();
+                pairs = pairs.saturating_add(count.saturating_mul(2));
+                *count += 1;
+            }
+        }
+        // An already stored fact does not consume a derivation slot.
+        if pairs.saturating_sub(facts.get(head).map_or(0, |rows| rows.len())) > budget {
+            anyhow::bail!(
+                "{head} exceeds the {budget} fact budget. Join on {key} with a specific source or time."
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The effective rules (built-ins and approved registry rules, every family)
 /// that `predicates` depend on. See [`dependency_closure`].
 ///
@@ -3322,12 +3369,55 @@ pub async fn load_rules_for_predicates(
     ctx: &TenantContext,
     predicates: &[&str],
 ) -> anyhow::Result<Vec<DatalogRule>> {
-    let loaded = load_effective_rules(storage, ctx, None).await?;
+    // Pairwise calendar joins are query-only. Running them during ordinary
+    // consolidation could emit n*(n-1) pairs for a single busy year.
+    let mut entries = load_effective_rule_entries(storage, ctx, None).await?;
+    let joins: Vec<_> = TIME_JOINS
+        .iter()
+        .map(|(head, key)| format!("{head}(X, Y) :- {key}(X, T), {key}(Y, T), X != Y."))
+        .collect();
+    entries.extend(
+        builtin_entries(ctx.tenant_id, &joins)
+            .into_iter()
+            .map(|entry| EffectiveRuleEntry {
+                source: RuleSource::Builtin,
+                entry,
+            }),
+    );
+    let loaded = isolate_unloadable(entries)?;
     loaded.refuse_if_withheld(predicates)?;
     Ok(dependency_closure(&loaded.rules, predicates))
 }
 
 // ─── Fact Loading ─────────────────────────────────────────────────
+
+fn project_recorded_time(
+    facts: &mut FactSet,
+    entry: &crate::types::EntityEntry,
+    mentions: &mut Vec<temporal::Mention>,
+) {
+    if let Some(time) = crate::dream_pipeline::recorded_at(entry) {
+        let day = time.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
+        temporal::extract(entry, day, mentions);
+        let week = day.iso_week_date();
+        let id = Term::Const(entry.entity_id);
+        facts.insert("recorded_at", vec![id.clone(), Term::ConstTime(time)]);
+        for (pred, value) in [
+            ("recorded_day", day.to_string()),
+            (
+                "recorded_week",
+                format!("{:04}-W{:02}", week.year(), week.week()),
+            ),
+            (
+                "recorded_month",
+                format!("{:04}-{:02}", day.year(), day.month()),
+            ),
+            ("recorded_year", format!("{:04}", day.year())),
+        ] {
+            facts.insert(pred, vec![id.clone(), Term::ConstStr(value)]);
+        }
+    }
+}
 
 /// What a fact load could not turn into facts, counted.
 ///
@@ -3343,8 +3433,11 @@ pub struct FactLoadReport {
     pub non_object_attrs: usize,
     /// Edge-metadata values that are objects, or arrays inside arrays.
     pub nested_edge_metadata_values: usize,
-    /// Edge metadata that is not a JSON object (unparseable, or a bare value).
+    /// Edge metadata that is not a JSON object (unparsable, or a bare value).
     pub unparseable_edge_metadata: usize,
+    /// `fact_assertion` rows whose assertion does not decode. The row still
+    /// loads as a node; it yields no `assertion` facts.
+    pub undecodable_assertions: usize,
 }
 
 impl FactLoadReport {
@@ -3410,7 +3503,7 @@ fn project_object(
 /// Load session facts from storage into canonical Datalog predicates.
 ///
 /// Normalizes storage data into Datalog-friendly predicates:
-/// - `entity_list_session()` -> `node(Id)`, `node_label(Id, Type)`,
+/// - `entity_stream_session()` -> `node(Id)`, `node_label(Id, Type)`,
 ///   `node_name(Id, Name)`, `instance_of(Id, Type)`, and `attr(Id, K, V)`
 ///   for each scalar (or scalar array element) of the entity's attrs
 /// - `edge_list_session()` -> `edge(Src, Pred, Dst)` + typed predicates
@@ -3443,13 +3536,25 @@ pub async fn load_session_facts_reported(
     ctx: &TenantContext,
     session_id: Uuid,
 ) -> anyhow::Result<(FactSet, FactLoadReport)> {
+    load_with_relationships(storage, ctx, session_id, false).await
+}
+async fn load_with_relationships(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    session_id: Uuid,
+    descriptive: bool,
+) -> anyhow::Result<(FactSet, FactLoadReport)> {
     let mut facts = FactSet::new();
     let mut report = FactLoadReport::default();
 
-    // Load entities as node facts
-    let entities = storage.entity_list_session(ctx, session_id).await?;
-    for e in &entities {
+    let mut mentions = Vec::new();
+    // Project each page directly. Conversation bodies and embeddings
+    // must be released before fetching the session's edges.
+    crate::dream_pipeline::visit_session_pages(storage, ctx, session_id, 64, |entry| {
+        if !entry.state.is_retrievable() || entry.tenant_id!=ctx.tenant_id || entry.session_id!=session_id {return;}
+        let e=&entry;
         facts.insert("node", vec![Term::Const(e.entity_id)]);
+        project_recorded_time(&mut facts, e, &mut mentions);
         facts.insert(
             "confidence",
             vec![
@@ -3506,7 +3611,88 @@ pub async fn load_session_facts_reported(
             serde_json::Value::Null => {}
             _ => report.non_object_attrs += 1,
         }
-    }
+
+        // One malformed assertion row must not take the session's whole
+        // fact set with it: it is counted in the report (which the loader
+        // logs) and named here.
+        let assertion = match crate::knowledge_lifecycle::FactAssertion::from_entity_entry(e) {
+            Ok(assertion) => assertion,
+            Err(error) => {
+                tracing::warn!(entity_id = %e.entity_id, %session_id, error = %format!("{error:#}"), "fact_assertion row does not decode; loaded without assertion facts");
+                report.undecodable_assertions += 1;
+                None
+            }
+        };
+        if let Some(assertion) = assertion {
+            let assertion_id = e.entity_id;
+            facts.insert(
+                "assertion",
+                vec![
+                    Term::Const(assertion_id),
+                    Term::ConstStr(assertion.subject.clone()),
+                    Term::ConstStr(assertion.predicate.clone()),
+                    Term::ConstStr(assertion.object.clone()),
+                ],
+            );
+            facts.insert(
+                "assertion_polarity",
+                vec![
+                    Term::Const(assertion_id),
+                    Term::ConstStr(assertion.polarity.as_str().to_string()),
+                ],
+            );
+            facts.insert(
+                "assertion_confidence",
+                vec![
+                    Term::Const(assertion_id),
+                    Term::ConstFloat(OrderedFloat(assertion.confidence)),
+                ],
+            );
+            facts.insert(
+                "assertion_valid_at",
+                vec![
+                    Term::Const(assertion_id),
+                    Term::ConstTime(assertion.valid_at),
+                ],
+            );
+            if let Some(invalid_at) = assertion.invalid_at {
+                facts.insert(
+                    "assertion_invalid_at",
+                    vec![Term::Const(assertion_id), Term::ConstTime(invalid_at)],
+                );
+            }
+            if let Some(expired_at) = assertion.expired_at {
+                facts.insert(
+                    "assertion_expired_at",
+                    vec![Term::Const(assertion_id), Term::ConstTime(expired_at)],
+                );
+            }
+            if let Some(qualifier) = &assertion.qualifier {
+                facts.insert(
+                    "assertion_qualifier",
+                    vec![Term::Const(assertion_id), Term::ConstStr(qualifier.clone())],
+                );
+            }
+            for source in &assertion.source_ids {
+                let source_term = Uuid::parse_str(source)
+                    .map(Term::Const)
+                    .unwrap_or_else(|_| Term::ConstStr(source.clone()));
+                facts.insert(
+                    "assertion_source",
+                    vec![Term::Const(assertion_id), source_term],
+                );
+            }
+            if let Some(predicate) = assertion_predicate_name(&assertion.predicate) {
+                facts.insert(
+                    &predicate,
+                    vec![
+                        Term::ConstStr(assertion.subject.clone()),
+                        Term::ConstStr(assertion.object.clone()),
+                    ],
+                );
+            }
+        }
+    }).await?;
 
     // Load edges as typed predicates + generic edge facts
     let edges = storage.edge_list_session(ctx, session_id).await?;
@@ -3525,8 +3711,15 @@ pub async fn load_session_facts_reported(
 
     // Load typed edges as specific predicates
     let typed_edges = storage.typed_edge_list_session(ctx, session_id).await?;
+    temporal::project(&mut facts, &mentions, &typed_edges);
     for typed_edge in &typed_edges {
         let pred = &typed_edge.edge_type;
+        if descriptive
+            && typed_edge.tenant_id == ctx.tenant_id
+            && typed_edge.session_id == session_id
+        {
+            crate::ontology_reasoning::registry::edge(&mut facts, typed_edge);
+        }
         facts.insert(
             pred,
             vec![
@@ -3573,6 +3766,51 @@ pub async fn load_session_facts_reported(
     Ok((facts, report))
 }
 
+/// A safe, non-reserved predicate name for a lifecycle assertion.
+fn assertion_predicate_name(raw: &str) -> Option<String> {
+    let mut name: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    while name.contains("__") {
+        name = name.replace("__", "_");
+    }
+    let name = name.trim_matches('_').to_string();
+    if name.is_empty()
+        || name.starts_with(|ch: char| ch.is_ascii_digit())
+        || matches!(
+            name.as_str(),
+            "node"
+                | "edge"
+                | "attr"
+                | "edge_attr"
+                | "tag"
+                | "warmth"
+                | "confidence"
+                | "active"
+                | "dormant"
+                | "silent"
+                | "unavailable"
+                | "instance_of"
+                | "node_label"
+                | "node_name"
+                | "assertion"
+                | "assertion_source"
+                | "assertion_polarity"
+                | "assertion_confidence"
+                | "assertion_valid_at"
+                | "assertion_invalid_at"
+                | "assertion_expired_at"
+                | "assertion_qualifier"
+        )
+    {
+        return None;
+    }
+    Some(name)
+}
+
 /// Map edge type strings to canonical lowercase predicate names.
 fn edge_type_to_predicate(edge_type: &str) -> String {
     match edge_type {
@@ -3611,6 +3849,7 @@ pub async fn query_predicate(
     let start = std::time::Instant::now();
     let facts = load_session_facts(storage, ctx, session_id).await?;
     let rules = load_rules_for_predicates(storage, ctx, &[predicate]).await?;
+    check_time_join_budget(&rules, &facts, config.max_facts)?;
 
     // A rule reading the clock stops being true with no fact changing, and so
     // does every rule that reads it. Its own derivations carry a clock marker,
@@ -3867,9 +4106,31 @@ pub async fn evaluate_caller_rules(
 ) -> Result<CallerEvaluation, EvaluateError> {
     let (max_iterations, max_facts) = (budget.max_iterations, budget.max_facts);
     let rules = prepare_caller_rules(rule_texts, predicates)?;
-    let (facts, report) = load_session_facts_reported(storage, ctx, session_id)
+    let descriptive = rules
+        .iter()
+        .flat_map(body_predicates)
+        .any(|p| matches!(p, "ontology_edge" | "ontology_closure"));
+    let (mut facts, report) = load_with_relationships(storage, ctx, session_id, descriptive)
         .await
         .map_err(EvaluateError::Storage)?;
+    // Descriptive facts are available to callers, never installed as policy.
+    if rules
+        .iter()
+        .flat_map(body_predicates)
+        .any(|p| p.starts_with("ontology_"))
+    {
+        crate::ontology_reasoning::caller_facts(storage, ctx, session_id, &mut facts)
+            .await
+            .map_err(EvaluateError::Storage)?;
+        if rules
+            .iter()
+            .flat_map(body_predicates)
+            .any(|p| p == "ontology_closure")
+        {
+            crate::ontology_reasoning::registry::closure(&mut facts)
+                .map_err(EvaluateError::Storage)?;
+        }
+    }
     if !report.is_clean() {
         tracing::warn!(
             %session_id,
@@ -8355,6 +8616,43 @@ mod evaluation_invariants {
         assert!(warned[0].contains("non_object_attrs: 3"), "{}", warned[0]);
     }
 
+    /// One `fact_assertion` row that does not decode costs only its own
+    /// assertion facts, counted in the report. It used to fail the whole
+    /// load, so the session had no facts at all.
+    #[tokio::test]
+    async fn one_bad_assertion_row_does_not_abort_the_session_load() {
+        use serde_json::json;
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let session_id = Uuid::new_v4();
+        entity_with(&store, &ctx, session_id, json!({"colour": "red"})).await;
+        store
+            .entity_put(
+                &ctx,
+                &EntityEntry {
+                    tenant_id: ctx.tenant_id,
+                    entity_id: Uuid::new_v4(),
+                    session_id,
+                    entity_name: "broken assertion".into(),
+                    entity_type: crate::knowledge_lifecycle::FACT_ASSERTION_ENTITY_TYPE.into(),
+                    context_snippet: "not json".into(),
+                    confidence: 1.0,
+                    created_at: jiff::Timestamp::now(),
+                    properties: json!({"subject": 7}),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (facts, report) = load_session_facts_reported(&store, &ctx, session_id)
+            .await
+            .expect("one bad assertion row failed the whole load");
+        assert_eq!(facts.get("node").map_or(0, |n| n.len()), 2);
+        assert!(facts.get("assertion").is_none());
+        assert_eq!(report.undecodable_assertions, 1, "{report:?}");
+    }
+
     /// A clean load logs nothing about skipped values.
     #[tokio::test]
     async fn a_clean_load_logs_no_skip_warning() {
@@ -8869,7 +9167,7 @@ mod filter_semantics_tests {
     fn the_connectives_follow_the_kleene_precedence_tables() {
         // `&&`: Undefined > False > Unknown > Unbound > True.
         // `||`: Undefined > True > Unknown > Unbound > False.
-        // (FerrosaFormal.Memory.Kleene `vand` / `vor`.)
+        // (FerrosaFormal.Memory.Kleene logical connectives.)
         use Verdict::*;
         let all = [True, False, Unknown, Undefined, Unbound];
         let rank_and = |v: Verdict| match v {
@@ -9020,7 +9318,7 @@ mod filter_semantics_tests {
             parse_rule("v(X, X) :- finance(X).").unwrap(),
             parse_rule("w(X, X) :- eng(X).").unwrap(),
             parse_rule("v(X, Y) :- w(X, Y).").unwrap(),
-            // A dependant: it cites v(x), whose provenance now names both.
+            // A dependent: it cites v(x), whose provenance now names both.
             parse_rule("u(X, Y) :- v(X, Y).").unwrap(),
         ];
         let (_, derived) = evaluate(&rules, &corpus, 10, 1_000);
@@ -9192,6 +9490,68 @@ mod semi_naive_equivalence {
             let semi = answer(Fixpoint::SemiNaive, &rules, &facts);
             prop_assert_eq!(naive, semi);
         }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_assertions_are_loaded_as_queryable_facts() {
+        use crate::knowledge_lifecycle::{FactAssertion, Polarity};
+        use crate::storage::mock::MockStorage;
+
+        let store = MockStorage::new();
+        let ctx = TenantContext {
+            tenant_id: Uuid::new_v4(),
+            session_origin: "test".into(),
+        };
+        let session = Uuid::new_v4();
+        let now = jiff::Timestamp::now();
+        let assertion = FactAssertion {
+            assertion_id: Uuid::new_v4(),
+            subject: "Alice".into(),
+            predicate: "likes".into(),
+            object: "coffee".into(),
+            qualifier: None,
+            polarity: Polarity::Affirmed,
+            created_at: now,
+            valid_at: now,
+            invalid_at: None,
+            expired_at: None,
+            source_ids: vec!["s1:1".into()],
+            confidence: 0.9,
+            uncertainty_set_id: None,
+        };
+        store
+            .entity_put(&ctx, &assertion.to_entity_entry(ctx.tenant_id, session))
+            .await
+            .unwrap();
+
+        let facts = load_session_facts(&store, &ctx, session).await.unwrap();
+        assert!(facts.contains(
+            "likes",
+            &[
+                Term::ConstStr("Alice".into()),
+                Term::ConstStr("coffee".into())
+            ]
+        ));
+        assert!(facts.contains(
+            "assertion",
+            &[
+                Term::Const(assertion.assertion_id),
+                Term::ConstStr("Alice".into()),
+                Term::ConstStr("likes".into()),
+                Term::ConstStr("coffee".into()),
+            ]
+        ));
+        assert!(facts.contains(
+            "assertion_valid_at",
+            &[Term::Const(assertion.assertion_id), Term::ConstTime(now)]
+        ));
+        assert!(facts.contains(
+            "assertion_source",
+            &[
+                Term::Const(assertion.assertion_id),
+                Term::ConstStr("s1:1".into())
+            ]
+        ));
     }
 
     #[test]

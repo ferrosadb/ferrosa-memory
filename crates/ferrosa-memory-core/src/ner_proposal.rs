@@ -79,7 +79,7 @@ pub const HEURISTIC_EXTRACTOR: &str = "heuristic/v1";
 /// Matched on the term **id**, case-insensitively, because that is the only
 /// stable identifier: labels are prose and are translated, and the extractor's
 /// own words (`organization`) are a third vocabulary again.
-fn term_for<'a>(
+pub(crate) fn term_for<'a>(
     extracted_type: &str,
     vocabulary: &'a [VocabularyTerm],
 ) -> Option<&'a VocabularyTerm> {

@@ -76,6 +76,9 @@ pub struct IngestConfig {
     /// name. Above it, a correction and a second thing described in the same
     /// words look alike: keep both.
     pub update_threshold: f64,
+    /// Asks whether an equal name also means the same fact. `None`, or a
+    /// `Models` without a decision server, keeps the exact-name verdict.
+    pub models: Option<std::sync::Arc<crate::models::Models>>,
 }
 
 impl Default for IngestConfig {
@@ -84,6 +87,7 @@ impl Default for IngestConfig {
             create_threshold: 0.3,
             skip_threshold: 0.9,
             update_threshold: 0.6,
+            models: None,
         }
     }
 }
@@ -129,6 +133,50 @@ async fn resolve_entity_name(
 
     // No NER config — heuristic only
     crate::ner::heuristic_extract_entity(content)
+}
+
+/// The decision server's answer, or `None` when it was not asked or failed.
+async fn is_same_fact(
+    config: &IngestConfig,
+    existing: &crate::types::EntityEntry,
+    content: &str,
+) -> Option<bool> {
+    let client = config.models.as_ref()?.decision.as_ref()?;
+    let entity_id = existing.entity_id;
+    match crate::same_fact::same_fact(client, &existing.context_snippet, content).await {
+        Ok(same) => Some(same),
+        Err(error) => {
+            // The client warns when an outage starts and ends. This line
+            // names the one ingest that kept the exact-name verdict.
+            tracing::debug!(%error, %entity_id, "same-fact question failed; updating by name");
+            None
+        }
+    }
+}
+
+/// Is this name one of the hook's derived ids, `turn:<sid>:<n>` or
+/// `notify:<sid>:<n>`?
+///
+/// The shape the fmem hook's sink mints (`crates/fmem-cli/src/hook/sink.rs`):
+/// a literal prefix, then the session's transcript id, then `:<n>`. The
+/// session id itself contains hyphens but never a colon, so the first colon
+/// after the prefix ends it and what follows must be `:<digits>` — anything
+/// else (`turn:`, `turnx:…`) is an ordinary name and keeps the full dedup.
+fn is_derived_hook_name(name: &str) -> bool {
+    for prefix in ["turn:", "notify:"] {
+        let Some(rest) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        // rest is "<session-id>:<n>"; the session id has no colon.
+        let Some((session, tail)) = rest.split_once(':') else {
+            continue;
+        };
+        if session.is_empty() || tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// Smart ingest: decide whether to create, update, supersede, or skip.
@@ -281,10 +329,22 @@ pub async fn smart_ingest(
     };
     let same_type = best_match.entity_type == resolved_type;
 
-    // Exact name match → always update, regardless of content similarity.
-    // This handles the case where the same entity is being updated with new info
-    // (e.g., marking a bug as resolved).
+    // An equal name is a candidate. A decision server, when configured, says
+    // whether the two texts state the same fact; without one, or when the
+    // question fails, the entry is updated whatever the texts say. This handles
+    // the case where the same entity is being updated with new info (e.g.,
+    // marking a bug as resolved). A guessed name never gets here.
     if is_named && same_type && best_match.entity_name == resolved_name {
+        if is_same_fact(config, &best_match, content).await == Some(false) {
+            // Another fact under the same name: leave the existing entry alone.
+            let similar = SimilarEntry {
+                entity_id: best_match.entity_id,
+                entity_name: best_match.entity_name.clone(),
+                entity_type: best_match.entity_type.clone(),
+                similarity: compute_text_similarity(content, &best_match.context_snippet),
+            };
+            return create(storage, ctx, &entry, Some(similar)).await;
+        }
         let updated = crate::types::EntityEntry {
             context_snippet: content.to_string(),
             entity_embedding: embedding.map(|e| e.to_vec()),
@@ -387,6 +447,11 @@ async fn find_by_name<S: Storage + ?Sized>(
         .await;
     if let Some(entry) = live(own, "session") {
         return Some(entry);
+    }
+    // No other session can hold a name derived from this one's transcript id, so
+    // there is nothing to look for.
+    if is_derived_hook_name(name) {
+        return None;
     }
     let any = storage
         .entity_find_by_exact_name_any_session(ctx, name, entity_type)

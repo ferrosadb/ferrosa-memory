@@ -42,6 +42,7 @@ pub struct EnrichRunConfig {
     pub embed_api_key_file: Option<std::path::PathBuf>,
     /// Deadline for description embedding requests.
     pub embed_request_timeout_seconds: u64,
+    pub embed_text_options: crate::embedding::TextOptions,
 }
 
 impl EnrichRunConfig {
@@ -50,7 +51,7 @@ impl EnrichRunConfig {
         let provider_disabled = provider.is_empty()
             || provider.eq_ignore_ascii_case("disabled")
             || provider.eq_ignore_ascii_case("none");
-        let provider_requires_url = !provider.eq_ignore_ascii_case("synthetic");
+        let provider_requires_url = crate::dispatch::embedding_provider_requires_url(provider);
         if !provider_disabled
             && !self.embed_model.is_empty()
             && (!provider_requires_url || !self.ollama_base_url.is_empty())
@@ -64,23 +65,11 @@ impl EnrichRunConfig {
                     ollama_base_url: self.ollama_base_url.clone(),
                     model: self.embed_model.clone(),
                     dimensions: self.embed_dimensions,
-                    max_input_chars: crate::config::EmbeddingConfig::default().max_input_chars,
+                    max_input_chars: self.embed_text_options.max_input_chars,
+                    truncate_dimensions: self.embed_text_options.truncate_dimensions,
                     ner_model: String::new(),
-                    // KNOWN GAP: SessionState carries no prefix fields, so a
-                    // session-scoped client cannot inherit the operator's configured
-                    // prefixes and falls back to the defaults (empty) the same way
-                    // max_input_chars above does.
-                    //
-                    // A session that overrides the embedding provider therefore writes
-                    // UNPREFIXED vectors while the main path writes prefixed ones, and
-                    // the two are not comparable. That is the mixing problem this whole
-                    // change exists to prevent, reintroduced through a side door.
-                    //
-                    // Left explicit rather than hidden: plumbing prefixes through
-                    // SessionState is tracked separately, and the provenance work will
-                    // make such vectors detectable rather than invisible.
-                    document_prefix: crate::config::EmbeddingConfig::default().document_prefix,
-                    query_prefix: crate::config::EmbeddingConfig::default().query_prefix,
+                    document_prefix: self.embed_text_options.document_prefix.clone(),
+                    query_prefix: self.embed_text_options.query_prefix.clone(),
                 },
             ))
         } else {

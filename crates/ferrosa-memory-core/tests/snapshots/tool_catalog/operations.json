@@ -11,6 +11,14 @@
             "session"
           ],
           "type": "string"
+        },
+        "view": {
+          "description": "relationships returns live Dream links for workspace_hash",
+          "type": "string"
+        },
+        "workspace_hash": {
+          "description": "SHA-256 of selected workspace",
+          "type": "string"
         }
       },
       "required": [],

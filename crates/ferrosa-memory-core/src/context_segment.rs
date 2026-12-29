@@ -382,9 +382,15 @@ pub async fn search_context_segments<S: Storage + ?Sized>(
         bail!("query must not be empty");
     }
     let limit = params.limit.clamp(1, 50);
-    let bm25 = storage
-        .context_segment_search_bm25(ctx, params.session_id, &params.query, limit)
+    let mut bm25 = storage
+        .context_segment_search_bm25_scored(ctx, params.session_id, &params.query, limit)
         .await?;
+    bm25.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.item.segment_id.cmp(&b.item.segment_id))
+    });
+    let bm25: Vec<ContextSegment> = bm25.into_iter().map(|hit| hit.item).collect();
     let ann = match params.query_embedding.as_ref() {
         Some(embedding) => {
             storage

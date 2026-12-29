@@ -66,7 +66,8 @@
 //!   the other still hides.
 //! - **Derived stores are cleared** in the same unit as the item (Q-RET-02):
 //!   the derived cache and confidence scores are recomputed from the source
-//!   data, not restored.
+//!   data, not restored. So is everything consolidation and Dream copied out
+//!   of the item (`derived_copies`).
 //! - **Hard deletes everything.** `hard_delete_entity` issues a graph
 //!   `DETACH DELETE` ([`crate::storage::Storage::delete_entity_node`]) for the
 //!   node and every incident edge, marked or not, then deletes the facts and
@@ -421,6 +422,9 @@ async fn blast_radius(
 
 // ─── Propose ──────────────────────────────────────────────────────
 
+/// The page propose asks search for: search's own maximum.
+const SEARCH_POOL: usize = 50;
+
 /// Propose candidates for forgetting (read-only). Runs a cross-session hybrid
 /// search, enriches the top entity candidates with blast radius + content hash,
 /// and returns a signed token plus the candidate list. **Mutates nothing.**
@@ -444,13 +448,18 @@ pub async fn propose(
         scope: SearchScope::Both,
         ..SearchFilter::default()
     };
+    // Ask search for its widest page, then keep the entities. Search also
+    // ranks documents, skills and contexts; asking for only `effective_limit`
+    // hits let those fill the page, so an entity `search` returned could be
+    // absent from the proposal (a code word `search` found and
+    // forget did not). Only entities are forgettable, so only they are kept.
     let results = hybrid_search(
         storage,
         ctx,
         session_id,
         query,
         None,
-        effective_limit,
+        SEARCH_POOL,
         None,
         None,
         None,
@@ -1079,6 +1088,20 @@ async fn clear_derived(
     Ok(())
 }
 
+/// Clear what consolidation and Dream copied out of the entity. A row that is
+/// gone has nothing to go by: a hard delete clears before it deletes the row.
+async fn clear_copies(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    session_id: Uuid,
+    entity_id: Uuid,
+) -> anyhow::Result<()> {
+    match storage.entity_get_by_id(ctx, session_id, entity_id).await? {
+        Some(entity) => crate::derived_copies::clear_copies_of(storage, ctx, &entity).await,
+        None => Ok(()),
+    }
+}
+
 /// Permanently delete an entity and everything that hangs off it.
 ///
 /// Teardown of the **graph node and all its incident edges** is a single atomic
@@ -1103,6 +1126,20 @@ pub(crate) async fn hard_delete_entity(
     session_id: Uuid,
     entity_id: Uuid,
 ) -> anyhow::Result<()> {
+    // Hidden first, so a running Dream either sees that the entity is gone or
+    // has written its copies before they are cleared here. Cleared before the
+    // row goes, so a crash in between is finished by recovery.
+    if storage
+        .entity_get_by_id(ctx, session_id, entity_id)
+        .await?
+        .is_some()
+    {
+        storage
+            .entity_update_state(ctx, session_id, entity_id, MemoryState::Unavailable)
+            .await?;
+        clear_copies(storage, ctx, session_id, entity_id).await?;
+    }
+
     // Graph node + ALL incident edges (typed + legacy, both directions) in one
     // atomic DETACH DELETE. Fails loud if the graph op fails (no swallow).
     storage
@@ -1185,7 +1222,12 @@ pub async fn restore(
     set_retracted(storage, ctx, rec.session_id, entity_id, None).await?;
     let forget_id = Some(rec.forget_id);
     authority::put_back(storage, ctx, rec.session_id, entity_id, forget_id).await?;
-    crate::entity::restore_entity(storage, ctx, entity_id).await
+    let restored = crate::entity::restore_entity(storage, ctx, entity_id).await?;
+    // The copies the forget cleared come back from the next run.
+    storage
+        .consolidation_request_upsert(ctx, rec.session_id)
+        .await?;
+    Ok(restored)
 }
 
 /// Put back the scores of an entry that an earlier release restored without
@@ -1599,6 +1641,8 @@ async fn roll_retract_forward(
     now: jiff::Timestamp,
 ) -> anyhow::Result<()> {
     let (session_id, object_id) = (target.session_id, target.object_id);
+    // Before the marks, which hide the edges that lead to the copies.
+    clear_copies(storage, ctx, session_id, object_id).await?;
     set_retracted(storage, ctx, session_id, object_id, Some(entry.forget_id)).await?;
     clear_derived(storage, ctx, object_id).await?;
     if let Some(entity) = storage.entity_get_by_id(ctx, session_id, object_id).await? {
@@ -1624,6 +1668,9 @@ async fn roll_retract_forward(
                 .entity_update_state(ctx, session_id, object_id, MemoryState::Unavailable)
                 .await?;
         }
+        // Again now that the item is hidden, for a run that read it before
+        // and wrote its copies after the first pass.
+        clear_copies(storage, ctx, session_id, object_id).await?;
     }
     Ok(())
 }
@@ -3612,6 +3659,431 @@ mod tests {
             }
             k += 1;
         }
+    }
+
+    /// Every consolidation artifact of `sid` that a search can return, as text.
+    async fn consolidated_text(store: &MockStorage, ctx: &TenantContext, sid: Uuid) -> String {
+        let mut text = String::new();
+        for fold in store.folds.lock().await.iter() {
+            text.push_str(&fold.raw_trajectory);
+            text.push_str(fold.fold_summary.as_deref().unwrap_or_default());
+        }
+        for scene in store.scene_list_session(ctx, sid).await.unwrap() {
+            text.push_str(&scene.summary);
+        }
+        if let Some(profile) = store.profile_get(ctx, sid).await.unwrap() {
+            text.push_str(&profile.summary);
+        }
+        text
+    }
+
+    async fn forget_by_name(
+        store: &MockStorage,
+        ctx: &TenantContext,
+        sid: Uuid,
+        name: &str,
+        id: Uuid,
+        mode: ForgetMode,
+    ) {
+        let now = jiff::Timestamp::now();
+        let res = propose(store, ctx, sid, name, &[], 10, 50, 25, KEY, now)
+            .await
+            .unwrap();
+        let done = confirm(
+            store,
+            ctx,
+            &res.forget_token,
+            &[id],
+            mode,
+            true,
+            "test",
+            "tester",
+            KEY,
+            600,
+            30,
+            25,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.forgotten.len(), 1, "{done:?}");
+    }
+
+    // Consolidation can run between the save and the forget. Search must not go
+    // on returning the forgotten memory from the fold it was copied into.
+    #[tokio::test]
+    async fn a_forgotten_item_leaves_every_consolidation_artifact() {
+        for mode in [ForgetMode::Retract, ForgetMode::Hard] {
+            let store = MockStorage::new();
+            let ctx = ctx();
+            let sid = Uuid::new_v4();
+            let secret =
+                put_entity(&store, &ctx, sid, "Zorblax Secret", "the zqrare keyword").await;
+            put_entity(&store, &ctx, sid, "Glorptastic", "kept one").await;
+            put_entity(&store, &ctx, sid, "Wibblewobble", "kept two").await;
+            put_entity(&store, &ctx, sid, "Flibbertigibbet", "kept three").await;
+            crate::dream::run_consolidation(&store, &ctx, sid)
+                .await
+                .unwrap();
+            let before = consolidated_text(&store, &ctx, sid).await;
+            assert!(
+                before.contains("Zorblax") && before.contains("zqrare"),
+                "fixture: {before}"
+            );
+
+            forget_by_name(&store, &ctx, sid, "Zorblax Secret", secret, mode).await;
+
+            let after = consolidated_text(&store, &ctx, sid).await;
+            assert!(
+                !after.contains("Zorblax") && !after.contains("zqrare"),
+                "{mode:?}: the forgotten text survives in a consolidation artifact: {after}"
+            );
+            assert!(
+                after.contains("Glorptastic"),
+                "{mode:?}: the kept members stay: {after}"
+            );
+        }
+    }
+
+    // Both kinds of copy at once: a retract clears what consolidation derived
+    // and keeps the shared copy, which a restore still needs. The purge that
+    // ends the restore window deletes that too, and a hard forget deletes both.
+    #[tokio::test]
+    async fn derived_and_shared_copies_of_one_item_both_go() {
+        for mode in [ForgetMode::Retract, ForgetMode::Hard] {
+            let store = MockStorage::new();
+            let ctx = ctx();
+            let sid = Uuid::new_v4();
+            let secret =
+                put_entity(&store, &ctx, sid, "Zorblax Secret", "the zqrare keyword").await;
+            put_entity(&store, &ctx, sid, "Glorptastic", "kept one").await;
+            put_entity(&store, &ctx, sid, "Wibblewobble", "kept two").await;
+            put_entity(&store, &ctx, sid, "Flibbertigibbet", "kept three").await;
+            store.note_shares.lock().await.insert(
+                Uuid::new_v4(),
+                crate::storage::mock::MockNoteShare {
+                    owner: Some(ctx.tenant_id),
+                    note_id: Some(secret),
+                    entitlement_json: r#"{"content":{"FrozenSummary":"zqrare"}}"#.into(),
+                },
+            );
+            crate::dream::run_consolidation(&store, &ctx, sid)
+                .await
+                .unwrap();
+            let before = consolidated_text(&store, &ctx, sid).await;
+            assert!(before.contains("zqrare"), "fixture: {before}");
+
+            forget_by_name(&store, &ctx, sid, "Zorblax Secret", secret, mode).await;
+
+            let after = consolidated_text(&store, &ctx, sid).await;
+            assert!(!after.contains("zqrare"), "{mode:?}: {after}");
+            assert!(after.contains("Glorptastic"), "{mode:?}: {after}");
+            let shared = store.note_shares.lock().await.len();
+            if mode == ForgetMode::Hard {
+                assert_eq!(shared, 0, "a hard forget deletes the shared copy");
+                continue;
+            }
+            assert_eq!(shared, 1, "a restorable item keeps its shared copy");
+            // The next run must not derive the hidden text again.
+            crate::dream::run_consolidation(&store, &ctx, sid)
+                .await
+                .unwrap();
+            let window_over =
+                jiff::Timestamp::now() + jiff::SignedDuration::from_hours(30 * 24 + 1);
+            assert_eq!(
+                purge_expired_retractions(&store, &ctx, window_over)
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert!(store.note_shares.lock().await.is_empty());
+            let purged = consolidated_text(&store, &ctx, sid).await;
+            assert!(!purged.contains("zqrare"), "{purged}");
+            assert!(purged.contains("Glorptastic"), "{purged}");
+        }
+    }
+
+    // A fold an agent wrote is source data, not a derivation: forget leaves it.
+    #[tokio::test]
+    async fn forget_does_not_clear_a_fold_an_agent_wrote() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let secret = put_entity(&store, &ctx, sid, "Zorblax Secret", "the zqrare keyword").await;
+        let fold =
+            crate::fold::start_fold(&store, &ctx, sid, 0, None, "my own turn on Zorblax Secret")
+                .await
+                .unwrap();
+        forget_by_name(
+            &store,
+            &ctx,
+            sid,
+            "Zorblax Secret",
+            secret,
+            ForgetMode::Retract,
+        )
+        .await;
+        let kept = store.fold_get(&ctx, sid, fold).await.unwrap().unwrap();
+        assert_eq!(kept.raw_trajectory, "my own turn on Zorblax Secret");
+    }
+
+    // Restoring gives the same membership, hence the same fold id. The next
+    // consolidation must fill that cleared fold again, not take it as done.
+    #[tokio::test]
+    async fn consolidation_after_a_restore_refills_the_cleared_fold() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let secret = put_entity(&store, &ctx, sid, "Zorblax Secret", "the zqrare keyword").await;
+        put_entity(&store, &ctx, sid, "Glorptastic", "kept one").await;
+        crate::dream::run_consolidation(&store, &ctx, sid)
+            .await
+            .unwrap();
+        forget_by_name(
+            &store,
+            &ctx,
+            sid,
+            "Zorblax Secret",
+            secret,
+            ForgetMode::Retract,
+        )
+        .await;
+        assert!(
+            restore(&store, &ctx, secret, 30, jiff::Timestamp::now())
+                .await
+                .unwrap()
+        );
+        crate::dream::run_consolidation(&store, &ctx, sid)
+            .await
+            .unwrap();
+        let text = consolidated_text(&store, &ctx, sid).await;
+        assert!(
+            text.contains("zqrare") && text.contains("Zorblax"),
+            "{text}"
+        );
+    }
+
+    // Recovery clears them too.
+    #[tokio::test]
+    async fn recovery_clears_consolidation_artifacts_of_a_forgotten_item() {
+        for mode in ["retract", "hard"] {
+            let store = MockStorage::new();
+            let ctx = ctx();
+            let sid = Uuid::new_v4();
+            let secret =
+                put_entity(&store, &ctx, sid, "Zorblax Secret", "the zqrare keyword").await;
+            put_entity(&store, &ctx, sid, "Glorptastic", "kept one").await;
+            crate::dream::run_consolidation(&store, &ctx, sid)
+                .await
+                .unwrap();
+            let now = jiff::Timestamp::now();
+            let targets = [(secret, sid)];
+            put_journal(
+                &store,
+                &ctx,
+                Uuid::new_v4(),
+                &targets,
+                mode,
+                "in_progress",
+                now,
+            )
+            .await;
+
+            assert_eq!(
+                recover_unfinished_forgets(&store, &ctx, 7, now)
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            let text = consolidated_text(&store, &ctx, sid).await;
+            assert!(
+                !text.contains("zqrare") && !text.contains("Zorblax"),
+                "{mode}: {text}"
+            );
+        }
+    }
+
+    // Dream copies a message's text into conversation chunks, live facts and
+    // quarantined proposals. None may outlive the message.
+    #[tokio::test]
+    async fn a_forgotten_message_leaves_nothing_dream_made_from_it() {
+        for mode in [ForgetMode::Retract, ForgetMode::Hard] {
+            let store = std::sync::Arc::new(MockStorage::new());
+            let ctx = ctx();
+            let sid = Uuid::new_v4();
+            let turn = |id: &str, text: &str| {
+                serde_json::json!({
+                    "id": id, "speaker": "Adelaide", "session_id": "s1",
+                    "content": text, "timestamp": "2:05 pm on 8 May, 2023",
+                })
+                .to_string()
+            };
+            let secret_text = turn("s1:1", "Adelaide visited Zqrareville.");
+            let secret = put_entity(&store, &ctx, sid, "s1:1", &secret_text).await;
+            let kept_text = turn("s1:2", "Adelaide visited Paris.");
+            put_entity(&store, &ctx, sid, "s1:2", &kept_text).await;
+            dream(&store, &ctx, sid).await;
+            let before = dream_text(&store, secret).await;
+            assert!(before.contains("zqrareville"), "fixture: {before}");
+            for kind in [
+                "ontology_proposal",
+                "dream_ontology_v1",
+                "dream_turn_evidence",
+                "dream_synthesis_v1",
+                "dream_entity_profile_v1",
+            ] {
+                let rows = store.entities.lock().await;
+                let stored = rows.iter().any(|row| {
+                    let text = row.properties.to_string().to_lowercase();
+                    row.entity_type == kind && text.contains("zqrareville")
+                });
+                assert!(stored, "fixture: no {kind} row from the message");
+            }
+
+            let now = jiff::Timestamp::now();
+            let res = propose(&*store, &ctx, sid, "s1:1", &[], 10, 50, 25, KEY, now)
+                .await
+                .unwrap();
+            let token = &res.forget_token;
+            confirm(
+                &*store,
+                &ctx,
+                token,
+                &[secret],
+                mode,
+                true,
+                "test",
+                "tester",
+                KEY,
+                600,
+                30,
+                25,
+                now,
+            )
+            .await
+            .unwrap();
+
+            let after = dream_text(&store, secret).await;
+            assert!(!after.contains("zqrareville"), "{mode:?}: {after}");
+
+            // The forget queued the session, and the next run brings the
+            // message that was kept back into the chunks.
+            dream(&store, &ctx, sid).await;
+            let rebuilt = dream_text(&store, secret).await;
+            assert!(!rebuilt.contains("zqrareville"), "{mode:?}: {rebuilt}");
+            assert!(rebuilt.contains("visited paris"), "{mode:?}: {rebuilt}");
+        }
+    }
+
+    /// Run Dream over `sid` as the server does, from a queued request.
+    async fn dream(store: &std::sync::Arc<MockStorage>, ctx: &TenantContext, sid: Uuid) {
+        use crate::dream_pipeline::{DreamPipelineOptions, DreamWorker, StorageDreamRunner};
+        store.consolidation_request_upsert(ctx, sid).await.unwrap();
+        let mut ontology = crate::dream_pipeline::default_ontology();
+        ontology.entity_labels = vec!["location".into()];
+        let forms = serde_json::json!({"forms": {"visited": ["visit"]}});
+        ontology.discovery = Some(serde_json::from_value(forms).unwrap());
+        let runner = StorageDreamRunner {
+            storage: std::sync::Arc::clone(store),
+            ontology,
+            embedding: None,
+            embedding_outage: Default::default(),
+            options: DreamPipelineOptions {
+                synthesis: true,
+                ..Default::default()
+            },
+        };
+        let worker = DreamWorker::new(std::sync::Arc::clone(store), runner, "test");
+        let extractor = place_extractor().await;
+        let config = crate::models::ModelsConfig {
+            extractor: crate::models::EndpointConfig {
+                base_url: extractor.url.clone(),
+                model: "m".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let models = crate::models::Models::from_config(&config).unwrap();
+        let run = worker.run_session(ctx, sid);
+        let report = crate::models::scoped(std::sync::Arc::new(models), run).await;
+        assert!(report.unwrap().completed);
+    }
+
+    /// An extraction server that takes the last word of a sentence as a place.
+    async fn place_extractor() -> crate::models::Stub {
+        crate::models::Stub::start(|request| {
+            let text = request.body["text"].as_str().unwrap_or_default();
+            let end = text.trim_end_matches('.').len();
+            let start = text[..end].rfind(' ').map_or(0, |i| i + 1);
+            let place = &text[start..end];
+            let entities: Vec<_> = (request.body["labels"].as_array().into_iter().flatten())
+                .filter(|label| *label == "location")
+                .map(|label| {
+                    serde_json::json!({"text": place, "label": label, "score": 0.99,
+                        "start": start, "end": end})
+                })
+                .collect();
+            crate::models::Answer::Json(serde_json::json!({"entities": entities, "relations": []}))
+        })
+        .await
+    }
+
+    // Dream reads a session, then writes from what it read. A forget that
+    // finishes in between must not be undone by that write.
+    #[tokio::test]
+    async fn dream_writing_after_a_forget_does_not_bring_the_text_back() {
+        let store = MockStorage::new();
+        let ctx = ctx();
+        let sid = Uuid::new_v4();
+        let turn = serde_json::json!({
+            "id": "s1:1", "speaker": "Adelaide", "content": "Adelaide visited Zqrareville.",
+        })
+        .to_string();
+        let secret = put_entity(&store, &ctx, sid, "s1:1", &turn).await;
+        let read = store.entity_list_session(&ctx, sid).await.unwrap();
+        hard_delete_entity(&store, &ctx, sid, secret).await.unwrap();
+
+        let options = crate::dream_pipeline::DreamPipelineOptions::default();
+        crate::dream_pipeline::index_stream::chunk_entries(
+            &store,
+            &ctx,
+            sid,
+            &read,
+            &mut crate::dream_embedding::DreamEmbedder::new(None, &Default::default()),
+            &options,
+        )
+        .await
+        .unwrap();
+        assert!(dream_text(&store, secret).await.contains("zqrareville"));
+
+        crate::derived_copies::clear_gone_since(&store, &ctx, &read, &Default::default())
+            .await
+            .unwrap();
+        assert!(!dream_text(&store, secret).await.contains("zqrareville"));
+    }
+
+    /// All text Dream stored, in lower case: chunks, and every row but the
+    /// message itself.
+    async fn dream_text(store: &MockStorage, message: Uuid) -> String {
+        let mut text = String::new();
+        for chunk in store.document_chunks.lock().await.iter() {
+            text.push_str(&chunk.content);
+            text.push_str(&chunk.bm25_text);
+        }
+        for row in store.entities.lock().await.iter() {
+            if row.entity_id == message {
+                continue;
+            }
+            text.push_str(&row.context_snippet);
+            text.push_str(&row.properties.to_string());
+            // A name that extraction found keeps its row: one node per name
+            // for every message that mentions it.
+            if row.properties["extraction_derived"] != true {
+                text.push_str(&row.entity_name);
+            }
+        }
+        text.to_lowercase()
     }
 
     // A journal from before prior states were journaled, left after a crash
