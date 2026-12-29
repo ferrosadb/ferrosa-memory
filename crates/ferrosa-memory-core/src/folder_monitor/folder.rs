@@ -14,7 +14,9 @@
 //! Correctness: passages are deleted only for a file that a listing which
 //! could have seen it did not find. A folder that cannot be read, or that is
 //! not the folder it was (an unmounted disk leaves an empty one), deletes
-//! nothing. No two jobs work on the same file's row at a time.
+//! nothing. No two jobs work on the same file's row at a time. Jobs are tasks
+//! of their own: this task writes to the database while they run, and a job that
+//! nobody polls may hold what that write waits for.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -22,10 +24,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use jiff::Timestamp;
 use notify::Watcher as _;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -714,12 +716,33 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
         tally: &mut Tally,
         inbox: &Inbox,
     ) -> anyhow::Result<bool> {
-        let (mut found, listing) = self.list(places, root);
-        let mut working = FuturesUnordered::new();
+        let (found, listing) = self.list(places, root);
+        let mut working = JoinSet::new();
+        let whole = places.contains("");
+        let read = self
+            .read_found(found, root, (whole, forced), tally, inbox, &mut working)
+            .await;
+        // After an error nothing goes on writing.
+        working.shutdown().await;
+        let changed = read?;
+        self.watch(listing.await??, places, std::mem::take(&mut tally.excluded));
+        Ok(changed)
+    }
+
+    /// Read the files that are `found` by a check of the `whole` folder or of
+    /// parts of it. Returns whether anything changed.
+    async fn read_found(
+        &mut self,
+        mut found: mpsc::Receiver<Found>,
+        root: &Arc<Root>,
+        (whole, forced): (bool, bool),
+        tally: &mut Tally,
+        inbox: &Inbox,
+        working: &mut JoinSet<(Vec<String>, anyhow::Result<Done>)>,
+    ) -> anyhow::Result<bool> {
         // Paths whose rows a job works on, and files that wait for one of them.
         let (mut busy, mut held) = (HashSet::new(), Vec::new());
         let (mut listed, mut changed, mut finished) = (false, false, 0);
-        let whole = places.contains("");
         loop {
             if inbox.stopped() {
                 // Ends the listing; work under way is completed below.
@@ -736,7 +759,8 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
                     };
                     held.extend(tally.file(next));
                 }
-                Some((paths, done)) = working.next(), if !working.is_empty() => {
+                Some(job) = working.join_next(), if !working.is_empty() => {
+                    let (paths, done) = job?;
                     for path in paths {
                         busy.remove(&path);
                     }
@@ -759,12 +783,10 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
                     let paths = job.paths();
                     busy.extend(paths.iter().cloned());
                     let done = job.run(root.clone(), self.forgotten.clone());
-                    working.push(async move { (paths, done.await) });
+                    working.spawn(async move { (paths, done.await) });
                 }
             }
         }
-        drop(found);
-        self.watch(listing.await??, places, std::mem::take(&mut tally.excluded));
         Ok(changed)
     }
 

@@ -4585,6 +4585,8 @@ pub mod mock {
         ) -> anyhow::Result<()> {
             self.fail_folder_write()?;
             let mut rows = self.document_chunks.lock().await;
+            // A write takes time, and others wait for it.
+            tokio::task::yield_now().await;
             let mut row = row.clone();
             row.tenant_id = ctx.tenant_id;
             let same = |old: &DocumentChunk| {
