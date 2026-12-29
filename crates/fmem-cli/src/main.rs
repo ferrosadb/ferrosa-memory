@@ -81,11 +81,11 @@ SERVERS
     fmem set name <id|name> \"Studio\"   give one a human-readable name
     fmem remote add <host>        add an HTTP remote, by hostname or URL
         fmem remote add gpu-memory.local --name gpu
-        fmem remote add https://memory.example:43971/mcp
+        fmem remote add https://memory.example.com/mcp
     fmem remote credential <n>    store the username and password a remote asks for
     fmem remote remove <n>        remove one
 
-  Ids are stable: local:43971, remote:gpu-memory.local.
+  Ids are stable: local:8765, remote:gpu-memory.local.
   Names are labels you choose; a name two servers share is refused, not guessed.
 
 SEARCHING
@@ -216,10 +216,10 @@ enum Command {
     /// must see the failure, because a hook that breaks the harness is worse than one
     /// that captured nothing.
     ///
-    ///   fmem hook session-start --harness alter-zero
+    ///   fmem hook session-start --harness claude-code
     ///   fmem hook prompt-submit --harness claude-code
     ///   fmem hook turn-end      --harness codex
-    ///   fmem hook pre-compact   --harness alter-zero --preview
+    ///   fmem hook pre-compact   --harness claude-code --preview
     ///
     /// The event is one of exactly four (session-start, prompt-submit, turn-end,
     /// pre-compact). A harness event with no counterpart is not wired rather than
