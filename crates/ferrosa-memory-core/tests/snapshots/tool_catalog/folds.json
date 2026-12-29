@@ -1,7 +1,7 @@
 [
   {
     "name": "fold_start",
-    "description": "Opens a new trajectory fold for a sub-task. Returns fold_id to append REPL turns as the sub-task executes.\n\nCALL WHEN: Starting any sub-task that involves multiple steps and whose results you want retrievable later. Always call write_plan_node first.\nA fold is the durable equivalent of a REPL scope.",
+    "description": "Opens a new trajectory fold for a sub-task. Returns fold_id to append REPL turns as the sub-task executes.\n\nCALL WHEN: Starting any sub-task that involves multiple steps and whose results you want retrievable later. Always call plan_write first.\nA fold is the durable equivalent of a REPL scope.",
     "inputSchema": {
       "properties": {
         "depth": {

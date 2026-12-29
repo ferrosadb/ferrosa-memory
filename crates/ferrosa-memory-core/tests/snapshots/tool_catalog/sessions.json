@@ -160,7 +160,7 @@
   },
   {
     "name": "context",
-    "description": "Read an ordered previous/anchor/next window of original conversation turns, document chunks or context segments by native UUID. Canonical get_context, public alias context. Read-only in the authenticated tenant and configured original session; no scope inference. Returns items with source provenance, has_more_prev, has_more_next, truncated and warnings for corrupt neighbors. Whole source items use a ceil(UTF-8 bytes/4) estimate budget, not model token telemetry or serialized input admission; an oversized anchor is rejected.",
+    "description": "Read an ordered previous/anchor/next window of original conversation turns, document chunks or context segments by native UUID. Read-only in the authenticated tenant and configured original session; no scope inference. Returns items with source provenance, has_more_prev, has_more_next, truncated and warnings for corrupt neighbors. Whole source items use a ceil(UTF-8 bytes/4) estimate budget, not model token telemetry or serialized input admission; an oversized anchor is rejected.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -442,7 +442,7 @@
   },
   {
     "name": "memo",
-    "description": "Looks up a prior sub-call result by content hash. Returns cached result if found, or miss signal if not.\n\nCALL WHEN: Before every sub-LLM invocation within a long-horizon task. This is the first step in the usage loop.\nDO NOT CALL: For top-level queries or tasks where you are not making sub-calls. Do not call more than once per sub-call.\nON HIT: Use the cached result directly. Do not invoke the sub-LLM. Call record_outcome with program_type='memo_hit'.\nON MISS: Proceed with the sub-call. After it completes, call store_memo_result.\nCost: ~1ms. Zero token cost.",
+    "description": "Looks up a prior sub-call result by content hash. Returns cached result if found, or miss signal if not.\n\nCALL WHEN: Before every sub-LLM invocation within a long-horizon task. This is the first step in the usage loop.\nDO NOT CALL: For top-level queries or tasks where you are not making sub-calls. Do not call more than once per sub-call.\nON HIT: Use the cached result directly. Do not invoke the sub-LLM. Call outcome with program_type='memo_hit'.\nON MISS: Proceed with the sub-call. After it completes, call memo_store.\nCost: ~1ms. Zero token cost.",
     "inputSchema": {
       "properties": {
         "context_slice": {
@@ -500,7 +500,7 @@
   },
   {
     "name": "memo_store",
-    "description": "Stores a completed sub-call result for future reuse.\n\nCALL WHEN: Immediately after any sub-call completes on a task where the same chunk might be processed again.\nDO NOT CALL: For top-level responses or ephemeral computations. Do not call if check_memo_cache returned a hit.\nCost: ~5ms write.",
+    "description": "Stores a completed sub-call result for future reuse.\n\nCALL WHEN: Immediately after any sub-call completes on a task where the same chunk might be processed again.\nDO NOT CALL: For top-level responses or ephemeral computations. Do not call if memo returned a hit.\nCost: ~5ms write.",
     "inputSchema": {
       "properties": {
         "context_slice": {

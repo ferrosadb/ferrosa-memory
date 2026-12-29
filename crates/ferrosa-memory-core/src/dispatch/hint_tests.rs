@@ -106,6 +106,55 @@ fn every_tool_named_in_a_hint_is_in_the_public_catalog() {
     );
 }
 
+/// Every text under a `description` key of a tool's input schema.
+fn descriptions<'a>(schema: &'a Value, found: &mut Vec<&'a str>) {
+    match schema {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match value.as_str() {
+                    Some(text) if key == "description" => found.push(text),
+                    _ => descriptions(value, found),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| descriptions(item, found)),
+        _ => {}
+    }
+}
+
+/// The same for what is read as a whole: the catalog itself, the guide an agent
+/// is given and the README. Any mention of an internal name counts.
+#[test]
+fn the_catalog_and_the_guides_use_the_public_names() {
+    let session = SessionState::default();
+    let catalog = tool_definitions(&session.entity_types);
+    let public: BTreeSet<&str> = catalog.iter().map(|tool| tool.name.as_str()).collect();
+    let mut texts = vec![
+        (
+            "MEMORY_GUIDE.md",
+            include_str!("../../../../MEMORY_GUIDE.md"),
+        ),
+        ("README.md", include_str!("../../../../README.md")),
+    ];
+    for tool in &catalog {
+        let mut found = vec![tool.description.as_str()];
+        descriptions(&tool.input_schema, &mut found);
+        texts.extend(found.into_iter().map(|text| (tool.name.as_str(), text)));
+    }
+    let mut internal = BTreeSet::new();
+    for (place, text) in texts {
+        for word in text.split(|c: char| !c.is_ascii_lowercase() && c != '_') {
+            if word.contains('_') && registry::tools().contains(word) && !public.contains(word) {
+                internal.insert(format!("{place}: {word}"));
+            }
+        }
+    }
+    assert!(
+        internal.is_empty(),
+        "internal names of tools: {internal:#?}"
+    );
+}
+
 /// The check above is worth something only while it finds the names.
 #[test]
 fn the_names_of_tools_are_found_in_hints() {
