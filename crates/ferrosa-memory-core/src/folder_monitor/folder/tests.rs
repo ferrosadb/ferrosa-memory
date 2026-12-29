@@ -550,6 +550,23 @@ async fn an_appended_log_is_read_from_its_open_part_only() {
     assert_eq!(setup.found("other0").await, ["app.log.1:1-2"]);
 }
 
+/// Where capitals do not matter, a folder and a file in it may be reported as
+/// if they had nothing to do with each other. The file is listed twice then.
+#[tokio::test]
+async fn a_new_file_listed_twice_is_stored_once() {
+    let setup = Setup::new(&[]);
+    let mut task = setup.start().await;
+    task.check_all().await;
+    let mut places = Vec::new();
+    for n in 0..10 {
+        setup.write(&format!("d{n}/a.md"), "alpha");
+        places.extend([format!("d{n}"), format!("d{n}/a.md")]);
+    }
+    let places: Vec<&str> = places.iter().map(String::as_str).collect();
+    task.check(&places).await.unwrap();
+    assert_eq!(setup.row_counts().await, (10, 10));
+}
+
 /// A file's name with other capitals is another name for the same file on most
 /// Macs, and another file elsewhere. Either way nothing is lost.
 #[tokio::test]
