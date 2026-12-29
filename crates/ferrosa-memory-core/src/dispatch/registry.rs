@@ -270,6 +270,14 @@ pub const TOOLS: &[ToolMeta] = &[
         write: false,
     },
     ToolMeta {
+        name: "folders",
+        wire: "folders",
+        aliases: &[],
+        category: "operations",
+        tier1: false,
+        write: false,
+    },
+    ToolMeta {
         name: "forget",
         wire: "forget",
         aliases: &[],

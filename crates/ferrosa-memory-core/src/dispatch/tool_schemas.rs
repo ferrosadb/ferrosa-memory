@@ -1762,6 +1762,17 @@ fn stats_tools() -> &'static [ToolFactory] {
         },
         |_types: &Value| {
             ToolDef {
+                name: "folders".into(),
+                description: "Lists the folders on disk that are kept in memory (added with `fmem monitor <folder>`): state, how many files and passages are stored, what was skipped and why, and any problem.\n\nCALL WHEN: The user asks which folders memory reads, whether an import is done, or why a file is not found.\nCost: ~5ms.".into(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }),
+            }
+        },
+        |_types: &Value| {
+            ToolDef {
                 name: "migration_status".into(),
                 description: "Returns read-only schema migration status for the connected memory database: db_version, binary_version, pending versions, and last applied timestamp.\n\nCALL WHEN: Startup logs or graph writes suggest schema drift, or an operator asks whether the database schema is current.\nCost: ~5ms.".into(),
                 input_schema: serde_json::json!({
@@ -1815,7 +1826,7 @@ fn stats_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "forget".into(),
-                description: "Candidate-confirmed forgetting, in two phases. PROPOSE (pass `query`, no token): searches memory across sessions for candidates matching the intent, returns each candidate's blast radius (edges/temporal/derived it references) plus a signed `forget_token` — mutates nothing. CONFIRM (pass `forget_token` + `selected_ids` + `confirm: true`): forgets only the approved ids. Defaults to reversible RETRACT (excluded from recall, audited, restorable via restore_forgotten for `retract_purge_days`); pass `mode: \"hard\"` for permanent deletion. Never forgets without explicit confirmation; skips any candidate that changed since proposal.\n\nCALL WHEN: the user asks to forget/remove specific memories. Always propose first, show the candidates, and only confirm the ids the user approves — never pass confirm:true on the user's behalf.\nCost: propose ~20ms + search; confirm ~10-50ms per item.".into(),
+                description: "Candidate-confirmed forgetting, in two phases. PROPOSE (pass `query`, no token): searches memory across sessions for candidates matching the intent, returns each candidate's blast radius (edges/temporal/derived it references) plus a signed `forget_token` — mutates nothing. CONFIRM (pass `forget_token` + `selected_ids` + `confirm: true`): forgets only the approved ids. Defaults to reversible RETRACT (excluded from recall, audited, restorable via restore_forgotten for `retract_purge_days`); pass `mode: \"hard\"` for permanent deletion. Never forgets without explicit confirmation; skips any candidate that changed since proposal. A passage of a monitored folder can be forgotten too: its text stays out of memory although the file keeps it.\n\nCALL WHEN: the user asks to forget/remove specific memories. Always propose first, show the candidates, and only confirm the ids the user approves — never pass confirm:true on the user's behalf.\nCost: propose ~20ms + search; confirm ~10-50ms per item.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1837,11 +1848,11 @@ fn stats_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "restore_forgotten".into(),
-                description: "Reverse a retraction: restore a soft-forgotten entity to its prior memory state so it is recalled again. Works only for retract-mode forgets that have not yet been purged (within retract_purge_days); hard deletes are irreversible. Note: edges removed at forget time are not auto-recreated in v1.\n\nCALL WHEN: the user wants to undo a forget / bring back a retracted memory.\nCost: ~10ms.".into(),
+                description: "Reverse a retraction: restore a soft-forgotten entity to its prior memory state so it is recalled again. Also takes the id of a forgotten passage of a monitored folder, which is then read from its file again. Works only for retract-mode forgets that have not yet been purged (within retract_purge_days); hard deletes are irreversible. Note: edges removed at forget time are not auto-recreated in v1.\n\nCALL WHEN: the user wants to undo a forget / bring back a retracted memory.\nCost: ~10ms.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "entity_id": { "type": "string", "format": "uuid", "description": "The entity to restore." }
+                        "entity_id": { "type": "string", "format": "uuid", "description": "The entity or folder passage to restore." }
                     },
                     "required": ["entity_id"]
                 }),

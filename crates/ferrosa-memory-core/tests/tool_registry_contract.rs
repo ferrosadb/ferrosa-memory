@@ -76,6 +76,8 @@ const FROZEN: &[(&str, &str, &str, bool, bool)] = &[
     ),
     ("find_duplicates", "duplicates", "entities", false, false),
     ("find_memory_chain", "chain", "graph", false, false),
+    // Added after the capture: lists monitored folders. Read-only.
+    ("folders", "folders", "operations", false, false),
     ("forget", "forget", "operations", true, false),
     ("get_chunk_context", "chunk_ctx", "sessions", true, false),
     // Additive conversation protocol reader; existing tools keep their metadata.
