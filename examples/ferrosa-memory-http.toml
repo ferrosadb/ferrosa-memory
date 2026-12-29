@@ -1,59 +1,44 @@
-# Shared HTTP configuration for ferrosa-memory-mcp.
-# Use for a shared endpoint, not local stdio development.
-# In HTTP mode startup fails unless:
-# - require_tls = true
-# - cert_path and key_path are set
-# - auth_file is set
-# - server.tenant_id is omitted
+# One Ferrosa Memory server that several computers use over HTTPS.
+# docs/tutorials/http-and-tenants sets up such a server step by step, and
+# docs/tutorials/configuration explains every setting.
+#
+# Replace the host names, the file names and the passwords.
 
 [server]
 transport = "http"
+bind_addr = "0.0.0.0"
 http_port = 8765
-log_level = "info"
+# Without a certificate the server starts only on 127.0.0.1.
 require_tls = true
 cert_path = "/run/secrets/ferrosa-memory/tls.crt"
 key_path = "/run/secrets/ferrosa-memory/tls.key"
+# The users and their tenants. See http-auth-single-tenant.toml and
+# http-auth-multi-tenant.toml. Do not set server.tenant_id: the server refuses it here.
 auth_file = "/run/secrets/ferrosa-memory/http-auth.toml"
-# tenant_id intentionally omitted in shared HTTP mode
 
 [ferrosa]
 contact_points = ["ferrosa-node1:9042", "ferrosa-node2:9042", "ferrosa-node3:9042"]
 keyspace = "agent_memory"
-replication_factor = 3
-consistency = "LOCAL_QUORUM"
 username = "ferrosa_admin"
 password = "ferrosa_admin"
-# Admin credentials used for schema migrations (DDL). Runtime defaults to
-# ferrosa_admin too so first-use writes keep working across ferrosa restarts.
 admin_username = "ferrosa_admin"
 admin_password = "ferrosa_admin"
-
-[embeddings]
-provider = "ollama"
-ollama_base_url = "http://ollama:11434"
-model = "nomic-embed-text-v2-moe"
-dimensions = 768
-
-[retrieval]
-# Default ranked results returned by retrieval tools when k/limit is omitted.
-default_limit = 10
-
-[eval]
-# Eval harness defaults. Use higher retrieval depth and candidate fanout for
-# BRIGHT-Pro/MemoryBench scoring than for normal live agent turns.
-retrieval_k = 25
-# Best-known BRIGHT-Pro support-doc-closed MCP slice profile:
-# candidate_limit=50, fusion_profile="all", query_decomposition="llm",
-# query_task="bright_pro", query_variant_limit=5, query_embed_variants=true,
-# chunk_expansion="none", rerank=false.
 
 [graph]
 http_url = "http://ferrosa-node1:7474"
 username = "ferrosa_admin"
 password = "ferrosa_admin"
 
+# Optional. Without it, search does not match by meaning.
+[embeddings]
+provider = "ollama"
+base_url = "http://ollama:11434"
+model = "nomic-embed-text-v2-moe"
+dimensions = 768
+
+# Optional. A chat model that sorts the search results again.
+[judge]
+enabled = false
+
 [viz]
 enabled = false
-# If you enable viz under HTTP mode, you must also set:
-# tenant_id = "00000000-0000-0000-0000-000000000001"
-# Viz binds loopback only in HTTP mode and is intended for operator use.
