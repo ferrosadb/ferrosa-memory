@@ -33,10 +33,9 @@ const RETRY: Duration = Duration::from_secs(10);
 pub struct Worker<S> {
     pub storage: Arc<S>,
     pub grants: GrantStore,
-    /// The tenants this server answers for. It reads folders of no other.
-    pub tenants: Vec<Uuid>,
-    /// `None` when embeddings are turned off.
-    pub embedder: Option<Embedder>,
+    /// The tenants this server answers for now. It reads folders of no other.
+    pub tenants: Box<dyn Fn() -> Vec<Uuid> + Send + Sync>,
+    pub embedder: Embedder,
 }
 
 /// Keep the granted folders in memory until `stop` says so. Returns at once
@@ -162,12 +161,13 @@ impl<S: Storage + Send + Sync + 'static> Running<S> {
     async fn look(&mut self) -> Duration {
         let mut problems = BTreeSet::new();
         let mut next = LOOK;
+        let tenants = (self.worker.tenants)();
         match self.worker.grants.list() {
             Ok((grants, unusable)) => {
                 problems.extend(unusable);
                 self.stop_ungranted(&grants).await;
                 for grant in grants {
-                    if !self.worker.tenants.contains(&grant.tenant) {
+                    if !tenants.contains(&grant.tenant) {
                         problems.insert(format!(
                             "folder {:?} belongs to tenant {}, which this server does not serve",
                             grant.label, grant.tenant
@@ -330,8 +330,8 @@ mod tests {
             worker: Worker {
                 storage: storage.clone(),
                 grants: grants.clone(),
-                tenants: vec![TENANT],
-                embedder: None,
+                tenants: Box::new(|| vec![TENANT]),
+                embedder: Embedder::synthetic(),
             },
             tasks: HashMap::new(),
             problems: BTreeSet::new(),

@@ -1356,6 +1356,16 @@ async fn dispatch_tool<S: crate::storage::Storage>(
         "run_consolidation" => Box::pin(handle_run_consolidation(args, storage, ctx, session)),
         "enrich_entities" => Box::pin(handle_enrich_entities(args, storage, ctx, session)),
         "get_stats" => Box::pin(handle_get_stats(args, storage, ctx, session)),
+        "folders" => Box::pin(async move {
+            crate::folder_monitor::lookup::describe_folders(storage, ctx)
+                .await
+                .map_err(|e| {
+                    (
+                        INTERNAL_ERROR,
+                        format!("reading the monitored folders: {e:#}"),
+                    )
+                })
+        }),
         "memory_metrics" => Box::pin(handle_memory_metrics(storage, ctx, session)),
         "migration_status" => Box::pin(handle_migration_status(args, storage)),
         "describe" => Box::pin(handle_system_describe(args, storage, ctx, session)),
@@ -2651,7 +2661,9 @@ async fn handle_get_item<S: crate::storage::Storage>(
     let sid = loc.session_id;
     let read = match loc.kind {
         ItemKind::Entity => item_json(storage.entity_get_by_id(ctx, sid, id).await),
-        ItemKind::DocumentChunk => item_json(storage.document_chunk_get(ctx, sid, id).await),
+        ItemKind::DocumentChunk => {
+            item_json(crate::folder_monitor::lookup::read_passage(storage, ctx, sid, id).await)
+        }
         ItemKind::ContextSegment => item_json(storage.context_segment_get(ctx, sid, id).await),
         ItemKind::Fold => item_json(storage.fold_get(ctx, sid, id).await),
         // Scenes and foresight facts have no by-id read; a session holds few of
@@ -2737,6 +2749,8 @@ async fn handle_get_chunk_context<S: crate::storage::Storage>(
     storage: &S,
     ctx: &crate::types::TenantContext,
 ) -> Result<Value, (i32, String)> {
+    use crate::folder_monitor::lookup::read_passage;
+
     let chunk_id = require_uuid(&args, "chunk_id")?;
     // The session is placement, not part of the caller's contract: the item
     // locator names the partition the chunk lives in.
@@ -2768,8 +2782,7 @@ async fn handle_get_chunk_context<S: crate::storage::Storage>(
         .unwrap_or(8000)
         .max(1) as i32;
 
-    let hit = storage
-        .document_chunk_get(ctx, session_id, chunk_id)
+    let hit = read_passage(storage, ctx, session_id, chunk_id)
         .await
         .map_err(|e| (INTERNAL_ERROR, e.to_string()))?
         .ok_or_else(|| {
@@ -2786,8 +2799,7 @@ async fn handle_get_chunk_context<S: crate::storage::Storage>(
     let mut cursor = hit.prev_chunk_id;
     while before.len() < prev {
         let Some(id) = cursor else { break };
-        let Some(chunk) = storage
-            .document_chunk_get(ctx, session_id, id)
+        let Some(chunk) = read_passage(storage, ctx, session_id, id)
             .await
             .map_err(|e| (INTERNAL_ERROR, e.to_string()))?
         else {
@@ -2803,8 +2815,7 @@ async fn handle_get_chunk_context<S: crate::storage::Storage>(
     cursor = hit.next_chunk_id;
     while after.len() < next {
         let Some(id) = cursor else { break };
-        let Some(chunk) = storage
-            .document_chunk_get(ctx, session_id, id)
+        let Some(chunk) = read_passage(storage, ctx, session_id, id)
             .await
             .map_err(|e| (INTERNAL_ERROR, e.to_string()))?
         else {
@@ -8288,10 +8299,10 @@ async fn get_document_chunk_in_scope<S: crate::storage::Storage>(
     chunk_id: uuid::Uuid,
 ) -> Result<Option<crate::types::DocumentChunk>, (i32, String)> {
     for session_id in sessions {
-        if let Some(chunk) = storage
-            .document_chunk_get(ctx, *session_id, chunk_id)
-            .await
-            .map_err(|e| (INTERNAL_ERROR, e.to_string()))?
+        if let Some(chunk) =
+            crate::folder_monitor::lookup::read_passage(storage, ctx, *session_id, chunk_id)
+                .await
+                .map_err(|e| (INTERNAL_ERROR, e.to_string()))?
         {
             return Ok(Some(chunk));
         }
@@ -9260,14 +9271,35 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
     retrieval_notes.extend(adoption_note);
     retrieval_notes.extend(authority_note);
     let mut all_results = query_merged_output.results;
+    let folder_hits = if filter.scope == crate::hybrid_search::SearchScope::SessionOnly {
+        crate::folder_monitor::lookup::FolderHits::default()
+    } else {
+        let folder_query = crate::folder_monitor::lookup::FolderQuery {
+            text: query,
+            vector: embedding.as_deref(),
+            limit: search_limit,
+            text_weight: fusion_config.document_bm25_weight,
+            vector_weight: fusion_config.document_ann_weight,
+        };
+        steps
+            .time(
+                "folders",
+                crate::folder_monitor::lookup::search(storage, ctx, &folder_query),
+            )
+            .await
+    };
+    retrieval_notes.extend(folder_hits.notes);
+    crate::folder_monitor::lookup::merge(&mut all_results, folder_hits.results, search_limit);
     apply_result_filters(
         &mut all_results,
         filter.min_score,
         filter.memory_kinds.as_deref(),
     );
     let chunk_expansion_config = parse_chunk_expansion(&args)?;
-    let scoped_sessions =
+    let mut scoped_sessions =
         crate::hybrid_search::sessions_for_filter(session_id, ctx.tenant_id, Some(&filter));
+    let folder_partitions: HashSet<_> = folder_hits.partitions.into_values().collect();
+    scoped_sessions.extend(folder_partitions);
     let chunk_expansion_report = steps
         .time(
             "chunk_expansion",
@@ -9383,6 +9415,7 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
     });
     let results: Vec<_> = all_results.into_iter().skip(offset).take(limit).collect();
     let result_count = results.len();
+    let result_ids: Vec<uuid::Uuid> = results.iter().map(|result| result.id).collect();
 
     // Auto-record outcome for episodic feedback loop.
     // Success if any results were found; failure on empty.
@@ -9582,6 +9615,11 @@ async fn handle_hybrid_search<S: crate::storage::Storage>(
             "weights": fusion_config,
         },
     });
+    for (index, id) in result_ids.iter().enumerate() {
+        if let Some(location) = folder_hits.locations.get(id) {
+            response["results"][index]["location"] = location.clone();
+        }
+    }
     for (index, id) in context_hint_indices {
         response["results"][index]["next_calls"] = serde_json::json!([{
             "tool": context_tool,
@@ -9764,8 +9802,13 @@ async fn handle_memory_metrics<S: crate::storage::Storage>(
         storage.entity_count(ctx, nil_session_id)
     );
 
+    let folder_bookkeeping = metric_count!(
+        "monitored folder",
+        crate::folder_monitor::lookup::bookkeeping_rows(storage, ctx)
+    );
     let document_chunk_count =
-        metric_count!("document chunk", storage.document_chunk_count(ctx, None));
+        metric_count!("document chunk", storage.document_chunk_count(ctx, None))
+            .saturating_sub(folder_bookkeeping);
     let legacy_nil_document_chunk_count = metric_count!(
         "legacy nil document chunk",
         storage.document_chunk_count(ctx, Some(nil_session_id))
@@ -10343,11 +10386,20 @@ async fn handle_forget<S: crate::storage::Storage>(
         )
         .await
         .map_err(|e| (INVALID_PARAMS, e.to_string()))?;
+        // A passage of a monitored folder has no authority to lower.
+        let (passages, items): (Vec<_>, Vec<_>) = result
+            .forgotten
+            .iter()
+            .cloned()
+            .partition(|item| item.outcome == crate::forget::PASSAGE_FORGOTTEN);
+        if !passages.is_empty() {
+            ask_folders_to_look(session);
+        }
         let authority = apply_forget_authority(
             storage,
             ctx,
             &authority_token,
-            &result.forgotten,
+            &items,
             &dependent_authority_targets,
         )
         .await?;
@@ -10415,6 +10467,22 @@ async fn handle_forget<S: crate::storage::Storage>(
     Ok(value)
 }
 
+/// Have the server that reads the monitored folders apply what was forgotten or
+/// restored now. Without this it would at its next full check, within an hour.
+fn ask_folders_to_look(session: &SessionState) {
+    let Some(config) = &session.config_path else {
+        return;
+    };
+    let store = crate::folder_monitor::grants::GrantStore::beside(config);
+    let asked = store
+        .list()
+        .and_then(|(grants, _)| grants.iter().try_for_each(|g| store.request_check(g.id)));
+    if let Err(error) = asked {
+        tracing::warn!(error = %format!("{error:#}"),
+            "a forgotten or restored passage is applied to its folder within the hour, not now");
+    }
+}
+
 /// `restore_forgotten` — reverse a retraction (un-retract an entity).
 async fn handle_restore_forgotten<S: crate::storage::Storage>(
     args: Value,
@@ -10426,6 +10494,18 @@ async fn handle_restore_forgotten<S: crate::storage::Storage>(
         INVALID_PARAMS,
         "restore_forgotten requires 'entity_id'".into(),
     ))?;
+    if crate::folder_monitor::suppress::restore(storage, ctx, entity_id)
+        .await
+        .map_err(|e| (INTERNAL_ERROR, format!("{e:#}")))?
+        .is_some()
+    {
+        ask_folders_to_look(session);
+        return Ok(serde_json::json!({
+            "restored": true,
+            "entity_id": entity_id.to_string(),
+            "hint": "The passage is read from its file again within a few seconds while a memory server runs, if the file still holds it."
+        }));
+    }
     let purge_days = session.forget.lock().await.retract_purge_days;
     let restored =
         crate::forget::restore(storage, ctx, entity_id, purge_days, jiff::Timestamp::now())

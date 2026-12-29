@@ -3,8 +3,6 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::config::EmbeddingConfig;
-use crate::embedding::{EmbeddingClient, EmbeddingRecipe};
 use crate::folder_monitor::grants::Wanted;
 use crate::folder_monitor::import::PART_BYTES;
 use crate::folder_monitor::lookup::{self, FolderHits, FolderQuery};
@@ -62,17 +60,14 @@ impl Setup {
 
     /// A task as a restarted server would have it.
     async fn start(&self) -> Task {
-        self.start_with(None).await.unwrap()
-    }
-
-    async fn start_with(&self, embedder: Option<Embedder>) -> anyhow::Result<Task> {
         let (stop, stopping) = watch::channel(false);
         let (report, inbox) = channel(stopping);
+        let embedder = Embedder::synthetic();
         let vectors = Vectors::new(self.storage.clone(), TENANT, self.grant.id, embedder);
         let mut task =
             FolderTask::new(self.storage.clone(), self.grant.clone(), vectors, report).unwrap();
-        task.load().await?;
-        Ok(Task { task, inbox, stop })
+        task.load().await.unwrap();
+        Task { task, inbox, stop }
     }
 
     /// How many passages and rows of the ledger are stored.
@@ -181,15 +176,6 @@ impl Task {
     }
 }
 
-fn synthetic() -> Embedder {
-    let config = EmbeddingConfig {
-        provider: "synthetic".into(),
-        ..EmbeddingConfig::default()
-    };
-    let client = Arc::new(EmbeddingClient::new(&config));
-    Embedder::new(client, &EmbeddingRecipe::from_config(&config))
-}
-
 #[tokio::test]
 async fn a_folder_is_found_by_words_and_by_file_name() {
     let setup = Setup::new(&[
@@ -265,7 +251,7 @@ async fn edits_renames_and_deletions_are_followed() {
 #[tokio::test]
 async fn a_renamed_file_keeps_its_passages_and_vectors() {
     let setup = Setup::new(&[("a.md", "some text"), ("b.md", "other words")]);
-    let mut task = setup.start_with(Some(synthetic())).await.unwrap();
+    let mut task = setup.start().await;
     task.check_all().await;
     assert_eq!(setup.folder().await.waiting_for_vectors, 2);
     while !task.task.waiting.is_empty() {
@@ -282,7 +268,7 @@ async fn a_renamed_file_keeps_its_passages_and_vectors() {
     assert_eq!(setup.folder().await.waiting_for_vectors, 0);
 
     // Nothing is left to do for a server that starts now.
-    let task = setup.start_with(Some(synthetic())).await.unwrap();
+    let task = setup.start().await;
     assert!(task.task.waiting.is_empty());
 }
 
@@ -627,4 +613,65 @@ async fn too_many_reports_lead_to_a_check_of_everything() {
     let first = inbox.events.recv().await.unwrap();
     let places = gather(first, &mut inbox).await;
     assert_eq!(places, BTreeSet::from(["a".to_owned(), "c".to_owned()]));
+}
+
+/// Through the tools a client calls.
+#[tokio::test]
+async fn the_tools_find_read_forget_and_restore_a_passage() {
+    use serde_json::{Value, json};
+
+    let setup = Setup::new(&[
+        (
+            "plan.md",
+            "# Plan\n\nThe zeppelin leaves at noon.\n\n# Crew\n\nTwo pilots.",
+        ),
+        ("b.md", "beta"),
+    ]);
+    let mut task = setup.start().await;
+    task.check_all().await;
+    let (ctx, session) = (context(TENANT), crate::dispatch::SessionState::default());
+    let call = async |name: &str, arguments: Value| {
+        let params = json!({"name": name, "arguments": arguments});
+        let reply =
+            crate::dispatch::dispatch("tools/call", params, &*setup.storage, &ctx, &session)
+                .await
+                .unwrap();
+        reply["structuredContent"].clone()
+    };
+
+    let found = call("search", json!({"query": "when does the zeppelin leave"})).await;
+    let hit = &found["results"][0];
+    assert_eq!(hit["location"]["file"], "plan.md", "{found}");
+    assert_eq!(hit["location"]["lines"], "1-3");
+    let id = hit["id"].clone();
+    let item = call("get", json!({"id": id})).await;
+    assert_eq!(item["item"]["title"], "plan.md");
+    let around = call("chunk_ctx", json!({"chunk_id": id})).await;
+    assert_eq!(around["chunks"][1]["content"], "# Crew\n\nTwo pilots.");
+    let metrics = call("metrics", json!({})).await;
+    assert_eq!(metrics["nodes"]["document_chunks"], 3, "passages only");
+    let folders = call("folders", json!({})).await;
+    assert_eq!(folders["folders"][0]["files"], 2);
+
+    let proposed = call("forget", json!({"query": "zeppelin"})).await;
+    let candidate = &proposed["candidates"][0];
+    assert_eq!(candidate["object_type"], "folder_passage", "{proposed}");
+    let confirm = json!({
+        "forget_token": proposed["forget_token"], "selected_ids": [id], "confirm": true,
+    });
+    let done = call("forget", confirm).await;
+    assert_eq!(
+        done["forgotten"][0]["outcome"], "passage_forgotten",
+        "{done}"
+    );
+    task.check_all().await;
+    let found = call("search", json!({"query": "zeppelin"})).await;
+    assert_eq!(found["results"], json!([]));
+
+    assert_eq!(
+        call("restore", json!({"entity_id": id})).await["restored"],
+        true
+    );
+    task.check_all().await;
+    assert_eq!(setup.found("zeppelin").await, ["plan.md:1-3"]);
 }

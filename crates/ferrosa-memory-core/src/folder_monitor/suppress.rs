@@ -49,7 +49,7 @@ pub struct Forgotten {
 ///
 /// The database could not be read.
 pub async fn load(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     partitions: &Partitions,
 ) -> anyhow::Result<Forgotten> {
@@ -86,7 +86,7 @@ pub async fn load(
 ///
 /// The database could not be read.
 pub async fn is_forgotten(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     partitions: &Partitions,
     passage: Uuid,
@@ -109,7 +109,7 @@ pub async fn is_forgotten(
 /// The database refused a write. If that was after the first one, the passage
 /// is already forgotten and the folder's next check finishes the rest.
 pub async fn forget(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     passage: &DocumentChunk,
     permanent: bool,
@@ -142,7 +142,7 @@ pub async fn forget(
 ///
 /// The database failed, or the passage was forgotten permanently.
 pub async fn restore(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     passage: Uuid,
 ) -> anyhow::Result<Option<Uuid>> {
@@ -174,7 +174,7 @@ pub async fn restore(
 ///
 /// The database refused a delete.
 pub(super) async fn clear_restored(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     partitions: &Partitions,
     restored: &HashSet<Uuid>,

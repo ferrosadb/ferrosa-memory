@@ -48,6 +48,19 @@ impl Embedder {
     }
 }
 
+#[cfg(test)]
+impl Embedder {
+    /// One that needs no server.
+    pub(super) fn synthetic() -> Self {
+        let config = crate::config::EmbeddingConfig {
+            provider: "synthetic".into(),
+            ..Default::default()
+        };
+        let client = Arc::new(EmbeddingClient::new(&config));
+        Self::new(client, &EmbeddingRecipe::from_config(&config))
+    }
+}
+
 /// How far [`Vectors::store`] got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vectored {
@@ -61,8 +74,7 @@ pub struct Vectors<S> {
     storage: Arc<S>,
     ctx: TenantContext,
     partitions: Partitions,
-    /// `None` when embeddings are turned off.
-    embedder: Option<Embedder>,
+    embedder: Embedder,
     /// Set while the embedding server does not answer.
     outage: Option<Outage>,
 }
@@ -75,7 +87,7 @@ struct Outage {
 
 impl<S: Storage> Vectors<S> {
     #[must_use]
-    pub fn new(storage: Arc<S>, tenant: Uuid, folder: Uuid, embedder: Option<Embedder>) -> Self {
+    pub fn new(storage: Arc<S>, tenant: Uuid, folder: Uuid, embedder: Embedder) -> Self {
         Self {
             storage,
             ctx: context(tenant),
@@ -88,10 +100,8 @@ impl<S: Storage> Vectors<S> {
     /// Whether every passage of `row` has the vector it should have.
     #[must_use]
     pub fn are_in(&self, row: &FileRow) -> bool {
-        self.embedder.as_ref().is_none_or(|embedder| {
-            row.vectors.as_ref() == Some(&embedder.recipe)
-                || (row.sealed.is_none() && row.passages.is_empty())
-        })
+        row.vectors.as_ref() == Some(&self.embedder.recipe)
+            || (row.sealed.is_none() && row.passages.is_empty())
     }
 
     /// Whether to go on now.
@@ -125,9 +135,7 @@ impl<S: Storage> Vectors<S> {
     /// The database failed. A failing embedding server is not an error: see
     /// [`Self::problem`].
     pub async fn store(&mut self, id: Uuid, go_on: impl Fn() -> bool) -> anyhow::Result<Vectored> {
-        let Some(embedder) = self.embedder.clone() else {
-            return Ok(Vectored::All);
-        };
+        let embedder = self.embedder.clone();
         let Some(mut file) = self.ledger().get(id).await? else {
             return Ok(Vectored::All);
         };

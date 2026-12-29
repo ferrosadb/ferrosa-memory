@@ -1,7 +1,7 @@
 //! Reading what monitored folders hold, for `search`, `get`, `chunk_ctx` and
 //! `folders`.
 //!
-//! A stored passage is returned only after [`hydrate`] found it in its file's
+//! A stored passage is returned only after `hydrate` found it in its file's
 //! row and not among the forgotten ones. That one rule hides text of a deleted
 //! or changed file, text a crash left behind and text that was forgotten, each
 //! from the moment it stops being current.
@@ -53,8 +53,8 @@ pub struct FolderHits {
     pub results: Vec<SearchResult>,
     /// Where each result is: folder, file and lines.
     pub locations: HashMap<Uuid, Value>,
-    /// The partitions the results are in.
-    pub partitions: Vec<Uuid>,
+    /// The partition each result is in.
+    pub partitions: HashMap<Uuid, Uuid>,
     /// What the search has to tell its caller, such as a folder left out.
     pub notes: Vec<String>,
 }
@@ -62,7 +62,7 @@ pub struct FolderHits {
 /// Search every folder of the tenant. Never fails: a folder that cannot be
 /// searched is named in the notes.
 pub async fn search(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     query: &FolderQuery<'_>,
 ) -> FolderHits {
@@ -78,43 +78,23 @@ pub async fn search(
             return hits;
         }
     };
-    let words = telling_words(query.text);
-    let searched: Vec<_> = stream::iter(&folders)
-        .filter(|folder| std::future::ready(folder.state != FolderState::Removing))
-        .map(|folder| {
-            let candidates = candidates(storage, ctx, folder, query, &words);
-            async move { (folder, tokio::time::timeout_at(deadline, candidates).await) }
-        })
-        .buffered(FOLDERS_AT_ONCE)
-        .collect()
+    let found = hits
+        .search_all(storage, ctx, &folders, query, deadline)
         .await;
-
-    let mut found = Vec::new();
-    for (folder, outcome) in searched {
-        match outcome.map_err(anyhow::Error::from).flatten() {
-            Ok(candidates) => found.extend(candidates.into_iter().map(|c| (folder, c))),
-            Err(error) => {
-                tracing::warn!(folder = %folder.label, error = %format!("{error:#}"),
-                    "searching a monitored folder failed");
-                hits.notes.push(format!(
-                    "The folder {:?} was not searched: it failed or did not answer in time.",
-                    folder.label
-                ));
-            }
-        }
-    }
-    found.sort_by_key(|(_, candidate)| Reverse(OrderedFloat(candidate.score)));
-    let mut current = stream::iter(found)
+    // Started in order, and only as many as it takes to fill the page.
+    let rows: Vec<_> = found
+        .into_iter()
         .map(|(folder, c)| async move {
             let row = hydrate(storage, ctx, folder, c.row).await;
             (folder, c.score, c.source, row)
         })
-        .buffered(HYDRATE_AT_ONCE);
+        .collect();
+    let mut current = stream::iter(rows).buffered(HYDRATE_AT_ONCE);
     while hits.results.len() < query.limit
         && let Some((folder, score, source, row)) = current.next().await
     {
         match row {
-            Ok(Some(row)) => hits.add(folder, score, source, row),
+            Ok(Some(row)) => hits.add(score, source, row),
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "reading a passage's file failed");
@@ -130,7 +110,48 @@ pub async fn search(
 }
 
 impl FolderHits {
-    fn add(&mut self, folder: &FolderRow, score: f64, source: &str, row: DocumentChunk) {
+    /// What every folder has, best first. Notes the folders that fail.
+    async fn search_all<'f>(
+        &mut self,
+        storage: &(impl Storage + ?Sized),
+        ctx: &TenantContext,
+        folders: &'f [FolderRow],
+        query: &FolderQuery<'_>,
+        deadline: Instant,
+    ) -> Vec<(&'f FolderRow, Candidate)> {
+        let words = telling_words(query.text);
+        let searches: Vec<_> = folders
+            .iter()
+            .filter(|folder| folder.state != FolderState::Removing)
+            .map(|folder| {
+                let candidates = candidates(storage, ctx, folder, query, &words);
+                async move { (folder, tokio::time::timeout_at(deadline, candidates).await) }
+            })
+            .collect();
+        let searched: Vec<_> = stream::iter(searches)
+            .buffered(FOLDERS_AT_ONCE)
+            .collect()
+            .await;
+
+        let mut found = Vec::new();
+        for (folder, outcome) in searched {
+            match outcome.map_err(anyhow::Error::from).flatten() {
+                Ok(candidates) => found.extend(candidates.into_iter().map(|c| (folder, c))),
+                Err(error) => {
+                    tracing::warn!(folder = %folder.label, error = %format!("{error:#}"),
+                        "searching a monitored folder failed");
+                    self.notes.push(format!(
+                        "The folder {:?} was not searched: it failed or did not answer in time.",
+                        folder.label
+                    ));
+                }
+            }
+        }
+        found.sort_by_key(|(_, candidate)| Reverse(OrderedFloat(candidate.score)));
+        found
+    }
+
+    fn add(&mut self, score: f64, source: &str, row: DocumentChunk) {
         let kind = crate::hybrid_search::classify_memory_kind("document_chunk", source, None);
         self.results.push(SearchResult {
             id: row.chunk_id,
@@ -147,10 +168,7 @@ impl FolderHits {
             fetch_id: None,
         });
         self.locations.insert(row.chunk_id, row.metadata);
-        let partition = Partitions::of(row.tenant_id, folder.id).passages;
-        if !self.partitions.contains(&partition) {
-            self.partitions.push(partition);
-        }
+        self.partitions.insert(row.chunk_id, row.session_id);
     }
 }
 
@@ -181,7 +199,7 @@ struct Ranked {
 
 /// Passages of one folder that may answer the query.
 async fn candidates(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     folder: &FolderRow,
     query: &FolderQuery<'_>,
@@ -216,34 +234,44 @@ async fn candidates(
     };
     let (by_text, by_name, by_vector) = tokio::try_join!(by_text, by_name, by_vector)?;
 
-    let mut all: HashMap<Uuid, Ranked> = HashMap::new();
-    let mut rank = |row: DocumentChunk, words, text_rank: Option<usize>, vector_rank| {
-        let ranked = all.entry(row.chunk_id).or_insert(Ranked {
+    let mut ranking = Ranking::default();
+    for (n, row) in by_text.into_iter().enumerate() {
+        let held = words_in(words, &row.bm25_text);
+        ranking.add(row, held).text(n);
+    }
+    for (n, (path, row)) in by_name.into_iter().enumerate() {
+        let held = words_in(words, &path) | words_in(words, &row.bm25_text);
+        ranking.add(row, held).text(n);
+    }
+    for (n, row) in by_vector.into_iter().enumerate() {
+        ranking.add(row, 0).vector_rank = Some(n);
+    }
+    let scored = ranking.0.into_values();
+    Ok(scored.map(|r| r.score(words.len(), query)).collect())
+}
+
+#[derive(Default)]
+struct Ranking(HashMap<Uuid, Ranked>);
+
+impl Ranking {
+    /// The place of `row`, which holds `words` of the query.
+    fn add(&mut self, row: DocumentChunk, words: u64) -> &mut Ranked {
+        let ranked = self.0.entry(row.chunk_id).or_insert(Ranked {
             row,
             words: 0,
             text_rank: None,
             vector_rank: None,
         });
         ranked.words |= words;
-        ranked.text_rank = [ranked.text_rank, text_rank].into_iter().flatten().min();
-        ranked.vector_rank = ranked.vector_rank.or(vector_rank);
-    };
-    for (n, row) in by_text.into_iter().enumerate() {
-        let held = words_in(words, &row.bm25_text);
-        rank(row, held, Some(n), None);
+        ranked
     }
-    for (n, (path, row)) in by_name.into_iter().enumerate() {
-        let held = words_in(words, &path) | words_in(words, &row.bm25_text);
-        rank(row, held, Some(n), None);
-    }
-    for (n, row) in by_vector.into_iter().enumerate() {
-        rank(row, 0, None, Some(n));
-    }
-    let scored = all.into_values();
-    Ok(scored.map(|r| r.score(words.len(), query)).collect())
 }
 
 impl Ranked {
+    fn text(&mut self, rank: usize) {
+        self.text_rank = Some(self.text_rank.map_or(rank, |known| known.min(rank)));
+    }
+
     /// On the scale of the merged search: reciprocal ranks, as each leg there
     /// has, plus the share a result of the main query gets.
     fn score(self, words: usize, query: &FolderQuery<'_>) -> Candidate {
@@ -292,7 +320,7 @@ fn words_in(words: &[String], text: &str) -> u64 {
 /// The paths that match the query, each with the file's first passage, or the
 /// latest one of a log.
 async fn files_by_name(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     partitions: &Partitions,
     query: &str,
@@ -329,7 +357,7 @@ async fn files_by_name(
 /// `row` with its place in its file filled in, or `None` when the file does
 /// not hold it any more or it was forgotten.
 async fn hydrate(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     folder: &FolderRow,
     mut row: DocumentChunk,
@@ -379,7 +407,7 @@ async fn hydrate(
 }
 
 /// The passage of a log that follows the part `text`, or is before it.
-async fn beside<S: Storage>(
+async fn beside<S: Storage + ?Sized>(
     ledger: &Ledger<'_, S>,
     text: &FileRow,
     after: bool,
@@ -413,7 +441,7 @@ async fn beside<S: Storage>(
 ///
 /// The database could not be read.
 pub async fn read_passage(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     partition: Uuid,
     id: Uuid,
@@ -432,6 +460,27 @@ pub async fn read_passage(
     }
 }
 
+/// How many rows of `document_chunks` only keep track of folders and hold no
+/// text, so that counts of what is in memory can leave them out.
+///
+/// # Errors
+///
+/// The database could not be read.
+pub async fn bookkeeping_rows(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+) -> anyhow::Result<usize> {
+    let folders = ledger::list_folders(storage, ctx).await?;
+    let mut rows = folders.len();
+    for folder in folders {
+        let partitions = Partitions::of(ctx.tenant_id, folder.id);
+        for partition in [partitions.files, partitions.forgotten] {
+            rows += storage.document_chunk_count(ctx, Some(partition)).await?;
+        }
+    }
+    Ok(rows)
+}
+
 /// The tenant's folders as the `folders` tool and `fmem monitor list` show
 /// them.
 ///
@@ -439,7 +488,7 @@ pub async fn read_passage(
 ///
 /// The database could not be read.
 pub async fn describe_folders(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
 ) -> anyhow::Result<Value> {
     let folders = ledger::list_folders(storage, ctx).await?;

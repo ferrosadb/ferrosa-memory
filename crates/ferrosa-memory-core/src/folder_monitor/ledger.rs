@@ -289,13 +289,13 @@ pub(super) fn path_words(path: &str) -> String {
 
 /// Reads and writes the rows of one folder.
 #[derive(Debug)]
-pub struct Ledger<'a, S> {
+pub struct Ledger<'a, S: ?Sized> {
     pub storage: &'a S,
     pub ctx: &'a TenantContext,
     pub files: Uuid,
 }
 
-impl<S: Storage> Ledger<'_, S> {
+impl<S: Storage + ?Sized> Ledger<'_, S> {
     /// # Errors
     ///
     /// The database refused the write.
@@ -343,7 +343,7 @@ pub fn file_row(row: &DocumentChunk) -> anyhow::Result<FileRow> {
 ///
 /// The database refused the write.
 pub async fn put_folder(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     folder: &FolderRow,
 ) -> anyhow::Result<()> {
@@ -361,7 +361,7 @@ pub async fn put_folder(
 ///
 /// The database could not be read, or holds something else under `id`.
 pub async fn get_folder(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     id: Uuid,
 ) -> anyhow::Result<Option<FolderRow>> {
@@ -378,7 +378,7 @@ pub async fn get_folder(
 ///
 /// The database could not be read.
 pub async fn list_folders(
-    storage: &impl Storage,
+    storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
 ) -> anyhow::Result<Vec<FolderRow>> {
     let mut folders = Vec::new();

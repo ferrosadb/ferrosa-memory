@@ -24,6 +24,14 @@
 //!   crash forward to the end: the journal row is the commitment point
 //!   (Q-RET-04/05).
 //!
+//! ## Passages of monitored folders
+//!
+//! A passage is no entity: it has no edges, facts or state to hide, and its
+//! file still holds the text. Forgetting one is a single write that keeps the
+//! text out from then on ([`crate::folder_monitor::suppress`]), so it is not
+//! part of the journal. A confirm that fails before that write has forgotten
+//! nothing of the passage and says so by failing.
+//!
 //! ## Token scheme
 //!
 //! The token is `"v2." + hex(json(payload)) + "." + hex(hmac_sha256(key, json))`.
@@ -105,9 +113,16 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::folder_monitor::{lookup, suppress};
 use crate::hybrid_search::{FusionConfig, SearchFilter, SearchScope, hybrid_search};
 use crate::storage::Storage;
 use crate::types::{EntityEntry, ForgetJournalEntry, MemoryState, RetractionRecord, TenantContext};
+
+/// `object_type` of a passage of a monitored folder. Everything else is an
+/// `entity`.
+const PASSAGE: &str = "folder_passage";
+/// The outcome of forgetting one.
+pub const PASSAGE_FORGOTTEN: &str = "passage_forgotten";
 
 /// A single candidate the user may choose to forget, as captured in the token.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -491,6 +506,14 @@ pub async fn propose(
         });
     }
 
+    let free = effective_limit - candidates.len();
+    let most = free.max(effective_limit / 2);
+    let passages = propose_passages(storage, ctx, query, most).await;
+    warnings.extend(passages.warnings);
+    truncated |= candidates.len() + passages.candidates.len() > effective_limit;
+    candidates.truncate(effective_limit - passages.candidates.len());
+    candidates.extend(passages.candidates);
+
     // Only the limit counts as truncation. `results` also holds non-entity
     // hits and any candidate skipped above, and folding those into one warning
     // reported "truncated to limit" for a proposal that had hit no limit.
@@ -545,6 +568,94 @@ pub async fn propose(
     })
 }
 
+struct ProposedPassages {
+    candidates: Vec<ProposedCandidate>,
+    warnings: Vec<String>,
+}
+
+/// Passages of monitored folders that match `query`, at most `limit`.
+async fn propose_passages(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    query: &str,
+    limit: usize,
+) -> ProposedPassages {
+    let config = FusionConfig::default();
+    let query = lookup::FolderQuery {
+        text: query,
+        vector: None,
+        limit,
+        text_weight: config.document_bm25_weight,
+        vector_weight: 0.0,
+    };
+    let hits = lookup::search(storage, ctx, &query).await;
+    let mut warnings = hits.notes;
+    if !hits.results.is_empty() {
+        warnings.push(
+            "candidates of type folder_passage are text of files on disk: forgetting one keeps \
+             its text out of memory and does not change the file"
+                .to_string(),
+        );
+    }
+    let candidates = hits.results.into_iter().map(|hit| {
+        let at = &hits.locations[&hit.id];
+        let place = |key: &str| at[key].as_str().unwrap_or_default().to_owned();
+        ProposedCandidate {
+            object_id: hit.id,
+            object_type: PASSAGE.to_string(),
+            session_id: hits.partitions[&hit.id],
+            name: format!("{}:{}", place("path"), place("lines")),
+            content_hash: hex::encode(Sha256::digest(hit.content.as_bytes())),
+            snippet: hit.content.chars().take(300).collect(),
+            match_score: hit.score,
+            state: MemoryState::Active.to_string(),
+            last_accessed: jiff::Timestamp::now(),
+            blast_radius: BlastRadius::default(),
+            high_impact: false,
+        }
+    });
+    ProposedPassages {
+        candidates: candidates.collect(),
+        warnings,
+    }
+}
+
+/// Forget the selected passages. Returns what was done with each.
+async fn forget_passages(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    passages: &[&CandidateRef],
+    mode: ForgetMode,
+    now: jiff::Timestamp,
+) -> anyhow::Result<(Vec<ForgottenItem>, Vec<SkippedItem>)> {
+    let (mut forgotten, mut skipped) = (Vec::new(), Vec::new());
+    for passage in passages {
+        let (partition, id) = (passage.session_id, passage.object_id);
+        if lookup::read_passage(storage, ctx, partition, id)
+            .await?
+            .is_none()
+        {
+            skipped.push(SkippedItem {
+                id,
+                reason: "changed since proposed".to_string(),
+            });
+            continue;
+        }
+        let row = storage.document_chunk_get(ctx, partition, id).await?;
+        let row = row.ok_or_else(|| anyhow::anyhow!("passage {id} went away; propose again"))?;
+        suppress::forget(storage, ctx, &row, mode == ForgetMode::Hard).await?;
+        forgotten.push(ForgottenItem {
+            id,
+            outcome: PASSAGE_FORGOTTEN.to_string(),
+            new_state: "forgotten".to_string(),
+        });
+    }
+    if !forgotten.is_empty() {
+        audit_forget(storage, ctx, mode, "document_chunks", &forgotten, now).await?;
+    }
+    Ok((forgotten, skipped))
+}
+
 // ─── Confirm ──────────────────────────────────────────────────────
 
 /// Confirm a forget: verify the token and its binding, apply the TOCTOU and
@@ -588,25 +699,36 @@ pub async fn confirm(
         );
     }
 
+    let (passages, entities): (Vec<&CandidateRef>, Vec<&CandidateRef>) = selected_ids
+        .iter()
+        .map(|id| by_id[id])
+        .partition(|candidate| candidate.object_type == PASSAGE);
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
-    for id in selected_ids {
+    for candidate in entities {
         let screened = screen_candidate(
             storage,
             ctx,
-            by_id[id],
+            candidate,
             ack_high_impact,
             high_impact_edge_threshold,
         )
         .await?;
         match screened {
             Ok(target) => targets.push(target),
-            Err(reason) => skipped.push(SkippedItem { id: *id, reason }),
+            Err(reason) => skipped.push(SkippedItem {
+                id: candidate.object_id,
+                reason,
+            }),
         }
     }
 
     let journal = journal_entry(ctx, &token, &targets, mode, reason, actor, now)?;
     redeem(storage, ctx, &journal).await?;
+
+    let (forgotten_passages, skipped_passages) =
+        forget_passages(storage, ctx, &passages, mode, now).await?;
+    skipped.extend(skipped_passages);
 
     let restorable_until = now
         .checked_add(jiff::Span::new().hours((purge_days as i64) * 24))
@@ -632,9 +754,10 @@ pub async fn confirm(
             now,
         )
         .await?;
-    audit_forget(storage, ctx, mode, &forgotten, now).await?;
+    audit_forget(storage, ctx, mode, "entity", &forgotten, now).await?;
 
     let restorable = matches!(mode, ForgetMode::Retract) && !forgotten.is_empty();
+    forgotten.extend(forgotten_passages);
     Ok(ConfirmResult {
         forgotten,
         skipped,
@@ -889,6 +1012,7 @@ async fn audit_forget(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
     mode: ForgetMode,
+    table: &str,
     forgotten: &[ForgottenItem],
     now: jiff::Timestamp,
 ) -> anyhow::Result<()> {
@@ -896,7 +1020,7 @@ async fn audit_forget(
         tenant_id: ctx.tenant_id,
         audit_id: Uuid::new_v4(),
         operation: format!("forget:{}", mode.as_str()),
-        target_table: "entity".to_string(),
+        target_table: table.to_string(),
         target_id: forgotten
             .iter()
             .map(|f| f.id.to_string())
