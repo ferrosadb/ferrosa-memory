@@ -1,0 +1,40 @@
+{
+  "external_jobs": [],
+  "pages": {
+    "configuration": {
+      "total": 15,
+      "linux": 15,
+      "macos": 14,
+      "not_run": 0,
+      "outputs": 9
+    },
+    "getting-started": {
+      "total": 13,
+      "linux": 13,
+      "macos": 13,
+      "not_run": 0,
+      "outputs": 10
+    },
+    "http-and-tenants": {
+      "total": 32,
+      "linux": 32,
+      "macos": 30,
+      "not_run": 0,
+      "outputs": 19
+    },
+    "operate": {
+      "total": 20,
+      "linux": 16,
+      "macos": 16,
+      "not_run": 0,
+      "outputs": 10
+    },
+    "using-memory": {
+      "total": 33,
+      "linux": 33,
+      "macos": 33,
+      "not_run": 0,
+      "outputs": 30
+    }
+  }
+}

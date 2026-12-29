@@ -1,0 +1,7 @@
+Claude Code: no memory entry yet; will add it to /home/you/.claude.json
+
+The entry starts /home/you/.ferrosa-memory/bin/ferrosa-memory-mcp
+  with FERROSA_MEMORY_CONFIG=/home/you/.ferrosa-memory/config/ferrosa-memory.toml
+
+Claude Code: connected in /home/you/.claude.json
+Restart the agent, then run `fmem doctor` to check that memory answers.

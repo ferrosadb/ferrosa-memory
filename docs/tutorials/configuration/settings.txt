@@ -1,0 +1,71 @@
+server.transport: `stdio` when an agent starts the server, `http` when it runs by itself
+server.bind_addr: The address to listen on with `http`. Anything but `127.0.0.1`, `localhost` or `::1` needs HTTPS
+server.http_port: The port to listen on with `http`
+server.require_tls: `true` serves HTTPS, and then needs the certificate and its key
+server.auth_file: The file with the users, their password hashes and their tenants. Required with `http`
+server.cert_path: The certificate for HTTPS, as a PEM file
+server.key_path: The private key of the certificate, as a PEM file
+server.request_timeout_seconds: How long one request may take
+server.rate_limit_per_minute: Connections a minute from one address. `-1` is unlimited and `0` refuses all. Not set, it is unlimited on this computer and 50 on an address that others can reach
+ferrosa.contact_points: The addresses of the database. Several nodes of one cluster are possible
+ferrosa.keyspace: Where the tables are. Two keyspaces are two separate memories
+ferrosa.username: The database user for normal work
+ferrosa.password: Its password
+ferrosa.admin_username: The database user that creates and changes the tables
+ferrosa.admin_password: Its password
+ferrosa.tls_ca_path: The certificate authority of a database that requires TLS
+graph.bolt_uri: The Bolt address of the database, for the links between entries
+graph.http_url: The HTTP address of the same part of the database
+graph.username: The user for both
+graph.password: Its password
+embeddings.provider: How to talk to the embedding server: `ollama` or `openai_compatible`
+embeddings.base_url: The address of the embedding server
+embeddings.model: The name of the embedding model
+embeddings.dimensions: How many numbers the model returns for a text. The tables need 768
+embeddings.api_key_file: A file that holds only the key of the embedding server
+embeddings.request_timeout_seconds: How long to wait for the embedding server
+embeddings.document_prefix: Put before a text that is stored. The model tells you if it needs one
+embeddings.query_prefix: Put before a question
+judge.enabled: `false` stops the server from asking a chat model
+judge.provider: How to talk to the chat model: `ollama` or `openai_compatible`
+judge.base_url: The address of the chat model
+judge.model: The name of the chat model
+judge.timeout_seconds: How long to wait for it
+judge.max_rerank_candidates: How many results it sorts at most
+retrieval.default_limit: How many results a search returns when it does not say, from 1 to 50
+search.skill_min_relevance: How well a skill must fit to be shown first, from 0 to 1
+search.skill_limit: How many skills may be shown first. `0` shows none
+search.rerank_min_candidates: With fewer results than this the judge is not asked
+search.rerank_max_candidates: The most results a search may ask the judge to sort
+search.rerank_min_score_coverage: How many results the judge must score before its order is used
+search.rerank_batch_size: How many results the judge gets at a time
+search.fusion.ann_weight: Entries with a similar meaning
+search.fusion.context_ann_weight: Conversations with a similar meaning
+search.fusion.context_bm25_weight: Conversations with the same words
+search.fusion.datalog_frontier_weight: Entries that are linked to a result
+search.fusion.document_ann_weight: Documents with a similar meaning
+search.fusion.document_bm25_weight: Documents with the same words
+search.fusion.document_phonetic_weight: Documents with words that sound alike
+search.fusion.entity_content_fts_weight: Entries with the same words in their text
+search.fusion.fold_weight: Summaries of finished sub-tasks
+search.fusion.foresight_weight: Facts that are true for a limited time. Off until you set it
+search.fusion.pagerank_weight: Entries that many others link to
+search.fusion.phonetic_weight: Entries with a name that sounds alike
+search.fusion.profile_weight: Summaries of sessions. Off until you set it
+search.fusion.reputation_weight: Entries with good ratings
+search.fusion.scene_weight: Groups of related entries. Off until you set it
+search.fusion.warmth_weight: Entries that were used recently
+search.fusion.workspace_weight: Entries that were stored from the same folder
+forget.retract_purge_days: How many days a forgotten entry can be restored
+forget.candidate_limit: How many entries the first step of `forget` proposes
+forget.candidate_max: The most it may propose
+forget.token_ttl_seconds: How long the token of the first step is valid
+forget.high_impact_edge_threshold: An entry with more links than this needs an extra confirmation
+consolidation.enabled: `false` switches off the background work that links entries that belong together
+consolidation.poll_seconds: How often it looks for work
+enrich.llm_base_url: The chat model that the tool `enrich` asks
+enrich.llm_model: Its name
+viz.enabled: `true` serves a web page that shows the entries and links
+viz.port: The port of that page
+viz.tenant_id: Whose memory the page shows. Required with `http`
+security.enhanced_security_mode: `true` means that two people must approve a rule before it is used

@@ -1,0 +1,10 @@
+fmem: memory server remote:127.0.0.1:8765/mcp (local) at http://127.0.0.1:8765/mcp (default; Basic credential from /home/you/.ferrosa/config/remote-credentials/remote_127.0.0.1_8765_mcp.toml)
+leg fanout (candidates per source):
+  entity_phonetic          1  weight 1
+  entity_content_fts       1  weight 1.5
+
+1 result(s):
+   1. [entity  ] 0.522  cafeec32-3407-4870-a80f-df92db3eef8f
+      staging database port
+
+fmem get <id> prints an item in full.

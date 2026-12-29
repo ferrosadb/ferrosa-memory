@@ -1,0 +1,437 @@
+= Use memory from a terminal and from several agents
+:page-id: http-and-tenants
+:requires: getting-started
+
+After xref:../getting-started/getting-started.adoc[the first page], each agent
+starts its own memory server and talks to it over standard input and output. A
+terminal command cannot join that conversation. If you want to search
+memory with `fmem`, or let several agents or people share one server, run
+the server yourself and let it listen on an HTTP address.
+
+This page does that on one computer. Then it adds a second user with a separate
+memory, and shows what you need before other computers may connect.
+
+== 1. Make a password
+
+An HTTP server asks every client for a user name and a password. The server keeps
+only a hash of the password, in its _auth file_.
+
+[source,bash]
+----
+include::steps.sh[tag=path]
+----
+
+The last line makes the files that follow readable by you alone.
+
+[source,bash]
+----
+include::steps.sh[tag=password]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=auth-file]
+----
+
+An entry in the auth file is called a _principal_. It has three parts:
+
+`username`:: The name the client sends.
+`password_sha256`:: The SHA-256 hash of the password. `openssl` made it above.
+`tenant_id`:: Which memory this user sees. All users with the same tenant id
+share one memory. Here it is the id that your agent already uses, so the
+terminal and the agent see the same entries.
+
+A SHA-256 hash protects a long random password like this one. It does not protect a
+short one that somebody can guess.
+
+== 2. Start the server
+
+Write a second configuration file. Your agents go on using the first one.
+
+[source,bash]
+----
+include::steps.sh[tag=config]
+----
+
+If you changed the address or the login of your database, change them here too.
+xref:../configuration/configuration.adoc[Configure Ferrosa Memory] explains
+`[judge]` and the other sections.
+
+Open a second terminal and start the server there. It keeps running and
+uses that terminal until you stop it.
+
+[source,bash,role=long-running,terminal=server]
+----
+include::steps.sh[tag=start]
+----
+
+Back in the first terminal, wait until it is ready:
+
+[source,bash]
+----
+include::steps.sh[tag=ready]
+----
+
+.You should see
+[.output]
+----
+include::expected/ready.txt[]
+----
+
+If the server stops at once, it prints the reason. While it runs, it writes to
+`~/.ferrosa-memory/logs/memory-mcp.log`.
+
+== 3. Use it from the terminal
+
+Tell `fmem` about the server and store the login for it:
+
+[source,bash]
+----
+include::steps.sh[tag=remote-add]
+----
+
+.You should see
+[.output]
+----
+include::expected/remote-add.txt[]
+----
+
+[source,bash]
+----
+include::steps.sh[tag=credential]
+----
+
+.You should see
+[.output]
+----
+include::expected/credential.txt[]
+----
+
+The command reads the user name and the password from standard input, so
+they do not end up in your shell history. Without the pipe it asks for them.
+
+Make this server the default and list what `fmem` knows:
+
+[source,bash]
+----
+include::steps.sh[tag=default]
+----
+
+.You should see
+[.output]
+----
+include::expected/default.txt[]
+----
+
+Now search. This finds the fact from the first page:
+
+[source,bash]
+----
+include::steps.sh[tag=search]
+----
+
+.You should see
+[.output]
+----
+include::expected/search.txt[]
+----
+
+The first line says which server was asked. The part `leg fanout` says which ways
+of searching found something. Here two did: `entity_phonetic` compares the sound of names,
+and `entity_content_fts` compares the words of the texts. The number before the id is a score.
+It is useful only for comparing results of the same search.
+
+A result can show the name of an entry instead of its text. `fmem get` prints the
+whole entry:
+
+[source,bash]
+----
+include::steps.sh[tag=get]
+----
+
+.You should see
+[.output]
+----
+include::expected/get.txt[]
+----
+
+`fmem call` calls any tool that an agent can call. An argument is text with
+`name=value`, and JSON with `name:=value`:
+
+[source,bash]
+----
+include::steps.sh[tag=call]
+----
+
+.You should see
+[.output]
+----
+include::expected/call.txt[]
+----
+
+`...` stands for lines that are left out here: the name of the server again, and advice to
+the agent.
+
+`fmem tools` lists the tools and their arguments:
+
+[source,bash]
+----
+include::steps.sh[tag=tools]
+----
+
+.You should see
+[.output]
+----
+include::expected/tools.txt[]
+----
+
+`fmem tune` changes how the server searches, for every agent that uses it. This
+allows two skills in a search result instead of one:
+
+[source,bash]
+----
+include::steps.sh[tag=tune]
+----
+
+.You should see
+[.output]
+----
+include::expected/tune.txt[]
+----
+
+The server also writes the new value to its configuration file, into a part marked
+`ferrosa-memory managed`.
+
+== 4. Add a user with a separate memory
+
+Give the second user a tenant id of its own. Any new random id will do.
+
+[source,bash]
+----
+include::steps.sh[tag=add-user]
+----
+
+The server reads the auth file again when it gets the signal `HUP`. It does not
+need a restart:
+
+[source,bash]
+----
+include::steps.sh[tag=reload]
+----
+
+Search as `sam` for the entry you stored a moment ago. These two variables
+hold the login for a server that `fmem` has no stored login for, so the
+address is given with `--endpoint`:
+
+[source,bash]
+----
+include::steps.sh[tag=sam-search]
+----
+
+.You should see nothing found
+[.output]
+----
+include::expected/sam-search.txt[]
+----
+
+Sam cannot see your entries. You still can:
+
+[source,bash]
+----
+include::steps.sh[tag=me-search]
+----
+
+.You should see
+[.output]
+----
+include::expected/me-search.txt[]
+----
+
+Without a login the server answers nobody:
+
+[source,bash]
+----
+include::steps.sh[tag=no-credentials]
+----
+
+.You should see the HTTP status for "not signed in"
+[.output]
+----
+include::expected/no-credentials.txt[]
+----
+
+== 5. Connect an agent to this server
+
+An agent can use the running server in place of one of its own. The login goes into an
+environment variable, so that it is not in the settings file:
+
+[source,bash]
+----
+include::steps.sh[tag=basic]
+----
+
+For Claude Code, put this entry in `.mcp.json` in the folder of a project. Claude
+Code replaces `${FMEM_BASIC}` with the variable, so set the variable in the
+terminal where you start `claude`.
+
+[source,bash]
+----
+include::steps.sh[tag=project-entry]
+----
+
+.You should see `ok` for the server
+[.output]
+----
+include::expected/project-entry.txt[]
+----
+
+`fmem doctor` does not send your login, so it can only say that the server
+answers and asks for one. To test the login as well, send a tool call
+the way an agent does:
+
+[source,bash]
+----
+include::steps.sh[tag=agent-call]
+----
+
+.You should see
+[.output]
+----
+include::expected/agent-call.txt[]
+----
+
+The first time you start `claude` in that folder, it asks whether you trust the
+servers of the project.
+
+For Codex, the same entry in `~/.codex/config.toml` has the `url` of the server and
+`env_http_headers = { "Authorization" = "FMEM_AUTHORIZATION" }`. Set the
+variable `FMEM_AUTHORIZATION` to the word `Basic`, a space and the value of
+`FMEM_BASIC`.
+
+== 6. Stop the server, or run it as a service
+
+Press Ctrl+C in the terminal of the server. Then nothing answers on
+its address any more, and `curl` ends with the error code 7:
+
+[source,bash,stops=server,expect-exit=7]
+----
+include::steps.sh[tag=stopped]
+----
+
+On Linux, systemd can start the server at login and restart it after a failure. Write a
+unit file and switch it on:
+
+.Linux only
+[source,bash,role=only,platform=linux,tested-by=tutorials]
+----
+include::steps.sh[tag=service-file]
+----
+
+.You should see
+[.output]
+----
+include::expected/service-file.txt[]
+----
+
+The other pages start the server in a terminal. To follow them, switch the
+service off again:
+
+.Linux only
+[source,bash,role=only,platform=linux,tested-by=tutorials]
+----
+include::steps.sh[tag=service-off]
+----
+
+== 7. Let other computers connect
+
+A server that listens on more than `127.0.0.1` must use HTTPS. Without a
+certificate it refuses to start, because the login would cross the network in the clear.
+
+This makes a certificate for a test on your own computer:
+
+[source,bash]
+----
+include::steps.sh[tag=certificate]
+----
+
+.You should see
+[.output]
+----
+include::expected/certificate.txt[]
+----
+
+For other computers, use a certificate from a public certificate authority, such as
+https://letsencrypt.org[Let's Encrypt], for the name of your server. `fmem`
+accepts only certificates from a public authority. It cannot connect to a
+server with a certificate you made yourself.
+
+The configuration for HTTPS has `require_tls = true` and names the certificate and its key. The remaining sections
+are the same as before:
+
+[source,bash]
+----
+include::steps.sh[tag=https-config]
+----
+
+Start this server in the second terminal:
+
+[source,bash,role=long-running,terminal=server]
+----
+include::steps.sh[tag=https-start]
+----
+
+`curl` can be told to accept your own certificate:
+
+[source,bash]
+----
+include::steps.sh[tag=https-ready]
+----
+
+.You should see
+[.output]
+----
+include::expected/https-ready.txt[]
+----
+
+An address that can be reached from the network allows 50 connections a minute
+from one client address. The setting is `server.rate_limit_per_minute`.
+
+On the other computer, install Ferrosa Memory as well, or only copy `fmem`. Then add
+the server under a name of your choice:
+
+[source,bash]
+----
+include::steps.sh[tag=office-add]
+----
+
+.You should see
+[.output]
+----
+include::expected/office-add.txt[]
+----
+
+`fmem remote credential office` stores the login for it. To forget a server, remove it:
+
+[source,bash]
+----
+include::steps.sh[tag=office-remove]
+----
+
+.You should see
+[.output]
+----
+include::expected/office-remove.txt[]
+----
+
+Removing changes only the list that `fmem` keeps. The server and its memories stay as they are.
+Press Ctrl+C in the second terminal to stop the HTTPS server:
+
+[source,bash,stops=server,expect-exit=7]
+----
+include::steps.sh[tag=https-stopped]
+----
+
+== What next
+
+xref:../using-memory/using-memory.adoc[Store, find, connect and forget] uses this
+server to show each thing memory can do.

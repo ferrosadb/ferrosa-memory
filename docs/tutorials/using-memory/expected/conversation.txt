@@ -1,0 +1,12 @@
+...
+{
+  "edges_created": 0,
+  "segments": [
+    {
+...
+  "segments_created": 1,
+  "segments_skipped": 0,
+  "warnings": [
+    "embed_missing requested but no embedding client/vector batch was supplied"
+  ]
+}

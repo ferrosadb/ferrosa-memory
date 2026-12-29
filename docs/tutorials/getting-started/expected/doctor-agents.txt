@@ -1,0 +1,18 @@
+Checking memory. This starts the server as your agent would, which can take up to 45 s.
+Claude Code: ok
+  config    ok           `ferrosa-memory` in /home/you/.claude.json
+  program   ok           /home/you/.ferrosa-memory/bin/ferrosa-memory-mcp
+  server    ok           started it: it answers, and so does its database
+  hooks     note         not installed (optional)
+  skills    note         not installed (optional)
+  versions  ok           both are 0.59.2
+
+Codex: ok
+  config    ok           `ferrosa-memory` in /home/you/.codex/config.toml
+  program   ok           /home/you/.ferrosa-memory/bin/ferrosa-memory-mcp
+  server    ok           started it: it answers, and so does its database
+  hooks     note         not installed (optional)
+  skills    note         not installed (optional)
+  versions  ok           both are 0.59.2
+
+Memory is working.

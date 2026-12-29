@@ -1,0 +1,9 @@
+...
+leg fanout (candidates per source):
+  foresight       1  weight 1.6
+
+1 result(s):
+   1. [foresight] 0.392  2b7eab17-a4f5-489a-9290-541ee66477cb
+      Code freeze on main
+
+fmem get <id> prints an item in full.

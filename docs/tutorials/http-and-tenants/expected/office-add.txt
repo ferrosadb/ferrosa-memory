@@ -1,0 +1,4 @@
+Added remote 'office' (https://memory.example.com/mcp), id remote:memory.example.com/mcp.
+Memory servers (* = default):
+* remote:127.0.0.1:8765/mcp      local   remote      http://127.0.0.1:8765/mcp; credential stored
+  remote:memory.example.com/mcp  office  remote      https://memory.example.com/mcp; no credential stored

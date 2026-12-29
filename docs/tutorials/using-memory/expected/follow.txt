@@ -1,0 +1,12 @@
+...
+leg fanout (candidates per source):
+  entity_content_fts                1  weight 1
+  datalog_frontier:depends_on       2  weight 1
+
+2 result(s):
+   1. [entity  ] 0.536  b685b1b9-538d-45cf-8e79-e97df3e41d23
+      The checkout service takes card payments. It is written in Go.
+   2. [entity  ] 0.232  1e98cd6c-9eb9-487d-ba27-2607b73a89a3
+      Refunds above 500 euros need a second person.
+
+fmem get <id> prints an item in full.

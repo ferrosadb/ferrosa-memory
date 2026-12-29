@@ -1,0 +1,7 @@
+Checking memory. This starts the server as your agent would, which can take up to 45 s.
+Codex: BROKEN
+  config    ok           `ferrosa-memory` in /home/you/.codex/config.toml
+  program   ok           /home/you/.ferrosa-memory/bin/ferrosa-memory-mcp
+  server    BROKEN       started it: it started, but could not read from its database within 45 s. Check that the database is running and that contact_points in /home/you/.ferrosa-memory/config/ferrosa-memory.toml names it
+
+Memory is not working. Fix the BROKEN line, then run this again.

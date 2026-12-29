@@ -1,0 +1,7 @@
+...
+entity 1e98cd6c-9eb9-487d-ba27-2607b73a89a3
+  entity_name: refund limit
+  entity_type: rule
+  tags: []
+
+Refunds above 500 euros need a second person.
