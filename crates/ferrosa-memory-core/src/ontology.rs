@@ -250,7 +250,7 @@ pub fn shadow_evaluate(
 ) -> Result<ShadowObservation, anyhow::Error> {
     let rules = datalog::parse_rules(rule_text)?;
     // An unstratifiable proposal is an error, not a "complete" observation
-    // that simply never fired (t_c16aac9a).
+    // that simply never fired.
     let (_, derived, completeness) =
         datalog::evaluate_checked(&rules, initial_facts, max_iterations, max_facts, now)?;
     let mut evidence: Vec<String> = derived

@@ -611,10 +611,7 @@ pub trait Storage: Send + Sync {
         async { anyhow::bail!("application revisions are not supported by this storage backend") }
     }
 
-    /// The applied pointer of a received pack, if one has been applied.    /// Advance a pack's applied pointer to `next` only if it still holds
-    /// `expected_version` (`None`: only if there is no pointer yet). Returns
-    /// whether the write happened; `false` means another writer moved it.    /// Up to `limit` applied pointers of the tenant, in pack id order, after
-    /// `after`. Page through all of them by passing the last id back.    /// Write (or overwrite) a staged pack's bookkeeping row.    /// Write one chunk of a staged pack's bytes.    /// A staged pack's bookkeeping row.    /// One chunk of a staged pack's bytes.    /// Every staged pack row of one pack.    /// Remove a staged pack: its chunks, then its bookkeeping row.    /// Find entities by name match, ranked by relevance.
+    /// Find entities by name match, ranked by relevance.
     /// Matches on exact name, :: segment, and substring (in that priority order).
     fn entity_find_phonetic(
         &self,
@@ -2777,8 +2774,6 @@ pub mod mock {
         }
     }
 
-    /// In-memory stand-in for the three learner pack tables (migration 077).
-
     #[derive(Default)]
     pub struct MockStorage {
         pub memos: Mutex<Vec<MemoEntry>>,
@@ -2837,8 +2832,6 @@ pub mod mock {
         pub import_batches: Mutex<Vec<ImportBatch>>,
         pub consolidation_requests: Mutex<Vec<ConsolidationRequest>>,
         pub consolidation_runs: Mutex<Vec<ConsolidationRun>>,
-        /// Learner pack apply store rows, keyed by tenant. One lock covers
-        /// all three tables, so the pointer CAS is atomic as an LWT is.
         pub edge_list_all_calls: AtomicUsize,
         pub edge_list_session_calls: AtomicUsize,
         pub edge_list_for_entity_calls: AtomicUsize,

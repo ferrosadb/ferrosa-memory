@@ -654,7 +654,7 @@ impl RemotePolicy {
 
     /// Whether the policy derives `predicate(args)`.
     ///
-    /// `Err` is a DENY with its reason (t_c16aac9a): the policy rules did not
+    /// `Err` is a DENY with its reason: the policy rules did not
     /// parse, were refused as unstratifiable, or the fixpoint was cut short by
     /// the budget. Each used to read as a plain `false` — or, for a truncated
     /// fixpoint, as whatever prefix had been derived — with no reason given.

@@ -1,4 +1,4 @@
-//! Rule evaluation must not fail open (t_c16aac9a).
+//! Rule evaluation must not fail open.
 //!
 //! An unstratifiable rule set used to be answered with the initial facts, and a
 //! budget-truncated fixpoint with a prefix, so "refused" and "cut short" both

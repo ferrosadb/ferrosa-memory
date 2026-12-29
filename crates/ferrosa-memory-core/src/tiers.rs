@@ -104,7 +104,7 @@ pub enum TierReason {
 /// Resolves a path to a canonical root.
 ///
 /// The same file reached three ways — `~/src/research/corpus/x.md`,
-/// `/Users/bkearns/src/research/corpus/x.md`, `bkearns/research/corpus/x.md` —
+/// `/home/dev/src/research/corpus/x.md`, `dev/research/corpus/x.md` —
 /// is one file, and must land in one tier. Aliases are longest-first so a more
 /// specific prefix wins over a shorter one that also matches.
 #[derive(Debug, Clone, Default)]
@@ -228,11 +228,6 @@ impl TierRules {
             .collect()
     }
 
-    /// The default mapping for this machine.
-    ///
-    /// Ben's own layout, which is the only one that exists today. Roots are
-    /// canonical names rather than paths — the alias table maps the many ways
-    /// a path can be spelled onto these.
     /// The mapping, as pairs. Lets a caller write it somewhere without
     /// reaching into the private map or restating the list.
     pub fn entries(&self) -> Vec<(String, Tier)> {
@@ -242,6 +237,10 @@ impl TierRules {
             .collect()
     }
 
+    /// The default mapping.
+    ///
+    /// Roots are canonical names rather than paths — the alias table maps the
+    /// many ways a path can be spelled onto these.
     pub fn builtin() -> Self {
         Self::new([
             ("research/corpus".to_owned(), Tier::Information),
@@ -316,11 +315,11 @@ mod tests {
                 "research/corpus".to_owned(),
             ),
             (
-                "/Users/bkearns/src/research/corpus".to_owned(),
+                "/home/dev/src/research/corpus".to_owned(),
                 "research/corpus".to_owned(),
             ),
             (
-                "bkearns/research/corpus".to_owned(),
+                "dev/research/corpus".to_owned(),
                 "research/corpus".to_owned(),
             ),
             (
@@ -328,7 +327,7 @@ mod tests {
                 "research/skills".to_owned(),
             ),
             (
-                "/Users/bkearns/src/research/skills".to_owned(),
+                "/home/dev/src/research/skills".to_owned(),
                 "research/skills".to_owned(),
             ),
         ])
@@ -340,8 +339,8 @@ mod tests {
         let resolver = resolver();
         for path in [
             "~/src/research/corpus/rust/low-latency.md",
-            "/Users/bkearns/src/research/corpus/rust/low-latency.md",
-            "bkearns/research/corpus/rust/low-latency.md",
+            "/home/dev/src/research/corpus/rust/low-latency.md",
+            "dev/research/corpus/rust/low-latency.md",
         ] {
             assert_eq!(
                 resolver.root_of(path),
@@ -421,7 +420,8 @@ mod tests {
         assert_eq!(resolver().root_of("/tmp/scratch.md"), None);
     }
 
-    /// Ben's example, end to end: the corpus is Information, skills are Wisdom.
+    /// The motivating example, end to end: the corpus is Information, skills are
+    /// Wisdom.
     #[test]
     fn the_corpus_is_information_and_skills_are_wisdom() {
         let rules = TierRules::builtin();
@@ -465,7 +465,7 @@ mod tests {
     fn a_promotion_beats_the_root() {
         let promotion = Promotion {
             tier: Tier::Wisdom,
-            by: "ben".to_owned(),
+            by: "ada".to_owned(),
             why: "adjudicated".to_owned(),
         };
         let assignment = resolve(
@@ -478,7 +478,7 @@ mod tests {
         assert_eq!(
             assignment.reason,
             TierReason::Promoted {
-                by: "ben".to_owned(),
+                by: "ada".to_owned(),
                 why: "adjudicated".to_owned()
             }
         );
@@ -490,7 +490,7 @@ mod tests {
     fn a_person_can_demote_as_well() {
         let promotion = Promotion {
             tier: Tier::Data,
-            by: "ben".to_owned(),
+            by: "ada".to_owned(),
             why: "this was never curated".to_owned(),
         };
         assert_eq!(

@@ -2,16 +2,16 @@
 //!
 //! ## The failure this exists for
 //!
-//! A customer's memory server was up and answering nothing. The decisive facts
-//! were all knowable by the process at the moment it failed, and none of them
-//! appeared in `doctor`'s output:
+//! A memory server can be up and answer nothing. The decisive facts are all
+//! knowable by the process at the moment it fails, and `doctor` once printed
+//! none of them:
 //!
-//! - her node was serving CQL on 9042, the engine's compiled default, while her
-//!   memory config dialled a different port;
-//! - 1531 `CQL readiness probe failed` lines in her log;
-//! - the installer's own repair never executed.
+//! - the node serves CQL on 9042, the engine's compiled default, while the
+//!   memory config dials a different port;
+//! - `CQL readiness probe failed` repeats in the log;
+//! - the installer's own repair never ran.
 //!
-//! Each of those needed a second question. The next failure has to be
+//! Each of those needed a second question. Such a failure has to be
 //! diagnosable from `doctor` alone, without asking a person for a zip.
 //!
 //! ## Shape
@@ -35,7 +35,7 @@
 //! [`build`] is pure: it takes [`Sources`], which a caller fills from the
 //! machine. That is what makes the report testable without a node, a launchd
 //! domain or a log file -- the four faults above are reproduced as fixtures
-//! rather than as a test that skips when the host is not the author's laptop.
+//! rather than as a test that skips when the host is not the author's own.
 //!
 //! ## Secrets
 //!
@@ -99,9 +99,9 @@ impl Presence {
 
 /// Whether a setting came from the file or from a built-in default.
 ///
-/// This distinction is the whole reason the customer's ports diverged: her file
-/// said nothing about the CQL port, the engine's default of 9042 applied, and
-/// nothing in the output distinguished "chosen" from "inherited".
+/// Without this distinction ports diverge unseen: a file that says nothing
+/// about the CQL port gets the engine's default of 9042, and nothing in the
+/// output distinguishes "chosen" from "inherited".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Origin {
@@ -1152,8 +1152,9 @@ fn resolve_runtime(sources: &Sources, gaps: &mut Vec<String>) -> Runtime {
     let mut disagreements = compare_ports(&endpoints, &sources.listeners);
     let mut runtime_gaps: Vec<String> = Vec::new();
 
-    // What memory DIALS versus what the node SERVES. This is the customer's
-    // failure in one line: nothing compared these two files before.
+    // What memory DIALS versus what the node SERVES. This is the
+    // failure the module header describes: nothing compared these two files
+    // before.
     if let (Some(memory_doc), Some(node_doc)) = (
         sources.config_text.as_deref(),
         sources.node_config_text.as_deref(),
@@ -1664,7 +1665,7 @@ mod tests {
 transport = "http"
 bind_addr = "127.0.0.1"
 http_port = 8765
-auth_file = "/Users/ana/.ferrosa/config/auth.json"
+auth_file = "/Users/example/.ferrosa/config/auth.json"
 
 [ferrosa]
 contact_points = ["127.0.0.1:19042"]
@@ -1702,19 +1703,21 @@ bind = "127.0.0.1:5432"
     fn healthy() -> Sources {
         Sources {
             collected_at: "2026-10-21T09:00:00Z".to_owned(),
-            host: "ana-mbp".to_owned(),
-            user: "ana".to_owned(),
+            host: "example-host".to_owned(),
+            user: "example".to_owned(),
             version: "0.45.0".to_owned(),
             git_describe: Some("v0.45.0-3-gabc1234".to_owned()),
-            binary: Some(PathBuf::from("/Users/ana/.ferrosa/bin/ferrosa-memory-mcp")),
+            binary: Some(PathBuf::from(
+                "/Users/example/.ferrosa/bin/ferrosa-memory-mcp",
+            )),
             pid: Some(900),
             started: Some("2026-10-21T08:00:00Z".to_owned()),
             uptime: Some("1h0m".to_owned()),
             config: Some(PathBuf::from(
-                "/Users/ana/.ferrosa/config/ferrosa-memory.toml",
+                "/Users/example/.ferrosa/config/ferrosa-memory.toml",
             )),
             config_chosen_by: "install layout".to_owned(),
-            node_config: Some(PathBuf::from("/Users/ana/.ferrosa/config/ferrosa.toml")),
+            node_config: Some(PathBuf::from("/Users/example/.ferrosa/config/ferrosa.toml")),
             config_text: Some(MEMORY_CONFIG.to_owned()),
             node_config_text: Some(NODE_CONFIG.to_owned()),
             config_problem: None,
@@ -1729,13 +1732,13 @@ bind = "127.0.0.1:5432"
                     "127.0.0.1",
                     8765,
                     900,
-                    "/Users/ana/.ferrosa/bin/ferrosa-memory-mcp",
+                    "/Users/example/.ferrosa/bin/ferrosa-memory-mcp",
                 ),
                 Listener::new(
                     "127.0.0.1",
                     8766,
                     900,
-                    "/Users/ana/.ferrosa/bin/ferrosa-memory-mcp",
+                    "/Users/example/.ferrosa/bin/ferrosa-memory-mcp",
                 ),
             ],
             listener_problem: None,
@@ -1758,9 +1761,9 @@ bind = "127.0.0.1:5432"
                 schema_version: None,
             }),
             uid: None,
-            install_root: Some(PathBuf::from("/Users/ana/.ferrosa")),
-            data_dir: Some(PathBuf::from("/Users/ana/.ferrosa/data")),
-            log_dir: Some(PathBuf::from("/Users/ana/.ferrosa/logs")),
+            install_root: Some(PathBuf::from("/Users/example/.ferrosa")),
+            data_dir: Some(PathBuf::from("/Users/example/.ferrosa/data")),
+            log_dir: Some(PathBuf::from("/Users/example/.ferrosa/logs")),
         }
     }
 
@@ -1768,8 +1771,8 @@ bind = "127.0.0.1:5432"
 
     #[test]
     fn a_port_the_config_names_and_nothing_serves_is_a_disagreement() {
-        // The customer's shape: her memory config dialled 19042 and her node was
-        // serving CQL on the engine default, 9042. Neither side said so.
+        // The memory config dials 19042 and the node serves CQL on the engine
+        // default, 9042. Neither side says so.
         let mut sources = healthy();
         sources.listeners.retain(|listener| listener.port != 19042);
         sources.listeners.push(Listener::new(
@@ -1913,18 +1916,18 @@ bind = "127.0.0.1:5432"
     fn a_missing_config_file_still_produces_a_report_and_names_the_path() {
         let mut sources = healthy();
         sources.config = Some(PathBuf::from(
-            "/Users/ana/.ferrosa/config/ferrosa-memory.toml",
+            "/Users/example/.ferrosa/config/ferrosa-memory.toml",
         ));
         sources.config_text = None;
         sources.config_problem = Some(
-            "could not read /Users/ana/.ferrosa/config/ferrosa-memory.toml: No such file or directory (os error 2)"
+            "could not read /Users/example/.ferrosa/config/ferrosa-memory.toml: No such file or directory (os error 2)"
                 .to_owned(),
         );
         sources.node_config_text = None;
         let text = build(&sources).render();
         assert!(text.contains("identity"), "{text}");
         assert!(
-            text.contains("/Users/ana/.ferrosa/config/ferrosa-memory.toml"),
+            text.contains("/Users/example/.ferrosa/config/ferrosa-memory.toml"),
             "the expected path is named: {text}"
         );
         assert!(
@@ -1952,8 +1955,8 @@ bind = "127.0.0.1:5432"
         let mut sources = healthy();
         sources.files = vec![FileFacts {
             role: "http auth file".to_owned(),
-            path: PathBuf::from("/Users/ana/.ferrosa/config/auth.json"),
-            owner: Some("ana".to_owned()),
+            path: PathBuf::from("/Users/example/.ferrosa/config/auth.json"),
+            owner: Some("example".to_owned()),
             uid: Some(501),
             mode: Some(0o644),
             size: Some(120),
@@ -1974,7 +1977,7 @@ bind = "127.0.0.1:5432"
         let mut sources = healthy();
         sources.files = vec![FileFacts {
             role: "memory config".to_owned(),
-            path: PathBuf::from("/Users/ana/.ferrosa/config/ferrosa-memory.toml"),
+            path: PathBuf::from("/Users/example/.ferrosa/config/ferrosa-memory.toml"),
             owner: Some("root".to_owned()),
             uid: Some(0),
             mode: Some(0o600),
@@ -1996,7 +1999,7 @@ bind = "127.0.0.1:5432"
     fn the_log_window_counts_errors_warnings_and_restarts_from_repeated_banners() {
         let mut sources = healthy();
         sources.log = LogWindow {
-            path: PathBuf::from("/Users/ana/.ferrosa/logs/memory.log"),
+            path: PathBuf::from("/Users/example/.ferrosa/logs/memory.log"),
             present: true,
             lines: vec![
                 "2026-10-21T07:00:00Z INFO ferrosa-memory-mcp: metrics registered".to_owned(),
@@ -2026,14 +2029,14 @@ bind = "127.0.0.1:5432"
     fn an_absent_log_names_the_path_it_expected() {
         let mut sources = healthy();
         sources.log = LogWindow {
-            path: PathBuf::from("/Users/ana/.ferrosa/logs/memory.log"),
+            path: PathBuf::from("/Users/example/.ferrosa/logs/memory.log"),
             present: false,
             problem: Some("No such file or directory (os error 2)".to_owned()),
             ..LogWindow::default()
         };
         let text = build(&sources).render();
         assert!(
-            text.contains("/Users/ana/.ferrosa/logs/memory.log"),
+            text.contains("/Users/example/.ferrosa/logs/memory.log"),
             "the expected path is named: {text}"
         );
     }
@@ -2065,16 +2068,16 @@ bind = "127.0.0.1:5432"
                 "{section} missing from the human report"
             );
         }
-        assert_eq!(parsed["header"]["host"], "ana-mbp");
-        assert_eq!(parsed["header"]["user"], "ana");
+        assert_eq!(parsed["header"]["host"], "example-host");
+        assert_eq!(parsed["header"]["user"], "example");
         assert_eq!(parsed["header"]["collected_at"], "2026-10-21T09:00:00Z");
     }
 
     #[test]
     fn the_report_names_the_host_the_user_and_the_time_it_was_collected() {
         let text = build(&healthy()).render();
-        assert!(text.contains("ana-mbp"), "{text}");
-        assert!(text.contains("ana"), "{text}");
+        assert!(text.contains("example-host"), "{text}");
+        assert!(text.contains("example"), "{text}");
         assert!(text.contains("2026-10-21T09:00:00Z"), "{text}");
     }
 
@@ -2084,8 +2087,8 @@ bind = "127.0.0.1:5432"
     fn bare() -> Sources {
         Sources {
             collected_at: "2026-10-21T09:00:00Z".to_owned(),
-            host: "ana-mbp".to_owned(),
-            user: "ana".to_owned(),
+            host: "example-host".to_owned(),
+            user: "example".to_owned(),
             version: "0.45.0".to_owned(),
             config_chosen_by: "nothing named one".to_owned(),
             ..Sources::default()
@@ -2119,7 +2122,7 @@ bind = "127.0.0.1:5432"
     fn every_gap_is_listed_in_the_roll_up_and_in_the_section_that_hit_it() {
         let mut sources = healthy();
         sources.config_problem = Some(
-            "could not read /Users/ana/.ferrosa/config/ferrosa-memory.toml: Permission denied \
+            "could not read /Users/example/.ferrosa/config/ferrosa-memory.toml: Permission denied \
              (os error 13)"
                 .to_owned(),
         );
@@ -2330,7 +2333,7 @@ bind = "127.0.0.1:5432"
         let mut sources = healthy();
         sources.files = vec![FileFacts {
             role: "http auth file".to_owned(),
-            path: PathBuf::from("/Users/ana/.ferrosa/config/auth.json"),
+            path: PathBuf::from("/Users/example/.ferrosa/config/auth.json"),
             owner: None,
             uid: None,
             mode: None,
@@ -2341,7 +2344,9 @@ bind = "127.0.0.1:5432"
         }];
         let text = build(&sources).render();
         assert!(
-            text.contains("could not read /Users/ana/.ferrosa/config/auth.json (http auth file)"),
+            text.contains(
+                "could not read /Users/example/.ferrosa/config/auth.json (http auth file)"
+            ),
             "the row is still printed, with its role:\n{text}"
         );
         assert!(text.contains("(mode unknown)"), "{text}");
@@ -2399,7 +2404,7 @@ bind = "127.0.0.1:5432"
 
     #[test]
     fn memory_dialling_a_port_the_node_does_not_bind_is_its_own_line() {
-        // The customer's shape minus the second fault: the node serves 9042 and
+        // The port disagreement without the second fault: the node serves 9042 and
         // is listening there, and memory dials 19042 anyway.
         let mut sources = healthy();
         sources.node_config_text = Some(NODE_CONFIG.replace("127.0.0.1:19042", "127.0.0.1:9042"));
@@ -2502,7 +2507,7 @@ bind = "127.0.0.1:5432"
             "127.0.0.1",
             9999,
             900,
-            "/Users/ana/.ferrosa/bin/ferrosa-memory-mcp",
+            "/Users/example/.ferrosa/bin/ferrosa-memory-mcp",
         ));
 
         let text = build(&sources).render();
@@ -2554,7 +2559,7 @@ bind = "127.0.0.1:5432"
     #[test]
     fn a_hash_inside_a_quoted_value_is_part_of_the_value_and_one_outside_is_a_comment() {
         let doc =
-            "[ferrosa]\npassword = \"a#b#c\"  # the real one\nusername = \"ana\" # a comment\n";
+            "[ferrosa]\npassword = \"a#b#c\"  # the real one\nusername = \"example\" # a comment\n";
         assert_eq!(
             stated(doc, "ferrosa", "password").as_deref(),
             Some("\"a#b#c\""),
@@ -2562,7 +2567,7 @@ bind = "127.0.0.1:5432"
         );
         assert_eq!(
             stated(doc, "ferrosa", "username").as_deref().map(scalar),
-            Some("ana".to_owned())
+            Some("example".to_owned())
         );
         assert_eq!(
             stated(doc, "cql", "password"),
@@ -2677,7 +2682,7 @@ bind = "127.0.0.1:5432"
         assert!(listener.command.ends_with("..."), "and visibly cut");
         assert_eq!(listener.kind(), Kind::Other, "python is neither binary");
         assert_eq!(
-            Kind::of("/Users/ana/.ferrosa/bin/ferrosa-memory"),
+            Kind::of("/Users/example/.ferrosa/bin/ferrosa-memory"),
             Kind::Memory,
             "a memory server invoked without an extension is still the memory server"
         );
@@ -2693,10 +2698,10 @@ bind = "127.0.0.1:5432"
     fn the_json_carries_the_same_sections_gaps_and_disagreements_as_the_paste() {
         let mut sources = bare();
         sources.config = Some(PathBuf::from(
-            "/Users/ana/.ferrosa/config/ferrosa-memory.toml",
+            "/Users/example/.ferrosa/config/ferrosa-memory.toml",
         ));
         sources.config_problem = Some(
-            "could not read /Users/ana/.ferrosa/config/ferrosa-memory.toml: Permission denied"
+            "could not read /Users/example/.ferrosa/config/ferrosa-memory.toml: Permission denied"
                 .to_owned(),
         );
         sources.cql = Some(Cql::Unreachable {

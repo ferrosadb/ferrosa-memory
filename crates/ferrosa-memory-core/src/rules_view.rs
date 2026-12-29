@@ -278,8 +278,8 @@ pub fn execution_mode(monotonic: bool, expires_at: Option<jiff::Timestamp>) -> E
 /// whoever adds it has to decide here. A compile error is the cheapest
 /// possible place to have that conversation.
 ///
-/// That guard has now fired once, exactly as intended. Negation landed
-/// (`t_64ea07e9`), and this function had been trivially `true` — which would
+/// That guard has now fired once, exactly as intended. Negation landed,
+/// and this function had been trivially `true` — which would
 /// have handed every negated rule to the materialising path, the one place a
 /// negated rule must never go.
 ///
@@ -385,14 +385,14 @@ mod tests {
                 "research/skills".to_owned(),
             ),
             (
-                "/Users/bkearns/src/research/skills".to_owned(),
+                "/home/dev/src/research/skills".to_owned(),
                 "research/skills".to_owned(),
             ),
             ("research/skills".to_owned(), "research/skills".to_owned()),
         ])
     }
 
-    /// The question Ben asked: which rule makes `~/src/research/skills` wisdom.
+    /// The question this view answers: which rule makes `~/src/research/skills` wisdom.
     /// The answer must name the alias, not only the tier.
     #[test]
     fn explains_why_a_skills_path_is_wisdom() {
@@ -492,7 +492,7 @@ mod tests {
         let rules = [rule("research/skills", Tier::Wisdom)];
         let promotion = Promotion {
             tier: Tier::Data,
-            by: "ben".to_owned(),
+            by: "ada".to_owned(),
             why: "draft, not ready".to_owned(),
         };
         let explained = explain_path(
@@ -507,7 +507,7 @@ mod tests {
         assert_eq!(
             explained.verdict,
             RuleVerdict::Promoted {
-                by: "ben".to_owned(),
+                by: "ada".to_owned(),
                 why: "draft, not ready".to_owned(),
             }
         );
@@ -520,7 +520,7 @@ mod tests {
             &[rule("research/skills", Tier::Wisdom)],
             &[
                 alias("~/src/research/skills", "research/skills"),
-                alias("/Users/bkearns/src/research/skills", "research/skills"),
+                alias("/home/dev/src/research/skills", "research/skills"),
                 alias("elsewhere", "research/corpus"),
             ],
         );
@@ -530,7 +530,7 @@ mod tests {
         assert_eq!(
             rows[0].aliases,
             vec![
-                "/Users/bkearns/src/research/skills".to_owned(),
+                "/home/dev/src/research/skills".to_owned(),
                 "~/src/research/skills".to_owned(),
             ],
             "only this root's aliases, sorted"

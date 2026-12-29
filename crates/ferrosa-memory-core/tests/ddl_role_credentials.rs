@@ -1,4 +1,4 @@
-//! Every file under `ddl/` is free of role credentials (t_81699c8f).
+//! Every file under `ddl/` is free of role credentials.
 //!
 //! `ddl/100_roles.cql` once sent `CREATE ROLE IF NOT EXISTS ferrosa_admin ...
 //! WITH PASSWORD = '<literal>'` (and the same for `ferrosa_user`) on every

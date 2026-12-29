@@ -1,8 +1,8 @@
-//! Contradiction detection for temporal facts (STUB — Task 4 partially implemented).
+//! Contradiction detection for temporal facts (STUB — partially implemented).
 //!
 //! The full implementation requires Storage trait methods `contradiction_put` and
-//! CQL prepared statements. This stub provides the core logic; wiring is tracked
-//! in specs/in-process/feat-kg-evolution.md Task 4.
+//! CQL prepared statements. This stub provides the core logic, without that
+//! wiring.
 //!
 //! Two facts contradict if:
 //! - Same entity

@@ -308,7 +308,7 @@ async fn claims_also_require_two_distinct_devices_in_enhanced_mode() {
 
 /// Negative control. Default mode lets a solo user approve the rule they wrote
 /// themselves; enhanced mode never counts the
-/// submitter (Approvals.lean `enhanced_excludes_submitter`), so the same
+/// submitter, so the same
 /// device approving its own submission is refused and nothing activates.
 #[tokio::test]
 #[serial]
@@ -319,7 +319,7 @@ async fn enhanced_mode_refuses_the_submitter_approving_their_own_rule() {
     let device = Uuid::new_v4();
     let editor = TenantContext {
         tenant_id: tenant,
-        session_origin: format!("rule-editor:{}", HumanApprover::device(device).id()),
+        session_origin: format!("approval-client:{}", HumanApprover::device(device).id()),
     };
     let version = agent_submits_rule(&store, &editor, "own-enhanced").await;
 

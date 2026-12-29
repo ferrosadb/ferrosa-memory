@@ -915,7 +915,7 @@ fn apply_source_aware_scoring(
     // single candidate for the whole query there is no such statement to make --
     // the lexical channel is absent, not dissenting. Applying the drop anyway
     // discards every candidate and turns a healthy fan-out into an empty result
-    // (t_9a6cffe3: 20 candidates from entity_ann/document_ann, 0 results, on an
+    // (seen as 20 candidates from entity_ann/document_ann, 0 results, on an
     // install whose embedding index was correctly stamped). Demote instead: the
     // ann_only_penalty below still ranks these last if anything else shows up.
     let lexical_corroboration_available = evidence.values().any(|ev| ev.lexical_sources > 0);
@@ -2606,7 +2606,7 @@ mod tests {
     fn a_task_hit_carries_its_board_id_for_get() {
         let result = task_result(
             crate::task_board_search::TaskBoardHit {
-                task_id: "t_0a79e97d".into(),
+                task_id: "t_00000001".into(),
                 title: "materialize Datalog-derived edges".into(),
                 snippet: String::new(),
                 status: "triage".into(),
@@ -2618,10 +2618,10 @@ mod tests {
             },
             0,
         );
-        assert_eq!(result.fetch_id.as_deref(), Some("t_0a79e97d"));
-        assert_eq!(result.id, crate::task_board_search::result_id("t_0a79e97d"));
+        assert_eq!(result.fetch_id.as_deref(), Some("t_00000001"));
+        assert_eq!(result.id, crate::task_board_search::result_id("t_00000001"));
         let wire = serde_json::to_value(&result).unwrap();
-        assert_eq!(wire["fetch_id"], "t_0a79e97d");
+        assert_eq!(wire["fetch_id"], "t_00000001");
     }
 
     #[test]
@@ -2840,8 +2840,8 @@ mod tests {
             segment_id: Uuid::new_v4(),
             source_session: Uuid::new_v4(),
             source_fold_id: None,
-            conversation_id:
-                "claude:11111111-1111-1111-1111-111111111111:/Users/bkearns/src/research".into(),
+            conversation_id: "claude:11111111-1111-1111-1111-111111111111:/home/dev/src/research"
+                .into(),
             segment_index: 0,
             start_turn: 0,
             end_turn: 0,
@@ -2860,7 +2860,7 @@ mod tests {
 
         assert_eq!(
             context_segment_workspace(&segment),
-            Some("/Users/bkearns/src/research")
+            Some("/home/dev/src/research")
         );
     }
 
@@ -2873,8 +2873,8 @@ mod tests {
             segment_id: Uuid::new_v4(),
             source_session: Uuid::nil(),
             source_fold_id: None,
-            conversation_id:
-                "claude:11111111-1111-1111-1111-111111111111:/Users/bkearns/src/research".into(),
+            conversation_id: "claude:11111111-1111-1111-1111-111111111111:/home/dev/src/research"
+                .into(),
             segment_index: 0,
             start_turn: 0,
             end_turn: 0,
@@ -2892,7 +2892,7 @@ mod tests {
         };
         let filter = SearchFilter {
             scope: SearchScope::Both,
-            workspace_cwd: Some("/Users/bkearns/src/ferrosa-suite".into()),
+            workspace_cwd: Some("/home/dev/src/notes".into()),
             ..SearchFilter::default()
         };
 
@@ -2913,9 +2913,8 @@ mod tests {
             segment_id: Uuid::new_v4(),
             source_session: Uuid::nil(),
             source_fold_id: None,
-            conversation_id:
-                "claude:11111111-1111-1111-1111-111111111111:/Users/bkearns/src/ferrosa-suite"
-                    .into(),
+            conversation_id: "claude:11111111-1111-1111-1111-111111111111:/home/dev/src/notes"
+                .into(),
             segment_index: 0,
             start_turn: 0,
             end_turn: 0,
@@ -2933,7 +2932,7 @@ mod tests {
         };
         let filter = SearchFilter {
             scope: SearchScope::Both,
-            workspace_cwd: Some("/Users/bkearns/src/ferrosa-suite/crate".into()),
+            workspace_cwd: Some("/home/dev/src/notes/crate".into()),
             ..SearchFilter::default()
         };
 
@@ -4557,7 +4556,7 @@ mod tests {
                 segment_id: leaked_id,
                 source_session: Uuid::nil(),
                 source_fold_id: None,
-                conversation_id: format!("claude:{}:/Users/bkearns/src/research", Uuid::new_v4()),
+                conversation_id: format!("claude:{}:/home/dev/src/research", Uuid::new_v4()),
                 segment_index: 0,
                 start_turn: 0,
                 end_turn: 0,
@@ -4579,10 +4578,7 @@ mod tests {
                 segment_id: local_id,
                 source_session: Uuid::nil(),
                 source_fold_id: None,
-                conversation_id: format!(
-                    "claude:{}:/Users/bkearns/src/ferrosa-suite",
-                    Uuid::new_v4()
-                ),
+                conversation_id: format!("claude:{}:/home/dev/src/notes", Uuid::new_v4()),
                 segment_index: 1,
                 start_turn: 0,
                 end_turn: 0,
@@ -4601,7 +4597,7 @@ mod tests {
         ]);
         let filter = SearchFilter {
             scope: SearchScope::Both,
-            workspace_cwd: Some("/Users/bkearns/src/ferrosa-suite".into()),
+            workspace_cwd: Some("/home/dev/src/notes".into()),
             ..SearchFilter::default()
         };
 
@@ -5153,7 +5149,7 @@ mod tests {
         assert!(signals.is_empty());
     }
 
-    /// Fresh-install regression (t_9a6cffe3): every candidate came from an ANN
+    /// Fresh-install regression: every candidate came from an ANN
     /// source because no lexical source produced anything, and every one of them
     /// was then DISCARDED by the ann-only guard -- so a search over freshly
     /// ingested, correctly embedded content returns zero while the diagnostics

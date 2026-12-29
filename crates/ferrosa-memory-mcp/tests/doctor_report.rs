@@ -122,9 +122,8 @@ fn doctor_without_probes(home: &Path, args: &[&str]) -> (String, i32) {
 
 #[test]
 fn the_report_names_the_ports_the_two_configs_disagree_about() {
-    // The customer's afternoon in one line: her node served CQL on the engine
-    // default 9042 and her memory config dialled 19042. Neither file said so;
-    // comparing them does.
+    // The node serves CQL on the engine default 9042 and the memory config dials
+    // 19042. Neither file says so; comparing them does.
     let home = home("disagreement");
     fixture(&home, true);
     let (stdout, _) = doctor(&home, &[]);

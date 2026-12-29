@@ -39,7 +39,7 @@ pub const BOARD_TENANT_ID: &str = "00000000-0000-0000-0000-000000000001";
 /// One task row reduced to what retrieval needs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskBoardHit {
-    /// The board's own identifier (`t_000c0d8d`). Not a UUID; kept verbatim.
+    /// The board's own identifier (`t_00000001`). Not a UUID; kept verbatim.
     pub task_id: String,
     pub title: String,
     /// A bounded projection of the body, for the result snippet.
@@ -469,21 +469,21 @@ mod tests {
 
     #[test]
     fn a_task_id_projects_to_a_stable_uuid() {
-        assert_eq!(result_id("t_000c0d8d"), result_id("t_000c0d8d"));
-        assert_ne!(result_id("t_000c0d8d"), result_id("t_000d6754"));
+        assert_eq!(result_id("t_00000001"), result_id("t_00000001"));
+        assert_ne!(result_id("t_00000001"), result_id("t_00000002"));
     }
 
     #[test]
     fn the_result_line_names_the_task_and_its_deferral_marker() {
         let mut row = hit(
-            "t_000d6754",
+            "t_00000002",
             "Clear the fixture markers",
             "deferred:hook",
             1.0,
         );
         row.snippet = "body text".to_owned();
         let content = result_content(&row);
-        assert!(content.contains("t_000d6754"));
+        assert!(content.contains("t_00000002"));
         assert!(content.contains("deferred:hook"));
         assert!(content.contains("body text"));
     }

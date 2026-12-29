@@ -78,7 +78,7 @@ pub async fn batch_materialize(
     let rules = loaded.rules;
     // Materializing CLEARS the previous set before writing, so a refused or
     // truncated evaluation must not reach that step: it would replace a whole
-    // answer with an empty one or a prefix (t_c16aac9a).
+    // answer with an empty one or a prefix.
     let (_all_facts, derived) = datalog::evaluate_for_decision(
         "promotion materialize",
         &rules,

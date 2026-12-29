@@ -71,7 +71,7 @@ impl KnowledgeState {
 
     /// Whether this state still needs a person.
     ///
-    /// What the Approvals queue and the Claims tab are both asking.
+    /// True for exactly the states a review queue lists.
     pub fn awaits_a_person(&self) -> bool {
         matches!(self, Self::Proposed | Self::Revisit)
     }
@@ -220,8 +220,8 @@ const REVIEW_MILLIS_MAX: i64 = 9_999_999_999_999;
 
 /// The ordering key of `knowledge_by_review`: the order a person reviews in.
 ///
-/// Priority descending, then newest first, then id ascending (review-inbox D2,
-/// I5). `{inverted_priority:010}-{inverted_created_millis:013}-{knowledge_id}`,
+/// Priority descending, then newest first, then id ascending.
+/// `{inverted_priority:010}-{inverted_created_millis:013}-{knowledge_id}`,
 /// so an ASCENDING read of the clustering column is that order and a cursor is
 /// one key. Inverted because this engine ignores `CLUSTERING ORDER BY ... DESC`
 /// (see 056) and because one ascending key serves both descending fields.
@@ -375,7 +375,7 @@ impl GithubOutcome {
     }
 
     /// The decision this outcome stands for: merged is approval, closed
-    /// unmerged is rejection (review-inbox D6).
+    /// unmerged is rejection.
     pub fn decision(self) -> KnowledgeState {
         match self {
             Self::Merged => KnowledgeState::Approved,
@@ -384,8 +384,7 @@ impl GithubOutcome {
     }
 
     /// Whether this outcome contradicts a decision already stored: approved
-    /// in the app and closed on GitHub, or rejected and merged
-    /// (ReviewInbox.lean `disagrees`).
+    /// here and closed on GitHub, or rejected here and merged there.
     pub fn disagrees_with(self, stored: KnowledgeState) -> bool {
         matches!(
             (stored, self),
@@ -435,11 +434,11 @@ pub trait KnowledgeStore: Send + Sync {
     /// the same state, last changed at the same instant. `Ok(None)` when it
     /// has moved since, and nothing is written.
     ///
-    /// For a writer that is not a person (the GitHub watcher, D6): it decides
+    /// For a writer that is not a person (the GitHub watcher): it decides
     /// on what it read, so a person's decision landing after that read must
     /// win. The comparison is made in the store's own read of the item, which
-    /// narrows the window to the store's read-then-write; closing it needs the
-    /// conditional write t_d0016991 makes decide atomic with.
+    /// narrows the window to the store's read-then-write; closing it needs a
+    /// conditional write.
     fn decide_unchanged(
         &self,
         ctx: &crate::types::TenantContext,
@@ -500,8 +499,9 @@ pub trait KnowledgeStore: Send + Sync {
 
     /// How many items are in one state, across both priority bands.
     ///
-    /// Counted rather than paged. The memory tab wants a number, and walking
-    /// pages to get one reads every row of a queue that can hold hundreds.
+    /// Counted rather than paged. A caller showing the total wants a number,
+    /// and walking pages to get one reads every row of a queue that can hold
+    /// hundreds.
     fn count(
         &self,
         ctx: &crate::types::TenantContext,
@@ -1000,7 +1000,7 @@ impl CqlKnowledgeStore {
 
         if let Some(expires) = item.expires_at {
             // Ordered by EXPIRY, not creation, so walking day buckets forward
-            // is already the Claims tab's default sort (D45).
+            // is already soonest-to-expire first, the order claims are listed in.
             let expiry_key = page_key(expires, item.knowledge_id)?;
             let query = format!(
                 "INSERT INTO {}.knowledge_by_expiry \
@@ -1146,7 +1146,7 @@ impl CqlKnowledgeStore {
 
     /// One decision, refused with `Ok(None)` when `expect` is given and the
     /// stored item no longer matches it. The comparison is this read; the
-    /// writes below are not conditional (t_d0016991).
+    /// writes below are not conditional.
     async fn decide_guarded(
         &self,
         ctx: &crate::types::TenantContext,
@@ -2000,11 +2000,11 @@ mod tests {
         ClaimDraft {
             title: title.to_owned(),
             kind: "pull_request".to_owned(),
-            body_url: Some("https://github.com/ferrosadb/ferrosa-memory-private/pull/1".to_owned()),
+            body_url: Some("https://github.com/example/notes/pull/1".to_owned()),
             summary: Some("a summary".to_owned()),
             author_agent: Some("claude".to_owned()),
             author_session: Some(Uuid::new_v4()),
-            task_id: Some("t_0d313bb0".to_owned()),
+            task_id: Some("t_00000001".to_owned()),
             priority,
             repo: Some("ferrosa-memory".to_owned()),
             expires_in_days: 7,
@@ -2035,7 +2035,7 @@ mod tests {
                 &ctx,
                 item.knowledge_id,
                 KnowledgeState::Approved,
-                Some("ben"),
+                Some("ada"),
                 None,
             )
             .await
@@ -2074,7 +2074,7 @@ mod tests {
                 &ctx,
                 claim.knowledge_id,
                 KnowledgeState::Approved,
-                Some("ben"),
+                Some("ada"),
                 None,
             )
             .await
@@ -2084,7 +2084,7 @@ mod tests {
             approved_expiry > claim_expiry,
             "approval must push the expiry out, not inherit the claim's"
         );
-        assert_eq!(approved.reviewed_by.as_deref(), Some("ben"));
+        assert_eq!(approved.reviewed_by.as_deref(), Some("ada"));
         assert!(
             approved.reviewed_at.is_some(),
             "the green check needs a time"
@@ -2105,7 +2105,7 @@ mod tests {
                 &ctx,
                 item.knowledge_id,
                 KnowledgeState::Rejected,
-                Some("ben"),
+                Some("ada"),
                 None,
             )
             .await
@@ -2116,7 +2116,7 @@ mod tests {
                 &ctx,
                 item.knowledge_id,
                 KnowledgeState::Approved,
-                Some("ben"),
+                Some("ada"),
                 None,
             )
             .await
@@ -2150,7 +2150,7 @@ mod tests {
                 &ctx,
                 item.knowledge_id,
                 KnowledgeState::Revisit,
-                Some("ben"),
+                Some("ada"),
                 Some("directionally right, needs the Q3 numbers"),
             )
             .await

@@ -643,7 +643,7 @@ mod tests {
             ),
             (
                 900,
-                "/Users/ana/.ferrosa/bin/ferrosa-memory-mcp --config /m/f.toml".to_owned(),
+                "/Users/example/.ferrosa/bin/ferrosa-memory-mcp --config /m/f.toml".to_owned(),
             ),
         ])
     }
@@ -651,11 +651,11 @@ mod tests {
     #[test]
     fn ps_rows_become_a_pid_table_with_the_full_command_line() {
         let table = parse_ps(
-            "  PID COMMAND\n  900 /Users/ana/.ferrosa/bin/ferrosa-memory-mcp --config /m/f.toml\n4242 /usr/local/bin/ferrosa\n",
+            "  PID COMMAND\n  900 /Users/example/.ferrosa/bin/ferrosa-memory-mcp --config /m/f.toml\n4242 /usr/local/bin/ferrosa\n",
         );
         assert_eq!(
             table.get(&900).map(String::as_str),
-            Some("/Users/ana/.ferrosa/bin/ferrosa-memory-mcp --config /m/f.toml")
+            Some("/Users/example/.ferrosa/bin/ferrosa-memory-mcp --config /m/f.toml")
         );
         assert_eq!(
             table.get(&4242).map(String::as_str),
@@ -883,25 +883,25 @@ LISTEN 0      128    not-an-address       0.0.0.0:*    users:((\"ferrosa\",pid=4
         let map = BTreeMap::from([
             (
                 900,
-                "/Users/ana/.ferrosa/bin/ferrosa-memory-mcp --config \
-                 /Users/ana/.ferrosa/config/ferrosa-memory.toml"
+                "/Users/example/.ferrosa/bin/ferrosa-memory-mcp --config \
+                 /Users/example/.ferrosa/config/ferrosa-memory.toml"
                     .to_owned(),
             ),
             (
                 901,
-                "/Users/ana/.ferrosa/bin/ferrosa-memory doctor".to_owned(),
+                "/Users/example/.ferrosa/bin/ferrosa-memory doctor".to_owned(),
             ),
             (
                 4242,
                 "/usr/local/bin/ferrosa --config /etc/ferrosa/ferrosa.toml".to_owned(),
             ),
         ]);
-        let wanted = Path::new("/Users/ana/.ferrosa/config/ferrosa-memory.toml");
+        let wanted = Path::new("/Users/example/.ferrosa/config/ferrosa-memory.toml");
         let (binary, pid, started, uptime) = running_process(&map, Some(wanted));
         assert_eq!(pid, Some(900), "the server, not another server's config");
         assert_eq!(
             binary.as_deref(),
-            Some(Path::new("/Users/ana/.ferrosa/bin/ferrosa-memory-mcp")),
+            Some(Path::new("/Users/example/.ferrosa/bin/ferrosa-memory-mcp")),
             "argv[0] is the binary the operator has to replace"
         );
         // `ps` either answers or it does not; an unanswered uptime is None, never a guess.
@@ -925,7 +925,7 @@ LISTEN 0      128    not-an-address       0.0.0.0:*    users:((\"ferrosa\",pid=4
             node_config: None,
             peer_node_configs: Vec::new(),
             launchd_label: Some("com.ferrosa.memory".to_owned()),
-            plist: Some(PathBuf::from("/Users/ana/Library/LaunchAgents/x.plist")),
+            plist: Some(PathBuf::from("/Users/example/Library/LaunchAgents/x.plist")),
             sources: vec![discovery::FoundBy::Launchd],
         };
         let jobs = supervisor_jobs(&system);

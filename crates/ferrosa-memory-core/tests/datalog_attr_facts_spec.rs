@@ -1,4 +1,4 @@
-//! Entity attrs and edge metadata as Datalog facts (t_52e03922).
+//! Entity attrs and edge metadata as Datalog facts.
 //!
 //! Correctness: Correct when every scalar attr of an entity is the fact
 //! `attr(E, K, V)`, every scalar edge-metadata field is

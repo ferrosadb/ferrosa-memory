@@ -1,8 +1,8 @@
 //! Candidate-confirmed forgetting (the `forget` tool's engine).
 //!
-//! Implements the **propose → confirm → forget** workflow described in
-//! `specs/todo/feat-forget-memory.md`. This module is the storage-facing core;
-//! the MCP dispatch wiring (ToolDefs + arms) is added in a later stage.
+//! Implements the **propose → confirm → forget** workflow. This module is
+//! the storage-facing core; the MCP dispatch wiring (ToolDefs + arms) lives in
+//! [`crate::dispatch`].
 //!
 //! ## Workflow
 //!
@@ -77,7 +77,7 @@
 //! the token to one more than the value it read, conditionally on that value
 //! (`IF lease_version = ?`), and pushing the expiry out by
 //! [`FORGET_LEASE_SECS`]. The token is an `int` because Ferrosa never matches
-//! an LWT condition on a `timestamp` (ferrosa t_07632c59).
+//! an LWT condition on a `timestamp`.
 //!
 //! - **A live forget keeps it.** Until the expiry plus
 //!   [`FORGET_LEASE_SKEW_MARGIN_SECS`] has passed on the caller's clock, a
@@ -1020,7 +1020,7 @@ async fn complete_pending_forgets_of(
         })?;
         if targets.iter().any(|t| t.object_id == entity_id) {
             // A confirm still running would retract the item again after
-            // this restore put it back (t_634f3a50), so its forget must
+            // this restore put it back, so its forget must
             // finish first.
             anyhow::ensure!(
                 !lease_is_live(&entry, now),
@@ -2857,7 +2857,7 @@ mod tests {
         }
     }
 
-    // t_634f3a50: a restore that lands while a confirm is still running (not
+    // A restore that lands while a confirm is still running (not
     // crashed) must not be retracted again by that confirm. The confirm is
     // paused before each of its writes in turn, a restore runs in the gap,
     // then the confirm goes on. A restore that reported success must stand;

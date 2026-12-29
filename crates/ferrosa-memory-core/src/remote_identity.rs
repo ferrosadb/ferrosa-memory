@@ -158,14 +158,13 @@ impl InstanceSigningIdentity {
 /// verifier's payload type can know more or fewer fields than the signer's.
 /// Re-serialising the TYPED payload to check the signature hashes bytes the
 /// signer never signed in both directions: serde drops a field this build does
-/// not know, and adds a defaulted field the signer never sent. That took down
-/// every control bind on 2026-10-23, when the listener gained three defaulted
-/// hello fields the shipped app does not send.
+/// not know, and adds a defaulted field the signer never sent. Either way a
+/// valid signature is refused as soon as one side gains a field.
 ///
 /// So an envelope decoded from the wire keeps its payload exactly as received,
 /// and [`Self::verify`] checks the canonical form of THAT, which is what every
 /// shipped signer signs: `canonical(to_value(payload))` in Rust, and the
-/// canonical form of the transmitted object in the apps. The typed
+/// canonical form of the transmitted object in any other client. The typed
 /// re-serialisation stays as the second candidate, because for an `f32` field
 /// it is the only one that matches what a shipped Rust signer hashed (the wire
 /// carries `0.9`, the signer hashed the widened `0.8999999761581421`).
@@ -491,8 +490,8 @@ mod tests {
         serde_json::from_slice(&wire).expect("decode envelope")
     }
 
-    /// A NEWER peer's payload carries a field this build does not know. Before
-    /// the fix this failed exactly as the 2026-10-23 listener log did:
+    /// A NEWER peer's payload carries a field this build does not know. Checking
+    /// the re-serialised payload fails here with
     /// `content hash mismatch: expected …, actual …`.
     #[test]
     fn an_older_verifier_accepts_a_newer_payload_with_an_unknown_field() {

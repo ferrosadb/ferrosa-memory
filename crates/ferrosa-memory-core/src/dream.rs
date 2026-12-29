@@ -319,7 +319,7 @@ pub async fn run_consolidation_at(
                 .rules;
             let datalog_config = crate::config::DatalogConfig::default();
             // A refused rule set fails this phase by name rather than
-            // "deriving nothing" (t_c16aac9a).
+            // "deriving nothing".
             let (_all_facts, derived) = crate::datalog::evaluate(
                 &rules,
                 &facts,

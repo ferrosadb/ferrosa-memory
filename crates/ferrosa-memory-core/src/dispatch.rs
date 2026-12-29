@@ -3811,7 +3811,7 @@ async fn ingest_entities_request<S: crate::storage::Storage>(
 
         // A stored embedding is reused only when it embeds the text being
         // stored. Reused after the context changed, it went on ranking the
-        // entity by its old text in semantic search (t_525ed448); a changed
+        // entity by its old text in semantic search; a changed
         // context is treated as having no embedding at all.
         let reusable_embedding = existing
             .as_ref()
@@ -11200,7 +11200,7 @@ async fn handle_manage_rules<S: crate::storage::Storage>(
             let parsed = crate::datalog::parse_rules(rule_body)
                 .map_err(|e| (INVALID_PARAMS, format!("Invalid rule syntax: {e}")))?;
             // Refused here, with the cycle named, rather than stored and then
-            // refused at evaluation in someone else's query (t_c16aac9a).
+            // refused at evaluation in someone else's query.
             crate::datalog::check_rule_write_stratifies(storage, ctx, rule_id, &parsed)
                 .await
                 .map_err(|e| {
@@ -13886,7 +13886,7 @@ mod tests {
     #[test]
     fn hybrid_search_scope_defaults_to_both_so_global_corpus_is_visible() {
         use crate::hybrid_search::SearchScope;
-        // Regression (t_ae8613ff): curated global/nil corpus was invisible to
+        // Regression: curated global/nil corpus was invisible to
         // normal agent searches because hybrid_search defaulted to SessionOnly.
         // With no `scope` and no `include_cross_session`, a default search must
         // span the caller's session PLUS the global + nil curated partitions.
@@ -15241,7 +15241,7 @@ mod tests {
 
         // Default search (no scope, no flag) now spans the global + nil corpus,
         // so the legacy nil-session entity is retrievable by a normal agent
-        // search (regression fix t_ae8613ff: curated global corpus must be
+        // search (regression fix: curated global corpus must be
         // visible by default).
         let default_params = serde_json::json!({
             "name": "hybrid_search",
@@ -16483,7 +16483,7 @@ mod tests {
             .lock()
             .await
             .push(crate::task_board_search::BoardTask {
-                task_id: "t_0a79e97d".into(),
+                task_id: "t_00000001".into(),
                 title: "materialize Datalog-derived edges".into(),
                 body: Some("Decisions: synchronous, bounded at 3 hops.".into()),
                 status: Some("triage".into()),
@@ -16496,9 +16496,9 @@ mod tests {
                 updated_at: Some(2),
             });
 
-        let result = unwrap_tool_result(call_get_raw(&store, &ctx, "t_0a79e97d").await.unwrap());
+        let result = unwrap_tool_result(call_get_raw(&store, &ctx, "t_00000001").await.unwrap());
 
-        assert_eq!(result["id"], "t_0a79e97d");
+        assert_eq!(result["id"], "t_00000001");
         assert_eq!(result["item_kind"], "task");
         assert_eq!(result["item"]["title"], "materialize Datalog-derived edges");
         assert_eq!(
@@ -16599,7 +16599,7 @@ mod tests {
         }
 
         // Explicit session-only scope excludes the global corpus (negative
-        // control). NOTE: the default scope now spans global (t_ae8613ff), so
+        // control). NOTE: the default scope now spans global, so
         // this must opt out explicitly to demonstrate the session boundary.
         let scoped = dispatch(
             "tools/call",
@@ -17219,7 +17219,7 @@ mod tests {
     async fn ingest_entities_chains_conversation_turns() {
         // The Hermes harness ingests turns as entity_type="conversation_turn".
         // handle_ingest_entities must auto-chain them into next_turn temporal
-        // edges, exactly like canonical "turn" entities (t_9c78b122).
+        // edges, exactly like canonical "turn" entities.
         let store = MockStorage::new();
         let ctx = test_ctx();
         let session = SessionState {
@@ -17359,7 +17359,7 @@ mod tests {
                         "name": "Rust ownership",
                         "entity_type": "note",
                         "context": "borrowing",
-                        "attrs": { "source_path": "/Users/bkearns/src/research/skills/rust.md" }
+                        "attrs": { "source_path": "/home/dev/src/research/skills/rust.md" }
                     }],
                     "options": { "embed_missing": false, "on_conflict": "update" }
                 }
@@ -24367,9 +24367,7 @@ mod speculative_tests {
 
 // ─── Property tests (T-P-004) ─────────────────────────────────────
 //
-// Replaces the former `tests/property/test_expert_system_properties.py`
-// pseudo-property test (which only grepped this file's source text) with a
-// real proptest that drives the actual `bounded_explanation` truncation logic.
+// Drives the actual `bounded_explanation` truncation logic.
 #[cfg(test)]
 mod explanation_property_tests {
     use super::*;

@@ -96,8 +96,8 @@ pub enum ActivationError {
     NotPending,
     ReviewerNotAuthorized,
     PolicyChangeRequired,
-    /// The reviewer uploaded it. Nobody approves their own upload
-    /// (t_1e3244f0), whatever reviewer set they are in.
+    /// The reviewer uploaded it. Nobody approves their own upload,
+    /// whatever reviewer set they are in.
     SelfApproval,
 }
 
@@ -234,7 +234,7 @@ mod tests {
     }
 
     /// The uploader cannot approve their own upload, even as a listed
-    /// reviewer and even with a policy-change grant (t_1e3244f0). This test
+    /// reviewer and even with a policy-change grant. This test
     /// replaced one that pinned the opposite: "normal activation allows the
     /// uploader".
     #[test]

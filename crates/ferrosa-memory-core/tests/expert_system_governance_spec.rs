@@ -79,7 +79,7 @@ async fn tu007_claim_state_transitions_enforce_runtime_gating() {
     assert_eq!(default_list["count"], 0);
 
     // Approved by a person. The MCP tool can no longer
-    // approve (t_1e3244f0); `human_only_approval_spec` pins that refusal.
+    // approve; `human_only_approval_spec` pins that refusal.
     let approved = expert_system::record_human_approval(
         &store,
         &ctx,
@@ -121,8 +121,8 @@ async fn tu007_claim_state_transitions_enforce_runtime_gating() {
 /// T-U-008
 /// Approval reviewer identity must come from auth context only.
 ///
-/// Recorded as a rejection: an agent-path approval is refused outright now
-/// (t_1e3244f0), and the reviewer stamping this pins is the same for any
+/// Recorded as a rejection: an agent-path approval is refused outright now,
+/// and the reviewer stamping this pins is the same for any
 /// decision the tool may still record.
 #[tokio::test]
 async fn tu008_approval_reviewer_is_auth_derived() {

@@ -2,7 +2,7 @@
 //!
 //! RED result saved 2026-11-11: the command below compiled successfully and
 //! exited 101: 3 passed, 3 failed, 0 ignored (2367 filtered out; tests took 0.01s).
-//! CARGO_TARGET_DIR=/home/bkearns/.local/share/cargo-target CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4 cargo test -p ferrosa-memory-core --lib judge_http_pool_affinity -- --nocapture
+//! CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=4 cargo test -p ferrosa-memory-core --lib judge_http_pool_affinity -- --nocapture
 //! All three Ollama contracts passed, including the virtual-time deadline.
 //! Configured-conversation routing failed with header None versus Some(UUID);
 //! cross-session affinity failed with None versus None. Explicit-scope search

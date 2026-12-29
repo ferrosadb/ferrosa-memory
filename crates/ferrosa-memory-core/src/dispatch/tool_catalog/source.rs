@@ -15,13 +15,11 @@
 //!   so a page constructs exactly the entries it emits — never a sibling, never
 //!   an earlier family.
 //!
-//! The declarative specification of the walk, and the theorems that the
-//! implementation below matches it, live in
-//! `specs/lean4/FerrosaMemory/CatalogSource.lean`. Each theorem has a named test
-//! here; see `specs/lean4/README.md` for the pairing.
+//! The tests below pin the properties the walk must keep: every emitted entry is
+//! eligible, comes after the cursor, and the page is bounded.
 //!
-//! The counters, the test-only drain, and the named-lookup primitive are part
-//! of that proof surface rather than of the request path, so the module allows
+//! The counters, the test-only drain, and the named-lookup primitive serve
+//! those tests rather than the request path, so the module allows
 //! dead code off `cfg(test)` instead of scattering the allow over each item.
 
 #![cfg_attr(not(test), allow(dead_code))]
@@ -413,8 +411,8 @@ mod tests {
         SourceRequest::new(CatalogDetail::Compact, CatalogVisibility::Full, limit)
     }
 
-    /// Theorems `emit_eligible`, `emit_after_cursor`, and `emit_bounded`
-    /// (CatalogSource.lean) instantiated on the real catalog.
+    /// On the real catalog, every emitted entry is eligible and after the
+    /// cursor, and the page is bounded.
     #[test]
     fn tool_catalog_source_page_is_eligible_after_cursor_and_bounded() {
         let index = index();

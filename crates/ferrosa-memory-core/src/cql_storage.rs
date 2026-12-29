@@ -4,7 +4,7 @@
 //! All queries use prepared statements with parameterized bindings (STRIDE T4).
 //! Every query includes `tenant_id` from auth context (STRIDE I1).
 //!
-//! p1-22: migrated from cdrs-tokio fork → scylla 0.15. Uses LegacySession
+//! Migrated from cdrs-tokio fork → scylla 0.15. Uses LegacySession
 //! and LegacyQueryResult for minimal churn on row-reading call sites.
 
 // The entire module uses the scylla 0.15 LegacySession API intentionally.
@@ -1746,7 +1746,7 @@ pub fn share_typed_session(session: &CqlSession) -> scylla::Session {
 /// True if a CQL error is a permission-denied (`Unauthorized`) response — the
 /// runtime role is missing a grant. These MUST fail the operation loud:
 /// swallowing them turns a missing grant into silent data loss (`ingest`
-/// reports success while the write never landed). See task t_5beeb5da.
+/// reports success while the write never landed).
 pub fn is_permission_denied(err: &scylla::transport::errors::QueryError) -> bool {
     use scylla::transport::errors::{DbError, QueryError};
     matches!(err, QueryError::DbError(DbError::Unauthorized, _))
@@ -4625,7 +4625,7 @@ impl Storage for CqlStorage {
                 embedding_bytes,
                 // `trajectory_folds.compression_ratio` is CQL `float`, and the
                 // driver refuses an f64 for it: every fold_complete failed
-                // that way and no fold ever completed (t_8a131564).
+                // that way and no fold ever completed.
                 compression_ratio as f32,
                 CqlTimestamp(jiff::Timestamp::now().as_millisecond()),
                 session_id,
@@ -6954,7 +6954,7 @@ impl Storage for CqlStorage {
         expires_at: jiff::Timestamp,
     ) -> anyhow::Result<bool> {
         // The condition is on an `int`: Ferrosa never matches an LWT condition
-        // on a `timestamp` column (ferrosa t_07632c59). A null `observed`
+        // on a `timestamp` column. A null `observed`
         // binds null, which matches a row from before migration 78.
         let query = format!(
             "UPDATE {}.forget_journal SET lease_version = ?, lease_expires_at = ? \
@@ -10340,8 +10340,8 @@ impl Storage for CqlStorage {
         // key, so "outstanding for this tenant" can only be a ring scan and
         // ALLOW FILTERING is the only way to express it. Streaming stops the
         // CLIENT holding the result and lets a slow consumer throttle the
-        // producer; making the server-side lookup cheap needs the schema
-        // change (t_a553df97) or the CDC work (t_25c736b8).
+        // producer; making the server-side lookup cheap needs a schema
+        // that keys pending requests by tenant, or change-data capture.
         let pending_query = format!(
             "SELECT session_id FROM {}.consolidation_requests \
              WHERE tenant_id = ? AND state = 'pending' ALLOW FILTERING",

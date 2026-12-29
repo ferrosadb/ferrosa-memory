@@ -8,9 +8,9 @@
 //!
 //! # The shape of a share
 //!
-//! Ben: *"build me a sharing permission that allows for sharing skills +2 links
-//! but not corpus data. All of this should be computable datalog rules on the
-//! knowledge graph."*
+//! The motivating case: share skills and everything within two links of them,
+//! but no corpus data, with the whole permission expressed as Datalog rules
+//! over the knowledge graph.
 //!
 //! A grant is a seed set, a hop depth, and a tier floor. The reachable set is
 //! computed by the engine from generated rules, not by a graph walk in Rust —
@@ -128,7 +128,7 @@ impl ShareGrant {
         // floor and collector rules to settle.
         //
         // A share is a decision, so a refused or budget-truncated evaluation
-        // shares NOTHING rather than whatever prefix was derived (t_c16aac9a).
+        // shares NOTHING rather than whatever prefix was derived.
         //
         // `rules.len() + 2` was too tight and nobody could tell: the iteration
         // budget is spent across strata from one pot, and each stratum needs a
@@ -266,7 +266,7 @@ mod tests {
         .collect()
     }
 
-    /// Ben's sentence, evaluated: skills +2 hops, no corpus.
+    /// The motivating case, evaluated: skills +2 hops, no corpus.
     #[test]
     fn skills_plus_two_hops_excludes_corpus_and_capture() {
         let reached = names(&share(2, Tier::Knowledge));
@@ -531,7 +531,7 @@ pub async fn preview_share(
         .map_err(|e| anyhow::anyhow!("registry rule did not parse: {e}"))?;
     // Tiers decide what clears the floor. A refused tier rule set used to
     // derive nothing, so every item fell to the Data floor and the preview
-    // looked like "nothing qualifies" (t_c16aac9a). Refused or truncated is
+    // looked like "nothing qualifies". Refused or truncated is
     // now an error: nothing is shared on a guess.
     // Sized by the program, not fixed: the registry holds a rule per root, and
     // a fixed 64 ran out at stratum 2 on an ordinary registry once it was
@@ -792,7 +792,7 @@ mod preview_tests {
                 crate::tier_store::TierPromotion {
                     entity_id: ids[0],
                     tier: Tier::Wisdom,
-                    actor: "ben".to_owned(),
+                    actor: "ada".to_owned(),
                     reason: "curated".to_owned(),
                     created_at: jiff::Timestamp::now(),
                 },
