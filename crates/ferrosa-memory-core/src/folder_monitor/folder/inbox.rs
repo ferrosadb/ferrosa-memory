@@ -18,9 +18,10 @@ const MAX_PLACES: usize = 512;
 /// What the task is told.
 #[derive(Debug)]
 pub enum Event {
-    /// Something changed at this path in the folder.
+    /// Something changed at this path in the folder; an empty one is all of it.
     Changed(String),
-    /// Look at everything, also at what was forgotten.
+    /// Someone asks to look at everything, also at what was forgotten. This
+    /// does not wait for a retry after a failure.
     Look,
 }
 
@@ -71,7 +72,7 @@ impl Reporter {
             self.lost.store(true, Ordering::SeqCst);
             // The task looks at the flag after it has emptied the channel. If
             // it did so before the flag was set there is room for this now.
-            if self.events.try_send(Event::Look).is_err() {
+            if self.events.try_send(Event::Changed(String::new())).is_err() {
                 tracing::trace!("the task has events to wake up for");
             }
         }
@@ -117,6 +118,27 @@ impl Inbox {
         }
     }
 
+    /// Resolves when someone asks for a look, or the task should end. Forgets
+    /// the reports of changes before that, so everything has to be checked next.
+    pub(super) async fn until_asked(&mut self) {
+        let mut stop = self.stop.clone();
+        let asked = async {
+            let mut next = self.first.take();
+            while !matches!(next, Some(Event::Look)) {
+                next = self.events.recv().await;
+                if next.is_none() {
+                    // The task holds a reporter itself, so this does not happen.
+                    tracing::warn!("nobody can ask for a look at a folder any more");
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => {}
+            () = asked => {}
+        }
+    }
+
     /// The places to check for everything the task was told so far.
     pub(super) fn places(&mut self) -> BTreeSet<String> {
         let mut places = BTreeSet::new();
@@ -140,6 +162,8 @@ impl Inbox {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
+
     use super::*;
 
     #[tokio::test]
@@ -165,5 +189,20 @@ mod tests {
         inbox.until_told().await;
         let places = inbox.places();
         assert_eq!(places, BTreeSet::from(["a".to_owned(), "c".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn only_a_request_or_the_end_stops_waiting_for_one() {
+        let (stop, stopping) = watch::channel(false);
+        let (report, mut inbox) = channel(stopping);
+        report.changed("a".into());
+        inbox.until_told().await;
+        report.changed("b".into());
+        assert!(inbox.until_asked().now_or_never().is_none());
+        report.send(Event::Look);
+        assert!(inbox.until_asked().now_or_never().is_some());
+        assert!(inbox.until_asked().now_or_never().is_none());
+        stop.send_replace(true);
+        assert!(inbox.until_asked().now_or_never().is_some());
     }
 }

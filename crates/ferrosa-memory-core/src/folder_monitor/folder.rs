@@ -224,10 +224,7 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
                     "monitoring a folder failed; trying again until it works (logged once)");
             }
             self.show_failure(&error).await;
-            tokio::select! {
-                () = inbox.until_stopped() => return,
-                () = tokio::time::sleep(wait) => {}
-            }
+            until_retry(&mut inbox, wait).await;
         }
     }
 
@@ -270,7 +267,11 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
                 if !self.linked.is_empty() && self.look_at_linked <= Instant::now() {
                     self.look_at_linked().await?;
                 }
-                if self.step(inbox, at).await? {
+                let mut end = at;
+                if !self.linked.is_empty() {
+                    end = end.min(self.look_at_linked);
+                }
+                if self.step(inbox, end, due.is_some()).await? {
                     continue;
                 }
                 let retry_vectors = self.vectors.retry_at();
@@ -306,14 +307,15 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
     }
 
     /// Do one step of the work that is not part of a check, until `end` at the
-    /// latest if there is something to check then. Returns whether there was
-    /// any.
-    async fn step(&mut self, inbox: &Inbox, end: Instant) -> anyhow::Result<bool> {
+    /// latest. A change reported meanwhile ends it too, unless changes are being
+    /// `gathered` until then. Returns whether there was any work.
+    async fn step(&mut self, inbox: &Inbox, end: Instant, gathered: bool) -> anyhow::Result<bool> {
         let waiting = self.next_waiting().filter(|_| self.vectors.ready());
         match waiting {
             Some(path) if self.reading.is_empty() || self.read_log_last => {
                 self.read_log_last = false;
-                let go_on = || !inbox.stopped() && (inbox.quiet() || Instant::now() < end);
+                let go_on =
+                    || !inbox.stopped() && Instant::now() < end && (gathered || inbox.quiet());
                 self.store_vectors(path, go_on).await?;
             }
             _ if self.reading.is_empty() => return Ok(false),
@@ -342,7 +344,7 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
         let Ok(root) = self.open_root().await?.map(Arc::new) else {
             // A check says what is wrong, and reads the logs again when it can.
             self.reading.clear();
-            self.report.send(Event::Look);
+            self.report.send(Event::Changed(String::new()));
             return Ok(());
         };
         self.begin_changes().await?;
@@ -401,7 +403,7 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
                 // A check finds out what is wrong and shows it in the list.
                 tracing::debug!(folder = %self.grant.label, error = %format!("{error:#}"),
                     "a monitored folder could not be opened to look at files with several names");
-                self.report.send(Event::Look);
+                self.report.send(Event::Changed(String::new()));
             }
         }
         self.look_at_linked = Instant::now() + LINKED_LOOK.max(began.elapsed() * 50);
@@ -640,7 +642,7 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
         } else {
             // Someone forgot or restored more meanwhile.
             self.row.forgotten.clone_from(&applied.digest);
-            self.report.send(Event::Look);
+            self.report.send(Event::Changed(String::new()));
         }
         Ok(())
     }
@@ -909,7 +911,7 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
                 kind: file.kind,
                 known: known.map(|known| known.id),
                 whole: forced || known.is_some_and(|known| known.read_again),
-                compare: whole && known.is_some_and(|known| known.unverified),
+                compare: whole,
             },
         })
     }
@@ -1103,6 +1105,15 @@ impl<S: Storage + Send + Sync + 'static> Job<S> {
         let path = self.file.path.clone();
         let outcome = self.importer.import(root, forgotten, self.file).await?;
         Ok(Done::Read { path, outcome })
+    }
+}
+
+/// Wait for `wait` after a failure, or until someone asks for a look or for the
+/// task to end.
+async fn until_retry(inbox: &mut Inbox, wait: Duration) {
+    tokio::select! {
+        () = inbox.until_asked() => {}
+        () = tokio::time::sleep(wait) => {}
     }
 }
 

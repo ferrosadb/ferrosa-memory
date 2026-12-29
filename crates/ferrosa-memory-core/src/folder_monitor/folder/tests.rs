@@ -752,7 +752,7 @@ async fn a_long_log_does_not_hold_up_other_files() {
     assert_eq!(setup.folder().await.state, FolderState::Checking);
     let end = Instant::now() + GATHER;
     task.task.read_log_last = true;
-    assert!(task.task.step(&task.inbox, end).await.unwrap());
+    assert!(task.task.step(&task.inbox, end, true).await.unwrap());
     assert!(setup.passage("ypsilon").await.chunk_embedding.is_some());
     assert_eq!(setup.found("entry300").await, Vec::<String>::new());
 
@@ -761,6 +761,66 @@ async fn a_long_log_does_not_hold_up_other_files() {
     let folder = setup.folder().await;
     assert_eq!(folder.state, FolderState::UpToDate);
     assert!(!folder.interrupted);
+}
+
+/// Storing the vectors of a log may take hours. A change and the next check of
+/// everything end that at the next passage.
+#[tokio::test]
+async fn vectors_of_a_long_log_do_not_hold_up_a_check() {
+    let setup = Setup::new(&[("big.log", &long_log(3))]);
+    let mut task = setup.start().await;
+    task.check_all().await;
+    let vectors = async || {
+        let rows = setup.storage.document_chunks.lock().await;
+        let with = rows.iter().filter(|row| row.chunk_embedding.is_some());
+        with.count()
+    };
+    let (now, hour) = (Instant::now(), Instant::now() + FULL_CHECK);
+
+    // Only the time ends it where the system reports nothing.
+    assert!(task.task.step(&task.inbox, now, false).await.unwrap());
+    assert_eq!(vectors().await, 1);
+    // A change was reported.
+    task.task.report.send(Event::Changed("a.md".into()));
+    assert!(task.task.step(&task.inbox, hour, false).await.unwrap());
+    assert_eq!(vectors().await, 1, "went on after a change");
+    assert_eq!(setup.folder().await.waiting_for_vectors, 1);
+    // Changes are being gathered until then.
+    assert!(task.task.step(&task.inbox, hour, true).await.unwrap());
+    assert!(vectors().await > 10);
+    assert_eq!(setup.folder().await.waiting_for_vectors, 0);
+}
+
+/// While a folder fails, a request to look at it does not wait for the next
+/// attempt.
+#[tokio::test]
+async fn a_request_ends_the_wait_after_a_failure() {
+    use futures_util::FutureExt as _;
+    let setup = Setup::new(&[]);
+    let mut task = setup.create();
+    let wait = Duration::from_secs(60 * 60);
+    task.task.report.send(Event::Changed("a.md".into()));
+    assert!(until_retry(&mut task.inbox, wait).now_or_never().is_none());
+    task.task.report.send(Event::Look);
+    assert!(until_retry(&mut task.inbox, wait).now_or_never().is_some());
+}
+
+/// The first check of everything after a long log grew also sees an edit in its
+/// middle.
+#[tokio::test]
+async fn a_full_check_compares_a_long_log_that_grew() {
+    let text = long_log(70);
+    let setup = Setup::new(&[("a.log", &text)]);
+    let mut task = setup.start().await;
+    task.check_all().await;
+    let edited = text.replacen("entry777 ", "other777 ", 1);
+    setup.write("a.log", &format!("{edited}entry9999999 more\n"));
+    task.check_all().await;
+    assert_eq!(setup.found("entry777").await, Vec::<String>::new());
+    assert_eq!(setup.found("other777").await.len(), 1);
+    // Compared, so there is nothing left to do.
+    task.check(&[""]).await.unwrap();
+    assert!(task.task.reading.is_empty());
 }
 
 #[tokio::test]
