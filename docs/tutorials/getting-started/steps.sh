@@ -18,10 +18,6 @@ export PATH="$HOME/.ferrosa-memory/bin:$PATH"
 fmem --version
 # end::path[]
 
-# tag::doctor[]
-fmem doctor
-# end::doctor[]
-
 # tag::claude-code[]
 fmem harness setup --harness claude-code --yes
 # end::claude-code[]
@@ -35,7 +31,7 @@ fmem doctor
 # end::doctor-agents[]
 
 # tag::client[]
-cat > ask-memory.py <<'EOF'
+cat > ~/ask-memory.py <<'EOF'
 """Call one memory tool the way Claude Code does: start the server named in
 ~/.claude.json and speak MCP to it over standard input and output."""
 import json, os, subprocess, sys, time
@@ -83,14 +79,14 @@ EOF
 # end::client[]
 
 # tag::store[]
-python3 ask-memory.py ingest \
+python3 ~/ask-memory.py ingest \
   entity_type=fact \
   entity_name="staging database port" \
   content="The staging database listens on port 6543."
 # end::store[]
 
 # tag::find[]
-python3 ask-memory.py search query="Which port does the staging database use?"
+python3 ~/ask-memory.py search query="Which port does the staging database use?"
 # end::find[]
 
 # tag::other-client[]

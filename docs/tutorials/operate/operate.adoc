@@ -128,6 +128,24 @@ why you made a backup.
 If you run an HTTP server, restart it as well. The database has its own installer.
 Run it again to upgrade the database.
 
+[#old-memories]
+=== From version 0.59.2 or older
+
+Version 0.59.2 and older used a new random tenant id each time an agent started, so an
+agent did not find what it had stored in an earlier session. Newer versions keep one id.
+The old entries are still in the database, but under ids that no agent uses any more.
+
+You can save them in a file. This needs `cqlsh`, which the first two lines install into a
+folder of its own. Debian and Ubuntu need the package `python3-venv` for that.
+
+[source,bash,timeout=600]
+----
+include::steps.sh[tag=old-memories]
+----
+
+Each row of `old-memories.txt` holds a tenant id and the kind, the name and the text of an entry. Give the
+file to your agent and say: _"Read ~/old-memories.txt and remember what is still useful."_
+
 [#backup]
 == Back up
 
@@ -270,12 +288,72 @@ include::expected/restored.txt[]
 When you are sure that everything is there, delete `~/.ferrosa/data.before-restore`.
 
 To move to another computer, install the database and Ferrosa Memory there, stop the
-database, and restore the file in the same way.
+database, and restore the file in the same way. Then connect your agents there with
+`fmem harness setup`. If your home folder has another name on that computer, correct the full
+paths in `http.toml` too, if you have that file.
+
+[#passwords]
+== Change the password of the database
+
+A new database has the user `ferrosa_admin` with a password that everybody can read in
+these pages. To change it, first close your agents and stop the HTTP server, if you run
+one. A program that goes on trying the old password locks the user for 15 minutes after five tries.
+
+This command asks for a new password twice and does not show what you type. Use at least 8 characters.
+If you have changed the password before, it first asks for the old one with `Admin password:`.
+
+[source,bash,answers="a-password-of-your-own|a-password-of-your-own"]
+----
+include::steps.sh[tag=new-password]
+----
+
+.You should see
+[.output]
+----
+include::expected/new-password.txt[]
+----
+
+Now enter the password in Ferrosa Memory. A configuration file has it three times:
+`password` and `admin_password` under `[ferrosa]`, and `password` under `[graph]`. This
+asks for the new password, changes every configuration file that you have, and makes the files
+readable by you alone:
+
+[source,bash,answers="a-password-of-your-own"]
+----
+include::steps.sh[tag=settings-password]
+----
+
+.You should see
+[.output]
+----
+include::expected/settings-password.txt[]
+----
+
+Check that memory still reaches the database:
+
+[source,bash]
+----
+include::steps.sh[tag=password-works]
+----
+
+.You should see
+[.output]
+----
+include::expected/password-works.txt[]
+----
+
+If it says `BROKEN`, a password was not typed the same way each time. Restart the database,
+which ends a lock, and enter the password in the configuration again.
+
+The database has two more users with known passwords, `ferrosa_user` and `graph_engine`.
+Ferrosa Memory does not use them. The
+https://www.ferrosa.ai/productdocs/database/operate.html[database pages] show how to change
+them all.
 
 == Remove Ferrosa Memory
 
-Remove the entries from your agents, with the commands of the agents themselves. Leave out the
-one you do not use:
+Close your agents, and stop the HTTP server if you run one. Then remove the entries from your
+agents, with the commands of the agents themselves. Leave out the one you do not use:
 
 [source,bash]
 ----
@@ -318,5 +396,10 @@ With the configuration and the database still there, you can install Ferrosa Mem
 and find all your memories. To give them up for good, delete `~/.ferrosa-memory` and
 the database.
 
-`fmem` keeps its list of servers and their logins in `~/.ferrosa/config/servers.toml` and
-`~/.ferrosa/config/remote-credentials`.
+These files stay too. Delete them if you no longer need them:
+
+* `~/.ferrosa/config/servers.toml` and `~/.ferrosa/config/remote-credentials`, where `fmem`
+keeps its list of servers and their logins
+* files with `.before-fmem-` in their name, beside the settings of your agents. They are
+the settings from before you connected Ferrosa Memory.
+* `~/memory-backup.tar.gz`, which contains passwords, and `~/ask-memory.py`
