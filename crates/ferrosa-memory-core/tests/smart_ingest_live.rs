@@ -163,6 +163,7 @@ mod needs_cluster {
         );
         assert!(a.is_some());
         assert_eq!([b, c, d], [a, a, a]);
+        assert_eq!(store_ended(5).await, a, "a later one changes nothing");
         let facts = store.temporal_list_all(&ctx).await.expect("list the facts");
         assert_eq!(facts.len(), 1, "{facts:?}");
         assert_eq!(facts[0].valid_until, a);
