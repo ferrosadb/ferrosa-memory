@@ -12,6 +12,8 @@ const GLINER2: &str = include_str!("../checksums/gliner2-multi-v1-fp16.sha256");
 
 const MANIFEST: &str = "boundary_manifest.json";
 const ENCODER: &str = "encoder_fp16.onnx";
+/// Only GLiNER2 has this one.
+const SPANS: &str = "span_rep_fp16.onnx";
 /// The folders published repositories keep the FP16 files in.
 const FOLDERS: [&str; 3] = ["", "fp16_25", "fp16_v2"];
 const SPAN_FILES: [&str; 9] = [
@@ -21,7 +23,7 @@ const SPAN_FILES: [&str; 9] = [
     "count_pred_argmax_fp16.onnx",
     "schema_gather_fp16.onnx",
     "scorer_fp16.onnx",
-    "span_rep_fp16.onnx",
+    SPANS,
     "token_gather_fp16.onnx",
     "tokenizer.json",
 ];
@@ -78,7 +80,7 @@ impl Export {
     ///
     /// # Errors
     ///
-    /// `dir` holds no FP16 export, or the list cannot be read.
+    /// `dir` holds no FP16 export or a part of one, or the list cannot be read.
     pub fn find(dir: &Path, checksums: Option<&Path>) -> Result<Self> {
         let root = FOLDERS
             .iter()
@@ -92,8 +94,13 @@ impl Export {
             })?;
         let architecture = if root.join(MANIFEST).is_file() {
             Architecture::Boundary
-        } else {
+        } else if root.join(SPANS).is_file() {
             Architecture::Span
+        } else {
+            bail!(
+                "{} is not a whole export: GLiNER2.5 has {MANIFEST} and GLiNER2 has {SPANS}",
+                root.display()
+            );
         };
         let checksums = match checksums {
             None => parse(architecture.checksums())?,
@@ -293,6 +300,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let error = Export::find(dir.path(), None).unwrap_err().to_string();
         assert!(error.contains(ENCODER), "{error}");
+
+        let (dir, root) = export("");
+        std::fs::remove_file(root.join(MANIFEST)).unwrap();
+        let error = Export::find(dir.path(), None).unwrap_err().to_string();
+        assert!(error.contains(MANIFEST), "{error}");
+        std::fs::write(root.join(SPANS), "spans").unwrap();
+        let export = Export::find(dir.path(), None).unwrap();
+        assert_eq!(export.architecture(), Architecture::Span);
     }
 
     #[test]
