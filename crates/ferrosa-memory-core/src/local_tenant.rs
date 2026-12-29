@@ -103,7 +103,11 @@ pub fn resolve(configured: Option<&str>, saved: &Path) -> Result<LocalTenant, Lo
 }
 
 /// The saved id, or `None` when nothing has been saved yet.
-fn read_saved(path: &Path) -> Result<Option<Uuid>, LocalTenantError> {
+///
+/// # Errors
+///
+/// The file is there and cannot be read, or does not hold an id.
+pub fn read_saved(path: &Path) -> Result<Option<Uuid>, LocalTenantError> {
     let read_error = |source| LocalTenantError::Read {
         path: path.to_path_buf(),
         source,

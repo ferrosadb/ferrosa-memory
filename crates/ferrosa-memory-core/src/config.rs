@@ -1319,6 +1319,9 @@ pub struct LocateInputs<'a> {
     pub env: Option<&'a std::ffi::OsStr>,
     /// `./ferrosa-memory.toml`.
     pub cwd_file: &'a Path,
+    /// `../config/ferrosa-memory.toml` from the running binary's `bin/`, when it
+    /// is in one: what `scripts/install.sh` writes, wherever it installed.
+    pub prefix_file: Option<&'a Path>,
     /// `~/.ferrosa/config/ferrosa-memory.toml`, when a home directory is known.
     ///
     /// This is the path the installer writes on a host it installed. A host the
@@ -1360,7 +1363,9 @@ fn required_file(path: &Path) -> Result<(), String> {
 /// 1. `--config <path>`
 /// 2. `FERROSA_MEMORY_CONFIG`
 /// 3. `./ferrosa-memory.toml`
-/// 4. `~/.config/ferrosa/memory.toml`
+/// 4. `../config/ferrosa-memory.toml`, for a binary installed in a `bin/`
+/// 5. `~/.ferrosa/config/ferrosa-memory.toml`
+/// 6. `~/.config/ferrosa/memory.toml`
 ///
 /// A path that was NAMED (1, 2) must be usable; it never falls through. Only
 /// when nothing is named do the default locations get searched, and finding
@@ -1387,6 +1392,7 @@ pub fn locate_config(inputs: &LocateInputs<'_>) -> Result<PathBuf, ConfigLocateE
         return Ok(path);
     }
     let mut candidates = vec![inputs.cwd_file];
+    candidates.extend(inputs.prefix_file);
     candidates.extend(inputs.install_file);
     candidates.extend(inputs.user_file);
     for candidate in &candidates {
@@ -1435,6 +1441,13 @@ pub fn default_install_config_path() -> Option<PathBuf> {
     })
 }
 
+/// The config that belongs to `binary`'s own installation: `<prefix>/config/` for
+/// a binary in `<prefix>/bin/`. A build directory has no `bin/`, so `None` there.
+fn prefix_config_path(binary: &Path) -> Option<PathBuf> {
+    let bin = binary.parent()?;
+    (bin.file_name()? == "bin").then(|| bin.with_file_name("config").join("ferrosa-memory.toml"))
+}
+
 /// Locate the config from the real process environment.
 pub fn locate_config_path() -> Result<PathBuf, ConfigLocateError> {
     let env = std::env::var_os("FERROSA_MEMORY_CONFIG");
@@ -1444,10 +1457,20 @@ pub fn locate_config_path() -> Result<PathBuf, ConfigLocateError> {
     // installer's own environment (doctor, a bare MCP server) decides the host is
     // unconfigured.
     let install_file = default_install_config_path();
+    let prefix_file = match std::env::current_exe() {
+        Ok(binary) => prefix_config_path(&binary),
+        Err(e) => {
+            tracing::warn!(
+                "cannot tell where this binary is installed, so its own config directory is not searched: {e}"
+            );
+            None
+        }
+    };
     locate_config(&LocateInputs {
         explicit: CONFIG_PATH_OVERRIDE.get().map(PathBuf::as_path),
         env: env.as_deref(),
         cwd_file: Path::new("ferrosa-memory.toml"),
+        prefix_file: prefix_file.as_deref(),
         install_file: install_file.as_deref(),
         user_file: user_file.as_deref(),
     })
@@ -2002,9 +2025,34 @@ mod locate_tests {
             explicit,
             env,
             cwd_file,
+            prefix_file: None,
             install_file,
             user_file,
         }
+    }
+
+    /// `scripts/install.sh` writes `<prefix>/config/` beside `<prefix>/bin/`, and
+    /// the prefix can be anywhere. Its binaries must find it with nothing set.
+    #[test]
+    fn a_binary_finds_the_config_of_its_own_installation_first() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("config")).unwrap();
+        let own = touch(&d.path().join("config"), "ferrosa-memory.toml");
+        let binary = d.path().join("bin").join("ferrosa-memory-mcp");
+        assert_eq!(prefix_config_path(&binary), Some(own.clone()));
+        assert_eq!(
+            prefix_config_path(Path::new("/src/target/release/fmem")),
+            None
+        );
+
+        let cwd = d.path().join("none.toml");
+        let install = touch(d.path(), "installed.toml");
+        let mut inputs = inputs_with_install(None, None, &cwd, Some(&install), None);
+        inputs.prefix_file = Some(&own);
+        assert_eq!(locate_config(&inputs), Ok(own.clone()));
+        let cwd = touch(d.path(), "cwd.toml");
+        inputs.cwd_file = &cwd;
+        assert_eq!(locate_config(&inputs), Ok(cwd.clone()));
     }
 
     /// The clean-install case: the installer wrote

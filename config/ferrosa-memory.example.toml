@@ -1,8 +1,7 @@
 # ferrosa-memory-mcp — default configuration (single-node, localhost).
 #
-# Installed to ~/.ferrosa/config/ferrosa-memory.toml on first install.
-# Read via the FERROSA_MEMORY_CONFIG environment variable (set by the
-# launchd plist / systemd unit).
+# scripts/install.sh copies this to <prefix>/config/ferrosa-memory.toml, where
+# the installed binaries find it. FERROSA_MEMORY_CONFIG or --config names another.
 #
 # Assumes a Ferrosa instance is running at localhost:9042 — the default
 # from `curl -fsSL https://www.ferrosa.ai/install.sh | bash`. If your
@@ -13,17 +12,12 @@
 # Rotate via `ferrosa-ctl auth set-password` on your Ferrosa node, then update
 # the matching entries here.
 #
-# HTTP auth for a binary install is self-contained: the installer creates
-# ~/.ferrosa/config/http-auth.toml with the same per-install tenant it writes
-# below. When switching this config to HTTP, keep that auth file and run:
-#   ~/.ferrosa/bin/ferrosa-memory provision-tenant \
-#     --config ~/.ferrosa/config/ferrosa-memory.toml \
-#     --auth-file ~/.ferrosa/config/http-auth.toml
-# This preserves existing data, updates the auth principal mapping, and removes
-# server.tenant_id because HTTP derives tenant identity from authentication.
-# Source-checkout examples are separate: http-auth-single-tenant.toml matches
-# this template's tenant, while http-auth.toml and http-auth-multi-tenant.toml
-# require data to be seeded or migrated for each principal.
+# Tenant: with stdio the server creates a random tenant id on its first start and
+# saves it beside this file, as <name of this file>.tenant-id. Keep that file: your
+# memories are stored under its id. Set server.tenant_id to choose your own. With
+# HTTP the tenant comes from each principal in server.auth_file, so give yours the
+# saved id if you switch and want to keep your memories.
+# The http-auth*.toml examples hold placeholder tenants and passwords to replace.
 
 [server]
 transport = "stdio"          # "stdio" for Claude Code/Desktop, "http" for remote

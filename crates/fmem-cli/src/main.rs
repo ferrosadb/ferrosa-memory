@@ -92,10 +92,10 @@ SETUP
     fmem login list               every console each system is logged in with, and its gateway
     fmem auth login --host <gw>   store a gateway credential so `fmem remote add` can list
     fmem status                   what this host runs, and every console it is enrolled with
-    fmem doctor                   why memory is not reaching each harness, link by link
+    fmem doctor                   check that memory answers, and say what is broken if not
     fmem devices                  the account's devices, as the gateway sees them
     fmem logout                   forget one enrollment record locally
-    fmem harness setup            configure this machine's agent harnesses (no app, no daemon)
+    fmem harness setup            connect Claude Code and Codex to memory
 
 SERVERS
   Every memory server this host knows: local systems, console enrollments, HTTP remotes.
@@ -241,42 +241,30 @@ enum Command {
     },
     /// Show what this host's memory systems are, and whether they are enrolled.
     Status,
-    /// Diagnose why memory is not working with an installed agent harness.
+    /// Check that memory works, and name what is broken when it does not.
     ///
-    /// Walks the chain each harness depends on and names the first link that is
-    /// broken: the server, the harness's entry and the address it names, the paths
-    /// that entry runs, the lifecycle hooks, the skill bundle, the two builds, and
-    /// the process serving the port. Read-only: nothing is written, repaired or
-    /// restarted, so the same command can be run again to confirm.
+    /// For Claude Code and Codex it checks the memory entry, starts the server the
+    /// entry names the way the agent would, and reads from it, so the database is
+    /// checked too. It then looks at the optional hooks and skills. With neither
+    /// agent installed it checks the server installed beside `fmem`.
     ///
-    /// On macOS it also checks this machine's Ferrosa services: launch agents,
-    /// menu bar, memory server, control listener, enrollment and screen capture.
-    ///
-    /// Without `--fix` nothing is written. `--fix safe` applies the fixes that
-    /// restore an intended state (reload, relaunch, restart, install skills);
-    /// `--fix all` also those that rewrite a harness config or clear a revoked
-    /// identity. Both re-probe and report what each fix achieved.
-    ///
-    /// Exit code 0 means nothing fails and nothing is unknown, 1 means something
-    /// fails or could not be determined, 2 means the doctor itself could not run.
+    /// Exit code 0 means memory works, 1 means something is broken or could not be
+    /// determined, 2 means the doctor itself could not run.
     Doctor {
-        /// Only these harnesses, by the coordinator's id. Repeatable.
+        /// Only these agents: `claude-code` or `codex`. Repeatable.
         #[arg(long)]
         harness: Vec<String>,
-        /// The home whose harnesses to inspect. Defaults to this account's.
+        /// The home whose agents to inspect. Defaults to this account's.
         #[arg(long)]
         home: Option<std::path::PathBuf>,
-        /// `text` (the default) or `json` (desktop-onboarding contract, schema 1).
+        /// `text` (the default) or `json`.
         #[arg(long, default_value = "text", value_name = "FORMAT")]
         format: String,
-        /// Apply fixes: `safe`, or `all` to include consent fixes.
-        #[arg(long, value_name = "safe|all")]
-        fix: Option<String>,
-        /// The directory `/Library` is read under. Defaults to `/`.
-        #[arg(long, default_value = "/", value_name = "DIR")]
-        system_root: std::path::PathBuf,
     },
-    /// Fix what `doctor` reports, naming the risk class of every action.
+    /// Find and fix problems in this host's memory systems, by risk class.
+    ///
+    /// It looks at tables, privileges, ports and services. To check that memory
+    /// reaches your agent, use `fmem doctor`.
     ///
     /// Dry run by default: it prints each finding, the command that fixes it, and
     /// the blast radius (`N additive, M interruptive, K destructive`) and changes
@@ -312,31 +300,17 @@ enum Command {
     /// Does not revoke anything. A device cannot un-enroll itself server-side by
     /// design — that would let a compromised machine erase its own audit trail.
     Logout,
-    /// Walk this machine's agent harnesses to a working memory configuration.
+    /// Connect this machine's coding agents to memory.
     ///
-    /// The terminal equivalent of the app's Set Up Agents screen: it shows what
-    /// each detected harness would get — the `ferrosa-memory` and `forge` MCP
-    /// servers, the lifecycle hooks, the skill bundle — then asks, applies, and
-    /// re-reads the configuration to say whether it worked.
-    ///
-    /// It writes nothing itself. The MCP servers are written by
-    /// `ferrosa-coordinator harness apply`, the hooks by
-    /// `scripts/install-agent-hooks.py`; neither the coordinator daemon nor the
-    /// desktop app is needed.
+    /// Adds a `ferrosa-memory` MCP server to Claude Code and Codex that starts the
+    /// server installed beside `fmem`. It shows what it will change, asks, keeps a
+    /// copy of each file it changes, and leaves an agent that is already connected
+    /// alone. Any other MCP client works too; add the same server to it by hand.
     #[command(after_help = "Examples:
-  fmem harness setup                     what is installed here, then ask
-  fmem harness setup --yes               configure without asking (installers, tests)
-  fmem harness setup --harness codex     one harness; repeat the flag for more
-  fmem harness setup --home /home/vm     configure another account's home
-  fmem harness setup --yes --hooks-installer ./scripts/install-agent-hooks.py
-
-Nothing is written until it is confirmed. With no terminal attached, a run refuses
-without --yes rather than reading EOF as consent.
-
-The last step re-reads every harness's configuration and exits non-zero when one of
-them is not configured. The skill bundle is installed by copying skills/ out of a
-ferrosa-memory checkout, not by this command, and the report says so rather than
-claiming it.")]
+  fmem harness setup                     the agents used here, after asking
+  fmem harness setup --yes               without asking
+  fmem harness setup --harness codex     one agent; repeat the flag for more
+  fmem harness setup --home /home/vm     another account's home")]
     Harness {
         #[command(subcommand)]
         command: HarnessCommand,
@@ -724,16 +698,12 @@ enum LoginAction {
     List,
 }
 
-/// `fmem harness`, grouped by the walk it runs.
+/// `fmem harness`.
 #[derive(Debug, Subcommand)]
 enum HarnessCommand {
-    /// Show what each harness would get, ask, apply, then verify.
+    /// Show what would change, ask, write it, and read it back.
     Setup {
-        /// Harness id to configure, e.g. claude-code or codex. Repeatable.
-        ///
-        /// With none, every harness detected on this machine. The ids are the
-        /// coordinator's: the plan it prints names them, and they are passed
-        /// back to it unchanged.
+        /// `claude-code` or `codex`. Repeatable. With none, every one used here.
         #[arg(long = "harness", value_name = "NAME")]
         harnesses: Vec<String>,
         /// The home to configure. Defaults to this account's own.
@@ -742,15 +712,6 @@ enum HarnessCommand {
         /// Apply without asking. Required when stdin is not a terminal.
         #[arg(long)]
         yes: bool,
-        /// The `ferrosa-coordinator` to ask for the plan and to apply it.
-        /// Defaults to the one on PATH, else the one a product install puts in
-        /// `~/.ferrosa/bin`.
-        #[arg(long, value_name = "PATH")]
-        coordinator: Option<std::path::PathBuf>,
-        /// The `install-agent-hooks.py` to run. Defaults to the one shipped
-        /// beside the binary.
-        #[arg(long, value_name = "PATH")]
-        hooks_installer: Option<std::path::PathBuf>,
     },
 }
 
@@ -839,8 +800,6 @@ async fn main() -> Result<()> {
             harness,
             home,
             format,
-            fix,
-            system_root,
         } => {
             // A flag the doctor cannot act on is "could not run": exit 2, never
             // a report that might read as a diagnosis.
@@ -852,21 +811,10 @@ async fn main() -> Result<()> {
                     std::process::exit(2);
                 }
             };
-            let fix = match fix.as_deref() {
-                None => None,
-                Some("safe") => Some(doctor::contract::FixMode::Safe),
-                Some("all") => Some(doctor::contract::FixMode::All),
-                Some(other) => {
-                    eprintln!("fmem doctor: --fix takes `safe` or `all`, not {other:?}");
-                    std::process::exit(2);
-                }
-            };
             let code = doctor::run(&doctor::Options {
                 home: home.clone(),
                 harnesses: harness.clone(),
                 json,
-                fix,
-                system_root: system_root.clone(),
             })
             .await?;
             // The report is already flushed; `process::exit` here would lose it
@@ -983,14 +931,10 @@ fn harness_setup(command: &HarnessCommand) -> Result<()> {
             harnesses,
             home,
             yes,
-            coordinator,
-            hooks_installer,
         } => harness::setup(&harness::Setup {
             harnesses: harnesses.clone(),
             home: home.clone(),
             assume_yes: *yes,
-            coordinator: coordinator.clone(),
-            hooks_installer: hooks_installer.clone(),
         }),
     }
 }

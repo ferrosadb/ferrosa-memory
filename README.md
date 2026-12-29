@@ -293,9 +293,8 @@ That installer has no Intel macOS build; on an Intel Mac, point
 
 ### Configure your MCP services
 
-The installer prints these steps; they are two files.
-
-**1. The memory server** — `~/.ferrosa-memory/config/ferrosa-memory.toml`
+**1. Point the memory server at your database**, in
+`~/.ferrosa-memory/config/ferrosa-memory.toml`:
 
 ```toml
 [ferrosa]
@@ -303,15 +302,14 @@ contact_points = ["localhost:9042"]   # your Ferrosa instance
 keyspace = "agent_memory"
 ```
 
-Start it:
+**2. Connect your agents.** This adds memory to Claude Code and Codex. It shows
+each change, asks first, and keeps a copy of every file it changes:
 
 ```sh
-~/.ferrosa-memory/bin/ferrosa-memory-mcp                    # stdio
-FERROSA_MEMORY_CONFIG=~/.ferrosa-memory/config/ferrosa-memory.toml \
-  ~/.ferrosa-memory/bin/ferrosa-memory-mcp                  # explicit config
+~/.ferrosa-memory/bin/fmem harness setup
 ```
 
-**2. Your agent's MCP config** — the file your harness already reads:
+Or add the server yourself. Your agent starts it, so there is nothing to run.
 
 Claude Code (`.mcp.json` in the project, or `~/.claude.json`):
 
@@ -326,17 +324,30 @@ Codex (`~/.codex/config.toml`):
 ```toml
 [mcp_servers.ferrosa-memory]
 command = "/Users/you/.ferrosa-memory/bin/ferrosa-memory-mcp"
+env = { FERROSA_MEMORY_CONFIG = "/Users/you/.ferrosa-memory/config/ferrosa-memory.toml" }
 ```
 
 Any other MCP client: run the binary with `FERROSA_MEMORY_CONFIG` set and
 speak MCP over stdio — or serve HTTP (see [Configuration](#configuration)).
 
-Verify:
+**3. Check it**, with the database running:
 
 ```sh
-~/.ferrosa-memory/bin/ferrosa-memory-mcp --version
 ~/.ferrosa-memory/bin/fmem doctor
 ```
+
+`fmem doctor` starts the server the way your agent does and reads from it, so it
+also catches a database that is down or misconfigured. Hooks and skills are
+optional, and it says which are installed. It exits 0 when memory works, 1 when
+something is broken, and 2 when it could not run.
+
+**Your tenant.** Memories are stored under a tenant id. The server creates a
+random one on its first start and saves it next to the config, as
+`ferrosa-memory.tenant-id`. Back that file up with the config: without it a new
+start begins with an empty memory. To choose the id yourself, set
+`tenant_id` under `[server]`. A server that uses HTTP takes the tenant from
+each user's entry in the auth file instead, so to keep existing memories when you
+move to HTTP, use the saved id there.
 
 For an auth-protected shared HTTP deployment, the installer puts the published
 templates in `~/.ferrosa-memory/share/`, so no source checkout is needed. It
@@ -484,7 +495,9 @@ cd ferrosa-memory
 cargo build --release -p ferrosa-memory-mcp -p fmem-cli
 
 # The server reads --config <path>, then FERROSA_MEMORY_CONFIG, then
-# ./ferrosa-memory.toml, then ~/.config/ferrosa/memory.toml.
+# ./ferrosa-memory.toml, then ../config/ferrosa-memory.toml when it is installed
+# in a bin/ directory, then ~/.ferrosa/config/ferrosa-memory.toml, then
+# ~/.config/ferrosa/memory.toml.
 mkdir -p ~/.config/ferrosa
 cp config/ferrosa-memory.example.toml ~/.config/ferrosa/memory.toml
 $EDITOR ~/.config/ferrosa/memory.toml      # [ferrosa] contact_points

@@ -147,7 +147,7 @@ cat >&2 <<EOF
 ────────────────────────────────────────────────────────────────────────────
 Ferrosa Memory $VERSION (open source) installed to $PREFIX
 
-NEXT: configure your MCP services. Two files.
+NEXT: point memory at your database, then connect your agents.
 
 1. The memory server — $config
    Edit contact_points to your Ferrosa instance:
@@ -160,12 +160,11 @@ NEXT: configure your MCP services. Two files.
 
        curl -fsSL https://www.ferrosa.ai/install.sh | bash
 
-   Then start the memory server:
+2. Your agents. This connects Claude Code and Codex, after asking:
 
-       $PREFIX/bin/ferrosa-memory-mcp        # stdio, or
-       FERROSA_MEMORY_CONFIG=$config $PREFIX/bin/ferrosa-memory-mcp
+       $PREFIX/bin/fmem harness setup
 
-2. Your agent's MCP config — the file your harness reads:
+   Or add the server yourself. Your agent starts it; you do not run it.
 
    Claude Code   ~/.claude.json or .mcp.json in the project:
        {"mcpServers": {"ferrosa-memory": {
@@ -175,12 +174,12 @@ NEXT: configure your MCP services. Two files.
    Codex         ~/.codex/config.toml:
        [mcp_servers.ferrosa-memory]
        command = "$PREFIX/bin/ferrosa-memory-mcp"
+       env = { FERROSA_MEMORY_CONFIG = "$config" }
 
    Any MCP client: run the binary with FERROSA_MEMORY_CONFIG=$config
    and speak MCP over stdio (or serve HTTP — see $PREFIX/share/).
 
-Verify:
-    $PREFIX/bin/ferrosa-memory-mcp --version
+Verify, with the database running:
     $PREFIX/bin/fmem doctor
 
 Docs: https://github.com/ferrosadb/ferrosa-memory

@@ -1,10 +1,10 @@
 # File-backed HTTP auth database for a single-user HTTP deployment.
 #
-# This principal intentionally uses the tenant in
-# config/ferrosa-memory.example.toml. Converting a source-checkout install from
-# stdio to HTTP with this file therefore preserves first-run memory data.
-# Binary installs provision ~/.ferrosa/config/http-auth.toml with a per-install
-# tenant; keep that generated file rather than replacing it with this example.
+# Replace tenant_id below. If you used this memory over stdio, set it to the id in
+# the .tenant-id file beside your memory config (or to its server.tenant_id):
+# your memories are stored under that id, and any other starts empty. For a new
+# memory, generate one with `uuidgen`. Replace the password too.
+#
 # Passwords are lowercase SHA-256 hex digests of the cleartext password.
 # Generate one with:
 #   python3 - <<'PY'

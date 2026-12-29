@@ -31,9 +31,12 @@ hex.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
+# Edits an agent's config in place, keeping its comments.
+toml_edit.workspace = true
+# Stages a config file beside the one it replaces.
+tempfile = "3"
 uuid.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
 # The enrolment round trip signs a fixture provider's registration.
 ed25519-dalek = { workspace = true }
