@@ -5,6 +5,7 @@ use model_http::{Config, Server};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use support::{Running, refused};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const TOKEN: &str = "0123456789abcdef";
 
@@ -55,9 +56,24 @@ async fn a_token_is_needed_for_answers_and_not_for_health() {
     let wrong = server.post(body.clone()).bearer_auth("0123456789abcdeX");
     let message = refused(wrong.send().await.unwrap(), 401, "unauthorized").await;
     assert!(!message.contains(TOKEN));
-    let right = server.post(body).bearer_auth(TOKEN);
+    // A reverse proxy passes on the name it was asked for.
+    let right = server
+        .post(body)
+        .bearer_auth(TOKEN)
+        .header("host", "models.example");
     assert_eq!(right.send().await.unwrap().status(), 200);
     server.stop().await.unwrap();
+}
+
+/// Send these bytes and no more, and return all of the reply.
+async fn raw(server: &Running, bytes: &str) -> String {
+    let address = server.url.strip_prefix("http://").unwrap();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(bytes.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    reply
 }
 
 #[tokio::test]
@@ -75,6 +91,24 @@ async fn malformed_and_oversized_requests_never_reach_the_model() {
     assert!(missing.contains("text"), "{missing}");
 
     let url = server.path("/v1/fake");
+    // A name that leads to this machine, as a web page could arrange it.
+    let renamed = server
+        .post(json!({"text": "x"}))
+        .header("host", "a.example");
+    refused(renamed.send().await.unwrap(), 403, "host_not_allowed").await;
+    let head = "POST /v1/fake HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
+        content-type: application/json\r\n";
+    for (rest, status) in [
+        ("transfer-encoding: chunked\r\n\r\nno length\r\n", "400"),
+        ("transfer-encoding: chunked\r\n\r\nfff\r\n{", "400"),
+        ("content-length: 9\r\n\r\n{", "400"),
+    ] {
+        let reply = raw(&server, &format!("{head}{rest}")).await;
+        assert!(
+            reply.starts_with(&format!("HTTP/1.1 {status}")),
+            "{rest}: {reply}"
+        );
+    }
     let form = server.client.post(&url).body(r#"{"text":"x"}"#).send();
     refused(form.await.unwrap(), 415, "unsupported_media_type").await;
     let get = server.client.get(&url).send().await.unwrap();

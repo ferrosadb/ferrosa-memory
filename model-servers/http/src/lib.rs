@@ -15,9 +15,13 @@
 //!   200 when requests are accepted and 503 while the model loads.
 //! - Logs never hold request text, panic messages (which can quote it) or the
 //!   token. Error details go to the caller only.
+//! - Connections are limited in number, and in the time they may take to send a
+//!   request. A stop waits for the running request and for nothing else.
 //!
 //! Requests must be `application/json`. A web page cannot send that to a
-//! loopback server without a CORS preflight, and this server grants none.
+//! loopback server without a CORS preflight, and this server grants none. A page
+//! whose own name was made to point at this machine needs no preflight, so
+//! without a token the `Host` header has to name this machine.
 //!
 //! ```no_run
 //! use model_http::{Failure, Identity, Loaded, ServerArgs, Service};
@@ -59,6 +63,7 @@
 //! }
 //! ```
 
+mod connections;
 mod failure;
 mod routes;
 mod run;
