@@ -1472,22 +1472,45 @@ fn parse_table_header(line: &str) -> Option<&str> {
     }
 }
 
+/// Whether `line` opens a managed block, of this or an earlier release.
+fn opens_managed_block(line: &str) -> bool {
+    is_managed_sentinel(line, MANAGED_BEGIN) || is_managed_sentinel(line, MANAGED_BEGIN_OLD)
+}
+
+/// Whether the next sentinel in `rest`, the lines after an opening one, closes
+/// the block. If not, nothing says where the block ends: the closing line was
+/// deleted, or a release that does not know this opening sentinel removed it
+/// and added a block of its own further down.
+fn managed_block_is_closed(rest: &[&str]) -> bool {
+    rest.iter()
+        .map(|line| line.trim())
+        .find(|line| opens_managed_block(line) || is_managed_sentinel(line, MANAGED_END))
+        .is_some_and(|line| !opens_managed_block(line))
+}
+
 /// Remove the prior managed block (between sentinels, inclusive) and any
 /// top-level managed tables, preserving every other line and comment verbatim.
+/// Of a block that is never closed, only the opening sentinel, the note under
+/// it and the managed tables go: what follows may be the user's.
 fn strip_managed_and_tables(input: &str) -> String {
+    let lines: Vec<&str> = input.lines().collect();
     let mut out: Vec<&str> = Vec::new();
     let mut in_managed = false;
+    let mut in_unclosed_note = false;
     let mut skipping_table = false;
-    for line in input.lines() {
+    for (i, &line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if is_managed_sentinel(trimmed, MANAGED_BEGIN)
-            || is_managed_sentinel(trimmed, MANAGED_BEGIN_OLD)
-        {
-            in_managed = true;
+        if opens_managed_block(trimmed) {
+            in_managed = managed_block_is_closed(&lines[i + 1..]);
+            in_unclosed_note = !in_managed;
             continue;
         }
         if is_managed_sentinel(trimmed, MANAGED_END) {
             in_managed = false;
+            continue;
+        }
+        in_unclosed_note &= trimmed.starts_with('#');
+        if in_unclosed_note {
             continue;
         }
         if in_managed {
@@ -1988,6 +2011,41 @@ mod tests {
             "# >>> ferrosa-memory is managed (do not edit by hand) >>>",
             MANAGED_BEGIN_OLD
         ));
+    }
+
+    /// Saving settings removes no section of the user's, whatever happened to the
+    /// block's sentinels: its closing line deleted, or the file saved in between
+    /// by a release that knows only the older sentinels.
+    #[test]
+    fn a_block_that_is_never_closed_does_not_take_the_users_sections_with_it() {
+        let mine = "[embeddings]\nmodel = \"m\"\n# mine\n";
+        let save = |existing: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("memory.toml");
+            std::fs::write(&path, existing).unwrap();
+            write_managed_config_block(
+                &path,
+                &JudgeConfig::default(),
+                &SearchConfig::default(),
+                &RetrievalConfig::default(),
+                &ForgetConfig::default(),
+            )
+            .unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            saved.trim_start().to_string()
+        };
+        let clean = save(mine);
+        assert_eq!(save(&clean), clean, "a second save changes nothing");
+
+        let unclosed = format!("{MANAGED_BEGIN}\n{MANAGED_NOTE}\n[judge]\nmodel = \"stale\"\n");
+        assert_eq!(save(&format!("{unclosed}{mine}")), clean);
+
+        // What an older release leaves of the block, then that release's own.
+        let saved_by_older = format!(
+            "{MANAGED_BEGIN}\n{MANAGED_NOTE}{mine}\n\
+             {MANAGED_BEGIN_OLD}\n# old note\n\n[judge]\nmodel = \"old\"\n{MANAGED_END}\n"
+        );
+        assert_eq!(save(&saved_by_older), clean);
     }
 
     /// Sections this server no longer reads stay harmless in an existing file:
