@@ -115,6 +115,19 @@ PRs are squash-merged by default.
   CHANGE:` footer) -> major (minor while the major is 0), `feat` -> minor,
   anything else -> patch.
 
+### Cutting a release
+
+1. Merge a pull request that sets `[workspace.package].version` and updates
+   `Cargo.lock` (`cargo update --workspace`).
+2. When CI has passed on `main`, open **Actions > Release > Run workflow** and
+   run it on `main`.
+
+The workflow builds and install-tests every target, creates the tag
+`v<version>`, publishes the release and installs it again from the published
+files. It stops before building if the version was already released or if CI has
+not passed on that commit. A version with a hyphen, such as `1.2.3-rc.1`,
+becomes a prerelease, and the installer does not pick it up as the latest.
+
 ## Areas Where Help Is Welcome
 
 - **MCP transport coverage** — additional client compatibility (Claude Desktop,
