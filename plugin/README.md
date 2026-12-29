@@ -1,7 +1,24 @@
-# Plugins
+# Plugins for coding agents
 
-Ferrosa Memory as an agent-harness plugin, replacing the per-harness
-installers.
+*You do not need a plugin to use Ferrosa Memory.*
+[`fmem harness setup`](../docs/tutorials/getting-started/getting-started.adoc) connects Claude
+Code and Codex to the memory server, and that is enough. A plugin adds two things:
+
+- hooks, which store the conversation and look up memory at each prompt without being asked
+- [skills](../skills/README.md), which are slash commands such as `/memory-session-start`
+
+This folder holds the source of the plugins, for people who work on them. The plugins do not
+contain the programs: install Ferrosa Memory first. Then use either `fmem harness setup` or a
+plugin, not both, because each of them adds a memory server to the agent.
+
+The plugin `ferrosa-memory` needs two settings after a normal installation:
+
+- its option `config_file` must be the full path of
+  `~/.ferrosa-memory/config/ferrosa-memory.toml`
+- that file must contain `tenant_id` under `[server]`. Use the id in
+  `~/.ferrosa-memory/config/ferrosa-memory.tenant-id`, so that you keep your memories.
+
+## What is in this folder
 
 ```
 plugin/
@@ -14,7 +31,7 @@ plugin/
 │   ├── hooks/codex-hooks.json      Codex: the same events, through ${PLUGIN_ROOT}
 │   ├── bin/                        launchers; on the Bash tool's PATH while enabled
 │   ├── libexec/                    resolve.sh (binary resolution) and plugin.sh (this plugin's settings)
-│   ├── releases.lock               sha256 pins for /ferrosa-memory:setup (UNPINNED until a public release exists)
+│   ├── releases.lock               checksums of the programs that /ferrosa-memory:setup may download; none yet
 │   └── skills/                     memory-session-start, set-foresight, consolidate-wrapup, setup
 ├── ferrosa-memory-remote/          the same plugin, with the MCP server reached over HTTP
 │   ├── .claude-plugin/plugin.json  userConfig: server_url (required), authorization (required, sensitive), tenant
@@ -70,9 +87,10 @@ and how to fix it.
   `FERROSA_MEMORY_HOOK_RECALL_DEADLINE_MS` (3000) or nothing, `session-start`
   registers the session, and the `NO_CAPTURE` switch is honoured
   (`crates/fmem-cli/src/hook/recall.rs`, `consent.rs`).
-- `ferrosa-memory-setup` installs the binaries `releases.lock` pins, verifying
-  each sha256. Every row is UNPINNED until the public build publishes a
-  release, so today it refuses and downloads nothing.
+- `ferrosa-memory-setup --check` shows which programs the plugin found and where.
+  Without `--check` it would install the programs that `releases.lock` lists with a
+  checksum. The file lists none yet, so it downloads nothing and says so. Use the
+  installer of Ferrosa Memory.
 
 ## One source per skill
 

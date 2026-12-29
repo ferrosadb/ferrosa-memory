@@ -1,6 +1,6 @@
 # MCP `2026-07-28` draft-profile support
 
-**Status:** release candidate evidence as of July 22, 2026
+**Status:** written on July 22, 2026, before the revision was final. It is kept as a record. See the [current page](../mcp-2026-07-28.md).
 
 **Scope:** Ferrosa Memory shared HTTP service
 
@@ -27,7 +27,7 @@ Shared HTTP deployments currently use TLS plus HTTP Basic authentication to map 
 
 The focused modern/legacy regression tests, eval-client request construction tests, and the deterministic end-to-end draft-profile smoke are `--lib` tests; CI runs them in the `Tests & Coverage` job with the rest of the workspace's lib tests. The fixture endpoints are feature-gated, authenticated, and absent from default production builds.
 
-For a reproducible walkthrough, use the [demo runbook](../mcp-draft-demo.md). Protocol details and request examples are in [MCP draft protocol support](../mcp-draft-support.md).
+For a reproducible walkthrough, use the [demo runbook](../mcp-2026-07-28-demo.md). Protocol details and request examples are in [MCP draft protocol support](../mcp-2026-07-28.md).
 
 ## Upgrade notes
 
