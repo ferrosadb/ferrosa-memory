@@ -370,6 +370,22 @@ pub const MIGRATIONS: &[Migration] = &[
         description: "knowledge GitHub disagreement: a merged or closed PR against a decided claim",
         ddl: include_str!("../../../ddl/081_knowledge_github_disagreement.cql"),
     },
+    Migration {
+        // The cross-session exact-name dedup (smart_ingest) asks for a name
+        // across the whole tenant, which entity_store's partitioning cannot
+        // answer without an ALLOW FILTERING scan. This table is
+        // partitioned by the lookup key instead: one single-partition read
+        // per dedup, maintained on the write path and backfilled resumably,
+        // the same shape as 075's item_locator.
+        version: 108,
+        description: "entity_name_index: cross-session exact-name dedup as a point read",
+        ddl: include_str!("../../../ddl/108_entity_name_index.cql"),
+    },
+    Migration {
+        version: 114,
+        description: "tenant derived fact count snapshots",
+        ddl: include_str!("../../../ddl/114_derived_count_snapshots.cql"),
+    },
 ];
 
 /// `ddl/011_warmth_field.cql` — the `entity_warmth` table + session index.

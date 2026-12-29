@@ -44,6 +44,7 @@ GRANT MODIFY ON agent_memory.derived_cache_by_pred   TO ferrosa_user;
 GRANT MODIFY ON agent_memory.derived_cache_ttl_track TO ferrosa_user;
 GRANT MODIFY ON agent_memory.derivation_provenance   TO ferrosa_user;
 GRANT MODIFY ON agent_memory.confidence_scores       TO ferrosa_user;
+GRANT MODIFY ON agent_memory.derived_keys_by_tenant  TO ferrosa_user;
 
 -- Forget feature (v0.16): retraction audit/restore records + the forget
 -- journal are application-owned and written by ferrosa_user via the forget
@@ -193,5 +194,12 @@ GRANT MODIFY ON agent_memory.item_locator_backfill_status TO ferrosa_user;
 GRANT MODIFY ON agent_memory.learner_pack_applied     TO ferrosa_user;
 GRANT MODIFY ON agent_memory.learner_pack_stage       TO ferrosa_user;
 GRANT MODIFY ON agent_memory.learner_pack_stage_chunk TO ferrosa_user;
+
+-- Entity name index (migration 108): entity_put writes the name index as the runtime
+-- role, and the startup backfill records its checkpoint as the runtime role.
+-- Without these grants every entity write fails with Unauthorized on an
+-- auth-enabled deployment.
+GRANT MODIFY ON agent_memory.entity_name_index                 TO ferrosa_user;
+GRANT MODIFY ON agent_memory.entity_name_index_backfill_status TO ferrosa_user;
 
 -- graph-owned tables: NOT GRANTED to ferrosa_user on purpose.
