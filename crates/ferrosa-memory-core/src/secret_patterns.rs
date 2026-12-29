@@ -6,20 +6,26 @@
 //! - token shapes: the catalogue's `token_patterns` with `uses: redact`
 //!   (cloud keys, GitHub/Anthropic/OpenAI/Slack/... tokens, private key
 //!   blocks, JWTs, passwords in URLs, Authorization values, long mixed-case
-//!   keys);
+//!   keys that are not made of words, as a path or a long name is);
 //! - assigned values: the value after a key the catalogue's `secret_keys`
 //!   name (`password`, `passphrase`, `secret`, `token`, `api_key`, ...), in
 //!   `key=value`, `key: value`, JSON `"key": "value"`, YAML (including `|`
 //!   and `>` block scalars), `export KEY=...` and `--key value` /
-//!   `--key=value` forms. A quoted value is taken whole up to its closing
-//!   quote (across lines; unterminated: to the end of the text); an unquoted
-//!   one to the end of its line. Whole values, not their first word.
+//!   `--key=value` forms, also with the key in Markdown emphasis. A quoted
+//!   value is taken whole up to its closing quote, across lines. One that is
+//!   never closed ends with its line, as an unquoted one does: the rest of the
+//!   text is not a secret because of a missing quote. Whole values, not their
+//!   first word.
+//!
+//! A caller that knows what kind of text it has can narrow or drop assigned
+//! values ([`find_judged`]); token shapes are always found.
 //!
 //! Correctness: findings never overlap (overlaps are merged), never cover a
 //! placeholder already redacted (`[redacted...`), so a redactor built on
 //! [`find`] is idempotent. It is a pattern guard: a secret with no known
 //! shape and no secret-named key is not found. Never logs what it found.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
@@ -30,6 +36,9 @@ pub const CATALOGUE_JSON: &str = include_str!("secret_patterns/secret-patterns.j
 
 /// The id findings of assigned values carry.
 pub const ASSIGNED_VALUE: &str = "ASSIGNED_VALUE";
+/// The id of long mixed-case keys, the one shape that ordinary names can have.
+const GENERIC_KEY: &str = "GENERIC_KEY";
+const GENERIC_KEY_BYTES: usize = 32;
 /// The id of a private key block (redactors may say so in their placeholder).
 pub const PRIVATE_KEY_BLOCK: &str = "PRIVATE_KEY_BLOCK";
 
@@ -102,7 +111,7 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
 /// A key, its separator: `--key `, `"key": `, `key=`, `export KEY=`.
 /// A key's parts are joined by single `-` (`db-password`), never a run of
 /// them, so `KEY-----` of a key block is not read as a key.
-const ASSIGNMENT: &str = r#"(?P<flag>--?)?(?:"(?P<k1>[A-Za-z_][\w.]*(?:-[\w.]+)*)"|'(?P<k2>[A-Za-z_][\w.]*(?:-[\w.]+)*)'|(?P<k3>[A-Za-z_][\w.]*(?:-[\w.]+)*))(?P<sep>[ \t]*[:=][ \t]*|[ \t]+)"#;
+const ASSIGNMENT: &str = r#"(?P<flag>--?)?(?:"(?P<k1>[A-Za-z_][\w.]*(?:-[\w.]+)*)"|'(?P<k2>[A-Za-z_][\w.]*(?:-[\w.]+)*)'|(?P<k3>[A-Za-z_][\w.]*(?:-[\w.]+)*))(?P<sep>[*`]{0,3}[ \t]*[:=][ \t]*|[ \t]+)"#;
 
 impl Engine {
     fn load(json: &'static str) -> Result<Self, String> {
@@ -154,8 +163,16 @@ pub fn secret_keys() -> impl Iterator<Item = &'static SecretKey> {
 /// Every secret in `text`: sorted, non-overlapping, none a placeholder.
 #[must_use]
 pub fn find(text: &str) -> Vec<Found> {
+    find_judged(text, Some)
+}
+
+/// Like [`find`], where `judge` says what of each assigned value, given by its
+/// range, is a secret. The search goes on after what it returns, so a secret
+/// inside a value it drops is still found.
+#[must_use]
+pub fn find_judged(text: &str, judge: impl Fn(Range<usize>) -> Option<Range<usize>>) -> Vec<Found> {
     let mut found = token_spans(text);
-    found.extend(assigned_spans(text));
+    found.extend(assigned_spans(text, judge));
     found.retain(|f| f.end > f.start && !text[f.start..f.end].starts_with("[redacted"));
     merge(found)
 }
@@ -167,16 +184,107 @@ fn token_spans(text: &str) -> Vec<Found> {
             let Some(m) = caps.name("s").or_else(|| caps.get(0)) else {
                 continue;
             };
-            if has_classes(m.as_str(), rule.require) {
-                out.push(Found {
-                    start: m.start(),
-                    end: m.end(),
-                    id: rule.id,
-                });
+            if !has_classes(m.as_str(), rule.require) {
+                continue;
             }
+            let mut ranges = Vec::new();
+            match rule.id {
+                GENERIC_KEY => ranges = keys_in(m.range(), m.as_str(), rule.require),
+                PRIVATE_KEY_BLOCK => ranges.push(m.start()..m.start() + key_block(m.as_str())),
+                _ => ranges.push(m.range()),
+            }
+            out.extend(ranges.into_iter().map(|range| Found {
+                start: range.start,
+                end: range.end,
+                id: rule.id,
+            }));
         }
     }
     out
+}
+
+/// What of `run`, which is at `at` and has the shape of a long key, is one: all
+/// of it, or, where it is a path of ordinary names, the names that are not.
+fn keys_in(at: Range<usize>, run: &str, require: &[String]) -> Vec<Range<usize>> {
+    let mut keys = Vec::new();
+    if !made_of_words(run) {
+        keys.push(at);
+        return keys;
+    }
+    let mut start = at.start;
+    for name in run.split('/') {
+        let is_key = name.len() >= GENERIC_KEY_BYTES && has_classes(name, require);
+        if is_key && !made_of_words(name) {
+            keys.push(start..start + name.len());
+        }
+        start += name.len() + 1;
+    }
+    keys
+}
+
+/// Whether `run` reads as names (`projects2026/HarborCranePlans`) and not as
+/// random characters: most letters are in words of four or more, and its pieces
+/// are three characters long on average. Of random keys of 32 characters about
+/// one in 3000 passes for names, and fewer of longer ones.
+fn made_of_words(run: &str) -> bool {
+    let (mut pieces, mut characters) = (0, 0);
+    let (mut letters, mut in_words) = (0, 0);
+    let mut rest = run;
+    while let Some(first) = rest.chars().next() {
+        let length_of = |class: fn(&u8) -> bool| rest.bytes().take_while(class).count();
+        let length = if first.is_ascii_digit() {
+            length_of(u8::is_ascii_digit)
+        } else {
+            let upper = length_of(u8::is_ascii_uppercase);
+            let lower = rest[upper..]
+                .bytes()
+                .take_while(u8::is_ascii_lowercase)
+                .count();
+            match (upper, lower) {
+                // The last capital of `HTTPServer` begins the next word.
+                (2.., 1..) => upper - 1,
+                _ => upper + lower,
+            }
+        };
+        let piece = &rest[..length];
+        rest = &rest[length.max(first.len_utf8())..];
+        if length == 0 {
+            continue;
+        }
+        pieces += 1;
+        characters += length;
+        if !first.is_ascii_digit() {
+            letters += length;
+            if length >= 4 && piece.ends_with(|c: char| c.is_ascii_lowercase()) {
+                in_words += length;
+            }
+        }
+    }
+    characters >= 3 * pieces && in_words * 100 >= letters * 65
+}
+
+/// How much of `text`, which begins with the first line of a private key, is
+/// the key. Without its last line it ends where the lines stop looking like
+/// one: a text that only mentions the first line is not a key to its end.
+fn key_block(text: &str) -> usize {
+    if text.contains("-----END ") {
+        return text.len();
+    }
+    let looks_like_a_key = |line: &str| {
+        let line = line.trim();
+        let base64 = |c: char| c.is_ascii_alphanumeric() || "+/=".contains(c);
+        let header = line.split_once(": ").map(|(name, _)| name);
+        line.is_empty()
+            || (line.len() >= 16 && line.chars().all(base64))
+            || header.is_some_and(|name| !name.contains(' '))
+    };
+    let mut lines = text.split_inclusive('\n');
+    let first = lines.next().unwrap_or(text);
+    let body: usize = lines
+        .take_while(|line| looks_like_a_key(line))
+        .map(str::len)
+        .sum();
+    text[..first.len() + body].trim_end().len()
 }
 
 fn has_classes(s: &str, require: &[String]) -> bool {
@@ -248,18 +356,19 @@ fn segments(name: &str) -> Vec<String> {
     out
 }
 
-fn assigned_spans(text: &str) -> Vec<Found> {
+fn assigned_spans(text: &str, judge: impl Fn(Range<usize>) -> Option<Range<usize>>) -> Vec<Found> {
     let mut out = Vec::new();
     let mut at = 0;
     // Bounded: every pass moves `at` forward past a match.
     while let Some(caps) = ENGINE.assignment.captures_at(text, at) {
         let whole = caps.get(0).map_or(text.len(), |m| m.end());
         at = whole.max(at + 1);
-        if let Some(span) = assigned_value(text, &caps, whole) {
-            at = at.max(span.1);
+        let value = assigned_value(text, &caps, whole);
+        if let Some(value) = value.and_then(|(start, end)| judge(start..end)) {
+            at = at.max(value.end);
             out.push(Found {
-                start: span.0,
-                end: span.1,
+                start: value.start,
+                end: value.end,
                 id: ASSIGNED_VALUE,
             });
         }
@@ -299,8 +408,8 @@ fn assigned_value(text: &str, caps: &Captures<'_>, value_at: usize) -> Option<(u
 /// `}` or `]`).
 fn value_span(text: &str, at: usize, colon: bool, json_key: bool) -> Option<(usize, usize)> {
     let rest = &text[at..];
-    if let Some(close) = quoted(rest) {
-        return Some((at + 1, at + close)).filter(|(s, e)| e > s);
+    if let Some((open, close)) = quoted(rest) {
+        return Some((at + open, at + close)).filter(|(s, e)| e > s);
     }
     if let Some(body) = rest.strip_prefix("$$") {
         let end = body.find("$$").map_or(text.len(), |i| at + 2 + i);
@@ -321,11 +430,18 @@ fn value_span(text: &str, at: usize, colon: bool, json_key: bool) -> Option<(usi
     Some((at, at + value.len()))
 }
 
-/// For a value starting with a quote: the byte index of its closing quote
-/// (`\"` and `''` escapes honoured), or the end of the text when it never
-/// closes (the rest is the secret).
-fn quoted(rest: &str) -> Option<usize> {
+/// For a value starting with a quote: where the text in the quotes begins and
+/// ends (`\"` and `''` escapes honoured, three quotes in a row are one). A
+/// quote that never closes ends with its line.
+fn quoted(rest: &str) -> Option<(usize, usize)> {
     let q = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let line_end = rest.find('\n').unwrap_or(rest.len());
+    for triple in [r#"""""#, "'''"] {
+        if let Some(body) = rest.strip_prefix(triple) {
+            let close = body.find(triple).map_or(line_end, |i| i + 3);
+            return Some((3, close.max(3)));
+        }
+    }
     let bytes = rest.as_bytes();
     let mut i = 1;
     // Bounded by the text length.
@@ -340,11 +456,11 @@ fn quoted(rest: &str) -> Option<usize> {
                 i += 2;
                 continue;
             }
-            return Some(i);
+            return Some((1, i));
         }
         i += 1;
     }
-    Some(rest.len())
+    Some((1, line_end.max(1)))
 }
 
 fn not_a_secret(value: &str) -> bool {
