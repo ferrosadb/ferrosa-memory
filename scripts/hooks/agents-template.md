@@ -41,9 +41,9 @@ in this environment.
    raw shell is fine — Forge's `test_summary` is for full-suite runs.
 4. For actual deployment/infra commands (`docker`, `fly`, `curl`, `ps`),
    use raw shell — Forge doesn't cover those.
-5. ferrosa-memory: search for prior context with `hybrid_search` before
+5. ferrosa-memory: search for prior context with `search` before
    starting a task that may have been discussed before. If results are
-   empty, ingest what you learn with `smart_ingest`.
+   empty, ingest what you learn with `ingest`.
 
 ### Why this matters
 

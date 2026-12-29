@@ -32,7 +32,7 @@
     "server_url": {
       "type": "string",
       "title": "Memory server URL for hooks",
-      "description": "The MCP URL the lifecycle hooks record turns to, such as http://127.0.0.1:18765/mcp. Leave empty to use fmem's default server (fmem get default). The MCP server itself runs locally; to use a server over HTTP, install ferrosa-memory-remote instead."
+      "description": "The MCP URL the lifecycle hooks record turns to, such as http://127.0.0.1:8765/mcp. Leave empty to use fmem's default server (fmem get default). The MCP server itself runs locally; to use a server over HTTP, install ferrosa-memory-remote instead."
     },
     "authorization": {
       "type": "string",
