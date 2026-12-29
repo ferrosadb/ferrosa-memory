@@ -306,4 +306,50 @@ mod tests {
             ["paralel_reads"]
         );
     }
+
+    /// Every config block of the guide loads. Only its WordNet path is made up.
+    #[test]
+    fn the_documented_configurations_start() {
+        let guide = include_str!("../../../docs/dream.md");
+        let blocks: Vec<_> = guide
+            .split("```toml\n")
+            .skip(1)
+            .map(|rest| rest.split("```").next().unwrap())
+            .collect();
+        for block in &blocks {
+            toml::from_str::<Config>(&format!("[ferrosa]\ncontact_points = [\"h:1\"]\n{block}"))
+                .unwrap_or_else(|e| panic!("{e}\n{block}"));
+        }
+        let words = tempfile::tempdir().unwrap();
+        for part in ["noun", "verb", "adj", "adv"] {
+            for kind in ["index", "data"] {
+                std::fs::write(words.path().join(format!("{kind}.{part}")), "").unwrap();
+            }
+        }
+        let block = blocks.iter().find(|b| b.contains("wordnet_dir")).unwrap();
+        let dir = words.path().to_str().unwrap();
+        let settings = load(&block.replace("/usr/share/wordnet", dir)).unwrap();
+        assert_eq!(
+            settings.search,
+            SearchOptions {
+                wordnet_dir: Some(dir.into()),
+                parallel_reads: true,
+                keep_snapshot: true,
+                scoped_text: true,
+                ..SearchOptions::default()
+            }
+        );
+    }
+
+    #[test]
+    fn every_option_is_known_by_name() {
+        let options = SearchOptions {
+            wordnet_dir: Some("w".into()),
+            ..SearchOptions::default()
+        };
+        let value = serde_json::to_value(options).unwrap();
+        for key in value.as_object().unwrap().keys() {
+            assert!(SearchOptions::is_key(key), "{key}");
+        }
+    }
 }

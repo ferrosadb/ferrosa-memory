@@ -230,6 +230,11 @@ of this is automatic — a background **dream cycle** runs on a periodic tick (d
 ~20 s when there is new data) and builds the structures below for free. See
 [`docs/recall-quality.md`](docs/recall-quality.md) for the full guide.
 
+An optional, deeper [Dream](docs/dream.md) links entities and dates across a session with
+the help of model servers you run. Before you upgrade to the first version that has it,
+read its [upgrade notes](docs/releases/dream-upgrade-notes.md): the database cannot go back
+to an older version.
+
 **Time-bounded foresight** — declare a fact that only holds for a window; search filters
 it out automatically once it expires (or before it starts):
 
@@ -511,7 +516,7 @@ model-servers/           Optional model servers that you build and run yourself
 ddl/                     CQL schema definitions
 examples/                Config file templates
 skills/                  Portable agent skills (copy into your agent skill directory)
-docs/                    Guides (folder-monitor.md, recall-quality.md), brand assets, operations
+docs/                    Guides (folder-monitor.md, recall-quality.md, dream.md), brand assets, operations
 scripts/                 install.sh (the curl installer), its test, the release tarball stager
 ```
 

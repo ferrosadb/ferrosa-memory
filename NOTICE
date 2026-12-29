@@ -20,5 +20,17 @@ and exposes its query interfaces over the Model Context Protocol (MCP).
   - Tokio (https://tokio.rs/) — async runtime, dual-licensed under MIT and
     Apache License 2.0.
 
+  - SQLite (https://sqlite.org/) — public domain, built in for temporary
+    files while Dream runs.
+
+The table of relationships in
+crates/ferrosa-memory-core/src/ontology_reasoning/relations.json names terms of
+Schema.org, the RELATIONSHIP vocabulary, Dublin Core, FOAF, the W3C PROV-O,
+Organization, Time and RDF vocabularies, and ConceptNet
+(https://conceptnet.io/). It holds identifiers only, no data of theirs.
+
+WordNet (https://wordnet.princeton.edu/) is not included. Memory can read a copy
+that you install.
+
 The full set of third-party Rust dependencies, with their licenses, is
 enumerated in THIRD_PARTY_LICENSES.md (generated via cargo-about).
