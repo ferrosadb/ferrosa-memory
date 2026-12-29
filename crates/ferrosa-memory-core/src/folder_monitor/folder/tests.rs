@@ -785,6 +785,12 @@ async fn vectors_of_a_long_log_do_not_hold_up_a_check() {
     assert!(task.task.step(&task.inbox, hour, false).await.unwrap());
     assert_eq!(vectors().await, 1, "went on after a change");
     assert_eq!(setup.folder().await.waiting_for_vectors, 1);
+    // It is time to look at files with several names.
+    task.task.linked.insert("a.md".into());
+    task.task.look_at_linked = now;
+    assert!(task.task.step(&task.inbox, hour, true).await.unwrap());
+    assert_eq!(vectors().await, 1, "went on past the look");
+    task.task.linked.clear();
     // Changes are being gathered until then.
     assert!(task.task.step(&task.inbox, hour, true).await.unwrap());
     assert!(vectors().await > 10);

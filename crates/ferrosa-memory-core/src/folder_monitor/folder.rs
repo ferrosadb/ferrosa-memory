@@ -267,11 +267,7 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
                 if !self.linked.is_empty() && self.look_at_linked <= Instant::now() {
                     self.look_at_linked().await?;
                 }
-                let mut end = at;
-                if !self.linked.is_empty() {
-                    end = end.min(self.look_at_linked);
-                }
-                if self.step(inbox, end, due.is_some()).await? {
+                if self.step(inbox, at, due.is_some()).await? {
                     continue;
                 }
                 let retry_vectors = self.vectors.retry_at();
@@ -307,9 +303,12 @@ impl<S: Storage + Send + Sync + 'static> FolderTask<S> {
     }
 
     /// Do one step of the work that is not part of a check, until `end` at the
-    /// latest. A change reported meanwhile ends it too, unless changes are being
-    /// `gathered` until then. Returns whether there was any work.
+    /// latest. The next look at files with several names ends it too, and a
+    /// change reported meanwhile, unless changes are being `gathered` until
+    /// then. Returns whether there was any work.
     async fn step(&mut self, inbox: &Inbox, end: Instant, gathered: bool) -> anyhow::Result<bool> {
+        let look = (!self.linked.is_empty()).then_some(self.look_at_linked);
+        let end = look.map_or(end, |look| end.min(look));
         let waiting = self.next_waiting().filter(|_| self.vectors.ready());
         match waiting {
             Some(path) if self.reading.is_empty() || self.read_log_last => {
