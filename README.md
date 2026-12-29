@@ -275,8 +275,8 @@ Nothing else is installed.
 Supported: macOS (Apple silicon and Intel) and Linux (x86_64 and aarch64; the
 binaries are static musl, so they run on glibc systems too). The tarballs are
 this repository's [release assets](https://github.com/ferrosadb/ferrosa-memory/releases),
-built and published by `.github/workflows/release.yml` when a version tag is
-pushed. Pin a version or move the install root with `FERROSA_MEMORY_VERSION`
+built and published by `.github/workflows/release.yml` from a commit on `main`
+that passed CI. Pin a version or move the install root with `FERROSA_MEMORY_VERSION`
 and `FERROSA_MEMORY_PREFIX`. Build from source instead? See
 [Build and run from source](#build-and-run-from-source) below.
 
