@@ -1,6 +1,9 @@
 [workspace]
 members = ["crates/ferrosa-memory-core", "crates/fmem-cli", "crates/ferrosa-memory-mcp", "crates/ferrosa-memory-batch", "crates/ferrosa-memory-eval"]
 resolver = "2"
+# Optional model servers that users run themselves. They are their own
+# workspace with their own lockfile, so building Memory never builds them.
+exclude = ["model-servers"]
 
 [workspace.package]
 version = "0.60.0"

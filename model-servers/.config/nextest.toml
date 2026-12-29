@@ -1,0 +1,12 @@
+# A test that needs something this repository does not hold lives in a module
+# named for it, and the default profile leaves it out. Without its requirement
+# such a test fails and names what is missing.
+#
+#   needs_model   model weights and a runtime library on this machine
+[profile.default]
+default-filter = "not test(needs_model)"
+
+[profile.needs_model]
+default-filter = "test(needs_model)"
+# One model in memory at a time.
+test-threads = 1
