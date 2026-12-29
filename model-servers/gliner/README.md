@@ -9,6 +9,19 @@ ONNX Runtime library that you install. It has been tested with version 1.32.
 or a Linux package puts it. Without a usable library the server says how to get
 one and exits with status 1 before it opens its port.
 
+## ONNX Runtime and telemetry
+
+Microsoft's official builds for macOS and Linux report to Microsoft since
+version 1.29, and that is on by default. The server sets
+`ORT_DISABLE_TELEMETRY=1` for itself before it loads the library, whatever your
+environment says. The library then creates no device id, no event and no
+connection. All releases from 1.29 to 1.32 read this setting before they do
+anything else, and older ones have no telemetry on these systems.
+
+With the official 1.32.0 build for macOS the server made no connection of its
+own and left no file in the home directory. A library that can report to
+Microsoft but does not know the setting is refused at the start.
+
 ## When a relation is returned
 
 `slot` numbers the instances of a relation. An instance is returned only when

@@ -12,10 +12,12 @@ name = "gliner_server"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-# Forks of the published crates at 0.5.x that build against tokenizers 1.0.
+# Forks of the published crates (gliner2-rs 0.9.6, gliner25-rs 0.5.6) that build
+# against tokenizers 1.0.
 # Without default features neither has a network stack: they cannot download.
 gliner2-rs = { git = "https://github.com/ferrosadb/gliner2-rs", rev = "4351ea72b3266dccdf76704e326e11ee91855ccb", default-features = false }
 gliner25-rs = { git = "https://github.com/ferrosadb/gliner25-rs", rev = "279c6e360117a36e6e2d822f372de4117b311a14", default-features = false }
+memchr = "2"
 model-http.workspace = true
 # Exact, because a release candidate can change its API in the next one.
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic", "std"] }
