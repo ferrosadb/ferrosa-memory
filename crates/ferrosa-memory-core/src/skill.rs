@@ -437,7 +437,7 @@ pub async fn ingest_skill(
                         prereq = %prereq_name,
                         error = %e,
                         "REQUIRES cycle check failed (graph unreachable); \
-                         skipping edge. Run ingest_skill again when graph is healthy."
+                         skipping edge. Run skill_ingest again when graph is healthy."
                     );
                     missing_prereqs.push(prereq_name.clone());
                     continue;

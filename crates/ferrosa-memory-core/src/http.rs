@@ -5705,7 +5705,7 @@ mod tests {
             response["result"]["messages"][0]["content"]["text"]
                 .as_str()
                 .unwrap()
-                .contains("hybrid_search")
+                .contains("`search`")
         );
     }
 

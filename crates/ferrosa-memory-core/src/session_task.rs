@@ -449,7 +449,7 @@ pub async fn observe<S: Storage>(
             Ok(SessionTaskObserveResult {
                 action: "refresh_current_before_writing".to_string(),
                 hints: vec![
-                    "call session_task_current before creating new tasks".to_string(),
+                    "call task_current before creating new tasks".to_string(),
                     "if the current task is not relevant, explicitly switch focus".to_string(),
                     "use temporal turn_chain/context windows from recovered task metadata when available".to_string(),
                 ],
@@ -668,8 +668,8 @@ fn normalize_tags(tags: Vec<String>) -> Vec<String> {
 
 fn recovery_hints(active_tasks: &[SessionTask]) -> Vec<String> {
     let mut hints = vec![
-        "authoritative current task state came from session_task_current".to_string(),
-        "call session_task_get for full task detail before writing after compaction".to_string(),
+        "authoritative current task state came from task_current".to_string(),
+        "call task_get for full task detail before writing after compaction".to_string(),
         "use temporal turn_chain/context windows from task-linked events when reconstructing prior turns".to_string(),
     ];
     if active_tasks.len() > 5 {
