@@ -4,24 +4,20 @@
 //! [`crate::folder_monitor`]): new passages, then the file row, then the
 //! deletes. Every step can be repeated.
 //!
-//! A log is read in parts of [`PART_BYTES`]. A part followed by more text is
-//! finished: it is not read again, so an append costs one part however long
-//! the log is. Its first bytes and those before the open part are compared with what was there
-//! ([`Sealed::seam`]); when they differ the log was replaced or cut short, and
-//! it is read from its start.
+//! A log is read in parts and steps: see [`super::logs`].
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::Read as _;
 use std::sync::Arc;
 
 use futures_util::future::try_join_all;
-use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::Partitions;
-use super::ledger::{FileRow, FileState, Ledger, Placed, Sealed, part_id, passage_row};
+use super::ledger::{FileRow, FileState, Ledger, Placed, part_id, passage_row};
+use super::logs::{LogReader, Part, STEP_PARTS, Unfinished};
+use super::secrets;
 use super::select::{Kind, MAX_DOCUMENT_BYTES};
 use super::suppress::Forgotten;
 use super::text::{self, Passage, READER_VERSION};
@@ -29,12 +25,6 @@ use super::walk::{Root, Signature};
 use crate::storage::Storage;
 use crate::types::TenantContext;
 
-/// How much of a log is one part. Tests that crash at every write use small
-/// parts to have few of them.
-pub const PART_BYTES: u64 = if cfg!(test) { 16 } else { 256 } * 1024;
-const SEAM_BYTES: u64 = 512;
-/// Finished parts between two writes of a log's own row while it is read.
-const CHECKPOINT_PARTS: u32 = 16;
 /// How often a file that changes while it is read is read again at once. The
 /// version read last is stored either way, and the change is seen later.
 const READ_ATTEMPTS: usize = 3;
@@ -50,6 +40,13 @@ pub enum Imported {
         row: Box<FileRow>,
         passages: u64,
         changed: bool,
+    },
+    /// A log of which one step is done.
+    Partly {
+        /// Its row, if that changed, and how many passages it has now.
+        row: Option<(Box<FileRow>, u64)>,
+        changed: bool,
+        rest: Box<Unfinished>,
     },
     /// It is not there any more, or is not a file fmem reads.
     Gone,
@@ -88,6 +85,8 @@ pub struct Wanted {
     pub known: Option<Uuid>,
     /// Read all of it, also the finished parts of a log.
     pub whole: bool,
+    /// Compare the finished parts of a log with the file.
+    pub compare: bool,
 }
 
 impl<S: Storage + Send + Sync + 'static> Importer<S> {
@@ -128,7 +127,10 @@ impl<S: Storage + Send + Sync + 'static> Importer<S> {
         };
         let id = before.as_ref().map_or_else(Uuid::new_v4, |row| row.id);
         if file.kind == Kind::Log {
-            return self.import_log(root, forgotten, file, id, before).await;
+            let seen = before.as_ref().map(|row| row.signature).unwrap_or_default();
+            let sealed = before.as_ref().and_then(|row| row.sealed.clone());
+            let log = Unfinished::new(file, seen, sealed);
+            return self.log_step(root, forgotten, log, id, before).await;
         }
         let (path, rules) = (file.path.clone(), forgotten.clone());
         let read = tokio::task::spawn_blocking(move || {
@@ -157,17 +159,15 @@ impl<S: Storage + Send + Sync + 'static> Importer<S> {
             sealed: None,
             part_of: None,
         };
-        let parts = before
-            .as_ref()
-            .and_then(|row| row.sealed.as_ref())
-            .map_or(0, |sealed| sealed.parts + 1);
+        let was_log = before.as_ref().and_then(|row| row.sealed.clone());
         let passages = read.passages.unwrap_or_default();
         let (row, changed) = self.store(row, before, passages, &forgotten).await?;
-        // It was a log before it was given another name.
-        self.remove_parts(id, 0..parts).await?;
+        if let Some(sealed) = &was_log {
+            self.remove_parts(id, 0, sealed.parts + 1).await?;
+        }
         Ok(Imported::Row {
             passages: row.passages.len() as u64,
-            changed: changed || parts > 0,
+            changed: changed || was_log.is_some(),
             row: Box::new(row),
         })
     }
@@ -235,115 +235,145 @@ impl<S: Storage + Send + Sync + 'static> Importer<S> {
             .await
     }
 
-    async fn import_log(
+    /// Do the next step on a log that [`Imported::Partly`] was returned for.
+    ///
+    /// # Errors
+    ///
+    /// The database failed. Importing the log again finishes it.
+    pub async fn go_on(
         &self,
         root: Arc<Root>,
         forgotten: Arc<Forgotten>,
-        file: Wanted,
+        log: Unfinished,
+    ) -> anyhow::Result<Imported> {
+        let before = match log.file.known {
+            Some(id) => self.ledger().get(id).await?,
+            None => None,
+        };
+        match before.as_ref().map(|row| row.id) {
+            Some(id) => self.log_step(root, forgotten, log, id, before).await,
+            None => Ok(Imported::Gone),
+        }
+    }
+
+    async fn log_step(
+        &self,
+        root: Arc<Root>,
+        forgotten: Arc<Forgotten>,
+        log: Unfinished,
         id: Uuid,
         before: Option<FileRow>,
     ) -> anyhow::Result<Imported> {
-        let known = before.as_ref().and_then(|row| row.sealed.clone());
-        let old_parts = known.as_ref().map_or(0, |sealed| sealed.parts + 1);
-        let resume = known.filter(|_| !file.whole).unwrap_or_default();
-        let path = file.path.clone();
-        let opened = tokio::task::spawn_blocking(move || LogReader::open(&root, &path, resume));
+        let file = Wanted {
+            known: Some(id),
+            ..log.file.clone()
+        };
+        let opened = tokio::task::spawn_blocking(move || {
+            let mut log = LogReader::open(&root, log)?;
+            let compared = log.compare().map_err(|e| unread(&e))?;
+            Ok((log, compared))
+        });
         let log = match opened.await? {
-            Ok(log) => log,
+            Ok((log, true)) => log,
+            Ok((log, false)) => {
+                return Ok(Imported::Partly {
+                    row: None,
+                    changed: false,
+                    rest: Box::new(log.rest(file)),
+                });
+            }
             Err(outcome) => return Ok(outcome),
         };
-        let mut row = FileRow {
-            id,
-            path: file.path,
-            state: FileState::Stored,
-            kind: Kind::Log,
-            signature: log.signature,
-            reader: READER_VERSION,
-            passages: Vec::new(),
-            stale: Vec::new(),
-            vectors: None,
-            redacted: 0,
-            sealed: None,
-            part_of: None,
-        };
-        let read = match self.read_parts(log, &mut row, &forgotten).await? {
+        let mut row = log_row(id, file.path.clone(), log.signature);
+        let (log, read) = self.read_parts(log, &mut row, &forgotten).await?;
+        let mut read = match read {
             Ok(read) => read,
             Err(problem) => return Ok(Imported::Unreadable(problem)),
         };
-        let mut changed = read.changed;
+        row.sealed = Some(log.sealed.clone());
+        read.changed |= self.commit_log(&mut row, before, read.ended).await?;
+        let (row, passages, changed) = (Box::new(row), read.passages, read.changed);
+        if !read.ended {
+            return Ok(Imported::Partly {
+                row: Some((row, passages)),
+                changed,
+                rest: Box::new(log.rest(file)),
+            });
+        }
         let parts = match row.state {
             FileState::NotText => 0,
-            _ => read.sealed.parts + 1,
+            _ => log.sealed.parts + 1,
         };
-        row.sealed = Some(read.sealed);
-        if before.as_ref() != Some(&row) {
-            self.ledger().put(&row).await?;
-        }
-        if let Some(before) = before.filter(|row| !row.passages.is_empty()) {
-            // It was a document before it was given another name.
-            let ids: Vec<Uuid> = before.passages.iter().map(|p| p.0).collect();
-            self.delete_passages(&ids).await?;
-            changed = true;
-        }
-        self.remove_parts(id, parts..old_parts).await?;
+        self.remove_parts(id, parts, parts).await?;
         Ok(Imported::Row {
-            passages: read.passages,
-            row: Box::new(row),
+            row,
+            passages,
             changed,
         })
     }
 
-    /// Store the parts of `log`, whose row is `row`, from where it stands to
-    /// its end. The inner error says why the log cannot be read now.
+    /// Store the row of a log in place of `before`. Unless it was read to its
+    /// end (`ended`) the row only makes the finished parts visible, and is the
+    /// place to go on from after a crash. Returns whether it was a document
+    /// before, whose passages are deleted.
+    async fn commit_log(
+        &self,
+        row: &mut FileRow,
+        before: Option<FileRow>,
+        ended: bool,
+    ) -> anyhow::Result<bool> {
+        if !ended {
+            // No file has this signature, so the log does not pass for read.
+            row.signature = Signature::default();
+        }
+        if before.as_ref() != Some(row) {
+            self.ledger().put(row).await?;
+        }
+        let Some(before) = before.filter(|row| !row.passages.is_empty()) else {
+            return Ok(false);
+        };
+        let ids: Vec<Uuid> = before.passages.iter().map(|p| p.0).collect();
+        self.delete_passages(&ids).await?;
+        Ok(true)
+    }
+
+    /// Store the next parts of `log`, whose row is `row`. The inner error says
+    /// why the log cannot be read now.
     async fn read_parts(
         &self,
         mut log: LogReader,
         row: &mut FileRow,
         forgotten: &Arc<Forgotten>,
-    ) -> anyhow::Result<Result<ReadLog, String>> {
-        loop {
+    ) -> anyhow::Result<(LogReader, Result<ReadLog, String>)> {
+        let mut read = ReadLog::default();
+        for _ in 0..STEP_PARTS {
             let (id, rules) = (row.id, forgotten.clone());
-            let read = tokio::task::spawn_blocking(move || log.next_part(id, &rules));
+            let next = tokio::task::spawn_blocking(move || {
+                let part = log.read_part(id, &rules);
+                (log, part)
+            });
             let part;
-            (log, part) = read.await?;
+            (log, part) = next.await?;
             let part = match part {
                 Ok(Some(part)) => part,
                 Ok(None) => {
                     row.state = FileState::NotText;
-                    return Ok(Ok(ReadLog {
-                        sealed: log.sealed,
-                        passages: 0,
-                        changed: true,
-                    }));
+                    (read.changed, read.ended) = (true, true);
+                    return Ok((log, Ok(read)));
                 }
-                Err(e) => return Ok(Err(e.to_string())),
+                Err(e) => return Ok((log, Err(e.to_string()))),
             };
             let (stored, changed) = self.store_part(row, &part, forgotten).await?;
             row.redacted = log.sealed.redacted + part.redacted;
+            read.changed |= changed;
+            read.passages = log.sealed.passages + stored;
             if !part.finished {
-                return Ok(Ok(ReadLog {
-                    passages: log.sealed.passages + stored,
-                    sealed: log.sealed,
-                    changed,
-                }));
+                read.ended = true;
+                break;
             }
-            log.finish(&part, stored);
-            if part.number.is_multiple_of(CHECKPOINT_PARTS) {
-                self.checkpoint(row, &log.sealed).await?;
-            }
+            log.finish(part, stored);
         }
-    }
-
-    /// Make the finished parts of a long log visible, and the place to go on
-    /// from after a crash. The signature is one no file has, so that the log
-    /// does not pass for read.
-    async fn checkpoint(&self, log: &FileRow, sealed: &Sealed) -> anyhow::Result<()> {
-        let row = FileRow {
-            signature: Signature::default(),
-            sealed: Some(sealed.clone()),
-            ..log.clone()
-        };
-        self.ledger().put(&row).await
+        Ok((log, Ok(read)))
     }
 
     async fn store_part(
@@ -368,13 +398,19 @@ impl<S: Storage + Send + Sync + 'static> Importer<S> {
         Ok((row.passages.len() as u64, changed))
     }
 
+    /// Delete the parts of the log `file` from number `first` to `end`, and
+    /// those that follow: reading a log again may have left more than its row
+    /// says.
     pub(super) async fn remove_parts(
         &self,
         file: Uuid,
-        numbers: std::ops::Range<u32>,
+        first: u32,
+        end: u32,
     ) -> anyhow::Result<()> {
-        for number in numbers {
-            self.remove_row(part_id(file, number)).await?;
+        for number in first.. {
+            if !self.remove_row(part_id(file, number)).await? && number >= end {
+                break;
+            }
         }
         Ok(())
     }
@@ -388,17 +424,19 @@ impl<S: Storage + Send + Sync + 'static> Importer<S> {
         let Some(mut row) = self.ledger().get(id).await? else {
             return Ok(());
         };
-        if let Some(parts) = row.sealed.as_ref().map(|sealed| sealed.parts + 1) {
+        if let Some(end) = row.sealed.as_ref().map(|sealed| sealed.parts + 1) {
             row.state = FileState::Removing;
             self.ledger().put(&row).await?;
-            self.remove_parts(id, 0..parts).await?;
+            self.remove_parts(id, 0, end).await?;
         }
-        self.remove_row(id).await
+        self.remove_row(id).await?;
+        Ok(())
     }
 
-    async fn remove_row(&self, id: Uuid) -> anyhow::Result<()> {
+    /// Delete a row and its passages. Returns whether it was there.
+    async fn remove_row(&self, id: Uuid) -> anyhow::Result<bool> {
         let Some(mut row) = self.ledger().get(id).await? else {
-            return Ok(());
+            return Ok(false);
         };
         row.stale.extend(row.passages.drain(..).map(|p| p.0));
         if !row.stale.is_empty() {
@@ -408,7 +446,8 @@ impl<S: Storage + Send + Sync + 'static> Importer<S> {
             self.ledger().put(&row).await?;
             self.delete_passages(&row.stale).await?;
         }
-        self.ledger().delete(id).await
+        self.ledger().delete(id).await?;
+        Ok(true)
     }
 
     /// Record that the file `id` is now at `path`. Its text stays as it is.
@@ -428,11 +467,32 @@ impl<S: Storage + Send + Sync + 'static> Importer<S> {
     }
 }
 
-/// How reading a log to its end went.
+/// The row of a log of which nothing is stored yet.
+fn log_row(id: Uuid, path: String, signature: Signature) -> FileRow {
+    FileRow {
+        id,
+        path,
+        state: FileState::Stored,
+        kind: Kind::Log,
+        signature,
+        reader: READER_VERSION,
+        passages: Vec::new(),
+        stale: Vec::new(),
+        vectors: None,
+        redacted: 0,
+        sealed: None,
+        part_of: None,
+    }
+}
+
+/// What one step on a log led to.
+#[derive(Default)]
 struct ReadLog {
-    sealed: Sealed,
+    /// Passages in the log up to where the step ended.
     passages: u64,
     changed: bool,
+    /// It was read to its end.
+    ended: bool,
 }
 
 /// A document's bytes.
@@ -456,7 +516,7 @@ impl Document {
             redacted: 0,
         };
         if let Some(text) = text::decode(&self.bytes) {
-            let (text, redacted) = text::redact(&text, kind);
+            let (text, redacted) = secrets::redact(&text, kind);
             cut.redacted = redacted;
             cut.passages = Some(text::cut(&text, kind, file, 1, &forgotten.units));
         }
@@ -464,7 +524,7 @@ impl Document {
     }
 }
 
-fn unread(error: &std::io::Error) -> Imported {
+pub(super) fn unread(error: &std::io::Error) -> Imported {
     match error.raw_os_error() {
         Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EISDIR) => Imported::Gone,
         _ if error.kind() == std::io::ErrorKind::NotFound => Imported::Gone,
@@ -494,106 +554,4 @@ fn read_document(root: &Root, path: &str) -> Result<Document, Imported> {
             return Ok(Document { signature, bytes });
         }
     }
-}
-
-struct LogReader {
-    file: File,
-    signature: Signature,
-    sealed: Sealed,
-}
-
-struct Part {
-    number: u32,
-    bytes: u64,
-    lines: u32,
-    passages: Vec<Passage>,
-    redacted: u32,
-    seam: String,
-    /// More text follows, so this part will not change any more.
-    finished: bool,
-}
-
-impl LogReader {
-    /// Open the log to go on after `sealed`, or at its start when the bytes
-    /// there are not the ones that were read.
-    fn open(root: &Root, path: &str, sealed: Sealed) -> Result<Self, Imported> {
-        let (mut file, signature) = root.open_file(path).map_err(|e| unread(&e))?;
-        let same = sealed.bytes <= signature.size
-            && seam(&mut file, sealed.bytes).map_err(|e| unread(&e))? == sealed.seam;
-        Ok(Self {
-            file,
-            signature,
-            sealed: if same { sealed } else { Sealed::default() },
-        })
-    }
-
-    /// Read and cut the part after the finished ones; `None` when the log does
-    /// not hold text.
-    fn next_part(
-        mut self,
-        file: Uuid,
-        forgotten: &Forgotten,
-    ) -> (Self, std::io::Result<Option<Part>>) {
-        let part = self.read_part(file, forgotten);
-        (self, part)
-    }
-
-    fn read_part(&mut self, file: Uuid, forgotten: &Forgotten) -> std::io::Result<Option<Part>> {
-        self.file.seek(SeekFrom::Start(self.sealed.bytes))?;
-        let mut bytes = Vec::new();
-        (&self.file).take(PART_BYTES + 1).read_to_end(&mut bytes)?;
-        let finished = bytes.len() as u64 > PART_BYTES;
-        if finished {
-            let window = &bytes[..bytes.len() - 1];
-            let end = window.iter().rposition(|b| *b == b'\n');
-            // Without a line end the cut is as good anywhere.
-            let end = end.map_or(window.len(), |at| at + 1);
-            bytes.truncate(end);
-        }
-        let sample = &bytes[..bytes.len().min(8192)];
-        if self.sealed.parts == 0 && sample.contains(&0) {
-            return Ok(None);
-        }
-        // Logs do hold a torn character or a hole now and then; that must not
-        // hide the rest.
-        let text = String::from_utf8_lossy(&bytes)
-            .replace('\0', "")
-            .replace("\r\n", "\n");
-        let (text, redacted) = text::redact(&text, Kind::Log);
-        let id = part_id(file, self.sealed.parts);
-        let first_line = self.sealed.lines + 1;
-        let end = self.sealed.bytes + bytes.len() as u64;
-        Ok(Some(Part {
-            number: self.sealed.parts,
-            bytes: bytes.len() as u64,
-            lines: u32::try_from(bytes.iter().filter(|b| **b == b'\n').count()).unwrap_or(u32::MAX),
-            passages: text::cut(&text, Kind::Log, id, first_line, &forgotten.units),
-            redacted,
-            seam: seam(&mut self.file, end)?,
-            finished,
-        }))
-    }
-
-    fn finish(&mut self, part: &Part, passages: u64) {
-        self.sealed.parts += 1;
-        self.sealed.bytes += part.bytes;
-        self.sealed.lines = self.sealed.lines.saturating_add(part.lines);
-        self.sealed.passages += passages;
-        self.sealed.redacted += part.redacted;
-        self.sealed.seam.clone_from(&part.seam);
-    }
-}
-
-/// Hash of the first bytes and of those before `end`; empty at the start of the
-/// file.
-fn seam(file: &mut File, end: u64) -> std::io::Result<String> {
-    if end == 0 {
-        return Ok(String::new());
-    }
-    let mut bytes = Vec::new();
-    for start in [0, end.saturating_sub(SEAM_BYTES)] {
-        file.seek(SeekFrom::Start(start))?;
-        file.take(SEAM_BYTES.min(end)).read_to_end(&mut bytes)?;
-    }
-    Ok(hex::encode(Sha256::digest(&bytes)))
 }

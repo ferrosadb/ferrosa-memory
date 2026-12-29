@@ -10,9 +10,11 @@
 //!   command line writes them; no tool a client can call takes a path.
 //! - [`walk`]: lists a folder without leaving it, and says why it skips what it
 //!   skips ([`select`]).
-//! - [`text`]: one file's text, with secrets removed, cut into passages.
+//! - [`text`]: one file's text, cut into passages, after [`secrets`] removed
+//!   what must not be stored.
 //! - [`ledger`]: what is stored for each file.
 //! - [`import`]: brings the stored passages of one file in line with the file.
+//! - [`logs`]: reads a log in parts, so that it can be larger than memory.
 //! - [`folder`]: one folder's task: check and watch.
 //! - [`vectors`]: gives stored passages their vectors.
 //! - [`worker`]: the one process per configuration that runs those tasks.
@@ -41,7 +43,9 @@ pub mod folder;
 pub mod grants;
 pub mod import;
 pub mod ledger;
+pub mod logs;
 pub mod lookup;
+pub mod secrets;
 pub mod select;
 pub mod suppress;
 pub mod text;

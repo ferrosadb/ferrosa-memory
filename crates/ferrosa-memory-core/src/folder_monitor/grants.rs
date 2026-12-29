@@ -280,7 +280,7 @@ fn read_grant(path: &Path) -> anyhow::Result<Grant> {
 }
 
 /// System directories no one keeps notes in.
-const SYSTEM: [&str; 7] = [
+const SYSTEM: [&str; 11] = [
     "/dev",
     "/proc",
     "/sys",
@@ -288,10 +288,50 @@ const SYSTEM: [&str; 7] = [
     "/private/etc",
     "/boot",
     "/System",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+];
+
+/// Directories that belong to the system as a whole, while a folder in them can
+/// be a person's own: `/usr/local/src`, `/var/log/app`, `/Volumes/Archive`.
+const SHARED: [&str; 17] = [
+    "/usr",
+    "/usr/bin",
+    "/usr/lib",
+    "/usr/local",
+    "/usr/share",
+    "/var",
+    "/private",
+    "/private/var",
+    "/opt",
+    "/run",
+    "/srv",
+    "/mnt",
+    "/media",
+    "/Volumes",
+    "/Library",
+    "/Applications",
+    "/nix",
 ];
 
 /// Directories in a home that hold credentials.
-const CREDENTIALS: [&str; 5] = [".ssh", ".gnupg", ".aws", ".kube", ".docker"];
+const CREDENTIALS: [&str; 10] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".config/gcloud",
+    ".config/gh",
+    "Library/Keychains",
+];
+
+/// Directories in a home that hold some of those among other things.
+const SETTINGS: [&str; 2] = [".config", "Library"];
 
 /// The folder at `path` with links resolved, if it may be monitored.
 ///
@@ -322,6 +362,7 @@ pub fn check_root(
         .count()
         == 0
         || SYSTEM.iter().any(|dir| root.starts_with(dir))
+        || SHARED.iter().any(|dir| root == Path::new(dir))
     {
         return Err(format!("{shown} is a system folder"));
     }
@@ -336,6 +377,12 @@ pub fn check_root(
             .any(|dir| root.starts_with(home.join(dir)))
         {
             return Err(format!("{shown} holds credentials"));
+        }
+        if SETTINGS.iter().any(|dir| root == home.join(dir)) {
+            return Err(format!(
+                "{shown} holds the settings of all programs, with their credentials; name the \
+                 folders in it you want instead"
+            ));
         }
     }
     for dir in private {
@@ -453,17 +500,29 @@ mod tests {
     fn folders_that_must_not_be_read_are_refused() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path().canonicalize().unwrap();
-        for dir in ["notes/sub", ".ssh", "ferrosa/config"] {
+        for dir in [
+            "notes/sub",
+            ".ssh",
+            "ferrosa/config",
+            ".config/gh",
+            ".config/nvim",
+        ] {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
         std::fs::write(home.join("file"), "x").unwrap();
         let private = [home.join("ferrosa/config")];
         let check = |path: &Path| check_root(path, Some(&home), &private);
 
-        assert_eq!(check(&home.join("notes")).unwrap(), home.join("notes"));
+        for allowed in ["notes", ".config/nvim"] {
+            assert_eq!(check(&home.join(allowed)).unwrap(), home.join(allowed));
+        }
         for refused in [
             Path::new("/"),
             Path::new("/etc"),
+            Path::new("/usr"),
+            Path::new("/var"),
+            &home.join(".config"),
+            &home.join(".config/gh"),
             &home,
             home.parent().unwrap(),
             &home.join(".ssh"),

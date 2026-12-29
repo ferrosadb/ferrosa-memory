@@ -7,8 +7,11 @@
 //!
 //! Correctness: whatever the listing did not see is either named in
 //! [`Found::Unread`] or is not there. A caller deletes what is stored for
-//! files not seen, so a folder that could not be read must be named.
+//! files not seen, so a folder that could not be read must be named. Every path
+//! is reported as the folder itself spells it: where a volume takes `a.md` for
+//! `A.md`, a changed name would otherwise look like two files.
 
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read as _;
@@ -56,6 +59,11 @@ fn nanoseconds(seconds: i64, rest: impl TryInto<i64>) -> i64 {
         .wrapping_add(rest.try_into().unwrap_or(0))
 }
 
+/// The number of names of a file, whose type differs between systems too.
+fn names(count: impl Into<u64>) -> u64 {
+    count.into()
+}
+
 /// Something the listing came across. Paths are relative to the folder, with
 /// `/` between names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +72,8 @@ pub enum Found {
         path: String,
         signature: Signature,
         kind: Kind,
+        /// It has more than one name.
+        linked: bool,
     },
     /// A file, or a folder with everything in it, that is not read.
     Skipped {
@@ -159,7 +169,7 @@ impl Root {
             .and_then(|dir| rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW));
         match stat {
             Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
-                Ok(Some((Signature::of(&stat), u64::from(stat.st_nlink))))
+                Ok(Some((Signature::of(&stat), names(stat.st_nlink))))
             }
             Ok(_) | Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(None),
             Err(e) => Err(e.into()),
@@ -307,6 +317,57 @@ impl UnknownRules {
     }
 }
 
+/// How the names in the places to list are really spelled.
+struct Spelling<'a> {
+    places: &'a BTreeSet<String>,
+    /// For each folder looked into, by its path as given: the names wanted in
+    /// it, and as what they are there. Each folder is read once.
+    folders: HashMap<String, HashMap<String, String>>,
+}
+
+impl Spelling<'_> {
+    /// The real name of the entry `name` of the folder `dir`, whose path was
+    /// given as `path`; `None` when it is gone.
+    fn of(&mut self, dir: &OwnedFd, path: &str, name: &str) -> rustix::io::Result<Option<String>> {
+        if !self.folders.contains_key(path) {
+            let names = self.read(dir, path)?;
+            self.folders.insert(path.to_owned(), names);
+        }
+        Ok(self.folders[path].get(name).cloned())
+    }
+
+    fn read(&self, dir: &OwnedFd, path: &str) -> rustix::io::Result<HashMap<String, String>> {
+        let below = join(path, "");
+        let wanted: BTreeSet<&str> = self
+            .places
+            .range(below.clone()..)
+            .map_while(|place| place.strip_prefix(below.as_str()))
+            .filter_map(|rest| rest.split('/').next())
+            .collect();
+        let mut found = HashMap::new();
+        let mut inodes = HashMap::new();
+        for name in &wanted {
+            if let Ok(stat) = rustix::fs::statat(dir, *name, AtFlags::SYMLINK_NOFOLLOW) {
+                inodes.insert(stat.st_ino, *name);
+            }
+        }
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let Ok(real) = std::str::from_utf8(entry.file_name().to_bytes()) else {
+                continue;
+            };
+            if wanted.contains(real) {
+                found.insert(real.to_owned(), real.to_owned());
+            } else if let Some(given) = inodes.get(&entry.ino()) {
+                // Kept only if no entry has the name as given.
+                let real = real.to_owned();
+                found.entry((*given).to_owned()).or_insert(real);
+            }
+        }
+        Ok(found)
+    }
+}
+
 /// A folder still to be listed.
 struct Pending {
     path: String,
@@ -324,34 +385,54 @@ pub struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// List everything at and below `start` (`""` is the whole folder), which
-    /// may also be one file, or be gone. Stops early when `out` breaks.
-    pub fn run(&mut self, start: &str, out: &mut dyn FnMut(Found) -> ControlFlow<()>) {
-        let mut pending = match self.approach(start, out) {
-            Some(first) => vec![first],
-            None => return,
+    /// List everything at and below each of `places` (`""` is the whole
+    /// folder), which may also be files, or be gone. Stops early when `out`
+    /// breaks.
+    pub fn run(
+        &mut self,
+        places: &BTreeSet<String>,
+        out: &mut dyn FnMut(Found) -> ControlFlow<()>,
+    ) {
+        let mut spelling = Spelling {
+            places,
+            folders: HashMap::new(),
         };
+        for place in places {
+            if let Some(first) = self.approach(place, &mut spelling, out)
+                && self.descend(first, out).is_break()
+            {
+                return;
+            }
+        }
+    }
+
+    fn descend(
+        &mut self,
+        first: Pending,
+        out: &mut dyn FnMut(Found) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let mut pending = vec![first];
         while let Some(next) = pending.pop() {
             let path = next.path.clone();
             match self.list(next, &mut pending, out) {
                 Ok(ControlFlow::Continue(())) => {}
-                Ok(ControlFlow::Break(())) => return,
+                Ok(ControlFlow::Break(())) => return ControlFlow::Break(()),
                 // Gone since it was found: its files are gone too.
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) if !path.is_empty() => {}
                 Err(error) => {
                     tracing::debug!(%path, %error, "a folder could not be listed");
-                    if out(Found::Unread { path }).is_break() {
-                        return;
-                    }
+                    out(Found::Unread { path })?;
                 }
             }
         }
+        ControlFlow::Continue(())
     }
 
     /// Apply the rules above `start` to it, and report it if it is a file.
     fn approach(
         &mut self,
         start: &str,
+        spelling: &mut Spelling<'_>,
         out: &mut dyn FnMut(Found) -> ControlFlow<()>,
     ) -> Option<Pending> {
         let mut at = Pending {
@@ -359,12 +440,15 @@ impl Walk<'_> {
             depth: 0,
             rules: None,
         };
+        let mut given = String::new();
         for name in start.split('/').filter(|name| !name.is_empty()) {
             let found = self.root.open_dir(&at.path).and_then(|dir| {
                 let stat = rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-                Ok((dir, stat))
+                let real = spelling.of(&dir, &given, name)?.ok_or(Errno::NOENT)?;
+                Ok((dir, stat, real))
             });
-            let (dir, stat) = match found {
+            given = join(&given, name);
+            let (dir, stat, real) = match found {
                 Ok(found) => found,
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return None,
                 Err(_) => {
@@ -380,7 +464,7 @@ impl Walk<'_> {
                     return None;
                 }
             }
-            match self.entry(&dir, &at, name, &stat) {
+            match self.entry(&dir, &at, &real, &stat) {
                 Entry::Folder(next) => at = next,
                 Entry::Reported(found) => {
                     let _: ControlFlow<()> = out(found);
@@ -474,6 +558,7 @@ impl Walk<'_> {
                         path,
                         signature,
                         kind,
+                        linked: names(stat.st_nlink) > 1,
                     }),
                 }
             }
@@ -520,6 +605,10 @@ mod tests {
 
         /// The files read, and the reasons of the rest.
         fn list(&self, start: &str) -> (Vec<String>, BTreeMap<String, Skip>) {
+            self.list_all(&[start])
+        }
+
+        fn list_all(&self, places: &[&str]) -> (Vec<String>, BTreeMap<String, Skip>) {
             let root = Root::open(self.0.path()).unwrap();
             let selection = Selection::new(&[]).unwrap();
             let (mut files, mut skipped) = (Vec::new(), BTreeMap::new());
@@ -528,7 +617,8 @@ mod tests {
                 selection: &selection,
                 entering: &mut |_| {},
             };
-            walk.run(start, &mut |found| {
+            let places = places.iter().map(|place| (*place).to_owned()).collect();
+            walk.run(&places, &mut |found| {
                 match found {
                     Found::File { path, .. } => files.push(path),
                     Found::Skipped { path, reason, .. } => {
@@ -629,6 +719,26 @@ mod tests {
         assert_eq!(tree.list("out/a.md").0, Vec::<String>::new());
         assert_eq!(tree.list("gone/x.md"), Default::default());
         assert_eq!(tree.list(".git/HEAD"), Default::default());
+    }
+
+    /// On a volume that ignores case every spelling opens the file. Elsewhere
+    /// the other spellings are gone, which is the same answer.
+    #[test]
+    fn a_file_is_reported_as_the_folder_spells_it() {
+        let tree = Tree::new(&[("Docs/Guide.md", ""), ("Docs/other.md", ""), ("b.md", "")]);
+        let ignores_case = tree.0.path().join("DOCS").exists();
+        let real = |place: &str| {
+            let all = tree.list(place).0;
+            assert!(ignores_case || all.is_empty(), "{place}: {all:?}");
+            all
+        };
+        for place in ["docs/guide.md", "Docs/guide.md", "docs/Guide.md"] {
+            assert!(real(place).iter().all(|path| path == "Docs/Guide.md"));
+        }
+        assert!(real("docs").iter().all(|path| path.starts_with("Docs/")));
+        assert!(real("B.md").iter().all(|path| path == "b.md"));
+        let (files, _) = tree.list_all(&["Docs/Guide.md", "Docs/gone.md", "b.md"]);
+        assert_eq!(files, ["Docs/Guide.md", "b.md"]);
     }
 
     #[test]

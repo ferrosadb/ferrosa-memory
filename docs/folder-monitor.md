@@ -28,7 +28,8 @@ question, for scripts. `list --json` prints JSON. A folder that is itself called
 
 A pattern without `/` matches file names anywhere in the folder. One with `/`
 matches the path from the folder, so `docs/**/*.md` is everything below `docs`.
-`--files` replaces the patterns given before.
+`--files` replaces the patterns given before. To read everything again, add the
+folder once more with `--files '*'`; without `--files` the patterns stay.
 
 Agents can list folders with the `folders` tool. They cannot add one: only
 someone who can run commands on the computer can.
@@ -38,7 +39,8 @@ someone who can run commands on the computer can.
 Everything that is UTF-8 text: Markdown, plain text, source code, configuration,
 JSON, logs. Files up to 2 MiB are read as a whole. Logs (`.log`, `.log.1`,
 `.jsonl`, `.ndjson`) have no size limit and are read in parts, so a line added to
-a large log does not read the log again.
+a large log does not read the log again. Other files do not wait for a large log:
+it is read in turns with them, and the list says "being read" until it is in.
 
 These are skipped, and `fmem monitor list` counts them by reason:
 
@@ -49,22 +51,46 @@ These are skipped, and `fmem monitor list` counts them by reason:
 - installed packages and build output, such as `node_modules`, or `target` beside a
   `Cargo.toml`
 - lock files and other generated files
+- copies that editors leave: `*~`, `#*#`, `*.bak`, `*.orig`, `*.swp`, `*.swo`
 - formats that are not text: PDF, Office documents, images, audio, archives
 - files with names that usually hold secrets, such as `.env`, `*.pem`, `id_rsa` and
   `credentials.json`
-- links, other volumes inside the folder, and cloud files that are not downloaded
+- symbolic links, other volumes inside the folder, and cloud files that are not
+  downloaded
 
-Your home folder as a whole, system folders, `~/.ssh` and folders like it, and
-memory's own folder are refused. Up to 16 folders can be added, and they may not
-overlap.
+A hard link is not a link in this sense but a second name of the same file. If the
+folder holds one, the file is read, wherever its other name is.
+
+An ignore file applies to the folder it is in and to everything below. One *above*
+the monitored folder does not apply: if you monitor `project/docs`, copy the rules
+you need from `project/.gitignore` to `project/docs/.fmemignore`.
+
+These folders are refused: your home folder as a whole, `~/.config` and `~/Library`
+as a whole, folders that hold credentials (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`,
+`~/.config/gh` and others like them), system folders (`/etc`, `/bin`, `/System` and
+others) with everything in them, shared ones (`/`, `/usr`, `/var`, `/opt`,
+`/Library`, `/Applications`, `/Volumes`) as a whole, and memory's own folder. Up to
+16 folders can be added, and they may not overlap.
 
 ### Secrets
 
-Passwords, keys and tokens in the files that are read are replaced with
-`[redacted]` before anything is stored or sent. They are recognized by their shape,
-such as a cloud key, or by the name they are assigned to, such as `password:`. **A
-secret that has neither is not recognized.** Leave out files that hold such
-secrets with `.fmemignore`, or do not add the folder.
+Passwords, keys and tokens that are recognized are replaced with `[redacted]` before
+anything is stored or sent. Not all of them can be. **If a folder holds passwords in
+a form that is not recognized, leave the files out with `.fmemignore`, or do not add
+the folder.**
+
+| Recognized | Not recognized |
+|---|---|
+| Keys of a known form: cloud keys, access tokens, private keys, passwords in addresses (`postgres://user:...@host`), long random strings | |
+| In notes: a value after its name on the same line. `WiFi password: hunter2`, `**Password:** hunter2`, `api token = ...`, `--password ...` | A password on a line of its own, in a table column, or in a sentence without `:` or `=` ("the password is hunter2") |
+| In configuration and logs: every value of a name such as `password`, `secret`, `token`, `api_key` | A value whose name does not say what it is (`pin: 4711`, `code: 4711`) |
+| In source code: text in quotes, and `PASSWORD=...` as a shell reads it | |
+
+In notes and code comments, what follows such a name is kept when it plainly is no
+password: a sentence ("Password: must have at least 12 characters"), a placeholder
+(`<your password>`, `$PASSWORD`) or code. If the value is followed by an
+explanation, only the value goes. `fmem monitor list` says how many secrets were
+removed from each folder.
 
 ## Where the text goes
 
@@ -85,6 +111,7 @@ database is shared, everyone who uses your tenant can find the text.
 | A file is deleted | Its passages are deleted. If it comes back, it is read again |
 | A file cannot be read for now | What is stored is kept |
 | The folder is gone, or its disk is not mounted | Everything is kept, and the list says the folder is unavailable |
+| A check fails, for example because the database does not answer | Everything is kept, the list says so with the reason, and it is tried again |
 
 Changes are picked up within a few seconds, and everything is checked once an hour
 in case the system did not report one. Where the system reports no changes, as on
@@ -92,11 +119,21 @@ some network drives, everything is checked every five minutes instead; the list
 says so. On Linux the number of folders the system can watch is limited
 (`fs.inotify.max_user_watches`); past the limit the same applies.
 
+Two changes take longer to notice:
+
+- An edit in the middle of a log that is longer than 16 MiB, if the log also grew
+  since it was last checked. The hourly check finds it. Edits in shorter logs, and
+  those that leave the length as it was, are found at once.
+- A change of a file that has or had a second name (a hard link). The system
+  reports it for one of the names at most, so such files are looked at every ten
+  seconds, or less often if there are very many.
+
 New text is found by its words at once, and by its meaning once its vectors are
 stored. Search by meaning is approximate and can miss a passage that shares no word
-with the question, most of all in a folder that also holds large logs. The first import of a large folder can keep the embedding server busy for a
-while. If the embedding server does not answer, text is still found by its words,
-the list names the problem, and vectors follow when it answers.
+with the question, most of all in a folder that also holds large logs. The first
+import of a large folder can keep the embedding server busy for a while. If the
+embedding server does not answer, text is still found by its words, the list names
+the problem, and vectors follow when it answers.
 
 ### A memory server has to run
 
@@ -132,9 +169,11 @@ folders out.
 ## Forget a passage
 
 Ask your agent to forget it. `forget` proposes passages of folders together with
-other memories, and forgets those you confirm. The file is not changed. The text
-stays out of memory from then on: after an edit elsewhere in the file, a restart, a
-rename, a copy of the file in the same folder, or removing and adding the folder.
+other memories, and forgets those you confirm. The file is not changed. The passage
+is gone at once. If the same text is in other files of the folder, it leaves those
+within a few seconds, when the folder's next check has read them. From then on it
+stays out of memory: after an edit elsewhere in the file, a restart, a rename, a
+copy of the file in the same folder, or removing and adding the folder.
 
 `restore` brings a passage back, by reading it from its file. A passage that was
 forgotten permanently (`mode: "hard"`) cannot be restored. Changing the text itself
@@ -170,8 +209,12 @@ Desktop, Documents, Downloads and iCloud Drive. Allow the program that starts th
 memory server (your terminal, editor or agent) under System Settings, Privacy &
 Security, Files and Folders.
 
-**A file is not found.** Look for its reason in `fmem monitor list`. If it is not
-listed there, a rule in a `.gitignore` above it may apply.
+**A file is not found.** Look for its reason in `fmem monitor list`, which counts
+what is skipped by reason and names a few. If a rule in an ignore file is the
+reason, `git check-ignore -v <file>` says which one, for `.gitignore` files.
+
+**A folder is "FAILING".** The reason is in the list below it. It is tried again
+within five minutes at the latest, and what is stored is still found.
 
 **The folder "is not the folder that was added".** Another folder has taken its
 place, usually an empty mount point. Mount the disk. If the new content is what you

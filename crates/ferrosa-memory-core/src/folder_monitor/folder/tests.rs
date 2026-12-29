@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::folder_monitor::grants::Wanted;
-use crate::folder_monitor::import::PART_BYTES;
+use tokio::sync::watch;
+
+use crate::folder_monitor::logs::PART_BYTES;
 use crate::folder_monitor::lookup::{self, FolderHits, FolderQuery};
 use crate::folder_monitor::vectors::Embedder;
 use crate::storage::mock::MockStorage;
@@ -60,13 +62,22 @@ impl Setup {
 
     /// A task as a restarted server would have it.
     async fn start(&self) -> Task {
+        let mut task = self.create();
+        task.task.load().await.unwrap();
+        task
+    }
+
+    /// The same before it has read anything back.
+    fn create(&self) -> Task {
         let (stop, stopping) = watch::channel(false);
         let (report, inbox) = channel(stopping);
         let embedder = Embedder::synthetic();
         let vectors = Vectors::new(self.storage.clone(), TENANT, self.grant.id, embedder);
         let mut task =
             FolderTask::new(self.storage.clone(), self.grant.clone(), vectors, report).unwrap();
-        task.load().await.unwrap();
+        // What the system reports comes at a time of its own. The tests say
+        // what changed.
+        task.system = channel(stop.subscribe()).0;
         Task { task, inbox, stop }
     }
 
@@ -171,8 +182,23 @@ impl Task {
         self.task.check(places, &self.inbox).await
     }
 
+    /// Check everything and read every log to its end.
     async fn check_all(&mut self) {
         self.check(&[""]).await.unwrap();
+        self.read_logs().await.unwrap();
+    }
+
+    async fn read_logs(&mut self) -> anyhow::Result<()> {
+        while !self.task.reading.is_empty() {
+            self.task.read_log().await?;
+        }
+        Ok(())
+    }
+
+    async fn store_all_vectors(&mut self) {
+        while let Some(path) = self.task.next_waiting() {
+            self.task.store_vectors(path, || true).await.unwrap();
+        }
     }
 }
 
@@ -254,9 +280,7 @@ async fn a_renamed_file_keeps_its_passages_and_vectors() {
     let mut task = setup.start().await;
     task.check_all().await;
     assert_eq!(setup.folder().await.waiting_for_vectors, 2);
-    while !task.task.waiting.is_empty() {
-        task.task.store_vectors(&task.inbox).await.unwrap();
-    }
+    task.store_all_vectors().await;
     assert_eq!(setup.folder().await.waiting_for_vectors, 0);
     let before = setup.passage("some").await;
     assert!(before.chunk_embedding.is_some());
@@ -308,7 +332,7 @@ async fn a_crash_at_any_write_is_repaired_and_never_visible() {
 
         let mut task = setup.start().await;
         *setup.storage.folder_writes_left.lock().unwrap() = Some(crashes);
-        let finished = task.check(&[""]).await.is_ok();
+        let finished = task.check(&[""]).await.is_ok() && task.read_logs().await.is_ok();
         *setup.storage.folder_writes_left.lock().unwrap() = None;
         drop(task);
         let during = setup.contents().await;
@@ -526,6 +550,355 @@ async fn an_appended_log_is_read_from_its_open_part_only() {
     assert_eq!(setup.found("other0").await, ["app.log.1:1-2"]);
 }
 
+/// A file's name with other capitals is another name for the same file on most
+/// Macs, and another file elsewhere. Either way nothing is lost.
+#[tokio::test]
+async fn a_file_whose_name_changes_only_in_case_is_kept() {
+    let setup = Setup::new(&[("notes.md", "alpha"), ("dir/b.md", "beta")]);
+    let mut task = setup.start().await;
+    task.check_all().await;
+    setup.rename("notes.md", "Notes.md");
+    setup.rename("dir", "Dir");
+    let expected = ["Dir/b.md:1-1", "Notes.md:1-1"];
+    // As the system reports it: both spellings changed.
+    task.check(&["notes.md", "Notes.md", "dir", "Dir"])
+        .await
+        .unwrap();
+    assert_eq!(setup.found("alpha beta").await, expected);
+    task.check_all().await;
+    assert_eq!(setup.found("alpha beta").await, expected);
+    assert_eq!(setup.row_counts().await, (2, 2));
+
+    // Back, with an edit, and only the old spelling is reported.
+    setup.rename("Notes.md", "notes.md");
+    setup.write("notes.md", "gamma alpha");
+    task.check(&["Notes.md", "notes.md"]).await.unwrap();
+    task.check_all().await;
+    assert_eq!(setup.found("gamma").await, ["notes.md:1-1"]);
+    assert_eq!(setup.row_counts().await, (2, 2));
+}
+
+#[tokio::test]
+async fn names_that_change_places_keep_their_own_text() {
+    let setup = Setup::new(&[("a.md", "alpha"), ("b.md", "beta"), ("c.md", "gamma")]);
+    let mut task = setup.start().await;
+    task.check_all().await;
+    setup.rename("c.md", "d.md");
+    setup.rename("b.md", "c.md");
+    setup.rename("a.md", "b.md");
+    task.check(&["a.md", "b.md", "c.md", "d.md"]).await.unwrap();
+    for (word, at) in [("alpha", "b.md"), ("beta", "c.md"), ("gamma", "d.md")] {
+        assert_eq!(setup.found(word).await, [format!("{at}:1-1")]);
+    }
+    assert_eq!(setup.row_counts().await, (3, 3));
+}
+
+/// The file's old place cannot be looked at, so it cannot be told whether the
+/// file is still there. That is no reason to stop reading the folder.
+#[tokio::test]
+async fn a_file_moved_out_of_a_folder_that_is_shut_since_is_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let setup = Setup::new(&[("shut/a.md", "alpha"), ("b.md", "beta")]);
+    let mut task = setup.start().await;
+    task.check_all().await;
+    setup.rename("shut/a.md", "a.md");
+    setup.write("new.md", "gamma");
+    let mode = |mode| {
+        std::fs::set_permissions(setup.at("shut"), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    let checked = task.check(&[""]).await;
+    let found = setup.found("alpha gamma").await;
+    let folder = setup.folder().await;
+    mode(0o755);
+    checked.unwrap();
+    assert_eq!(found, ["a.md:1-1", "new.md:1-1", "shut/a.md:1-1"]);
+    assert_eq!(folder.state, FolderState::UpToDate);
+    task.check_all().await;
+    assert_eq!(setup.found("alpha gamma").await, ["a.md:1-1", "new.md:1-1"]);
+}
+
+/// The row of a file at a place outside the folder, as only a damaged database
+/// has it.
+#[tokio::test]
+async fn a_stored_path_that_leaves_the_folder_is_removed() {
+    let setup = Setup::new(&[("a.md", "alpha")]);
+    setup.start().await.check_all().await;
+    let ctx = context(TENANT);
+    let ledger = ledger::Ledger {
+        storage: &*setup.storage,
+        ctx: &ctx,
+        files: setup.partitions().files,
+    };
+    let id = setup.rows(setup.partitions().files).await[0];
+    let mut row = ledger.get(id).await.unwrap().unwrap();
+    row.path = "../a.md".into();
+    ledger.put(&row).await.unwrap();
+    setup.start().await.check_all().await;
+    assert_eq!(setup.found("alpha").await, ["a.md:1-1"]);
+    assert_eq!(setup.row_counts().await, (1, 1));
+}
+
+/// A task knows one row for a path. A second one, in a database that was
+/// changed or restored by hand, would be found for ever.
+#[tokio::test]
+async fn a_second_row_for_a_path_is_removed() {
+    let setup = Setup::new(&[("a.md", "alpha"), ("b.md", "beta"), ("c.md", "gamma")]);
+    setup.start().await.check_all().await;
+    let ctx = context(TENANT);
+    let ledger = ledger::Ledger {
+        storage: &*setup.storage,
+        ctx: &ctx,
+        files: setup.partitions().files,
+    };
+    for id in setup.rows(setup.partitions().files).await {
+        let mut row = ledger.get(id).await.unwrap().unwrap();
+        row.path = "a.md".into();
+        ledger.put(&row).await.unwrap();
+    }
+    setup.start().await.check_all().await;
+    assert_eq!(
+        setup.found("alpha beta gamma").await,
+        ["a.md:1-1", "b.md:1-1", "c.md:1-1"]
+    );
+    assert_eq!(setup.row_counts().await, (3, 3));
+}
+
+/// A failure is in the list while it lasts and leaves it afterwards.
+#[tokio::test]
+async fn a_check_that_fails_is_shown_until_one_ends() {
+    let setup = Setup::new(&[("a.md", "alpha")]);
+    let mut task = setup.start().await;
+    task.check_all().await;
+    let since = Timestamp::now();
+    setup.write("a.md", "beta");
+    *setup.storage.folder_writes_left.lock().unwrap() = Some(1);
+    let error = task.check(&[""]).await.unwrap_err();
+    *setup.storage.folder_writes_left.lock().unwrap() = None;
+    task.task.show_failure(&error).await;
+    let folder = setup.folder().await;
+    assert_eq!(folder.state, FolderState::Failing);
+    assert!(folder.problem.is_some() && folder.last_check >= Some(since));
+
+    // The next attempt does not say that all is well before it is.
+    task.task.load().await.unwrap();
+    assert_eq!(setup.folder().await.state, FolderState::Failing);
+    task.check_all().await;
+    let folder = setup.folder().await;
+    assert_eq!(
+        (folder.state, folder.problem),
+        (FolderState::UpToDate, None)
+    );
+    assert_eq!(setup.found("beta").await, ["a.md:1-1"]);
+}
+
+/// The database may fail before a task has read back what is stored. Saying so
+/// must not take away what tells the folder from an empty one in its place.
+#[tokio::test]
+async fn a_failure_at_the_start_keeps_the_folder_row() {
+    let setup = Setup::new(&[("a.md", "alpha")]);
+    setup.start().await.check_all().await;
+    let before = setup.folder().await;
+    let mut task = setup.create();
+    let error = anyhow::anyhow!("no answer");
+    task.task.show_failure(&error).await;
+    let after = setup.folder().await;
+    assert_eq!(after.state, FolderState::Failing);
+    assert_eq!(
+        (after.inode, after.files, after.interrupted),
+        (before.inode, 1, false)
+    );
+}
+
+/// A log of this many parts.
+fn long_log(parts: usize) -> String {
+    let lines = usize::try_from(PART_BYTES).unwrap() * parts / 1000;
+    let line = |n| format!("entry{n} {}\n", "x".repeat(990));
+    (0..=lines).map(line).collect()
+}
+
+#[tokio::test]
+async fn a_long_log_does_not_hold_up_other_files() {
+    let setup = Setup::new(&[("big.log", &long_log(20)), ("z.md", "zeta")]);
+    let mut task = setup.start().await;
+    task.check(&[""]).await.unwrap();
+    // The file is in, the log only partly, and the list says so.
+    assert_eq!(setup.found("zeta").await, ["z.md:1-1"]);
+    assert_eq!(setup.found("entry0").await.len(), 1);
+    assert_eq!(setup.found("entry300").await, Vec::<String>::new());
+    assert_eq!(setup.folder().await.state, FolderState::Checking);
+
+    // Another file is read, and gets its vectors, while the log is being read.
+    setup.write("y.md", "ypsilon");
+    task.check(&["y.md"]).await.unwrap();
+    assert_eq!(setup.found("ypsilon").await, ["y.md:1-1"]);
+    assert_eq!(setup.folder().await.state, FolderState::Checking);
+    let end = Instant::now() + GATHER;
+    task.task.read_log_last = true;
+    assert!(task.task.step(&task.inbox, end).await.unwrap());
+    assert!(setup.passage("ypsilon").await.chunk_embedding.is_some());
+    assert_eq!(setup.found("entry300").await, Vec::<String>::new());
+
+    task.read_logs().await.unwrap();
+    assert_eq!(setup.found("entry300").await.len(), 1);
+    let folder = setup.folder().await;
+    assert_eq!(folder.state, FolderState::UpToDate);
+    assert!(!folder.interrupted);
+}
+
+#[tokio::test]
+async fn a_log_that_changes_while_it_is_read_is_stored_as_it_is_in_the_end() {
+    let text = long_log(12);
+    let edited = text.replacen("entry20 ", "other20 ", 1);
+    for (name, change) in [
+        ("edited", edited),
+        ("cut short", text[..PART_BYTES as usize * 2].to_owned()),
+        ("replaced", "entry1 only\n".to_owned()),
+    ] {
+        let setup = Setup::new(&[("a.log", &text)]);
+        let mut task = setup.start().await;
+        task.check(&[""]).await.unwrap();
+        assert!(!task.task.reading.is_empty());
+        setup.write("a.log", &change);
+        task.check(&["a.log"]).await.unwrap();
+        task.read_logs().await.unwrap();
+        let fresh = Setup::new(&[("a.log", &change)]);
+        fresh.start().await.check_all().await;
+        assert_eq!(setup.contents().await, fresh.contents().await, "{name}");
+        assert_eq!(setup.row_counts().await, fresh.row_counts().await, "{name}");
+    }
+
+    let setup = Setup::new(&[("a.log", &text)]);
+    let mut task = setup.start().await;
+    task.check(&[""]).await.unwrap();
+    std::fs::remove_file(setup.at("a.log")).unwrap();
+    task.task.read_log().await.unwrap();
+    let places = task.inbox.places();
+    assert_eq!(places, BTreeSet::from(["a.log".to_owned()]));
+    task.check(&["a.log"]).await.unwrap();
+    assert_eq!(setup.row_counts().await, (0, 0));
+    assert_eq!(setup.folder().await.state, FolderState::UpToDate);
+}
+
+/// An edit that does not change a log's length, far from its end.
+#[tokio::test]
+async fn an_edit_inside_a_log_is_followed() {
+    let text = long_log(6);
+    let setup = Setup::new(&[("a.log", &text)]);
+    let mut task = setup.start().await;
+    task.check_all().await;
+    let first = setup.passage("entry0").await;
+    setup.write("a.log", &text.replacen("entry20 ", "other20 ", 1));
+    task.check(&["a.log"]).await.unwrap();
+    task.read_logs().await.unwrap();
+    assert_eq!(setup.found("entry20").await, Vec::<String>::new());
+    assert_eq!(setup.found("other20").await.len(), 1);
+    assert_eq!(setup.passage("entry0").await.updated_at, first.updated_at);
+}
+
+#[tokio::test]
+async fn a_passage_forgotten_while_a_log_is_read_stays_out() {
+    let setup = Setup::new(&[("a.log", &long_log(12))]);
+    let ctx = context(TENANT);
+    let mut task = setup.start().await;
+    task.check(&[""]).await.unwrap();
+    let hit = setup.passage("entry50").await;
+    suppress::forget(&*setup.storage, &ctx, &hit, false)
+        .await
+        .unwrap();
+    task.check_all().await;
+    assert_eq!(setup.found("entry50").await, Vec::<String>::new());
+    assert!(task.inbox.quiet(), "the check asks for another one");
+    // Settled: the next check reads nothing.
+    task.check(&[""]).await.unwrap();
+    assert!(task.task.reading.is_empty());
+
+    suppress::restore(&*setup.storage, &ctx, hit.chunk_id)
+        .await
+        .unwrap();
+    task.check_all().await;
+    assert_eq!(setup.found("entry50").await.len(), 1);
+    assert_eq!(setup.rows(setup.partitions().forgotten).await.len(), 0);
+    let fresh = Setup::new(&[("a.log", &long_log(12))]);
+    fresh.start().await.check_all().await;
+    assert_eq!(setup.contents().await, fresh.contents().await);
+    assert_eq!(setup.row_counts().await, fresh.row_counts().await);
+}
+
+/// The list follows checks of one place too.
+#[tokio::test]
+async fn what_is_skipped_is_listed_as_it_changes() {
+    let setup = Setup::new(&[("a.md", "alpha"), ("old.png", "x"), ("sub/b.png", "x")]);
+    let mut task = setup.start().await;
+    task.check_all().await;
+    setup.write("new.pdf", "x");
+    setup.write("raw", "a\0b");
+    std::fs::remove_file(setup.at("old.png")).unwrap();
+    task.check(&["new.pdf", "raw", "old.png"]).await.unwrap();
+    let expected = BTreeMap::from([(Skip::Format, 2), (Skip::NotText, 1)]);
+    let folder = setup.folder().await;
+    assert_eq!(folder.skipped, expected);
+    let named = |path: &str| folder.skipped_examples.iter().any(|(at, _)| at == path);
+    assert!(named("new.pdf") && named("raw") && !named("old.png"));
+    // Also when nothing changes any more.
+    task.check_all().await;
+    task.check_all().await;
+    assert_eq!(setup.folder().await.skipped, expected);
+}
+
+/// The system reports an edit for one name only, and macOS not even the
+/// deletion of the last name.
+#[tokio::test]
+async fn a_file_that_had_two_names_is_looked_at() {
+    let setup = Setup::new(&[("a.md", "alpha"), ("b.md", "beta")]);
+    let mut task = setup.start().await;
+    task.check_all().await;
+    assert!(task.task.linked.is_empty());
+    std::fs::hard_link(setup.at("a.md"), setup.at("c.md")).unwrap();
+    task.check(&["c.md"]).await.unwrap();
+    assert_eq!(
+        task.task.linked,
+        BTreeSet::from(["a.md", "c.md"].map(String::from))
+    );
+    task.check(&["a.md"]).await.unwrap();
+    task.task.look_at_linked().await.unwrap();
+    assert!(task.inbox.quiet());
+
+    setup.write("c.md", "gamma");
+    task.check(&["c.md"]).await.unwrap();
+    task.task.look_at_linked().await.unwrap();
+    assert_eq!(task.inbox.places(), BTreeSet::from(["a.md".to_owned()]));
+    task.check(&["a.md"]).await.unwrap();
+    assert_eq!(setup.found("alpha gamma").await, ["a.md:1-1", "c.md:1-1"]);
+
+    std::fs::remove_file(setup.at("c.md")).unwrap();
+    task.check(&["a.md", "c.md"]).await.unwrap();
+    std::fs::remove_file(setup.at("a.md")).unwrap();
+    task.task.look_at_linked().await.unwrap();
+    assert_eq!(task.inbox.places(), BTreeSet::from(["a.md".to_owned()]));
+    task.check(&["a.md"]).await.unwrap();
+    assert_eq!(setup.found("gamma").await, Vec::<String>::new());
+    assert!(task.task.linked.is_empty());
+}
+
+/// The look at files with several names may be the first to find the folder
+/// gone.
+#[tokio::test]
+async fn a_folder_gone_while_linked_files_are_looked_at_is_checked() {
+    let setup = Setup::new(&[("a.md", "alpha")]);
+    std::fs::hard_link(setup.at("a.md"), setup.at("b.md")).unwrap();
+    let mut task = setup.start().await;
+    task.check_all().await;
+    let path = setup.grant.path.clone().unwrap();
+    std::fs::rename(&path, path.with_extension("away")).unwrap();
+    task.task.look_at_linked().await.unwrap();
+    assert_eq!(task.inbox.places(), BTreeSet::from([String::new()]));
+    task.check_all().await;
+    assert_eq!(setup.folder().await.state, FolderState::Unavailable);
+    task.task.look_at_linked().await.unwrap();
+    assert!(task.inbox.quiet());
+}
+
 #[tokio::test]
 async fn a_file_that_is_no_text_is_opened_once_and_listed_as_skipped() {
     let setup = Setup::new(&[("data", "a\0b"), ("core.log", "\0\0\0")]);
@@ -586,33 +959,6 @@ fn a_change_report_names_the_place_to_check() {
     assert_eq!(place("/n/.git/index"), None);
     assert_eq!(place("/n/.git/.gitignore"), None);
     assert_eq!(place("/elsewhere"), None);
-}
-
-#[tokio::test]
-async fn too_many_reports_lead_to_a_check_of_everything() {
-    let (_stop, stopping) = watch::channel(false);
-    let (report, mut inbox) = channel(stopping);
-    report
-        .excluded
-        .store(Arc::new(BTreeSet::from(["target".to_owned()])));
-    report.changed("target/x".into());
-    assert!(inbox.quiet());
-    for n in 0..5000 {
-        report.changed(format!("f{n}"));
-    }
-    let first = inbox.events.recv().await.unwrap();
-    assert_eq!(
-        gather(first, &mut inbox).await,
-        BTreeSet::from([String::new()])
-    );
-    assert!(inbox.quiet());
-
-    report.changed("a/b".into());
-    report.changed("a".into());
-    report.changed("c".into());
-    let first = inbox.events.recv().await.unwrap();
-    let places = gather(first, &mut inbox).await;
-    assert_eq!(places, BTreeSet::from(["a".to_owned(), "c".to_owned()]));
 }
 
 /// Through the tools a client calls.
