@@ -1,7 +1,7 @@
 .PHONY: build-podman test-unit test-contracts test-integration test-system test-property \
 	test-security test-load test-load-smoke test-duration test-baseline \
 	test-live test-all test-coverage-gap test-unit-python check-viz-theme \
-	check-backup-manifest
+	check-backup-manifest check-secret-patterns
 
 PYTHON ?= python3
 PIP ?= $(PYTHON) -m pip
@@ -23,7 +23,7 @@ build-podman:
 # Tests run through cargo-nextest: its default profile (.config/nextest.toml)
 # leaves out the tests in needs_<requirement> and slow modules. Plain `cargo
 # test` would run those too, and they fail loudly without their requirement.
-test-unit: check-viz-theme check-backup-manifest
+test-unit: check-viz-theme check-backup-manifest check-secret-patterns
 	cargo nextest run --workspace --all-features --lib
 
 # backup-memory.sh's retention classifier.
@@ -37,6 +37,10 @@ check-backup-manifest:
 # no saved choice.
 check-viz-theme:
 	python3 scripts/check-viz-theme.py
+
+# The vendored list of secret shapes is the one from the forge repository.
+check-secret-patterns:
+	bash scripts/check-secret-patterns.sh
 
 test-contracts:
 	cargo nextest run --workspace --all-features --test shared_http_deployment_spec --test expert_system_rules_spec --test expert_system_governance_spec --test tool_catalog_contract --test telemetry_files --test migration_drift
