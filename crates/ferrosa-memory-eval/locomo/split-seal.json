@@ -1,0 +1,68 @@
+{
+  "schema": "ferrosa-locomo-split-seal/v1",
+  "source_sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+  "source_commit": "cbfbc1dba6bc53d00625212a0f22d55ffee7c1fc",
+  "provenance": "seeded conversation split (seed fmem-locomo-dev-v1, required_dev conv-26), sealed 2026-12-07",
+  "conversations": {
+    "conv-26": {
+      "split": "dev",
+      "digest": "0c4ebf7093f6c8a84bc6efb3b6d45d05b2d81b2000f397be65cef2cb0d6c56cc",
+      "messages": 419,
+      "questions": 199
+    },
+    "conv-30": {
+      "split": "holdout",
+      "digest": "ad1dad6c7777a4fdd9d94783bffd71cad048a64d58702cff97d41e249a07121f",
+      "messages": 369,
+      "questions": 105
+    },
+    "conv-41": {
+      "split": "dev",
+      "digest": "118bc1ca8e290d65a0a2b2721f366325eb7a91d0f9b800df85fc18655d8db6ac",
+      "messages": 663,
+      "questions": 193
+    },
+    "conv-42": {
+      "split": "holdout",
+      "digest": "3c55cf3d2f88a1a868f857498f8a019ae0ade171ac9fc90f2cb1c2d026ca73d2",
+      "messages": 629,
+      "questions": 260
+    },
+    "conv-43": {
+      "split": "holdout",
+      "digest": "d37546ff89495bbc814d1dbd0abfe9ff173014e0bc90501cf20f9672a7d2d011",
+      "messages": 680,
+      "questions": 242
+    },
+    "conv-44": {
+      "split": "holdout",
+      "digest": "0a6ef54b66823a2a2d304c84036bbe7d7c65d0208a86858c193b0f20b2b7f7f9",
+      "messages": 675,
+      "questions": 158
+    },
+    "conv-47": {
+      "split": "holdout",
+      "digest": "bd84516de15e2cb35e3a24b1cee3ce5997d97e8d8717827dfc3249837f8a3625",
+      "messages": 689,
+      "questions": 190
+    },
+    "conv-48": {
+      "split": "dev",
+      "digest": "1eaa9fb672e6becc2a02a30bd64fe7b9cba97af2fa4b740f7cfae2a4bcff85a6",
+      "messages": 681,
+      "questions": 239
+    },
+    "conv-49": {
+      "split": "dev",
+      "digest": "b6a0280f2013daeb81bf65fe34d0eda2dba869d8efd5f7b7ba1c7abdc06995f0",
+      "messages": 509,
+      "questions": 196
+    },
+    "conv-50": {
+      "split": "holdout",
+      "digest": "be6a5ef31ad0ce14872120298d3b11808d2ce7c201ab6063092e37990e269a0e",
+      "messages": 568,
+      "questions": 204
+    }
+  }
+}
