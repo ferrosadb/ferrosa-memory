@@ -279,8 +279,8 @@ async fn candidates<S: Storage + ?Sized>(
     result
 }
 
-/// Relate each entity to the [`NEIGHBORS`] most like it whose embeddings are
-/// at least `LINK_SIMILARITY` alike.
+/// Relate each entity to the few (`NEIGHBORS`) most like it whose embeddings
+/// are at least `LINK_SIMILARITY` alike.
 pub async fn write_embedding_links<S: Storage + ?Sized>(
     storage: &S,
     ctx: &TenantContext,
