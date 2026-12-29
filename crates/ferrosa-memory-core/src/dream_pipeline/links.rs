@@ -1,6 +1,6 @@
 //! Snapshot only compact link inputs before graph writes. Links by shared name
-//! grow with the mentions. The vector join has quadratic worst-case work, but
-//! no quadratic allocation.
+//! and by similarity grow with the mentions and names. The vector join has
+//! quadratic worst-case work, but no quadratic allocation or output.
 use super::scratch::ScratchDb;
 use super::*;
 use rusqlite::params;
@@ -127,7 +127,10 @@ const WITNESS_PAIRS: &str = "
 /// How many notes on each side of it, in id order, a note is linked to for one
 /// name they share. Linking all of them costs a write for every pair: 400
 /// notes about one person are 80,000. The name's own node joins the rest.
-const NEIGHBORS: i64 = 8;
+///
+/// Also how many of the names most like it a name is linked to. All of them
+/// are 79,800 for 400 names that are alike.
+pub(super) const NEIGHBORS: i64 = 8;
 
 pub(super) async fn from_mentions<S: Storage + ?Sized>(
     storage: &S,
@@ -276,7 +279,8 @@ async fn candidates<S: Storage + ?Sized>(
     result
 }
 
-/// Relate entities whose embeddings are at least `LINK_SIMILARITY` alike.
+/// Relate each entity to the [`NEIGHBORS`] most like it whose embeddings are
+/// at least `LINK_SIMILARITY` alike.
 pub async fn write_embedding_links<S: Storage + ?Sized>(
     storage: &S,
     ctx: &TenantContext,
