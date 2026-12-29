@@ -404,7 +404,7 @@ fn session_continuity_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "get_context".into(),
-                description: "Read an ordered previous/anchor/next window of original conversation turns, document chunks or context segments by native UUID. Canonical get_context, public alias context. Read-only in the authenticated tenant and configured original session; no scope inference. Returns items with source provenance, has_more_prev, has_more_next, truncated and warnings for corrupt neighbors. Whole source items use a ceil(UTF-8 bytes/4) estimate budget, not model token telemetry or serialized input admission; an oversized anchor is rejected.".into(),
+                description: "Read an ordered previous/anchor/next window of original conversation turns, document chunks or context segments by native UUID. Read-only in the authenticated tenant and configured original session; no scope inference. Returns items with source provenance, has_more_prev, has_more_next, truncated and warnings for corrupt neighbors. Whole source items use a ceil(UTF-8 bytes/4) estimate budget, not model token telemetry or serialized input admission; an oversized anchor is rejected.".into(),
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false,
                     "properties": {
@@ -480,7 +480,7 @@ fn session_continuity_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "check_memo_cache".into(),
-                description: "Looks up a prior sub-call result by content hash. Returns cached result if found, or miss signal if not.\n\nCALL WHEN: Before every sub-LLM invocation within a long-horizon task. This is the first step in the usage loop.\nDO NOT CALL: For top-level queries or tasks where you are not making sub-calls. Do not call more than once per sub-call.\nON HIT: Use the cached result directly. Do not invoke the sub-LLM. Call record_outcome with program_type='memo_hit'.\nON MISS: Proceed with the sub-call. After it completes, call store_memo_result.\nCost: ~1ms. Zero token cost.".into(),
+                description: "Looks up a prior sub-call result by content hash. Returns cached result if found, or miss signal if not.\n\nCALL WHEN: Before every sub-LLM invocation within a long-horizon task. This is the first step in the usage loop.\nDO NOT CALL: For top-level queries or tasks where you are not making sub-calls. Do not call more than once per sub-call.\nON HIT: Use the cached result directly. Do not invoke the sub-LLM. Call outcome with program_type='memo_hit'.\nON MISS: Proceed with the sub-call. After it completes, call memo_store.\nCost: ~1ms. Zero token cost.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -495,7 +495,7 @@ fn session_continuity_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "store_memo_result".into(),
-                description: "Stores a completed sub-call result for future reuse.\n\nCALL WHEN: Immediately after any sub-call completes on a task where the same chunk might be processed again.\nDO NOT CALL: For top-level responses or ephemeral computations. Do not call if check_memo_cache returned a hit.\nCost: ~5ms write.".into(),
+                description: "Stores a completed sub-call result for future reuse.\n\nCALL WHEN: Immediately after any sub-call completes on a task where the same chunk might be processed again.\nDO NOT CALL: For top-level responses or ephemeral computations. Do not call if memo returned a hit.\nCost: ~5ms write.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -700,7 +700,7 @@ fn fold_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "start_fold".into(),
-                description: "Opens a new trajectory fold for a sub-task. Returns fold_id to append REPL turns as the sub-task executes.\n\nCALL WHEN: Starting any sub-task that involves multiple steps and whose results you want retrievable later. Always call write_plan_node first.\nA fold is the durable equivalent of a REPL scope.".into(),
+                description: "Opens a new trajectory fold for a sub-task. Returns fold_id to append REPL turns as the sub-task executes.\n\nCALL WHEN: Starting any sub-task that involves multiple steps and whose results you want retrievable later. Always call plan_write first.\nA fold is the durable equivalent of a REPL scope.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -779,7 +779,7 @@ fn entity_tools() -> &'static [ToolFactory] {
                         "entity_type": { "type": "string", "enum": types },
                         "context_snippet": { "type": "string", "maxLength": 4096 },
                         "embedding": { "type": "array", "items": { "type": "number" } },
-                        "source_fold_id": { "type": "string", "format": "uuid", "description": "Optional: fold UUID from start_fold. Omit if not in a fold context." },
+                        "source_fold_id": { "type": "string", "format": "uuid", "description": "Optional: fold UUID from fold_start. Omit if not in a fold context." },
                         "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
                     },
                     "required": ["entity_name", "entity_type", "context_snippet"]
@@ -793,7 +793,7 @@ fn entity_tools() -> &'static [ToolFactory] {
                     CALL WHEN:\n\
                     - Ingesting 5+ entities at once (codebase indexing, document extraction, bulk import)\n\
                     - Performance matters — single round-trip instead of N sequential calls\n\n\
-                    Each entity follows the same schema as upsert_entity. Returns array of results.\n\n\
+                    Each entity follows the same schema as upsert. Returns array of results.\n\n\
                     Cost: ~15ms + 5ms per entity (vs 15ms per entity with individual calls).".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
@@ -1012,7 +1012,7 @@ fn entity_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "list_entities".into(),
-                description: "List entities with structured equality predicates over entity fields and properties. Use this for kanban/task-style queries such as all task entities with status=ready and assignee=claude; use hybrid_search for semantic recall.".into(),
+                description: "List entities with structured equality predicates over entity fields and properties. Use this for kanban/task-style queries such as all task entities with status=ready and assignee=claude; use search for semantic recall.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1046,7 +1046,7 @@ fn feedback_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "record_outcome".into(),
-                description: "Records the result of a retrieval operation for offline routing improvement.\n\nCALL WHEN: After every retrieval operation (retrieve_fold_context, retrieve_entities, check_memo_cache). Provide program_type, task_complexity, succeeded, latency_ms, token_cost.\nThis is write-only (~1ms). No effect on current task but improves routing for future sessions.".into(),
+                description: "Records the result of a retrieval operation for offline routing improvement.\n\nCALL WHEN: After every retrieval operation (fold, find, memo). Provide program_type, task_complexity, succeeded, latency_ms, token_cost.\nThis is write-only (~1ms). No effect on current task but improves routing for future sessions.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1072,7 +1072,7 @@ fn feedback_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "record_feedback".into(),
-                description: "Records feedback on the most recent hybrid_search result set for this session.\n\nCALL WHEN: Retrieved memories were clearly helpful, irrelevant, wrong, or impossible to judge for the current working directory. Cheapest form: pass scores in last-result order, where 1=helpful, -1=irrelevant/wrong, 0=neutral, and \"-\"=judge abstained/failed. Include cwd so future searches in the same directory are reranked dynamically.\nCost: ~5ms + small entity property updates.".into(),
+                description: "Records feedback on the most recent search result set for this session.\n\nCALL WHEN: Retrieved memories were clearly helpful, irrelevant, wrong, or impossible to judge for the current working directory. Cheapest form: pass scores in last-result order, where 1=helpful, -1=irrelevant/wrong, 0=neutral, and \"-\"=judge abstained/failed. Include cwd so future searches in the same directory are reranked dynamically.\nCost: ~5ms + small entity property updates.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1192,7 +1192,7 @@ fn cognitive_memory_tools() -> &'static [ToolFactory] {
     &[|types: &Value| {
         ToolDef {
             name: "smart_ingest".into(),
-            description: "YOUR PRIMARY TOOL FOR BUILDING LONG-TERM MEMORY. Automatically decides whether to CREATE, UPDATE, SUPERSEDE, or SKIP based on what you already know.\n\nCALL AGGRESSIVELY — every time you encounter something worth remembering:\n- User preferences, habits, or working style\n- Technical decisions and WHY they were made\n- Architecture patterns, library choices, configuration gotchas\n- People, roles, relationships mentioned in conversation\n- Project context: goals, constraints, deadlines, blockers\n- Debugging insights: what caused a bug, what fixed it\n- Tool/framework knowledge: 'X works well for Y', 'avoid Z because...'\n- Domain knowledge: business rules, API behaviors, data models\n- Corrections: 'user said X is wrong, Y is correct'\n\nDO NOT CALL for: ephemeral task state (use plan tools), raw code (derivable from files), or content the user explicitly marks as temporary.\n\nThe prediction error gate handles dedup — calling too often is better than missing important information. If in doubt, ingest it.\n\nTo change an entry, ingest under its exact entity_name. Under another name no entry's text is overwritten.\n\nRETURNS: what was written. Created: a new entry (`similar` names one that reads almost the same and was kept). Updated: the entry with this exact name now holds the new text. Superseded: a new entry replaces a similar one, which stays but loses its links. Skipped: a variant of this name already holds this text; nothing was written.\nCost: ~15ms.".into(),
+            description: "YOUR PRIMARY TOOL FOR BUILDING LONG-TERM MEMORY. Automatically decides whether to CREATE, UPDATE, SUPERSEDE, or SKIP based on what you already know.\n\nCALL AGGRESSIVELY — every time you encounter something worth remembering:\n- User preferences, habits, or working style\n- Technical decisions and WHY they were made\n- Architecture patterns, library choices, configuration gotchas\n- People, roles, relationships mentioned in conversation\n- Project context: goals, constraints, deadlines, blockers\n- Debugging insights: what caused a bug, what fixed it\n- Tool/framework knowledge: 'X works well for Y', 'avoid Z because...'\n- Domain knowledge: business rules, API behaviors, data models\n- Corrections: 'user said X is wrong, Y is correct'\n\nDO NOT CALL for: ephemeral task state (use plan tools), raw code (derivable from files), or content the user explicitly marks as temporary.\n\nThe prediction error gate handles dedup — calling too often is better than missing important information. If in doubt, ingest it.\n\nTo change an entry, ingest under its exact entity_name and entity_type. Under another name or type no entry's text is overwritten.\n\nRETURNS: what was written. Created: a new entry (`similar` names one that may be about the same thing and was kept). Updated: the entry with this exact name and type now holds the new text. Superseded: a new entry replaces one with a similar text and the same name in another spelling, which stays but loses the links in its session. Skipped: a variant of this name already holds this text; nothing was written.\nCost: ~15ms.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1201,7 +1201,7 @@ fn cognitive_memory_tools() -> &'static [ToolFactory] {
                     "entity_type": { "type": "string", "enum": types },
                     "entity_name": { "type": "string", "maxLength": 256, "description": "Clean entity name (e.g. 'Grace Hopper', 'Ferrosa'). If omitted, extracted automatically from content via LLM or heuristic." },
                     "embedding": { "type": "array", "items": { "type": "number" }, "description": "Optional embedding vector" },
-                    "source_fold_id": { "type": "string", "format": "uuid", "description": "Optional: UUID of the fold (conversation thread) that produced this content. Omit or pass null if not in a fold context. DO NOT pass a file path — this field expects a fold UUID from start_fold, or null." }
+                    "source_fold_id": { "type": "string", "format": "uuid", "description": "Optional: UUID of the fold (conversation thread) that produced this content. Omit or pass null if not in a fold context. DO NOT pass a file path — this field expects a fold UUID from fold_start, or null." }
                 },
                 "required": ["content", "entity_type"]
             }),
@@ -1215,7 +1215,7 @@ fn skills_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "ingest_skill".into(),
-                description: "Ingest a methodology into the global skill catalog. Skills are shared across all sessions and tenants' queries.\n\nCALL WHEN: You encounter or refine a reusable methodology — TDD, STRIDE threat modeling, debugging process, refactoring pattern, etc.\n\nThe server generates the version (YYYYMMDDNN) — do not pass it. Pass content_hash for idempotent re-ingest; re-running with an unchanged hash is a no-op.\n\nSkills are stored with entity_type='skill', scope='global'. Category and additional tags become tag entities + TAGGED_AS edges. Prerequisites become REQUIRES edges. If a prerequisite skill doesn't exist yet, its name is recorded in `missing_prerequisites` on the response — the skill itself still lands. Either ingest the missing prereqs and re-run this skill, or accept the partial graph.\n\nTAG NORMALIZATION: category and tags are normalized to lowercase, alphanumeric + dash only. Any other character (including underscore, space, slash) becomes `-`; consecutive dashes collapse and leading/trailing dashes are stripped. Example: 'Chaos Engineering' → 'chaos-engineering', 'unit_testing' → 'unit-testing', 'foo/bar/baz' → 'foo-bar-baz'. Use the same normalized form when calling retrieve_skills_for_context or ensure_parent_tag.\n\nLEARN AND REFINE: If you use a skill and discover a better step, a missing prerequisite, or a clearer description, call ingest_skill again to refine it. Your changes persist across all sessions.\nCost: ~20ms + one embed call for description.".into(),
+                description: "Ingest a methodology into the global skill catalog. Skills are shared across all sessions and tenants' queries.\n\nCALL WHEN: You encounter or refine a reusable methodology — TDD, STRIDE threat modeling, debugging process, refactoring pattern, etc.\n\nThe server generates the version (YYYYMMDDNN) — do not pass it. Pass content_hash for idempotent re-ingest; re-running with an unchanged hash is a no-op.\n\nSkills are stored with entity_type='skill', scope='global'. Category and additional tags become tag entities + TAGGED_AS edges. Prerequisites become REQUIRES edges. If a prerequisite skill doesn't exist yet, its name is recorded in `missing_prerequisites` on the response — the skill itself still lands. Either ingest the missing prereqs and re-run this skill, or accept the partial graph.\n\nTAG NORMALIZATION: category and tags are normalized to lowercase, alphanumeric + dash only. Any other character (including underscore, space, slash) becomes `-`; consecutive dashes collapse and leading/trailing dashes are stripped. Example: 'Chaos Engineering' → 'chaos-engineering', 'unit_testing' → 'unit-testing', 'foo/bar/baz' → 'foo-bar-baz'. Use the same normalized form when calling skills or tag_parent.\n\nLEARN AND REFINE: If you use a skill and discover a better step, a missing prerequisite, or a clearer description, call skill_ingest again to refine it. Your changes persist across all sessions.\nCost: ~20ms + one embed call for description.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1266,7 +1266,7 @@ fn skills_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "invoke_skill".into(),
-                description: "Fetch the structured steps for a named skill. Returns {description, steps, first_step_prompt, completion_criteria, output_artifacts}.\n\nCALL WHEN: You've decided to apply a skill by name (e.g., after retrieve_skills_for_context returned it, or the user explicitly asked 'use TDD').\n\nThe response is pure data. Execute the steps yourself — invoke_skill does not orchestrate tool calls. Start with first_step_prompt. Check completion_criteria when you finish.\n\nMissed skill returns INVALID_PARAMS with a did_you_mean list of similar skill names (phonetic match). Ingest the skill with ingest_skill if it genuinely doesn't exist yet.\nCost: ~5ms.".into(),
+                description: "Fetch the structured steps for a named skill. Returns {description, steps, first_step_prompt, completion_criteria, output_artifacts}.\n\nCALL WHEN: You've decided to apply a skill by name (e.g., after skills returned it, or the user explicitly asked 'use TDD').\n\nThe response is pure data. Execute the steps yourself — skill does not orchestrate tool calls. Start with first_step_prompt. Check completion_criteria when you finish.\n\nMissed skill returns INVALID_PARAMS with a did_you_mean list of similar skill names (phonetic match). Ingest the skill with skill_ingest if it genuinely doesn't exist yet.\nCost: ~5ms.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1296,7 +1296,7 @@ fn skills_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "verify_skill".into(),
-                description: "Verify a skill's graph neighborhood for ingest pipelines and audits. Returns resolved tags, prerequisites (outgoing REQUIRES), required_by (incoming REQUIRES), and missing_prerequisites (raw names declared at ingest that never landed as edges).\n\nCALL WHEN: A bulk ingest finishes and the caller wants to confirm every skill's edges are intact. Safe to call for unknown skill names — returns {exists: false} cleanly, not an error.\n\nThis is an administrative read. For executing a skill, use invoke_skill.\nCost: ~10ms (one entity lookup + two edge scans).".into(),
+                description: "Verify a skill's graph neighborhood for ingest pipelines and audits. Returns resolved tags, prerequisites (outgoing REQUIRES), required_by (incoming REQUIRES), and missing_prerequisites (raw names declared at ingest that never landed as edges).\n\nCALL WHEN: A bulk ingest finishes and the caller wants to confirm every skill's edges are intact. Safe to call for unknown skill names — returns {exists: false} cleanly, not an error.\n\nThis is an administrative read. For executing a skill, use skill.\nCost: ~10ms (one entity lookup + two edge scans).".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1316,7 +1316,7 @@ fn intention_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "set_intention".into(),
-                description: "Prospective memory — 'remember to do X when Y happens.' Sets a deferred action that auto-triggers on context match.\n\nCALL WHEN you notice something to do later:\n- 'When we touch auth, check the error handling'\n- 'Next time we open database.rs, add that index'\n- 'When user mentions deployment, remind about the TLS cert'\n- 'In 30 minutes, check if the build finished'\n\nTrigger types: Topic (keyword match), FilePattern (file glob), Duration (minutes), Context (flexible condition).\n\nIntentions are repo-scoped and persist across sessions. They trigger automatically when check_intentions runs. Set liberally — they cost nothing until triggered.\nCost: ~1ms.".into(),
+                description: "Prospective memory — 'remember to do X when Y happens.' Sets a deferred action that auto-triggers on context match.\n\nCALL WHEN you notice something to do later:\n- 'When we touch auth, check the error handling'\n- 'Next time we open database.rs, add that index'\n- 'When user mentions deployment, remind about the TLS cert'\n- 'In 30 minutes, check if the build finished'\n\nTrigger types: Topic (keyword match), FilePattern (file glob), Duration (minutes), Context (flexible condition).\n\nIntentions are repo-scoped and persist across sessions. They trigger automatically when check runs. Set liberally — they cost nothing until triggered.\nCost: ~1ms.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1417,7 +1417,7 @@ fn temporal_fact_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "write_temporal_fact".into(),
-                description: "Records a timestamped fact about an entity. Auto-supersedes the previous fact, preserving history.\n\nCALL WHEN facts change over time — this is how you track evolution:\n- Role changes: 'Alice is now VP' supersedes 'Alice is Director'\n- Status updates: 'deploy succeeded' supersedes 'deploy in progress'\n- Project state: 'using Rust 1.82' supersedes 'using Rust 1.78'\n- Preference changes: 'user prefers dark mode' supersedes 'user likes light mode'\n- Bug status: 'fixed in commit abc' supersedes 'investigating OOM'\n\nFirst call ingest to create the entity, then write_temporal_fact for facts that evolve. The supersession chain is queryable — you can answer 'what was X before?'\n\nReturns: event_id of the new fact.\nCost: ~5ms.".into(),
+                description: "Records a timestamped fact about an entity. Auto-supersedes the previous fact, preserving history.\n\nCALL WHEN facts change over time — this is how you track evolution:\n- Role changes: 'Alice is now VP' supersedes 'Alice is Director'\n- Status updates: 'deploy succeeded' supersedes 'deploy in progress'\n- Project state: 'using Rust 1.82' supersedes 'using Rust 1.78'\n- Preference changes: 'user prefers dark mode' supersedes 'user likes light mode'\n- Bug status: 'fixed in commit abc' supersedes 'investigating OOM'\n\nFirst call ingest to create the entity, then fact for facts that evolve. The supersession chain is queryable — you can answer 'what was X before?'\n\nReturns: event_id of the new fact.\nCost: ~5ms.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1634,7 +1634,7 @@ fn hybrid_search_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "manage_authority".into(),
-                description: "Set user-managed authority for retrieved memories. Use this to mark curated corpus chunks, skills, or other memory IDs as high reputation/PageRank, or to demote known clutter. Authority is applied to future hybrid_search ranking after normal relevance scoring.\n\nCALL WHEN: The user explicitly says a result/source is curated, authoritative, trusted, or noisy. Prefer global scope for curated corpus/skills and session scope for local one-off preferences.".into(),
+                description: "Set user-managed authority for retrieved memories. Use this to mark curated corpus chunks, skills, or other memory IDs as high reputation/PageRank, or to demote known clutter. Authority is applied to future search ranking after normal relevance scoring.\n\nCALL WHEN: The user explicitly says a result/source is curated, authoritative, trusted, or noisy. Prefer global scope for curated corpus/skills and session scope for local one-off preferences.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1826,7 +1826,7 @@ fn stats_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "forget".into(),
-                description: "Candidate-confirmed forgetting, in two phases. PROPOSE (pass `query`, no token): searches memory across sessions for candidates matching the intent, returns each candidate's blast radius (edges/temporal/derived it references) plus a signed `forget_token` — mutates nothing. CONFIRM (pass `forget_token` + `selected_ids` + `confirm: true`): forgets only the approved ids. Defaults to reversible RETRACT (excluded from recall, audited, restorable via restore_forgotten for `retract_purge_days`); pass `mode: \"hard\"` for permanent deletion. Never forgets without explicit confirmation; skips any candidate that changed since proposal. A passage of a monitored folder can be forgotten too: its text stays out of memory although the file keeps it.\n\nCALL WHEN: the user asks to forget/remove specific memories. Always propose first, show the candidates, and only confirm the ids the user approves — never pass confirm:true on the user's behalf.\nCost: propose ~20ms + search; confirm ~10-50ms per item.".into(),
+                description: "Candidate-confirmed forgetting, in two phases. PROPOSE (pass `query`, no token): searches memory across sessions for candidates matching the intent, returns each candidate's blast radius (edges/temporal/derived it references) plus a signed `forget_token` — mutates nothing. CONFIRM (pass `forget_token` + `selected_ids` + `confirm: true`): forgets only the approved ids. Defaults to reversible RETRACT (excluded from recall, audited, restorable via restore for `retract_purge_days`); pass `mode: \"hard\"` for permanent deletion. Never forgets without explicit confirmation; skips any candidate that changed since proposal. A passage of a monitored folder can be forgotten too: its text stays out of memory although the file keeps it.\n\nCALL WHEN: the user asks to forget/remove specific memories. Always propose first, show the candidates, and only confirm the ids the user approves — never pass confirm:true on the user's behalf.\nCost: propose ~20ms + search; confirm ~10-50ms per item.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1981,7 +1981,7 @@ fn spreading_activation_tools() -> &'static [ToolFactory] {
     &[|_types: &Value| {
         ToolDef {
             name: "spread_activation".into(),
-            description: "Spreading activation search (Collins & Loftus). Propagates activation energy from seed entities through the knowledge graph, decaying at each hop. Returns the most activated non-seed entities.\n\nCALL WHEN: You have one or more known entities and want to discover related entities through graph structure — especially when semantic search alone misses structural relationships.\nPair with retrieve_entities for seeds, then spread to find indirect connections.\nCost: ~10-50ms depending on graph density and max_hops.".into(),
+            description: "Spreading activation search (Collins & Loftus). Propagates activation energy from seed entities through the knowledge graph, decaying at each hop. Returns the most activated non-seed entities.\n\nCALL WHEN: You have one or more known entities and want to discover related entities through graph structure — especially when semantic search alone misses structural relationships.\nPair with find for seeds, then spread to find indirect connections.\nCost: ~10-50ms depending on graph density and max_hops.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -2007,7 +2007,7 @@ fn duplicate_detection_tools() -> &'static [ToolFactory] {
     &[|_types: &Value| {
         ToolDef {
             name: "find_duplicates".into(),
-            description: "Scans a session\'s entities for potential duplicates using text similarity (Jaccard coefficient) on context snippets. Returns pairs above the threshold, sorted by similarity descending.\n\nCALL WHEN: After bulk entity ingestion, or when you suspect duplicate entities exist in a session. Useful before consolidation to identify merge candidates.\nDO NOT CALL: On sessions with very few entities (< 3). Use retrieve_entities with phonetic matching for single-entity dedup.\nCost: O(n^2) comparisons -- fast for <1000 entities per session.".into(),
+            description: "Scans a session\'s entities for potential duplicates using text similarity (Jaccard coefficient) on context snippets. Returns pairs above the threshold, sorted by similarity descending.\n\nCALL WHEN: After bulk entity ingestion, or when you suspect duplicate entities exist in a session. Useful before consolidation to identify merge candidates.\nDO NOT CALL: On sessions with very few entities (< 3). Use find with phonetic matching for single-entity dedup.\nCost: O(n^2) comparisons -- fast for <1000 entities per session.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -2033,11 +2033,11 @@ fn recursive_exploration_tools() -> &'static [ToolFactory] {
                 CALL WHEN:\n\
                 - Complex multi-hop queries that need connected knowledge clusters\n\
                 - Queries involving relationships between entities\n\
-                - When hybrid_search returns too few results\n\n\
+                - When search returns too few results\n\n\
                 DO NOT CALL:\n\
-                - For simple name lookups (use retrieve_entities)\n\
+                - For simple name lookups (use find)\n\
                 - For direct entity retrieval by ID\n\n\
-                Cost: Multiple passes × hybrid_search cost. Bounded by max_passes."
+                Cost: Multiple passes × search cost. Bounded by max_passes."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -2065,7 +2065,7 @@ fn datalog_query_tools() -> &'static [ToolFactory] {
                 - You want transitive closure (related, reachable, isa)\n\
                 - You need derived facts with explanation chains\n\n\
                 DO NOT CALL:\n\
-                - For raw entity retrieval (use retrieve_entities)\n\n\
+                - For raw entity retrieval (use find)\n\n\
                 Cost: Cache hit is free. Cache miss computes Datalog evaluation."
                 .into(),
             input_schema: serde_json::json!({
@@ -2085,7 +2085,7 @@ fn datalog_query_tools() -> &'static [ToolFactory] {
                     - You have rules of your own (an ontology, a policy check) to run over the graph\n\
                     - You need every tuple of a derived predicate, at any arity\n\n\
                     DO NOT CALL:\n\
-                    - For the server's built-in or registered rules (use query_derived)\n\n\
+                    - For the server's built-in or registered rules (use derive)\n\n\
                     Runs only the rules you pass, plus nothing else: not the built-ins, not the registry. \
                     Loads the dependency closure of `predicates`. Base facts: node/1, node_name/2, \
                     node_label/2, instance_of/2, tag/2, confidence/2, active|dormant|silent|unavailable/1, \

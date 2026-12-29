@@ -32,7 +32,7 @@
           "type": "string"
         },
         "source_fold_id": {
-          "description": "Optional: fold UUID from start_fold. Omit if not in a fold context.",
+          "description": "Optional: fold UUID from fold_start. Omit if not in a fold context.",
           "format": "uuid",
           "type": "string"
         }
@@ -76,7 +76,7 @@
   },
   {
     "name": "ingest_batch",
-    "description": "Batch ingest multiple entities in a single call.\n\nCALL WHEN:\n- Ingesting 5+ entities at once (codebase indexing, document extraction, bulk import)\n- Performance matters — single round-trip instead of N sequential calls\n\nEach entity follows the same schema as upsert_entity. Returns array of results.\n\nCost: ~15ms + 5ms per entity (vs 15ms per entity with individual calls).",
+    "description": "Batch ingest multiple entities in a single call.\n\nCALL WHEN:\n- Ingesting 5+ entities at once (codebase indexing, document extraction, bulk import)\n- Performance matters — single round-trip instead of N sequential calls\n\nEach entity follows the same schema as upsert. Returns array of results.\n\nCost: ~15ms + 5ms per entity (vs 15ms per entity with individual calls).",
     "inputSchema": {
       "properties": {
         "entities": {
@@ -703,7 +703,7 @@
   },
   {
     "name": "list",
-    "description": "List entities with structured equality predicates over entity fields and properties. Use this for kanban/task-style queries such as all task entities with status=ready and assignee=claude; use hybrid_search for semantic recall.",
+    "description": "List entities with structured equality predicates over entity fields and properties. Use this for kanban/task-style queries such as all task entities with status=ready and assignee=claude; use search for semantic recall.",
     "inputSchema": {
       "properties": {
         "entity_type": {
@@ -770,7 +770,7 @@
   },
   {
     "name": "duplicates",
-    "description": "Scans a session's entities for potential duplicates using text similarity (Jaccard coefficient) on context snippets. Returns pairs above the threshold, sorted by similarity descending.\n\nCALL WHEN: After bulk entity ingestion, or when you suspect duplicate entities exist in a session. Useful before consolidation to identify merge candidates.\nDO NOT CALL: On sessions with very few entities (< 3). Use retrieve_entities with phonetic matching for single-entity dedup.\nCost: O(n^2) comparisons -- fast for <1000 entities per session.",
+    "description": "Scans a session's entities for potential duplicates using text similarity (Jaccard coefficient) on context snippets. Returns pairs above the threshold, sorted by similarity descending.\n\nCALL WHEN: After bulk entity ingestion, or when you suspect duplicate entities exist in a session. Useful before consolidation to identify merge candidates.\nDO NOT CALL: On sessions with very few entities (< 3). Use find with phonetic matching for single-entity dedup.\nCost: O(n^2) comparisons -- fast for <1000 entities per session.",
     "inputSchema": {
       "properties": {
         "threshold": {

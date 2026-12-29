@@ -1,7 +1,7 @@
 [
   {
     "name": "derive",
-    "description": "Query Datalog-derived facts with provenance.\n\nCALL WHEN:\n- You need to explain why entity A relates to entity B\n- You want transitive closure (related, reachable, isa)\n- You need derived facts with explanation chains\n\nDO NOT CALL:\n- For raw entity retrieval (use retrieve_entities)\n\nCost: Cache hit is free. Cache miss computes Datalog evaluation.",
+    "description": "Query Datalog-derived facts with provenance.\n\nCALL WHEN:\n- You need to explain why entity A relates to entity B\n- You want transitive closure (related, reachable, isa)\n- You need derived facts with explanation chains\n\nDO NOT CALL:\n- For raw entity retrieval (use find)\n\nCost: Cache hit is free. Cache miss computes Datalog evaluation.",
     "inputSchema": {
       "properties": {
         "predicate": {
@@ -46,7 +46,7 @@
   },
   {
     "name": "evaluate",
-    "description": "Evaluate YOUR Datalog rules over stored facts, read-only.\n\nCALL WHEN:\n- You have rules of your own (an ontology, a policy check) to run over the graph\n- You need every tuple of a derived predicate, at any arity\n\nDO NOT CALL:\n- For the server's built-in or registered rules (use query_derived)\n\nRuns only the rules you pass, plus nothing else: not the built-ins, not the registry. Loads the dependency closure of `predicates`. Base facts: node/1, node_name/2, node_label/2, instance_of/2, tag/2, confidence/2, active|dormant|silent|unavailable/1, warmth/2, edge(S, Type, D), <edge_type>(S, D), attr(E, Key, Value) for entity attrs, and edge_attr(S, Type, D, Key, Value) for edge metadata. now(), date(S), days(N) are available. A budget-truncated evaluation is an error (incomplete_evaluation), never a partial answer. Writes nothing: no cache, telemetry or rule rows.\n\nCost: one read of the partition plus the evaluation; never cached.",
+    "description": "Evaluate YOUR Datalog rules over stored facts, read-only.\n\nCALL WHEN:\n- You have rules of your own (an ontology, a policy check) to run over the graph\n- You need every tuple of a derived predicate, at any arity\n\nDO NOT CALL:\n- For the server's built-in or registered rules (use derive)\n\nRuns only the rules you pass, plus nothing else: not the built-ins, not the registry. Loads the dependency closure of `predicates`. Base facts: node/1, node_name/2, node_label/2, instance_of/2, tag/2, confidence/2, active|dormant|silent|unavailable/1, warmth/2, edge(S, Type, D), <edge_type>(S, D), attr(E, Key, Value) for entity attrs, and edge_attr(S, Type, D, Key, Value) for edge metadata. now(), date(S), days(N) are available. A budget-truncated evaluation is an error (incomplete_evaluation), never a partial answer. Writes nothing: no cache, telemetry or rule rows.\n\nCost: one read of the partition plus the evaluation; never cached.",
     "inputSchema": {
       "properties": {
         "max_facts": {

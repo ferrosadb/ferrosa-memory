@@ -197,20 +197,20 @@ stale cursor returns current version plus safe restart arguments.
 
 | Group | Tools | Purpose |
 |-------|-------|---------|
-| Context and folds | `ingest_context_segments`, `search_context_segments`, `get_context_window`, `start_fold`, `append_to_fold`, `complete_fold`, `retrieve_fold_context` | Store raw context windows and fold long trajectories into retrievable summaries |
-| Memo and plans | `check_memo_cache`, `store_memo_result`, `write_plan_node`, `get_plan_context`, `update_plan_node` | Cache sub-call results and maintain hierarchical plan state |
-| Core memory | `smart_ingest`, `upsert_entity`, `batch_ingest`, `ingest_entities`, `retrieve_entities`, `list_entities`, `hybrid_search`, `count_entities_by_type` | Ingest, retrieve, and structured-filter entities; semantic + lexical + phonetic + graph search |
-| Graph / edges | `create_edge`, `batch_create_edges`, `batch_update_edges`, `batch_delete_edges`, `explore_connections`, `find_memory_chain` | Build and traverse the knowledge graph |
-| Temporal | `write_temporal_fact`, `get_temporal_chain`, `set_foresight` | Timestamped facts with supersession tracking; `set_foresight` declares time-bounded facts (`valid_from`/`valid_until`) surfaced only while valid |
-| Skills | `ingest_skill`, `invoke_skill`, `verify_skill`, `retrieve_skills_for_context` | Skill lifecycle: ingest, invoke, verify, retrieve |
-| Intentions | `set_intention`, `check_intentions`, `complete_intention`, `list_intentions`, `snooze_intention` | Prospective memory — deferred actions triggered by topic, file pattern, duration, or context |
-| Batch ops | `batch_update_entities`, `batch_delete_entities`, `delete_session` | Bulk entity updates, deletions, and scoped cleanup |
-| Knowledge plane | `run_consolidation`, `enrich_entities`, `importance_score`, `predict_needed`, `spread_activation`, `find_duplicates`, `recursive_explore`, `query_derived`, `evaluate`, `list_derived_cache` | Consolidation, scoring, associative recall, recursive search, derived-fact access, and read-only evaluation of caller-supplied Datalog rules |
-| Governance | `manage_rules`, `manage_claims`, `manage_approvals`, `manage_aliases`, `explain_derived`, `get_effective_rule_set`, `promote_predicate`, `promote_memory`, `demote_memory` | Rule governance, claims, approvals, explanations, and memory promotion |
+| Context and folds | `ctx_ingest`, `ctx_search`, `ctx_window`, `fold_start`, `fold_append`, `fold_done`, `fold` | Store raw context windows and fold long trajectories into retrievable summaries |
+| Memo and plans | `memo`, `memo_store`, `plan_write`, `plan`, `plan_update` | Cache sub-call results and maintain hierarchical plan state |
+| Core memory | `ingest`, `upsert`, `ingest_batch`, `ingest_many`, `find`, `list`, `search`, `type_counts` | Ingest, retrieve, and structured-filter entities; semantic + lexical + phonetic + graph search |
+| Graph / edges | `edge`, `edges_add`, `edges_update`, `edges_delete`, `explore`, `chain` | Build and traverse the knowledge graph |
+| Temporal | `fact`, `history`, `set_foresight` | Timestamped facts with supersession tracking; `set_foresight` declares time-bounded facts (`valid_from`/`valid_until`) surfaced only while valid |
+| Skills | `skill_ingest`, `skill`, `skill_verify`, `skills` | Skill lifecycle: ingest, invoke, verify, retrieve |
+| Intentions | `intend`, `check`, `done`, `intentions`, `snooze` | Prospective memory — deferred actions triggered by topic, file pattern, duration, or context |
+| Batch ops | `entities_update`, `entities_delete`, `delete_session` | Bulk entity updates, deletions, and scoped cleanup |
+| Knowledge plane | `consolidate`, `enrich`, `importance`, `predict`, `spread`, `duplicates`, `recurse`, `derive`, `evaluate`, `derived_cache` | Consolidation, scoring, associative recall, recursive search, derived-fact access, and read-only evaluation of caller-supplied Datalog rules |
+| Governance | `rules`, `claims`, `approvals`, `aliases`, `explain`, `ruleset`, `pred_promote`, `promote`, `demote` | Rule governance, claims, approvals, explanations, and memory promotion |
 | Folders | `folders` | List the folders kept in memory with their state, counts and skipped files. Only `fmem monitor` can add one |
-| Maintenance | `get_stats`, `migration_status`, `record_outcome`, `ensure_parent_tag` | Health stats, schema status, strategy feedback, and tag hierarchy |
+| Maintenance | `stats`, `migrations`, `outcome`, `tag_parent` | Health stats, schema status, strategy feedback, and tag hierarchy |
 | Management | `describe` | Read-only, management-safe self-description (contract `ferrosa-memory.system.describe.v1`): identity, runtime/store health, redacted config, live ferrosa cluster info, summary statistics, schema drift, capabilities, and management actions |
-| Forgetting | `forget`, `restore_forgotten` | Candidate-confirmed forgetting: propose candidates (with blast radius) → confirm to retract (reversible, audited, restorable) or hard-delete; `restore_forgotten` reverses a retraction |
+| Forgetting | `forget`, `restore` | Candidate-confirmed forgetting: propose candidates (with blast radius) → confirm to retract (reversible, audited, restorable) or hard-delete; `restore` reverses a retraction |
 
 ## MCP draft support
 
@@ -219,8 +219,7 @@ Shared HTTP deployments support the MCP draft per-request protocol version `2026
 Use this when a client wants to discover capabilities without a legacy `initialize` session, read active task resources directly, or subscribe to workspace task updates for multi-agent coordination. See the [protocol guide](docs/mcp-draft-support.md), [compatibility matrix](docs/mcp-compatibility.md), and [demo runbook](docs/mcp-draft-demo.md) for the implemented claim boundary and reproducible evidence.
 ### Entity Scope Defaults
 
-`list_entities`, `get_stats` (and its `stats` alias), and
-`count_entities_by_type` are tenant-wide by default. Supply both
+`list`, `stats` and `type_counts` are tenant-wide by default. Supply both
 `scope: "session"` and `session_id` to scope a read to one session.
 Passing `session_id` alone does not change the read scope.
 
@@ -237,7 +236,7 @@ it out automatically once it expires (or before it starts):
 ```jsonc
 set_foresight { "content": "Code freeze on main until the 0.17 cut",
                 "valid_until": "2026-07-01T00:00:00Z" }
-// A later hybrid_search for "freeze" surfaces it (result_type: "foresight") only
+// A later search for "freeze" surfaces it (result_type: "foresight") only
 // while valid; set valid_until in the past and it is dropped before fusion.
 ```
 
@@ -248,7 +247,7 @@ match the query on their own — so you recall the whole cluster, not loose frag
 match both lexically and **semantically** (cosine vs. the centroid).
 
 **Workspace profiles** — each consolidated session gets a compact profile (active entities,
-repo/branch/task context) that `hybrid_search` injects as always-on context, so every query
+repo/branch/task context) that `search` injects as always-on context, so every query
 starts with the session's frame.
 
 **Retrieval traces** — every search durably records its query, candidate sources, and
@@ -269,7 +268,7 @@ directory from a checkout (`~/.claude/skills/` for Claude Code), as
 cp -R skills/* ~/.claude/skills/
 ```
 
-- `/memory-session-start` — restore context (`check_intentions` + `hybrid_search`) at session start
+- `/memory-session-start` — restore context (`check` + `search`) at session start
 - `/set-foresight` — declare a time-bounded fact
 - `/consolidate-wrapup` — force a consolidation pass at the end of a session
 - `/defer`, `/whats-next`, `/roadmap`, `/forge` — capture, surface and work follow-up items on the [`forge`](https://github.com/ferrosadb/forge) companion task board
