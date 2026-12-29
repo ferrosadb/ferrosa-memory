@@ -64,6 +64,7 @@ pub mod entity_extraction;
 pub mod entity_multihop;
 pub mod entity_name_index;
 pub mod expert_system;
+pub(crate) mod extracted_names;
 pub mod feedback;
 pub mod fold;
 pub mod folder_monitor;

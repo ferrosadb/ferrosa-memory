@@ -2017,6 +2017,7 @@ mod tests {
                 typed_edge_list_from(ctx: &TenantContext, session_id: Uuid, src_id: Uuid) -> anyhow::Result<Vec<TypedEdge>>;
                 typed_edge_list_to(ctx: &TenantContext, session_id: Uuid, dst_id: Uuid) -> anyhow::Result<Vec<TypedEdge>>;
                 typed_edge_delete(ctx: &TenantContext, session_id: Uuid, src_id: Uuid, edge_type: &str, dst_id: Uuid) -> anyhow::Result<bool>;
+                entity_index_delete(ctx: &TenantContext, session_id: Uuid, entity_id: Uuid) -> anyhow::Result<()>;
                 delete_entity_node(ctx: &TenantContext, session_id: Uuid, entity_id: Uuid) -> anyhow::Result<()>;
                 entity_edges_set_retracted(ctx: &TenantContext, session_id: Uuid, entity_id: Uuid, mark: Option<Uuid>) -> anyhow::Result<()>;
                 supersedes_set_retracted(ctx: &TenantContext, entity_id: Uuid, mark: Option<Uuid>) -> anyhow::Result<()>;

@@ -155,5 +155,8 @@ pub(super) async fn resolve<S: Storage + ?Sized>(
     while let Some(id) = ids.recv().await {
         storage.entity_delete(ctx, session, id?).await?;
     }
+    // These facts were read before the first one was written here. A forget in
+    // between has found the old rows and not these.
+    run.sources.cleanup(storage, ctx, session).await?;
     Ok(report)
 }

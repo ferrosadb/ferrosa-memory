@@ -2343,6 +2343,27 @@ impl CqlStorage {
         Ok(name.zip(entity_type))
     }
 
+    /// Delete the name index row of an entity. Before the entity's own row: only
+    /// that says which key it has. After a failure here the delete can run again;
+    /// in the other order nothing would find the name that is left.
+    async fn entity_name_index_remove(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+    ) -> anyhow::Result<()> {
+        if let Some((name, entity_type)) = self.entity_name_key(ctx, session_id, entity_id).await? {
+            self.session
+                .execute_unpaged(
+                    &self.stmts.entity_name_index_delete,
+                    (ctx.tenant_id, name, entity_type, session_id, entity_id),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("entity_name_index delete for {entity_id}: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// Whether the name index covers every entity, reading the backfill
     /// marker until it has been seen once.
     async fn name_index_coverage(&self) -> anyhow::Result<crate::entity_name_index::IndexCoverage> {
@@ -7063,18 +7084,8 @@ impl Storage for CqlStorage {
         if !self.entity_row_exists(ctx, session_id, entity_id).await? {
             return Ok(false);
         }
-        // The name index row goes first: it holds the name, and only the entity
-        // row says which key it has. After a failure here the delete can run
-        // again; in the other order nothing would find the name that is left.
-        if let Some((name, entity_type)) = self.entity_name_key(ctx, session_id, entity_id).await? {
-            self.session
-                .execute_unpaged(
-                    &self.stmts.entity_name_index_delete,
-                    (ctx.tenant_id, name, entity_type, session_id, entity_id),
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!("entity_name_index delete for {entity_id}: {e}"))?;
-        }
+        self.entity_name_index_remove(ctx, session_id, entity_id)
+            .await?;
         let query = format!(
             "DELETE FROM {}.entity_store WHERE tenant_id = ? AND session_id = ? AND entity_id = ?",
             self.keyspace
@@ -7224,6 +7235,18 @@ impl Storage for CqlStorage {
     }
 
     // --- Retracting an entity (soft marks, migration 78) ---
+
+    async fn entity_index_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+    ) -> anyhow::Result<()> {
+        self.entity_name_index_remove(ctx, session_id, entity_id)
+            .await?;
+        self.item_locator_delete(ctx, entity_id, session_id, ItemKind::Entity)
+            .await
+    }
 
     async fn delete_entity_node(
         &self,

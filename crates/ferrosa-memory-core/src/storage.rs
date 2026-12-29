@@ -2329,8 +2329,20 @@ pub trait Storage: Send + Sync {
         dst_id: Uuid,
     ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
 
+    /// Delete what finds an entity by its name or id: its row in the name
+    /// index and its locator. Call it before [`Self::delete_entity_node`]: only
+    /// the entity's own row says under which name it is indexed, and that row
+    /// goes with the node. Idempotent.
+    fn entity_index_delete(
+        &self,
+        ctx: &TenantContext,
+        session_id: Uuid,
+        entity_id: Uuid,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+
     /// Hard-delete an entity's graph node and ALL its incident edges via the
     /// graph engine's `DETACH DELETE` (typed + legacy, both directions, atomic).
+    /// The node is the entity's stored row, so that is deleted with it.
     ///
     /// No default: the edge tables live in every keyspace, so a backend that
     /// cannot reach the graph API must fail here rather than report a delete
@@ -6930,7 +6942,32 @@ pub mod mock {
             Ok(edges.len() != before)
         }
 
+        async fn entity_index_delete(
+            &self,
+            ctx: &TenantContext,
+            session_id: Uuid,
+            entity_id: Uuid,
+        ) -> anyhow::Result<()> {
+            self.forget_write_point().await?;
+            // As in CQL, the entity's row gives the key of its index row.
+            let named = self.entities.lock().await.iter().any(|e| {
+                e.tenant_id == ctx.tenant_id
+                    && e.session_id == session_id
+                    && e.entity_id == entity_id
+            });
+            if named {
+                self.entity_name_index.lock().await.retain(|row| {
+                    !(row.tenant_id == ctx.tenant_id
+                        && row.session_id == session_id
+                        && row.entity_id == entity_id)
+                });
+            }
+            Ok(())
+        }
+
         /// Models the graph backend's `DETACH DELETE` of the `:Entity` node:
+        /// the node is the entity's row, so the row goes, but not its name
+        /// index row, which is a table of its own. Also
         /// every typed edge in the node's session and every legacy edge on
         /// the node (`MENTIONED_IN`, `CO_OCCURS`) goes with it. `SUPERSEDES`
         /// links `:Fact` nodes, not the entity's node, so it stays.
@@ -6941,6 +6978,11 @@ pub mod mock {
             entity_id: Uuid,
         ) -> anyhow::Result<()> {
             self.forget_write_point().await?;
+            self.entities.lock().await.retain(|e| {
+                !(e.tenant_id == ctx.tenant_id
+                    && e.session_id == session_id
+                    && e.entity_id == entity_id)
+            });
             // Rows before marks, the order every mock reader takes them in.
             let mut typed = self.typed_edges.lock().await;
             let mut edges = self.edges.lock().await;
