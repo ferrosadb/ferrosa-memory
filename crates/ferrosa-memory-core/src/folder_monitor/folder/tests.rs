@@ -1014,6 +1014,19 @@ async fn stopping_ends_a_check_and_the_next_start_finishes_it() {
     assert_eq!(setup.folder().await.files, 200);
 }
 
+/// The counts are stored while files are read. Neither may wait for the other.
+#[tokio::test]
+async fn storing_the_counts_and_reading_files_do_not_block_each_other() {
+    let setup = Setup::new(&[]);
+    for n in 0..PROGRESS_FILES * 3 {
+        setup.write(&format!("{n}.md"), &format!("word{n}"));
+    }
+    let mut task = setup.start().await;
+    let check = tokio::time::timeout(Duration::from_secs(60), task.check_all());
+    check.await.expect("the check ends");
+    assert_eq!(setup.folder().await.files, 3 * PROGRESS_FILES as u64);
+}
+
 #[tokio::test]
 async fn a_removed_folder_leaves_only_what_was_forgotten() {
     let setup = Setup::new(&[("a.md", "alpha text in here"), ("b.log", "beta\n")]);
