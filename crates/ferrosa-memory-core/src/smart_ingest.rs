@@ -178,18 +178,24 @@ pub async fn smart_ingest(
             .await,
         );
     } else {
+        let mut free = None;
         for name in guessed_names(resolved_name.clone(), content) {
             match find_by_name(storage, ctx, storage_session, &name, &resolved_type).await {
                 Some(entry) if same_words(content, &entry.context_snippet) => {
-                    return Ok(skipped(&entry, 1.0));
+                    return repeated(storage, ctx, &entry, embedding).await;
                 }
                 Some(_) => {}
                 None => {
-                    resolved_name = name;
+                    free = Some(name);
                     break;
                 }
             }
         }
+        // All of them can be taken, because an entry can be edited afterwards.
+        resolved_name = free.unwrap_or_else(|| {
+            let unique = Uuid::new_v4().simple().to_string();
+            format!("{resolved_name} ({})", &unique[..12])
+        });
     }
 
     // If no exact name match, fall back to semantic/phonetic search. These reads
@@ -324,7 +330,7 @@ pub async fn smart_ingest(
         && same_spelling(&resolved_name, &best_match.entity_name)
     {
         // Moderately similar but different — supersede
-        let new_id = replacement_id(storage, ctx, best_match.entity_id, &resolved_name).await?;
+        let new_id = replacement_id(storage, ctx, best_match.entity_id, &entry).await?;
         let entry = crate::types::EntityEntry {
             entity_id: new_id,
             ..entry
@@ -419,6 +425,36 @@ fn skipped(entry: &crate::types::EntityEntry, similarity: f64) -> IngestDecision
     }
 }
 
+/// The answer to a text without a name that `entry` already holds. The embedding
+/// is written after the text, so an ingest that failed, or ran without a model,
+/// can have left an entry that search by meaning does not find. It is added now.
+async fn repeated<S: Storage + ?Sized>(
+    storage: &S,
+    ctx: &TenantContext,
+    entry: &crate::types::EntityEntry,
+    embedding: Option<&[f32]>,
+) -> anyhow::Result<IngestDecision> {
+    if let Some(embedding) = embedding
+        && let Some(stored) = storage
+            .entity_get_by_id(ctx, entry.session_id, entry.entity_id)
+            .await?
+        && stored.entity_embedding.is_none()
+        && same_words(&stored.context_snippet, &entry.context_snippet)
+    {
+        let completed = crate::types::EntityEntry {
+            entity_embedding: Some(embedding.to_vec()),
+            ..stored
+        };
+        storage.entity_put(ctx, &completed).await?;
+        tracing::info!(entity_id = %entry.entity_id, "smart_ingest: UPDATED (added the embedding)");
+        return Ok(IngestDecision::Updated {
+            entity_id: entry.entity_id,
+            similarity: 1.0,
+        });
+    }
+    Ok(skipped(entry, 1.0))
+}
+
 /// Whether an entry a lookup found is there for an ingest. A forgotten one can
 /// still be restored, and until then its row must not take a new text: nobody
 /// could find it, and it is deleted when its time to restore is over.
@@ -497,22 +533,25 @@ fn same_spelling(a: &str, b: &str) -> bool {
 /// Namespace of [`replacement_id`].
 const REPLACEMENT_NS: Uuid = Uuid::from_u128(0x6c1f_0f5e_84d3_4b6a_9a57_2e0c_d1b8_73f4);
 
-/// How many times one name can replace one entry and be forgotten again before
-/// its id stops being derived.
+/// How many times one name can replace one entry, and that id be forgotten or
+/// come to belong to another entry, before the id stops being derived.
 const MAX_REPLACEMENTS: u32 = 8;
 
-/// The id of the entry named `name` that replaces `old_id`. Derived rather than
+/// The id under which `new` replaces the entry `old_id`. Derived rather than
 /// random, so an ingest repeated after a partial failure continues the same
 /// replacement instead of starting a second one, and two at once are one.
 ///
 /// An id that was forgotten is not used again: what the forget left under it
-/// would hide the new entry from search, or delete it with the old one.
+/// would hide the new entry from search, or delete it with the old one. Nor is
+/// one whose row is no longer this entry, because it was renamed, given another
+/// type or hidden since: storing `new` there would overwrite it.
 async fn replacement_id<S: Storage + ?Sized>(
     storage: &S,
     ctx: &TenantContext,
     old_id: Uuid,
-    name: &str,
+    new: &crate::types::EntityEntry,
 ) -> anyhow::Result<Uuid> {
+    let name = &new.entity_name;
     for round in 0..MAX_REPLACEMENTS {
         let mut key = Vec::with_capacity(36 + name.len());
         key.extend_from_slice(ctx.tenant_id.as_bytes());
@@ -520,11 +559,20 @@ async fn replacement_id<S: Storage + ?Sized>(
         key.extend_from_slice(&round.to_be_bytes());
         key.extend_from_slice(name.as_bytes());
         let id = Uuid::new_v5(&REPLACEMENT_NS, &key);
-        if !crate::forget::was_forgotten(storage, ctx, id).await? {
+        if crate::forget::was_forgotten(storage, ctx, id).await? {
+            continue;
+        }
+        let row = storage.entity_get_by_id(ctx, new.session_id, id).await?;
+        // A row without a name holds no entry; a link can leave one behind.
+        let is_free = row.is_none_or(|row| {
+            row.entity_name.is_empty()
+                || (is_live(&row) && row.entity_name == *name && row.entity_type == new.entity_type)
+        });
+        if is_free {
             return Ok(id);
         }
     }
-    tracing::warn!(%old_id, "smart_ingest: every derived replacement id was forgotten; using a random one");
+    tracing::warn!(%old_id, "smart_ingest: every derived replacement id is taken or was forgotten; using a random one");
     Ok(Uuid::new_v4())
 }
 

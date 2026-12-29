@@ -457,3 +457,98 @@ async fn a_text_without_a_name_leaves_a_named_entry_as_it_is() {
         }
     }
 }
+
+/// The id of a replacement is derived from the entry it replaces. By the time
+/// the same name replaces that entry again, the row under the id can belong to
+/// something else, and must not take the new text.
+#[tokio::test]
+async fn a_replacement_does_not_take_the_row_of_another_entry() {
+    type Change = fn(&mut EntityEntry);
+    let changes: [(&str, Change); 3] = [
+        ("renamed", |e| e.entity_name = "Backoff policy".into()),
+        ("given another type", |e| e.entity_type = "bug".into()),
+        ("hidden", |e| {
+            e.state = crate::types::MemoryState::Unavailable
+        }),
+    ];
+    for (what, change) in changes {
+        let (f, old) = linked_old_entry().await;
+        let first = f.ingest("retry-policy", NEW, true).await.unwrap();
+        let IngestDecision::Superseded {
+            new_entity_id: first,
+            ..
+        } = first
+        else {
+            panic!("expected Superseded, got {first:?}");
+        };
+        let kept = {
+            let mut entities = f.store.entities.lock().await;
+            let entry = entities.iter_mut().find(|e| e.entity_id == first).unwrap();
+            change(entry);
+            row(&entry.entity_name, &entry.context_snippet)
+        };
+
+        let text = "alpha beta epsilon";
+        let second = f.ingest("retry-policy", text, true).await.unwrap();
+        assert!(
+            matches!(second, IngestDecision::Superseded { new_entity_id, old_entity_id, .. }
+                if new_entity_id != first && old_entity_id == old),
+            "{what}: {second:?}"
+        );
+        let stored = f.stored().await;
+        assert!(stored.contains(&kept), "{what}: {stored:?}");
+        assert!(
+            stored.contains(&row("retry-policy", text)),
+            "{what}: {stored:?}"
+        );
+    }
+}
+
+/// The embedding is written after the text, so an ingest can fail, or run
+/// without a model, and leave an entry that search by meaning cannot find.
+/// Sending the text again adds it.
+#[tokio::test]
+async fn a_repeated_text_without_a_name_adds_the_missing_embedding() {
+    let f = Fixture::new();
+    let text = "Docker runs on the build box";
+    ingest_unnamed(&f, text, false).await;
+
+    let repeat = ingest_unnamed(&f, text, true).await;
+    assert!(
+        matches!(repeat, IngestDecision::Updated { .. }),
+        "something was written: {repeat:?}"
+    );
+    {
+        let entities = f.store.entities.lock().await;
+        assert_eq!(entities.len(), 1);
+        assert!(entities[0].entity_embedding.is_some());
+        assert_eq!(entities[0].context_snippet, text);
+    }
+    let again = ingest_unnamed(&f, text, true).await;
+    assert!(
+        matches!(again, IngestDecision::Skipped { .. }),
+        "nothing is missing now: {again:?}"
+    );
+}
+
+/// Every name a text can get may hold another text, because entries can be
+/// edited. The text then gets a name of its own.
+#[tokio::test]
+async fn a_text_whose_guessed_names_are_all_taken_gets_a_free_one() {
+    let f = Fixture::new();
+    let text = "Docker runs on the build box";
+    let (guess, kind) = crate::ner::heuristic_extract_entity(text);
+    let taken = super::guessed_names(guess, text);
+    for name in &taken {
+        f.ingest_as(&kind, name, "something else", false)
+            .await
+            .unwrap();
+    }
+    let before = f.stored().await;
+
+    ingest_unnamed(&f, text, false).await;
+    let stored = f.stored().await;
+    assert!(before.iter().all(|entry| stored.contains(entry)));
+    let (name, _) = stored.iter().find(|(_, t)| t == text).unwrap();
+    assert!(!taken.contains(name), "{name:?} was taken");
+}
