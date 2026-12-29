@@ -2,10 +2,11 @@
 //!
 //! Correct when a denial removes a claim that says the same thing in another
 //! form of the verb ("sold my lantern"), and leaves other claims alone. The
-//! comparison is made on words, not meaning: a denial also covers a claim
-//! that stops earlier than it does ("sold my lantern" for "did not sell my
-//! lantern last week"). When in doubt a claim is dropped. The message stays
-//! searchable either way.
+//! comparison is made on words, not meaning. A denial also covers a claim
+//! that stops earlier than it does, if it stops where a phrase ends: "sold my
+//! lantern" for "did not sell my lantern last week", but not "bought a
+//! guitar" for "did not buy a guitar case". When in doubt after that a claim
+//! is dropped. The message stays searchable either way.
 use super::*;
 
 /// Most words of a denial that are compared.
@@ -14,6 +15,59 @@ const MAX_WORDS: usize = 12;
 const DETERMINERS: [&str; 13] = [
     "a", "an", "the", "my", "our", "your", "his", "her", "its", "their", "any", "this", "that",
 ];
+
+/// Words that begin a new phrase, so the thing named before them is complete.
+/// "of" is not one: a box of chocolates is not a box.
+#[rustfmt::skip]
+const PHRASE_STARTS: [&str; 71] = [
+    // Prepositions and conjunctions.
+    "about", "after", "along", "and", "around", "as", "at", "because", "before", "behind",
+    "beside", "but", "by", "despite", "during", "for", "from", "if", "in", "inside", "into",
+    "near", "nor", "on", "onto", "or", "outside", "over", "since", "so", "than", "through", "to",
+    "toward", "towards", "under", "when", "where", "which", "while", "who", "with", "within",
+    "without",
+    // When, where and how often.
+    "again", "ago", "alone", "already", "anymore", "anywhere", "either", "ever", "here", "last",
+    "next", "now", "once", "then", "there", "today", "together", "tomorrow", "tonight", "too",
+    "twice", "yesterday", "yet",
+    // Quantity that starts a noun phrase of its own.
+    "all", "each", "every", "some",
+];
+
+/// What a thing was turned into: "did not paint the kitchen green" denies
+/// that the kitchen was painted.
+const COLOURS: [&str; 14] = [
+    "beige", "black", "blue", "brown", "gold", "gray", "green", "grey", "orange", "pink", "purple",
+    "red", "white", "yellow",
+];
+
+/// Things whose names look like adverbs.
+const LY_NOUNS: [&str; 15] = [
+    "ally",
+    "anomaly",
+    "assembly",
+    "belly",
+    "bully",
+    "butterfly",
+    "dolly",
+    "family",
+    "firefly",
+    "jelly",
+    "lily",
+    "monopoly",
+    "rally",
+    "reply",
+    "supply",
+];
+
+/// Whether what is said before `word` is complete without it.
+fn starts_phrase(word: &str) -> bool {
+    PHRASE_STARTS.contains(&word)
+        || COLOURS.contains(&word)
+        || (word.len() > 4 && word.ends_with("ly") && !LY_NOUNS.contains(&word))
+        || word.ends_with("self")
+        || word.ends_with("selves")
+}
 
 /// Past forms that the regular endings do not explain, with their base form.
 #[rustfmt::skip]
@@ -85,20 +139,41 @@ fn verb(word: &str) -> (String, bool) {
 
 /// The words of a statement after its subject, in a form that two ways of
 /// saying the same thing share. The first word is the verb.
-fn words(text: &str) -> (Vec<String>, bool) {
+#[derive(Default)]
+struct Statement {
+    words: Vec<String>,
+    past: bool,
+    /// How many of the words make a statement of their own.
+    ends: Vec<usize>,
+}
+
+fn statement(text: &str) -> Statement {
     let plain = text.replace('_', " ");
-    let mut all = plain
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
-        .filter(|w| !w.is_empty());
-    let Some(first) = all.next() else {
-        return (Vec::new(), false);
-    };
-    let (key, past) = verb(&first.to_lowercase());
-    let rest = all
-        .map(str::to_lowercase)
-        .filter(|w| !DETERMINERS.contains(&w.as_str()));
-    (std::iter::once(key).chain(rest).collect(), past)
+    let mut said = Statement::default();
+    // Punctuation or a determiner came before the next word.
+    let mut starts = false;
+    for raw in plain.split_whitespace() {
+        let word = raw
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        if word.is_empty() || (!said.words.is_empty() && DETERMINERS.contains(&word.as_str())) {
+            starts = true;
+            continue;
+        }
+        if said.words.is_empty() {
+            let (key, past) = verb(&word);
+            said.past = past;
+            said.words.push(key);
+        } else {
+            if starts || starts_phrase(&word) {
+                said.ends.push(said.words.len());
+            }
+            said.words.push(word);
+        }
+        starts = raw.ends_with([',', ';', ':', ')']);
+    }
+    said.ends.push(said.words.len());
+    said
 }
 
 fn phrase(subject: &str, words: &[String], past: bool) -> RelationKey {
@@ -108,18 +183,14 @@ fn phrase(subject: &str, words: &[String], past: bool) -> RelationKey {
 
 /// What a claim is compared by when its relation has no opposite direction.
 pub(super) fn claim((subject, predicate, object): &RelationKey) -> RelationKey {
-    let (words, past) = words(&format!("{predicate} {object}"));
-    phrase(subject, &words, past)
+    let said = statement(&format!("{predicate} {object}"));
+    phrase(subject, &said.words, said.past)
 }
 
-/// The statement `words` makes, and each one that stops earlier.
-fn shortened(subject: &str, words: &[String], past: bool) -> impl Iterator<Item = RelationKey> {
+/// The statement `words` makes in each tense that a denial takes back.
+fn tenses(subject: &str, words: &[String], past: bool) -> impl Iterator<Item = RelationKey> {
     let tenses = if past { &[false, true][..] } else { &[false] };
-    (2..=words.len()).flat_map(move |end| {
-        tenses
-            .iter()
-            .map(move |t| phrase(subject, &words[..end], *t))
-    })
+    tenses.iter().map(move |t| phrase(subject, words, *t))
 }
 
 /// Everything the denial of `key` takes back, as claims compare themselves.
@@ -127,24 +198,31 @@ fn shortened(subject: &str, words: &[String], past: bool) -> impl Iterator<Item 
 pub(super) fn covered(key: &RelationKey, past: bool) -> BTreeSet<RelationKey> {
     let (subject, predicate, object) = key;
     let mut found = BTreeSet::from([registry::identity(key)]);
-    let (mut denied, _) = words(&format!("{predicate} {object}"));
-    denied.truncate(MAX_WORDS);
-    found.extend(shortened(subject, &denied, past));
+    let Statement {
+        words: denied,
+        ends,
+        ..
+    } = statement(&format!("{predicate} {object}"));
+    let ends = ends.into_iter().filter(|end| (2..=MAX_WORDS).contains(end));
+    let ends: Vec<usize> = ends.collect();
+    for &end in &ends {
+        found.extend(tenses(subject, &denied[..end], past));
+    }
     // The same relation under the names the registry has for it.
     for (name, definition) in registry::definitions() {
         let Some(used) = (definition.forms.iter())
-            .map(|form| words(form).0)
+            .map(|form| statement(form).words)
             .find(|form| denied.len() > form.len() && denied.starts_with(form))
         else {
             continue;
         };
-        let rest = &denied[used.len()..];
-        let mut named = words(name).0;
-        named.extend_from_slice(rest);
-        found.extend(shortened(subject, &named, past));
-        for end in 1..=rest.len() {
-            let object = rest[..end].join(" ");
-            found.insert(registry::identity(&(subject.clone(), name.clone(), object)));
+        let name_words = statement(name).words;
+        for &end in ends.iter().filter(|end| **end > used.len()) {
+            let object = &denied[used.len()..end];
+            let named = [&name_words, object].concat();
+            found.extend(tenses(subject, &named, past));
+            let key = (subject.clone(), name.clone(), object.join(" "));
+            found.insert(registry::identity(&key));
         }
     }
     found
@@ -177,7 +255,7 @@ pub(super) fn read(p: &Profile, text: &str, speaker: &str) -> Vec<Value> {
             continue;
         };
         let rest = rest.trim_end_matches(['.', '!', ' ']);
-        let Some((verb, object)) = after_adverbs(rest).split_once(' ') else {
+        let Some((verb, object)) = denied(rest).and_then(|said| said.split_once(' ')) else {
             continue;
         };
         // After an auxiliary the verb is in base form, which may be missing
@@ -194,13 +272,28 @@ pub(super) fn read(p: &Profile, text: &str, speaker: &str) -> Vec<Value> {
     rows
 }
 
-fn after_adverbs(mut words: &str) -> &str {
-    while let Some((first, rest)) = words.split_once(' ')
-        && (first.ends_with("ly") || matches!(first, "even" | "ever" | "yet"))
+/// What is denied by `words`, which follow the "not", from its verb on.
+/// `None` when they say that it did happen: "did not only borrow a ladder",
+/// "did not visit Lisbon until May".
+fn denied(mut words: &str) -> Option<&str> {
+    if words
+        .split(' ')
+        .any(|word| matches!(word.trim_end_matches(','), "until" | "till"))
     {
+        return None;
+    }
+    while let Some((first, rest)) = words.split_once(' ')
+        && (first.ends_with("ly") || matches!(first, "even" | "ever" | "just" | "yet"))
+    {
+        if matches!(
+            first,
+            "only" | "just" | "merely" | "simply" | "solely" | "purely"
+        ) {
+            return None;
+        }
         words = rest;
     }
-    words
+    Some(words)
 }
 
 /// Who denies it: "well, i" and "but i" are the speaker, "my sister and i"
@@ -288,6 +381,24 @@ mod tests {
             ("I don't own a bike.", "own", "a bike"),
             ("I don't own a bike.", "owns", "a bike"),
             ("I did not visit Paris.", "visited", "Paris"),
+            ("I did not sell my lantern last week.", "sold", "my lantern"),
+            (
+                "I did not sell my lantern, I lent it.",
+                "sold",
+                "my lantern",
+            ),
+            (
+                "I did not buy a saddle for my pony.",
+                "purchased",
+                "a saddle",
+            ),
+            ("I did not lend Ana the ladder.", "lent", "Ana"),
+            // Said of one day, but nothing else says that it was another.
+            (
+                "I did not sharpen a chisel yesterday.",
+                "sharpened",
+                "a chisel",
+            ),
         ] {
             assert!(
                 takes_back(denial, verb, object),
@@ -317,6 +428,17 @@ mod tests {
                 "painted",
                 "the kitchen green",
             ),
+            // Part of a thing's name is not the thing.
+            ("I did not purchase a guitar case.", "purchased", "a guitar"),
+            ("I did not purchase a guitar case.", "bought", "a guitar"),
+            ("I did not repair the clock tower.", "repaired", "the clock"),
+            ("I never watered the plant pot.", "watered", "the plant"),
+            ("I did not eat a box of chocolates.", "ate", "a box"),
+            ("I did not call the family doctor.", "called", "the family"),
+            // These say that it happened.
+            ("I did not visit Lisbon until May.", "visited", "Lisbon"),
+            ("I didn't only borrow a ladder.", "borrowed", "a ladder"),
+            ("I did not just sell my lantern.", "sold", "my lantern"),
         ] {
             assert!(
                 !takes_back(denial, verb, object),

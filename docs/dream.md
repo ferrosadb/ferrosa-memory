@@ -105,8 +105,10 @@ relations must return the `relations` list, even when it is empty:
   `who performed the action`, `action verb` and `object affected by the action`.
   Search checks the source again before it uses a claim, and a denial in another
   turn removes it: "I didn't sell my lantern" takes back "I sold my lantern".
-  Denials are compared by their words. Where that is not certain, the claim goes.
-  The messages stay searchable.
+  Denials are compared by their words, and a denial must be about the same thing:
+  "I don't own a guitar case" leaves "I own a guitar". One that only sets a limit
+  leaves the claim too, as in "I won't sell it until May" or "I don't only play
+  jazz". The messages stay searchable.
 
 Memory runs no tagger itself. Without one in the server, Dream has only the
 claims that its own sentence rules find.
