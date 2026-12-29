@@ -79,6 +79,14 @@ anyhow = "1"
 # Config
 dirs = "7"
 
+# Monitored folders: change reports from the system, ignore files and globs as
+# git reads them, and `openat` without following links.
+notify = "8.2"
+ignore = "0.4"
+globset = "0.4"
+rustix = { version = "1", features = ["fs", "process"] }
+regex = "1"
+
 # CQL driver (Ferrosa/Cassandra) — canonical ScyllaDB Rust driver (p1-22).
 # Replaces an earlier cdrs-tokio fork on the feature/vector-type branch.
 # The fork existed only for VECTOR type support; scylla 0.15 supports bytes/blob

@@ -98,6 +98,7 @@ pub mod scope;
 pub mod scope_move;
 pub mod search_fanout;
 pub mod search_tuning;
+pub mod secret_patterns;
 #[cfg(test)]
 mod security_tests;
 pub mod session;
