@@ -49,6 +49,22 @@ characters.
 GLiNER2.5 reads long text in windows of 384 words that overlap by 64. A
 relation whose roles lie in different windows is combined from both.
 
+Memory grows with the square of the tokens that are read at once, so a window
+also ends at 1536 tokens, labels included. Prose does not get there. Long keys,
+hex dumps and base64 do, and are read in shorter windows.
+
+A run of more than 256 tokens without a space or punctuation is not taken as one
+word:
+
+- In scripts such as Chinese it is read token by token. Names in it are found
+  one by one, and offsets still point into the text you sent.
+- A run of ASCII is data. The model does not read it, and the reply has a list
+  of such runs, which is otherwise left out:
+  `"unread": [{"start": 4, "end": 4004}]`.
+
+GLiNER2 reads the text at once and refuses more than 2048 tokens, labels
+included. That is around 7 KB of English.
+
 Time grows with the length of the text. `--threads` gives the model more than
 its two CPU threads.
 
@@ -57,10 +73,14 @@ its two CPU threads.
 `--model` takes a directory with the FP16 files at its top, in `fp16_25/` or in
 `fp16_v2/`. The checksums of two exports are built in:
 
-| Export | Revision | Longest text |
-|---|---|---|
-| `jugaadsrl/gliner2.5-multi-v1-onnx` | `3de2c11f55853b7919f985a59bfc8df27b5ec991` | 32 KiB |
-| `jugaadsrl/gliner2-multi-v1-onnx` | `4241d7c66b648e618c89c150bf4cf418d2f83159` | 8 KiB |
+| Export | Revision | Longest text | Memory |
+|---|---|---|---|
+| `jugaadsrl/gliner2.5-multi-v1-onnx` | `3de2c11f55853b7919f985a59bfc8df27b5ec991` | 32 KiB | up to 4 GB |
+| `jugaadsrl/gliner2-multi-v1-onnx` | `4241d7c66b648e618c89c150bf4cf418d2f83159` | 2048 tokens and 8 KiB | up to 6 GB |
+
+The memory is what the whole server used on macOS when it was sent the largest
+requests it accepts, in many sizes and one after another. It was 3.6 GB and
+5.3 GB. ONNX Runtime keeps most of that until the server stops.
 
 With any other export, such as your own fine-tune, write a list with
 `sha256sum *` (`shasum -a 256 *` on macOS) in the directory with the files.

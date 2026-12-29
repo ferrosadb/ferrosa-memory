@@ -1,6 +1,6 @@
 //! `POST /v1/ner`: requests, limits and replies.
 use crate::engine::{ENTITIES, Engine};
-use crate::extract::{self, Entity, Filler, Relation};
+use crate::extract::{self, Entity, Filler, Range, Relation};
 use crate::files::{Architecture, Export};
 use anyhow::Result;
 use model_http::{Failure, Identity, Loaded, Service};
@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::Instant;
 
-/// GLiNER2.5 reads windows of the text, so length costs time only.
+/// GLiNER2.5 reads windows of the text. How much one request may cost is
+/// limited in tokens, by [`crate::windows`].
 const BOUNDARY_TEXT_BYTES: usize = 32 << 10;
-/// GLiNER2 reads the text at once: memory grows with the square of its length.
+/// GLiNER2 reads the text at once.
 const SPAN_TEXT_BYTES: usize = 8 << 10;
 const MAX_LABELS: usize = 64;
 const MAX_RELATIONS: usize = 64;
@@ -39,6 +40,9 @@ pub struct Reply {
     model: String,
     entities: Vec<Entity>,
     relations: Vec<Filler>,
+    /// Runs of data that the model was not given. Left out when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unread: Vec<Range>,
     latency_ms: u64,
 }
 
@@ -104,12 +108,13 @@ impl Service for Extractor {
             relations,
             ..
         } = request;
-        let mentions = engine.mentions(&text, &labels, &relations)?;
-        let (entities, relations) = extract::sort(&text, &relations, mentions)?;
+        let found = engine.mentions(&text, &labels, &relations)?;
+        let (entities, relations) = extract::sort(&text, &relations, found.mentions)?;
         Ok(Reply {
             model: self.name.clone(),
             entities,
             relations,
+            unread: found.unread,
             latency_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         })
     }

@@ -31,13 +31,17 @@ mod needs_model {
             }
         }
 
-        fn ask(&self, text: &str, labels: &[&str], relations: Value) -> (Vec<Value>, Vec<Value>) {
+        fn send(&self, text: &str, labels: &[&str], relations: Value) -> (u16, Value) {
             let body = json!({"model": "gliner", "text": text, "labels": labels,
                 "relations": relations});
             let request = self.client.post(self.program.url("/v1/ner"));
             let reply = request.json(&body).send().unwrap();
-            assert_eq!(reply.status(), 200);
-            let reply: Value = reply.json().unwrap();
+            (reply.status().as_u16(), reply.json().unwrap())
+        }
+
+        fn ask(&self, text: &str, labels: &[&str], relations: Value) -> (Vec<Value>, Vec<Value>) {
+            let (status, reply) = self.send(text, labels, relations);
+            assert_eq!(status, 200);
             let list = |name: &str| reply[name].as_array().expect("always a list").clone();
             let (entities, relations) = (list("entities"), list("relations"));
             for span in entities.iter().chain(&relations) {
@@ -94,6 +98,49 @@ mod needs_model {
         let (entities, relations) = server.ask("Kim lives in Oslo.", &["person"], json!([]));
         assert_eq!(entities[0]["text"], "Kim");
         assert!(relations.is_empty());
+    }
+
+    /// Few words and many tokens: without a limit in tokens each of these took
+    /// several gigabytes. GLiNER2.5 reads them in windows, GLiNER2 refuses them.
+    #[test]
+    fn dense_text_is_read_in_windows_or_refused() {
+        let windows = std::path::Path::new(&required("GLINER_MODEL_DIR"))
+            .join("boundary_manifest.json")
+            .exists();
+        let server = Server::start();
+        let labels = ["person", "location"];
+        let data = |size: usize| -> String {
+            let mut state = 7_u32;
+            let mut next = || {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                char::from(b'a' + u8::try_from((state >> 16) % 26).unwrap())
+            };
+            (0..size).map(|_| next()).collect()
+        };
+        let words: Vec<_> = (0..90).map(|at| data(80 + at % 3)).collect();
+        let words = format!("Kim lives in Oslo. {}", words.join(" "));
+        let run = data(4000);
+        let unread = format!("Kim {run}");
+        if !windows {
+            for text in [&words, &unread] {
+                assert_eq!(server.send(text, &labels, json!([])).0, 413);
+            }
+            return;
+        }
+        let (entities, _) = server.ask(&words, &labels, json!([]));
+        assert!(entities.iter().any(|e| e["text"] == "Oslo"));
+
+        // One run of 7000 tokens, which is no word in this script.
+        let chinese =
+            "今天天气很好我和朋友一起去了北京的公园散步然后在一家小餐馆吃了午饭".repeat(300);
+        let (entities, _) = server.ask(&chinese, &labels, json!([]));
+        assert!(entities.iter().any(|e| e["text"] == "北京"));
+
+        // No model could find a name in this, and the reply says so.
+        let (status, reply) = server.send(&unread, &labels, json!([]));
+        assert_eq!(status, 200);
+        let range = json!([{"start": 4, "end": 4 + run.len()}]);
+        assert_eq!(reply["unread"], range);
     }
 
     /// With telemetry on, ONNX Runtime writes a device id, a queue of events

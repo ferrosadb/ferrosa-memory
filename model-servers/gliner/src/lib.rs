@@ -11,9 +11,11 @@
 //! | [`engine`] | the two GLiNER architectures behind one call |
 //! | [`extract`] | what the model found, turned into entities and relations |
 //! | [`service`] | requests, limits and replies |
+//! | [`windows`] | what the model reads at once, counted in tokens |
 
 pub mod engine;
 pub mod extract;
 pub mod files;
 pub mod runtime;
 pub mod service;
+pub mod windows;
