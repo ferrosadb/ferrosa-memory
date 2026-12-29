@@ -1,4 +1,4 @@
-//! The read-only `evaluate` MCP tool (t_b8392763).
+//! The read-only `evaluate` MCP tool.
 //!
 //! Correctness: Correct when `evaluate` runs ONLY the caller's rules over the
 //! partition the requested scope names, returns every tuple of every

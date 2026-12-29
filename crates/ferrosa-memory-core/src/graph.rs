@@ -29,7 +29,7 @@ pub struct GraphClient {
     /// callers fail at once instead of each waiting on it. Background loops
     /// (dream's CO_OCCURS writes, edge decay) used to retry an unreachable
     /// engine every ~10 s: 584 failed writes in under two hours on
-    /// 2026-10-05, each adding load during the outage (t_9af2958e). Same
+    /// 2026-10-05, each adding load during the outage. Same
     /// state machine as the fulltext guard, half-open: after each probe
     /// interval ([`GRAPH_PROBE_INTERVAL_BASE`] doubling to
     /// [`GRAPH_PROBE_INTERVAL_MAX`]) one call probes, and a probe that gets
@@ -1341,7 +1341,7 @@ mod tests {
         .expect("client builds")
     }
 
-    /// t_9af2958e: an unreachable engine opens the breaker on the FIRST
+    /// An unreachable engine opens the breaker on the FIRST
     /// refused connection, however fast it failed, and later requests fail
     /// at once with a skip that names the next attempt, without being sent.
     #[tokio::test]

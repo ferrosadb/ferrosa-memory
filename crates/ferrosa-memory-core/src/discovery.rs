@@ -592,7 +592,7 @@ pub fn process_configs(listing: &str) -> Vec<PathBuf> {
         };
         // Only a Ferrosa binary's arguments are evidence. An editor, a language
         // server or `cargo --manifest-path` names a `.toml` too, and reading
-        // those reported `Cargo.toml` as a node on the dev Mac.
+        // those reported `Cargo.toml` as a node on a developer's machine.
         if !is_ferrosa_program(command.split_whitespace().next().unwrap_or("")) {
             continue;
         }
@@ -1276,7 +1276,7 @@ mod tests {
         assert!(discover(&fleet.inputs()).is_empty());
     }
 
-    /// The dev Mac: the memory config's contact points are three nodes, each
+    /// A multi-node host: the memory config's contact points are three nodes, each
     /// with its own config and launchd job. The `ferrosa.toml` beside the
     /// memory config is the old single-node config -- 9042, auth on -- and
     /// nothing runs it. Reading that one made repair check 17000 against the
@@ -1365,7 +1365,7 @@ mod tests {
         assert_eq!(systems[0].node_config, None, "{systems:?}");
     }
 
-    /// A node plist as the dev Mac's adoption writes it: keys in sorted order,
+    /// A node plist as an adopted install writes it: keys in sorted order,
     /// tabs, integers and nested dicts beside the environment. Discovery read
     /// none of the three node jobs on that host.
     #[test]

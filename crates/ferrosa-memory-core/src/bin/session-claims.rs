@@ -186,7 +186,8 @@ struct Filed {
 
 /// Whether a claim in this state may still be moved by what its pull request
 /// became. `Revisit` is included: a pull request sent back to an agent and then
-/// merged was ratified, and leaving it in revisit would keep it on the phone.
+/// merged was ratified, and leaving it in revisit would keep it in the review
+/// queue.
 fn still_open(state: KnowledgeState) -> bool {
     matches!(state, KnowledgeState::Proposed | KnowledgeState::Revisit)
 }
@@ -644,14 +645,14 @@ mod tests {
     fn merged_is_approved_closed_is_rejected_open_stays_a_claim() {
         let open = [claim(1, "u/1"), claim(2, "u/2"), claim(3, "u/3")];
         let outcomes = HashMap::from([
-            ("u/1".to_owned(), outcome("MERGED", Some("ben"))),
+            ("u/1".to_owned(), outcome("MERGED", Some("ada"))),
             ("u/2".to_owned(), outcome("closed", None)),
             ("u/3".to_owned(), outcome("open", None)),
         ]);
         let plan = reconcile_plan(&open, &outcomes);
         assert_eq!(plan.refresh.len(), 2);
         assert_eq!(plan.refresh[0].decision, KnowledgeState::Approved);
-        assert_eq!(plan.refresh[0].reviewer, "ben");
+        assert_eq!(plan.refresh[0].reviewer, "ada");
         assert_eq!(plan.refresh[1].decision, KnowledgeState::Rejected);
         assert_eq!(plan.refresh[1].reviewer, "recorded from the forge");
         assert_eq!(

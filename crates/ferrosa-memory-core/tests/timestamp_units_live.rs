@@ -1,6 +1,6 @@
 // Uses the scylla 0.15 LegacySession API, as every live test in this crate does.
 #![allow(deprecated)]
-//! Timestamp columns hold epoch MILLISECONDS after a write (t_35925d6d).
+//! Timestamp columns hold epoch MILLISECONDS after a write.
 //!
 //! The backup has never completed clean: its Python driver cannot decode
 //! co_occurs_with.{created_at,first_seen,last_reinforced},
@@ -9,9 +9,9 @@
 //! i.e. past year 9999 in ms). The first suspect was a writer storing µs or ns
 //! where CQL wants ms. These tests rule that out: each writes through the
 //! production path and reads the column back RAW, as the i64 the server
-//! stores. The out-of-range cells on the memory cluster turned out to be
-//! misframed rows whose KEYS are shifted bytes too — a ferrosa storage bug
-//! (t_78c7f689), not a unit error here. These stay as the guard that no writer
+//! stores. The out-of-range cells turned out to be
+//! misframed rows whose KEYS are shifted bytes too — a ferrosa storage bug,
+//! not a unit error here. These stay as the guard that no writer
 //! regresses into one.
 //!
 

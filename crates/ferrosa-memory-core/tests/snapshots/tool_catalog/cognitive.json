@@ -17,7 +17,7 @@
           "type": "array"
         },
         "entity_name": {
-          "description": "Clean entity name (e.g. 'Ben Kearns', 'Ferrosa'). If omitted, extracted automatically from content via LLM or heuristic.",
+          "description": "Clean entity name (e.g. 'Grace Hopper', 'Ferrosa'). If omitted, extracted automatically from content via LLM or heuristic.",
           "maxLength": 256,
           "type": "string"
         },

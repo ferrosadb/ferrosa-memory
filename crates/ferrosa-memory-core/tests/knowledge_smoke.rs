@@ -50,11 +50,11 @@ mod needs_cluster {
         ClaimDraft {
             title: title.to_owned(),
             kind: "pull_request".to_owned(),
-            body_url: Some("https://github.com/ferrosadb/ferrosa-memory-private/pull/1".to_owned()),
+            body_url: Some("https://github.com/example/notes/pull/1".to_owned()),
             summary: Some("a summary".to_owned()),
             author_agent: Some("claude".to_owned()),
             author_session: Some(Uuid::new_v4()),
-            task_id: Some("t_0d313bb0".to_owned()),
+            task_id: Some("t_00000001".to_owned()),
             priority,
             repo: Some("ferrosa-memory".to_owned()),
             expires_in_days: 7,
@@ -101,7 +101,7 @@ mod needs_cluster {
         }
     }
 
-    /// Several reads in flight at once, which is what a tab switch mid-load does.
+    /// Several reads in flight at once, as when a client changes view mid-load.
     #[tokio::test]
     async fn concurrent_reads_do_not_interfere() {
         let store = store().await;
@@ -130,7 +130,7 @@ mod needs_cluster {
         }
     }
 
-    /// Opening something that is not there. A tab holding a stale id does this,
+    /// Opening something that is not there. A client holding a stale id does this,
     /// and it must be an empty answer rather than a failure.
     #[tokio::test]
     async fn reading_things_that_are_not_there_is_calm() {
@@ -198,7 +198,7 @@ mod needs_cluster {
                 &ctx,
                 item.knowledge_id,
                 KnowledgeState::Approved,
-                Some("ben"),
+                Some("ada"),
                 None,
             )
             .await
@@ -208,7 +208,7 @@ mod needs_cluster {
                 &ctx,
                 item.knowledge_id,
                 KnowledgeState::Approved,
-                Some("ben"),
+                Some("ada"),
                 None,
             )
             .await;
@@ -245,7 +245,7 @@ mod needs_cluster {
                     &ctx,
                     item.knowledge_id,
                     KnowledgeState::Revisit,
-                    Some("ben"),
+                    Some("ada"),
                     Some("needs the numbers"),
                 )
                 .await
@@ -255,7 +255,7 @@ mod needs_cluster {
                     &ctx,
                     item.knowledge_id,
                     KnowledgeState::Approved,
-                    Some("ben"),
+                    Some("ada"),
                     None,
                 )
                 .await

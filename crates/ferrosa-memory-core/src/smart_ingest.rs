@@ -1442,11 +1442,11 @@ mod tests {
 
     #[test]
     fn extract_entities_at_position_zero() {
-        let text = "Ben Kearns built Ferrosa from scratch";
+        let text = "Grace Hopper built Ferrosa from scratch";
         let candidates = extract_entity_candidates(text);
         let names: Vec<&str> = candidates.iter().map(|c| c.0.as_str()).collect();
         assert!(
-            names.contains(&"Ben Kearns"),
+            names.contains(&"Grace Hopper"),
             "should extract entity at position 0, got: {names:?}"
         );
     }
@@ -1478,7 +1478,7 @@ mod tests {
 
     #[test]
     fn infer_type_person() {
-        assert_eq!(infer_entity_type("Ben Kearns"), "person");
+        assert_eq!(infer_entity_type("Grace Hopper"), "person");
         assert_eq!(infer_entity_type("Alice Smith"), "person");
         assert_eq!(infer_entity_type("David Chen"), "person");
     }
@@ -1520,14 +1520,14 @@ mod tests {
 
     #[test]
     fn extract_entities_uses_ner() {
-        let text = "uses Docker and Ben Kearns built Ferrosa at Acme Labs";
+        let text = "uses Docker and Grace Hopper built Ferrosa at Acme Labs";
         let candidates = extract_entity_candidates(text);
         let by_name: std::collections::HashMap<&str, &str> = candidates
             .iter()
             .map(|(n, t)| (n.as_str(), t.as_str()))
             .collect();
         assert_eq!(by_name.get("Docker"), Some(&"tool"));
-        assert_eq!(by_name.get("Ben Kearns"), Some(&"person"));
+        assert_eq!(by_name.get("Grace Hopper"), Some(&"person"));
         assert_eq!(by_name.get("Ferrosa"), Some(&"tool"));
         assert_eq!(by_name.get("Acme Labs"), Some(&"organization"));
     }
@@ -1898,12 +1898,12 @@ mod tests {
             &store,
             &ctx,
             Uuid::new_v4(),
-            "Ben Kearns is the developer of ferrosa-memory-mcp and has ops background",
+            "Grace Hopper is the developer of ferrosa-memory-mcp and has ops background",
             "person",
             None,
             None,
             &IngestConfig::default(),
-            Some("Ben Kearns"),
+            Some("Grace Hopper"),
             None,
         )
         .await
@@ -1913,7 +1913,7 @@ mod tests {
 
         let entities = store.entities.lock().await;
         assert_eq!(entities.len(), 1);
-        assert_eq!(entities[0].entity_name, "Ben Kearns");
+        assert_eq!(entities[0].entity_name, "Grace Hopper");
     }
 
     #[tokio::test]

@@ -280,8 +280,8 @@ async fn human_approval_is_recorded_with_who_and_why_and_the_rule_loads() {
 }
 
 /// The person who submitted a rule cannot approve it.
-/// Default single-approver mode: a person may approve the rule they submitted
-/// (t_209b0ad3), so a solo user can activate their own work. Enhanced mode
+/// Default single-approver mode: a person may approve the rule they submitted,
+/// so a solo user can activate their own work. Enhanced mode
 /// refuses it; that control is `enhanced_mode_refuses_the_submitter_approving_
 /// their_own_rule` in two_person_approval_spec.rs, which may switch modes.
 #[tokio::test]
@@ -290,11 +290,11 @@ async fn human_may_approve_their_own_rule_in_default_mode() {
     let store = MockStorage::new();
     let device = Uuid::new_v4();
     let approver = HumanApprover::device(device);
-    // Submitted from the phone editor: the proposal is stamped with the
+    // Submitted from the person's own device: the proposal is stamped with the
     // submitting device, exactly as the approver is.
     let submit_ctx = TenantContext {
         tenant_id: Uuid::new_v4(),
-        session_origin: format!("rule-editor:{}", approver.id()),
+        session_origin: format!("approval-client:{}", approver.id()),
     };
     let version = agent_submits_rule(&store, &submit_ctx, "own-rule").await;
 

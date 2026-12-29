@@ -246,7 +246,7 @@ pub fn vocabulary_from_package(
         };
         for entry in entries {
             // Identity and type may be aliased through the document's @context.
-            // ferrosa-experts' meta-ontology aliases them to plain `id`/`type`
+            // The experts meta-ontology aliases them to plain `id`/`type`
             // (`"id": "@id"`), which is legitimate JSON-LD and which this reader
             // must accept: reading only the `@`-prefixed keys found the @graph
             // and then skipped every entry in it, so the document imported as
@@ -362,8 +362,7 @@ struct Definition {
     /// A filter can only speak about a variable something else bound. Three
     /// blocks that each need the root in hand must not each emit
     /// `source_root(E, R)`: the duplicate is harmless to the engine and
-    /// confusing to read, and the rule text is what a person sees in the
-    /// advanced editor.
+    /// confusing to read, and the rule text is what a person reads.
     requires: Option<&'static str>,
     /// How the block becomes a datalog literal.
     render: fn(&str) -> String,
@@ -820,7 +819,7 @@ mod tests {
         assert_eq!(legacy[0].label, canonical[0].label);
     }
 
-    /// The canonical document as ferrosa-experts actually writes it: `@graph`
+    /// The canonical experts document as it is actually written: `@graph`
     /// with context-ALIASED `id`/`type` keys. PR #117 fixed the container and not
     /// the keys, so this document still imported as zero terms: the `@graph` was
     /// found, then every entry was skipped for lacking `@id`.
@@ -1177,7 +1176,7 @@ mod tests {
         }
     }
 
-    /// PROOF against the real ferrosa-experts document (copied verbatim).
+    /// The checked-in experts document imports, not only the slice above.
     #[test]
     fn the_real_experts_meta_ontology_imports() {
         let real = include_str!("real_experts_ontology.jsonld");

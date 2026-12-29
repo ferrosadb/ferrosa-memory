@@ -13,7 +13,7 @@
 //! `confirm` then looked it up there and reported
 //! `entity not found: <the id propose had just handed back>`.
 //!
-//! Reported as t_6f2fe662: phase one proposes candidates and phase two cannot
+//! The reported symptom: phase one proposes candidates and phase two cannot
 //! resolve the ids it just handed back.
 
 use ferrosa_memory_core::dispatch::{SessionState, dispatch};

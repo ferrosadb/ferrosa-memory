@@ -1106,7 +1106,7 @@ impl Completeness {
 /// stratum by stratum. Stratification ensures aggregates are always computed
 /// over fully-settled base relations.
 ///
-/// An unstratifiable rule set is an ERROR, not an empty answer (t_c16aac9a).
+/// An unstratifiable rule set is an ERROR, not an empty answer.
 /// It used to log a warning and hand back the initial facts, so "your rule set
 /// was refused" looked exactly like "nothing matched" — and for a tier floor,
 /// deriving nothing silently drops everything to the bottom tier.
@@ -1199,7 +1199,7 @@ pub fn evaluate_for_decision(
 /// told when the answer is a prefix rather than an answer.
 ///
 /// Refuses an unstratifiable rule set with its [`StratifyError`] rather than
-/// deriving nothing (t_c16aac9a). This used to return the initial facts marked
+/// deriving nothing. This used to return the initial facts marked
 /// `Settled`, which a caller could not tell from a program that matched
 /// nothing.
 ///
@@ -3289,7 +3289,7 @@ fn body_predicates(rule: &DatalogRule) -> impl Iterator<Item = &str> {
 /// by a rule already in it. Selecting rules by the queried predicate alone
 /// left out the rules its body depends on, so a rule like
 /// `can_host_microvm(X, X) :- kvm_host(X, _)` evaluated with `kvm_host`
-/// never derived and answered with an empty set (t_f04fee14).
+/// never derived and answered with an empty set.
 ///
 /// Bounded: each predicate is expanded at most once, so the loop runs at most
 /// once per distinct predicate named by `rules`.
@@ -3597,7 +3597,7 @@ fn edge_type_to_predicate(edge_type: &str) -> String {
 ///
 /// The cache used to be keyed by predicate and session alone and written
 /// append-only, so a query after an ingest was served the answer from before
-/// it (t_c05e67f1). Keying by a digest of what the evaluation read makes a
+/// it. Keying by a digest of what the evaluation read makes a
 /// stale entry unreachable by construction, whichever write path changed the
 /// facts; superseded entries expire under the table's default TTL. The facts
 /// are therefore loaded on every query, and a hit saves the evaluation.
@@ -3637,7 +3637,7 @@ pub async fn query_predicate(
 
     // A refused rule set is an error here, not an empty result: the caller
     // (and a person behind a composer) has to be told why nothing came back.
-    // So is a budget-truncated one (t_85ee1860). A prefix is shaped exactly
+    // So is a budget-truncated one. A prefix is shaped exactly
     // like an answer, and under `not` an under-derived relation makes the
     // answer WIDER, so it is never handed back or cached as one.
     let (_, derived, completeness) = evaluate_checked(
@@ -4191,7 +4191,7 @@ pub fn stratify(
 /// Test shorthand for rule sets a test knows stratify.
 ///
 /// `evaluate` returns a `Result` now that an unstratifiable rule set is an
-/// error (t_c16aac9a). Tests about ordinary evaluation import these instead
+/// error. Tests about ordinary evaluation import these instead
 /// of unwrapping at every call; a test about refusal calls
 /// `super::evaluate` directly and asserts the `Err`.
 #[cfg(test)]
@@ -5539,7 +5539,7 @@ mod tests {
     #[test]
     /// Was `..._emits_warn_and_no_facts`, which pinned the fail-open: the
     /// initial facts came back as if nothing had matched. A refusal is now an
-    /// error the caller must handle (t_c16aac9a).
+    /// error the caller must handle.
     fn evaluator_recursion_through_aggregate_is_an_error_not_an_empty_answer() {
         let rule = parse_rule("loop(X) :- count(loop(X), N), N > 0.").unwrap();
         let mut facts = FactSet::new();
@@ -5629,7 +5629,7 @@ mod tests {
         let mut facts = FactSet::new();
         let x = Uuid::new_v4();
         facts.insert("loop", vec![Term::Const(x)]);
-        // Rejected as an error, not answered with the base facts (t_c16aac9a).
+        // Rejected as an error, not answered with the base facts.
         assert!(super::evaluate(&[rule], &facts, 100, 1000).is_err());
     }
 
@@ -5656,10 +5656,8 @@ mod tests {
 
     // ── Property test (T-P-001) ───────────────────────────────────
     //
-    // Replaces the former `tests/property/test_expert_system_properties.py`
-    // pseudo-property test (which only grepped this file's source text) with a
-    // real proptest that drives the actual `load_effective_rule_entries` loader
-    // against MockStorage.
+    // Drives the actual `load_effective_rule_entries` loader against
+    // MockStorage.
     mod effective_loader_property {
         use super::*;
         use crate::storage::mock::MockStorage;
@@ -7694,7 +7692,7 @@ mod grammar_tests {
             | Term::ConstStr(_)
             | Term::ConstFloat(_)
             | Term::ConstNull
-            // Added when the NL-editor grill turned up a sentence with no
+            // Added when a sentence turned up with no
             // representation at all — "from last week". The guard failed on
             // it, which is the second time it has forced a real re-read
             // rather than an inherited claim.

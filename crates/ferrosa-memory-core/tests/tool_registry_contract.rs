@@ -77,7 +77,7 @@ const FROZEN: &[(&str, &str, &str, bool, bool)] = &[
     ("describe", "describe", "operations", false, false),
     ("enrich_entities", "enrich", "enrichment", false, true),
     ("ensure_parent_tag", "tag_parent", "skills", false, false),
-    // Added after the capture (t_b8392763): read-only, so `write` is false.
+    // Added after the capture: read-only, so `write` is false.
     ("evaluate", "evaluate", "reasoning", false, false),
     ("explain_derived", "explain", "governance", false, false),
     ("explore_connections", "explore", "graph", false, false),

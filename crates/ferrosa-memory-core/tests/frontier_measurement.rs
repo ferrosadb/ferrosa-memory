@@ -324,7 +324,7 @@ async fn measure_frontier_cost_and_ranking_on_a_fixed_corpus() {
         off_frontier, 0,
         "with the frontier disabled the channel must contribute no candidates"
     );
-    // MEASURED FINDING (see specs/grounded-retrieval/evidence/stage1-measurement.md):
+    // MEASURED FINDING:
     // the frontier walks and contributes RRF score, but every candidate it finds is also
     // found by the bounded fallback leg, which is pushed earlier, and `rrf_merge` keeps
     // the first writer's `source` via `.or_insert`. So the frontier's attribution never
@@ -349,7 +349,7 @@ async fn measure_frontier_cost_and_ranking_on_a_fixed_corpus() {
 /// The frontier must degrade to ungrounded results, never to an empty result set.
 ///
 /// This is FMEA mode 6. An additive leg that can empty a healthy fan-out is the
-/// `t_9a6cffe3` failure class, and the frontier is a new instance of it.
+/// failure the ann-only guard once had, and the frontier could repeat it.
 #[tokio::test]
 async fn enabling_the_frontier_never_empties_a_healthy_result_set() {
     let storage = MockStorage::new();

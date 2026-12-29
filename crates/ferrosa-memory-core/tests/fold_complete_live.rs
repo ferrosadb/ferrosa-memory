@@ -1,6 +1,6 @@
 // Uses the scylla 0.15 LegacySession API, as every live test in this crate does.
 #![allow(deprecated)]
-//! Live coverage for `fold_complete` against the migrated schema (t_8a131564).
+//! Live coverage for `fold_complete` against the migrated schema.
 //!
 //! On 0.54.0-nightly every consolidation `fold_complete` failed with
 //! `SerializationError: Failed to serialize query arguments (String, String,

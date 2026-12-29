@@ -260,8 +260,7 @@ mod needs_cluster {
     async fn g4_typed_edge_round_trip_still_works_against_new_keyspace_qualification() {
         // Selected by the `needs_cluster` nextest profile (run by CI's integration
         // job). A missing cluster is a failure, not a silent pass: this test
-        // carries the edge-metadata round trip the Datalog loader depends on
-        // (t_52e03922).
+        // carries the edge-metadata round trip the Datalog loader depends on.
         let test_cfg = TestClusterConfig::from_env_or_panic();
         let storage = CqlStorage::connect(&base_cfg(&test_cfg))
             .await
@@ -320,7 +319,7 @@ mod needs_cluster {
             "typed_edge_list_session must include the edge"
         );
         // The Datalog loader projects metadata as `edge_attr` facts from this
-        // read (t_52e03922), so the graph write must round-trip it, not only the
+        // read, so the graph write must round-trip it, not only the
         // edge.
         assert!(
             session_edges.iter().any(|e| e.src_id == src_id

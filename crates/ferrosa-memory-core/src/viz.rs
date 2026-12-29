@@ -287,7 +287,7 @@ pub struct CursorGuardStats {
 
 /// Detects a paged storage cursor that has stopped making progress — e.g. a
 /// server whose `paging_state` cycles and re-serves the same row window
-/// forever (ferrosa bug tracked separately as t_a0f922a3). The viz snapshot
+/// forever. The viz snapshot
 /// builder feeds every page through the guard; when the guard trips, the
 /// builder stops paging, flushes the deduplicated rows collected so far, and
 /// ends the stream with an explicit error frame. This is a designed, loudly

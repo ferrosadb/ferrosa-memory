@@ -205,7 +205,7 @@ mod needs_cluster {
     /// token loses and changes nothing, and a claim on a missing row loses. The
     /// row starts with no token, as one from before migration 78 does, so this
     /// also shows `IF lease_version = null` matching it. (The condition is on an
-    /// `int` because Ferrosa never matches one on a `timestamp`, t_07632c59.)
+    /// `int` because Ferrosa never matches one on a `timestamp`.)
     #[tokio::test]
     async fn the_journal_lease_is_taken_by_exactly_one_claim() {
         use ferrosa_memory_core::types::ForgetJournalEntry;

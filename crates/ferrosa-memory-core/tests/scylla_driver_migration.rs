@@ -1,6 +1,6 @@
 // Intentionally uses the scylla 0.15 LegacySession API — deprecated but stable for this migration.
 #![allow(deprecated)]
-//! TDD integration tests for the cdrs-tokio → scylla driver migration (p1-22).
+//! TDD integration tests for the cdrs-tokio → scylla driver migration.
 //!
 //! ## RED PHASE
 //!

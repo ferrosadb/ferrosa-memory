@@ -233,7 +233,7 @@ struct ReconnectingStorage {
     /// treated a broken install as a finished one.
     migrations_complete: AtomicBool,
     /// Why the last migration run failed, one bounded line; `None` once a run
-    /// succeeds. `/healthz/ready` names it (t_8056ef46). Lock-free: the
+    /// succeeds. `/healthz/ready` names it. Lock-free: the
     /// readiness probe reads it on every request.
     migration_failure: arc_swap::ArcSwapOption<String>,
     /// Monotonically increasing generation — bumped on every `set_connected`.
@@ -344,7 +344,7 @@ impl ReconnectingStorage {
     }
 
     /// `Ok` when `/healthz/ready` may answer 200, otherwise the first unmet
-    /// condition, named for the 503 body (t_8056ef46).
+    /// condition, named for the 503 body.
     fn readiness(&self) -> Result<(), String> {
         let observation = self
             .readiness_observation
@@ -3050,7 +3050,7 @@ async fn ensure_required_indexes(
     // What this buys: the board leg tokenises title/body/summary/block_reason/
     // created_by for every search. Without a full-text index that is a scan of the
     // tenant's whole partition — measured at 6.3 s of a 7.5 s search over 9,244
-    // rows (t_505478a0).
+    // rows.
     //
     // NOT ANN: a vector index needs a vector column, and a task row has none.
     // Adding one means deciding who writes the embeddings, which is a design
@@ -3081,7 +3081,7 @@ async fn ensure_required_indexes(
                 .map_err(|error| anyhow::anyhow!("creating {name}: {error}"))?;
             // The driver waits for schema agreement after every SCHEMA_CHANGE
             // response and fails the query above if it times out, so a second
-            // wait here only doubled each index's cost (t_6fd6a7d7).
+            // wait here only doubled each index's cost.
             attempted += 1;
         }
     } else {
@@ -3205,8 +3205,8 @@ async fn run_schema_migrations_if_enabled(config: &FerrosaCqlConfig) -> Result<(
                     }
                     Err(e) => {
                         tracing::error!(
-                            "knowledge review index backfill failed: {e:#}. The Review inbox \
-                             refuses to list claims until it completes; it resumes on the next \
+                            "knowledge review index backfill failed: {e:#}. Listing claims \
+                             for review is refused until it completes; it resumes on the next \
                              start. This daemon will report NOT READY on /healthz/ready."
                         );
                         Err(format!("knowledge review index backfill failed: {e:#}"))
@@ -3414,7 +3414,7 @@ async fn cql_reconnect_watcher(storage: Arc<ReconnectingStorage>) {
                     // Ferrosa's driver blames "schema replication lag" for any
                     // PREPARE that resolves no columns. When the table is one
                     // our own schema owns and it simply is not there, say so —
-                    // retrying forever is not the remedy (t_34ef406d).
+                    // retrying forever is not the remedy.
                     match ferrosa_memory_core::migration::diagnose_cql_connect_failure(&error) {
                         Some(diagnosis) => {
                             tracing::error!(attempt, %diagnosis, "CQL reconnection failed: {error}")
@@ -3497,7 +3497,7 @@ fn readiness_edge(
 ///
 /// The reconnect watcher only migrates when a connection is lost. A run that
 /// fails on a transient error while the runtime session still connects
-/// (t_0db508eb: migration 75, "Data lane timeout" during a rolling restart)
+/// (seen as migration 75, "Data lane timeout" during a rolling restart)
 /// therefore never ran again, and `/healthz/ready` stayed 503 over a daemon
 /// serving every query. This loop is what retries it. It shares the watcher's
 /// single-run guard, so it never starts a run beside one already in flight.
@@ -3579,14 +3579,14 @@ async fn consolidation_worker_loop<S: Storage + Send + Sync + 'static>(
     //
     // Each pass is a full ring scan by construction — `consolidation_requests`
     // is keyed by `(tenant_id, session_id)`, so "outstanding for this tenant"
-    // cannot address a partition (t_a553df97). It costs the same whether there
+    // cannot address a partition. It costs the same whether there
     // is work or not, so a fixed interval makes an idle deployment pay that
     // scan forever; measured, that was most of ~95% CPU on two nodes.
     //
-    // Event-driven CDC (t_25c736b8) is the real answer, and this is not
-    // scaffolding it removes: that design keeps "a bounded low-frequency sweep
-    // as the correctness backstop" because the CDC bus is lossy with no
-    // replay. A sweep that slows down when idle is that backstop.
+    // Event-driven change-data capture (CDC) is the real answer, and this is
+    // not scaffolding it removes: a bounded low-frequency sweep stays as the
+    // correctness backstop because the CDC bus is lossy with no replay. A
+    // sweep that slows down when idle is that backstop.
     //
     // The ceiling is bounded by the LEASE as well as by config: a replica can
     // only reclaim a dead holder's lease on a pass that happens after it
@@ -6771,7 +6771,7 @@ enabled = false
         Duration::ZERO
     }
 
-    /// t_0db508eb: on the 0.6.0 upgrade migration 75 failed once on "Data lane
+    /// On the 0.6.0 upgrade migration 75 failed once on "Data lane
     /// timeout" while the cluster restarted. The runtime session still
     /// connected, so no reconnect ever came, and only a reconnect re-ran
     /// migrations: /healthz/ready answered 503 for hours over a daemon that
@@ -6883,7 +6883,7 @@ enabled = false
         assert_eq!(attempts, 0);
     }
 
-    /// t_8056ef46: /healthz/ready answered a bare "not ready" for hours after
+    /// /healthz/ready answered a bare "not ready" for hours after
     /// the 0.6.0 upgrade, and the cause was only in the log. Each unmet
     /// condition is named, the migration one with its last failure.
     #[test]
@@ -7329,7 +7329,7 @@ enabled = false
         );
     }
 
-    /// t_34ef406d: the reconnect loop must translate a missing-table PREPARE
+    /// The reconnect loop must translate a missing-table PREPARE
     /// failure instead of relaying the driver's "schema replication lag" guess,
     /// which is wrong on a single-node install and sent the original
     /// investigation to the wrong repository.

@@ -220,8 +220,8 @@ fn provision_tenant(cli: &Cli) -> anyhow::Result<()> {
     if let Some(path) = auth_path {
         if let Some(doc) = existing_auth {
             // Tightened BEFORE anything is written or backed up, so an install
-            // made before t_d57b3a65 converges and its backup (a copy, which
-            // keeps the source's mode) is owner-only too.
+            // whose auth file is still world-readable converges and its backup
+            // (a copy, which keeps the source's mode) is owner-only too.
             restrict_to_owner(Path::new(path))?;
             let updated = tp::set_each_principal_tenant(&doc, &tenant.to_string());
             write_if_changed(Path::new(path), &updated)?;
@@ -666,7 +666,7 @@ fn render_system(probe: &Probe) -> usize {
                         .as_ref()
                         .map_or("ferrosa_user", |config| config.ferrosa.username.as_str())
                 );
-                println!("     on any keyspace, so the schema stays empty and the app is told");
+                println!("     on any keyspace, so the schema stays empty and clients are told");
                 println!("     there is no memory system installed.");
                 println!("     `ferrosa-memory repair` says what turning it off would cost.");
                 failures += 1;
@@ -940,7 +940,7 @@ fn doctor_single(system: &discovery::DiscoveredSystem, probe: &Probe) -> anyhow:
                 config.ferrosa.username
             );
             println!("     on any keyspace. So the schema stays empty, /healthz/ready answers");
-            println!("     503 forever, and the app is told there is no memory system installed.");
+            println!("     503 forever, and clients are told there is no memory system installed.");
             failures += 1;
             if doctor_checks::confirm_cql_auth_fix(&node_config) {
                 match node_auth::disable_cql_auth(&node_config) {
@@ -1570,7 +1570,7 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    /// t_d57b3a65: the auth file holds credential hashes for the local
+    /// The auth file holds credential hashes for the local
     /// memory server, and was created 0644 (world-readable) under the usual
     /// umask.
     #[cfg(unix)]

@@ -1,5 +1,4 @@
-//! `ingest_many` never keeps an embedding of text the entity no longer has
-//! (t_525ed448).
+//! `ingest_many` never keeps an embedding of text the entity no longer has.
 //!
 //! Correctness: Correct when an update that changes an entity's `context`
 //! either computes a new embedding or stores none (and says so), and an update

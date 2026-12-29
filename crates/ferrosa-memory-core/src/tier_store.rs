@@ -1021,7 +1021,7 @@ impl CqlTierStore {
     ///
     /// `ORDER BY page_key DESC` is explicit because this engine accepts
     /// `CLUSTERING ORDER BY ... DESC` in the DDL and then ignores it (see
-    /// ddl/055 and ../ferrosa/specs/bug-clustering-order-desc-ignored.md).
+    /// ddl/055).
     /// Without the clause here the newest page would be the oldest rows, and
     /// nothing would report it.
     pub async fn sources_page(
@@ -1083,7 +1083,7 @@ impl CqlTierStore {
     /// Populate `entity_source_by_root` from `entity_source`.
     ///
     /// Migration 055 creates an empty table; every row written before it
-    /// existed lives only in `entity_source`. Without this the Memory tab
+    /// existed lives only in `entity_source`. Without this a by-tier listing
     /// would show four tiers of nothing on a cluster holding 69,683 rows --
     /// the same "reachable and empty" failure the wrong tenant produced, from
     /// a different cause.
@@ -1538,7 +1538,7 @@ mod tests {
         RootAlias {
             alias_prefix: prefix.to_owned(),
             canonical_root: root.to_owned(),
-            created_by: "ben".to_owned(),
+            created_by: "ada".to_owned(),
             created_at: jiff::Timestamp::now(),
         }
     }
@@ -1547,7 +1547,7 @@ mod tests {
         RootRule {
             root: root.to_owned(),
             tier,
-            created_by: "ben".to_owned(),
+            created_by: "ada".to_owned(),
             note: "test".to_owned(),
             created_at: jiff::Timestamp::now(),
         }
@@ -1564,15 +1564,15 @@ mod tests {
         }
     }
 
-    /// The store with the aliases and rules Ben described: two spellings of the
+    /// The store with the motivating aliases and rules: two spellings of the
     /// research tree, corpus as Information, skills as Wisdom.
     async fn curated() -> (InMemoryTierStore, TenantContext) {
         let store = InMemoryTierStore::default();
         let ctx = tenant();
         for a in [
-            alias("/Users/bkearns/src/research/corpus", "research/corpus"),
-            alias("bkearns/research/corpus", "research/corpus"),
-            alias("/Users/bkearns/src/research/skills", "research/skills"),
+            alias("/home/dev/src/research/corpus", "research/corpus"),
+            alias("dev/research/corpus", "research/corpus"),
+            alias("/home/dev/src/research/skills", "research/skills"),
         ] {
             store.put_alias(&ctx, a).await.expect("alias");
         }
@@ -1591,14 +1591,11 @@ mod tests {
         let long = Uuid::new_v4();
         let short = Uuid::new_v4();
         store
-            .record_source(
-                &ctx,
-                draft(long, "/Users/bkearns/src/research/corpus/rust/x.md"),
-            )
+            .record_source(&ctx, draft(long, "/home/dev/src/research/corpus/rust/x.md"))
             .await
             .expect("record");
         store
-            .record_source(&ctx, draft(short, "bkearns/research/corpus/rust/x.md"))
+            .record_source(&ctx, draft(short, "dev/research/corpus/rust/x.md"))
             .await
             .expect("record");
 
@@ -1617,15 +1614,12 @@ mod tests {
         let (store, ctx) = curated().await;
         let id = Uuid::new_v4();
         let record = store
-            .record_source(&ctx, draft(id, "bkearns/research/corpus/rust/x.md"))
+            .record_source(&ctx, draft(id, "dev/research/corpus/rust/x.md"))
             .await
             .expect("record");
         // Without this, a mis-tier under two aliases pointing at one root is
         // unattributable: the root alone does not say which rule matched.
-        assert_eq!(
-            record.matched_alias.as_deref(),
-            Some("bkearns/research/corpus")
-        );
+        assert_eq!(record.matched_alias.as_deref(), Some("dev/research/corpus"));
         assert_eq!(record.source_root.as_deref(), Some("research/corpus"));
     }
 
@@ -1650,10 +1644,7 @@ mod tests {
         let (store, ctx) = curated().await;
         let id = Uuid::new_v4();
         store
-            .record_source(
-                &ctx,
-                draft(id, "/Users/bkearns/src/research/corpus/rust/x.md"),
-            )
+            .record_source(&ctx, draft(id, "/home/dev/src/research/corpus/rust/x.md"))
             .await
             .expect("record");
         store
@@ -1662,7 +1653,7 @@ mod tests {
                 TierPromotion {
                     entity_id: id,
                     tier: Tier::Knowledge,
-                    actor: "ben".to_owned(),
+                    actor: "ada".to_owned(),
                     reason: "adjudicated".to_owned(),
                     created_at: jiff::Timestamp::now(),
                 },
@@ -1675,7 +1666,7 @@ mod tests {
         assert_eq!(
             assignment.reason,
             TierReason::Promoted {
-                by: "ben".to_owned(),
+                by: "ada".to_owned(),
                 why: "adjudicated".to_owned(),
             }
         );
@@ -1688,10 +1679,7 @@ mod tests {
         let (store, ctx) = curated().await;
         let id = Uuid::new_v4();
         store
-            .record_source(
-                &ctx,
-                draft(id, "/Users/bkearns/src/research/corpus/rust/x.md"),
-            )
+            .record_source(&ctx, draft(id, "/home/dev/src/research/corpus/rust/x.md"))
             .await
             .expect("record");
         assert_eq!(
@@ -1717,10 +1705,7 @@ mod tests {
         let (store, ctx) = curated().await;
         let id = Uuid::new_v4();
         store
-            .record_source(
-                &ctx,
-                draft(id, "/Users/bkearns/src/research/corpus/rust/x.md"),
-            )
+            .record_source(&ctx, draft(id, "/home/dev/src/research/corpus/rust/x.md"))
             .await
             .expect("record");
 
@@ -1728,10 +1713,7 @@ mod tests {
         store
             .put_alias(
                 &ctx,
-                alias(
-                    "/Users/bkearns/src/research/corpus/rust",
-                    "research/corpus/rust",
-                ),
+                alias("/home/dev/src/research/corpus/rust", "research/corpus/rust"),
             )
             .await
             .expect("alias");
@@ -1755,7 +1737,7 @@ mod tests {
         assert_eq!(indexed.len(), 1, "restate did not rewrite the row");
         assert_eq!(
             indexed[0].matched_alias.as_deref(),
-            Some("/Users/bkearns/src/research/corpus/rust")
+            Some("/home/dev/src/research/corpus/rust")
         );
     }
 
@@ -1771,7 +1753,7 @@ mod tests {
         store
             .record_source(
                 &ctx,
-                draft(Uuid::new_v4(), "/Users/bkearns/src/research/skills/rust.md"),
+                draft(Uuid::new_v4(), "/home/dev/src/research/skills/rust.md"),
             )
             .await
             .expect("record");
@@ -1802,10 +1784,7 @@ mod tests {
         let other = tenant();
         let id = Uuid::new_v4();
         store
-            .record_source(
-                &ctx,
-                draft(id, "/Users/bkearns/src/research/skills/rust.md"),
-            )
+            .record_source(&ctx, draft(id, "/home/dev/src/research/skills/rust.md"))
             .await
             .expect("record");
 
@@ -1834,10 +1813,7 @@ mod tests {
         let demoted = Uuid::new_v4();
         for id in [kept, demoted] {
             store
-                .record_source(
-                    &ctx,
-                    draft(id, "/Users/bkearns/src/research/skills/rust.md"),
-                )
+                .record_source(&ctx, draft(id, "/home/dev/src/research/skills/rust.md"))
                 .await
                 .expect("record");
         }
@@ -1861,7 +1837,7 @@ mod tests {
                 TierPromotion {
                     entity_id: demoted,
                     tier: Tier::Data,
-                    actor: "ben".to_owned(),
+                    actor: "ada".to_owned(),
                     reason: "unreviewed draft".to_owned(),
                     created_at: jiff::Timestamp::now(),
                 },
@@ -1898,9 +1874,9 @@ mod tests {
     async fn the_map_counts_every_tier_including_the_empty_ones() {
         let (store, ctx) = curated().await;
         for path in [
-            "/Users/bkearns/src/research/skills/rust.md",
-            "/Users/bkearns/src/research/skills/elixir.md",
-            "/Users/bkearns/src/research/corpus/rust/x.md",
+            "/home/dev/src/research/skills/rust.md",
+            "/home/dev/src/research/skills/elixir.md",
+            "/home/dev/src/research/corpus/rust/x.md",
             "/tmp/exhaust.md",
         ] {
             store
@@ -1948,7 +1924,7 @@ mod tests {
         let (store, ctx) = curated().await;
         let id = Uuid::new_v4();
         store
-            .record_source(&ctx, draft(id, "/Users/bkearns/src/research/corpus/x.md"))
+            .record_source(&ctx, draft(id, "/home/dev/src/research/corpus/x.md"))
             .await
             .expect("record");
         store
@@ -1957,7 +1933,7 @@ mod tests {
                 TierPromotion {
                     entity_id: id,
                     tier: Tier::Wisdom,
-                    actor: "ben".to_owned(),
+                    actor: "ada".to_owned(),
                     reason: "curated".to_owned(),
                     created_at: jiff::Timestamp::now(),
                 },
@@ -1982,7 +1958,7 @@ mod tests {
     async fn seeding_makes_a_real_path_tier() {
         let store = InMemoryTierStore::default();
         let ctx = tenant();
-        let report = seed_tier_rules(&store, &ctx, "/Users/bkearns/src/research", "ben")
+        let report = seed_tier_rules(&store, &ctx, "/home/dev/src/research", "ada")
             .await
             .expect("seed");
         assert!(report.rules_written >= 4);
@@ -1990,10 +1966,7 @@ mod tests {
 
         let skill = Uuid::new_v4();
         store
-            .record_source(
-                &ctx,
-                draft(skill, "/Users/bkearns/src/research/skills/rust.md"),
-            )
+            .record_source(&ctx, draft(skill, "/home/dev/src/research/skills/rust.md"))
             .await
             .expect("record");
         assert_eq!(
@@ -2005,7 +1978,7 @@ mod tests {
         store
             .record_source(
                 &ctx,
-                draft(corpus, "/Users/bkearns/src/research/corpus/rust/x.md"),
+                draft(corpus, "/home/dev/src/research/corpus/rust/x.md"),
             )
             .await
             .expect("record");
@@ -2021,7 +1994,7 @@ mod tests {
     async fn the_short_spelling_of_a_root_also_resolves() {
         let store = InMemoryTierStore::default();
         let ctx = tenant();
-        seed_tier_rules(&store, &ctx, "/Users/bkearns/src/research", "ben")
+        seed_tier_rules(&store, &ctx, "/home/dev/src/research", "ada")
             .await
             .expect("seed");
 
@@ -2042,11 +2015,11 @@ mod tests {
     async fn seeding_twice_is_the_same_as_seeding_once() {
         let store = InMemoryTierStore::default();
         let ctx = tenant();
-        seed_tier_rules(&store, &ctx, "/Users/bkearns/src/research", "ben")
+        seed_tier_rules(&store, &ctx, "/home/dev/src/research", "ada")
             .await
             .expect("a");
         let after_one = store.aliases(&ctx).await.expect("read").len();
-        seed_tier_rules(&store, &ctx, "/Users/bkearns/src/research", "ben")
+        seed_tier_rules(&store, &ctx, "/home/dev/src/research", "ada")
             .await
             .expect("b");
         assert_eq!(after_one, store.aliases(&ctx).await.expect("read").len());
@@ -2058,7 +2031,7 @@ mod tests {
     async fn the_rules_directory_beats_the_skills_directory_it_sits_in() {
         let store = InMemoryTierStore::default();
         let ctx = tenant();
-        seed_tier_rules(&store, &ctx, "/Users/bkearns/src/research", "ben")
+        seed_tier_rules(&store, &ctx, "/home/dev/src/research", "ada")
             .await
             .expect("seed");
 
@@ -2066,7 +2039,7 @@ mod tests {
         let record = store
             .record_source(
                 &ctx,
-                draft(id, "/Users/bkearns/src/research/skills/rules/safety.md"),
+                draft(id, "/home/dev/src/research/skills/rules/safety.md"),
             )
             .await
             .expect("record");
@@ -2084,7 +2057,7 @@ mod tests {
     async fn every_seeded_rule_is_reachable_by_an_alias() {
         let store = InMemoryTierStore::default();
         let ctx = tenant();
-        seed_tier_rules(&store, &ctx, "/Users/bkearns/src/research", "ben")
+        seed_tier_rules(&store, &ctx, "/home/dev/src/research", "ada")
             .await
             .expect("seed");
         let (resolver, rules) = load_rules(&store, &ctx).await.expect("rules");
@@ -2108,16 +2081,13 @@ mod tests {
     async fn a_session_capture_path_tiers_as_data() {
         let store = InMemoryTierStore::default();
         let ctx = tenant();
-        seed_tier_rules(&store, &ctx, "/Users/bkearns/src/research", "ben")
+        seed_tier_rules(&store, &ctx, "/home/dev/src/research", "ada")
             .await
             .expect("seed");
 
         let id = Uuid::new_v4();
         let record = store
-            .record_source(
-                &ctx,
-                draft(id, "session-capture/Users/bkearns/src/ferrosa-suite"),
-            )
+            .record_source(&ctx, draft(id, "session-capture/home/dev/src/notes"))
             .await
             .expect("record");
         assert_eq!(record.source_root.as_deref(), Some("session-capture"));

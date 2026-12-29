@@ -842,7 +842,7 @@ mod needs_cluster {
         }
     }
 
-    /// t_6600d155 / t_7512889f: on a keyspace name that was DROPped and recreated,
+    /// On a keyspace name that was DROPped and recreated,
     /// Ferrosa answers `CREATE INDEX IF NOT EXISTS` with OK but never registers the
     /// index in `system_schema.indexes`. The migration postcondition catches it
     /// (correctly) and the install sticks at the previous version, so grants never
@@ -855,7 +855,7 @@ mod needs_cluster {
     /// stays when the workaround is deleted.
     ///
     /// This did NOT reproduce the phantom on a single standalone node (ferrosa
-    /// 0.27.0-nightly, 2026-10-23); t_6600d155 was observed on the 3-node test
+    /// 0.27.0-nightly, 2026-10-23); it was observed on the 3-node test
     /// cluster, which is what CI's live job runs.
     #[tokio::test]
     async fn t17_phantom_index_after_keyspace_recreate_is_reregistered() {
@@ -1134,7 +1134,7 @@ mod needs_cluster {
     }
 
     // ---------------------------------------------------------------------------
-    // T-14/T-15/T-16 (t_34ef406d): interrupted first-run bootstrap
+    // T-14/T-15/T-16: interrupted first-run bootstrap
     // ---------------------------------------------------------------------------
 
     /// Index of the first bootstrap DDL file that creates `table`.
@@ -1206,7 +1206,7 @@ mod needs_cluster {
         missing
     }
 
-    /// T-14 (t_34ef406d): a first run killed partway through the bootstrap must be
+    /// T-14: a first run killed partway through the bootstrap must be
     /// **resumed**, not mistaken for a pre-versioning install.
     ///
     /// The reported failure: `keyspace_exists` is the greenfield signal, so once
@@ -1293,7 +1293,7 @@ mod needs_cluster {
         outcome.unwrap_or_else(|error| panic!("interrupted-bootstrap recovery failed: {error}"));
     }
 
-    /// T-15 (t_34ef406d regression guard): a **genuine** pre-versioning install —
+    /// T-15 (regression guard): a **genuine** pre-versioning install —
     /// one that really did run DDLs 001-019 by hand and holds live data — must
     /// still be adopted at the baseline, and its data must not be touched.
     ///
@@ -1401,7 +1401,7 @@ mod needs_cluster {
         .unwrap_or_else(|error| panic!("{error:#}"));
     }
 
-    /// T-16 (t_34ef406d): the awkward middle case — an install adopted so early
+    /// T-16: the awkward middle case — an install adopted so early
     /// that its ≤19 baseline never created some pre-19 tables (the gap that
     /// migrations 25 and 42 were added to paper over), but which holds real data.
     /// The resumed bootstrap must create the missing table and must NOT execute

@@ -217,7 +217,7 @@ async fn llm_extract_entity(
         "/no_think\nExtract the single most important named entity from this text.\n\
          Return JSON: {{\"name\": \"<entity name>\", \"type\": \"<one of: person|org|tool|project|place|event|concept|decision|pattern|preference>\"}}\n\
          Rules:\n\
-         - name must be a proper noun or specific name (e.g. \"Ben Kearns\", \"Docker\", \"Ferrosa\")\n\
+         - name must be a proper noun or specific name (e.g. \"Grace Hopper\", \"Docker\", \"Ferrosa\")\n\
          - name must NOT be empty\n\
          - name must NOT be a generic word like \"Storage\" or \"Original\"\n\
          Text: {truncated_content}\n\
@@ -342,7 +342,7 @@ mod tests {
         // We test the heuristic directly.
         assert_ne!(crate::smart_ingest::infer_entity_type("Docker"), "concept");
         assert_ne!(
-            crate::smart_ingest::infer_entity_type("Ben Kearns"),
+            crate::smart_ingest::infer_entity_type("Grace Hopper"),
             "concept"
         );
         assert_ne!(crate::smart_ingest::infer_entity_type("AWS"), "concept");
@@ -395,7 +395,7 @@ mod tests {
             &http,
             "http://invalid:99999",
             "fake-model",
-            "Ben Kearns",
+            "Grace Hopper",
             "",
         )
         .await;
@@ -751,9 +751,9 @@ mod tests {
 
     #[test]
     fn parse_llm_json_response_extracts_name_and_type() {
-        let json = r#"{"name": "Ben Kearns", "type": "person"}"#;
+        let json = r#"{"name": "Grace Hopper", "type": "person"}"#;
         let (name, etype) = parse_extraction_response(json);
-        assert_eq!(name, "Ben Kearns");
+        assert_eq!(name, "Grace Hopper");
         assert_eq!(etype, "person");
     }
 
@@ -787,8 +787,8 @@ mod tests {
         // Note: extract_entity_candidates skips position-0 words (sentence starters),
         // so we prefix with a lowercase word to push named entities past index 0.
         let (name, etype) =
-            heuristic_extract_entity("the developer Ben Kearns built Ferrosa from scratch");
-        assert_eq!(name, "Ben Kearns");
+            heuristic_extract_entity("the developer Grace Hopper built Ferrosa from scratch");
+        assert_eq!(name, "Grace Hopper");
         assert_eq!(etype, "person");
     }
 
@@ -830,8 +830,8 @@ mod tests {
 
     #[test]
     fn heuristic_prefers_multi_word_over_single_word() {
-        let (name, _) = heuristic_extract_entity("Storage design by Ben Kearns is excellent");
-        assert_eq!(name, "Ben Kearns");
+        let (name, _) = heuristic_extract_entity("Storage design by Grace Hopper is excellent");
+        assert_eq!(name, "Grace Hopper");
     }
 
     #[test]
@@ -854,7 +854,7 @@ mod tests {
 
     #[test]
     fn truncate_for_prompt_short_content() {
-        let short = "Ben Kearns built Ferrosa";
+        let short = "Grace Hopper built Ferrosa";
         assert_eq!(truncate_for_prompt(short, 500), short);
     }
 

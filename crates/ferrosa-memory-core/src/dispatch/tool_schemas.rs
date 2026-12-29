@@ -1199,7 +1199,7 @@ fn cognitive_memory_tools() -> &'static [ToolFactory] {
                     "session_id": { "type": "string", "description": "Caller session UUID retained as ingest provenance. It does not move an existing entity or override its type-defined storage scope." },
                     "content": { "type": "string", "maxLength": 8192, "description": "The content to ingest" },
                     "entity_type": { "type": "string", "enum": types },
-                    "entity_name": { "type": "string", "maxLength": 256, "description": "Clean entity name (e.g. 'Ben Kearns', 'Ferrosa'). If omitted, extracted automatically from content via LLM or heuristic." },
+                    "entity_name": { "type": "string", "maxLength": 256, "description": "Clean entity name (e.g. 'Grace Hopper', 'Ferrosa'). If omitted, extracted automatically from content via LLM or heuristic." },
                     "embedding": { "type": "array", "items": { "type": "number" }, "description": "Optional embedding vector" },
                     "source_fold_id": { "type": "string", "format": "uuid", "description": "Optional: UUID of the fold (conversation thread) that produced this content. Omit or pass null if not in a fold context. DO NOT pass a file path — this field expects a fold UUID from start_fold, or null." }
                 },

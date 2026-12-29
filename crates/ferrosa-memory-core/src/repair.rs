@@ -1416,7 +1416,7 @@ mod tests {
         assert_eq!(host.calls.borrow()[0], "restart:com.ferrosa.memory");
     }
 
-    /// Ben's rule: `--yes` applies additive + interruptive only, and a
+    /// `--yes` applies additive + interruptive only, and a
     /// destructive finding is REPORTED as skipped rather than silently dropped.
     #[test]
     fn yes_does_not_execute_a_destructive_action_and_reports_it_skipped() {
@@ -1739,9 +1739,8 @@ mod tests {
         assert!(plan.is_empty(), "{plan:?}");
     }
 
-    /// The shape from the customer's host: our own duplicate, left behind by an
-    /// earlier start, holding the port the launchd job needs. `--yes` stops it, and
-    /// the report says which pid it stopped.
+    /// Our own duplicate, left behind by an earlier start, holding the port the
+    /// launchd job needs. `--yes` stops it, and the report says which pid it stopped.
     #[test]
     fn our_own_unsupervised_process_is_interruptive_and_is_stopped_under_yes() {
         let mut observation = holding(our_node(4242));
@@ -1934,9 +1933,10 @@ mod tests {
     }
 
     /// A node binds more than its CQL port, and its internode listener never
-    /// speaks CQL. Every default install has one process on 9042 and 17000; the
-    /// dev Mac's node1 holds 19042 and 17000. Calling that a collision told a
-    /// healthy cluster that "two processes of this install want port 17000".
+    /// speaks CQL. Every default install has one process on 9042 and 17000; a
+    /// multi-node host's first node holds 19042 and 17000. Calling that a
+    /// collision told a healthy cluster that "two processes of this install want
+    /// port 17000".
     #[test]
     fn a_nodes_own_internode_port_is_not_a_collision() {
         let mut observation = healthy();

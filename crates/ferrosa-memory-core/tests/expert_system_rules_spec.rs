@@ -54,7 +54,7 @@ fn active_rule(ctx: &TenantContext, rule_id: &str, family: &str, rule_body: &str
 
 /// Submit, then approve as a person. The submission is
 /// recorded from `ctx` (an agent); the approval can only come from a
-/// `HumanApprover` (t_1e3244f0).
+/// `HumanApprover`.
 async fn approve_rule(store: &MockStorage, ctx: &TenantContext, rule_id: &str) {
     expert_system::record_approval(
         store,
@@ -735,7 +735,7 @@ async fn a_stored_rule_that_no_longer_loads_is_named_and_isolated() {
 }
 
 /// A stored rule set that cannot be stratified is an ERROR at query time, with
-/// the named reason — not an empty result (t_c16aac9a).
+/// the named reason — not an empty result.
 ///
 /// PR #240 pinned the opposite on purpose ("derives nothing silently") until
 /// `evaluate` could return a typed error. It can now, so this test moved to
@@ -789,7 +789,7 @@ async fn a_stored_rule_recursive_through_negation_is_an_error_at_query_time() {
     );
 }
 
-// ─── Budget truncation is an error, not an answer (t_85ee1860) ────
+// ─── Budget truncation is an error, not an answer ─────────────────
 
 /// Three subjects, each with an audit trail, and the audit rules stored and
 /// approved. The true answer to `no_trail` is the empty set.
@@ -871,7 +871,7 @@ async fn a_budget_truncated_query_caches_nothing() {
     assert_eq!(full.len(), 3, "every audited subject has a trail");
 }
 
-// ─── Dependency closure (t_f04fee14) ──────────────────────────────
+// ─── Dependency closure ───────────────────────────────────────────
 
 /// A rule whose body names a predicate another rule derives. Querying the
 /// head used to load only the head's own family, so `kvm_host` was never
@@ -938,7 +938,7 @@ fn the_dependency_closure_follows_negation_and_aggregates_and_nothing_else() {
     assert_eq!(heads, vec!["excluded", "leaf", "mid", "top"]);
 }
 
-// ─── The derived cache is never stale (t_c05e67f1) ────────────────
+// ─── The derived cache is never stale ─────────────────────────────
 
 async fn store_rule(store: &MockStorage, ctx: &TenantContext, rule_id: &str, body: &str) {
     let family = body.split('(').next().unwrap().trim();

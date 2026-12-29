@@ -65,9 +65,6 @@ The storage layer must aggregate tenant-wide type counts from paged CQL rows
 using the minimal `entity_type` and `state` projection. Do not materialize all
 tenant rows merely to build a histogram.
 
-See [`../../specs/implemented/feat-count-entities-by-type.md`](../../specs/implemented/feat-count-entities-by-type.md)
-for the detailed response contract and invariants.
-
 ## Entity Type Enum Contract
 
 The `ingest` and `upsert_entity` tool schemas build their `entity_type` enum

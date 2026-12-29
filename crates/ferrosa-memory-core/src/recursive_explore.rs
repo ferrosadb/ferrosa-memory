@@ -163,7 +163,7 @@ pub async fn explore(
             break;
         }
         let rules = loaded.rules;
-        // Checked, and the answer is surfaced (t_c16aac9a). A refused rule set
+        // Checked, and the answer is surfaced. A refused rule set
         // or a truncated fixpoint used to be read as "no new entities", which
         // this loop then reported as convergence.
         let (all_facts, derived, completeness) = match datalog::evaluate_checked(
@@ -473,7 +473,7 @@ mod tests {
             .unwrap();
     }
 
-    /// (t_c16aac9a) A truncated discovery pass is surfaced, and is never
+    /// A truncated discovery pass is surfaced, and is never
     /// reported as convergence.
     #[tokio::test]
     async fn a_truncated_discovery_pass_is_surfaced_not_dropped() {
@@ -505,7 +505,7 @@ mod tests {
         assert!(!result.converged, "a prefix is not convergence");
     }
 
-    /// (t_c16aac9a) A refused rule set is surfaced with its named reason.
+    /// A refused rule set is surfaced with its named reason.
     #[tokio::test]
     async fn a_refused_rule_set_is_surfaced_not_read_as_no_discoveries() {
         // A serving process installed its approval mode at startup; loading

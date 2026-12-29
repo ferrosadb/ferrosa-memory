@@ -303,12 +303,9 @@ pub async fn record_human_approval(
                 artifact_ref: artifact_ref.to_string(),
             }));
         };
-        // Submitter exclusion is enhanced mode's (ES §4; Approvals.lean
-        // `enhanced_excludes_submitter`). In the default single-approver mode
-        // a person may approve their own proposal, or a solo user could never
-        // activate a rule of their own (t_209b0ad3). The model also excludes
-        // the submitter in default mode under a workspace policy that makes
-        // knowledge promotion `strict`; no such policy exists in code yet.
+        // Submitter exclusion is enhanced mode's. In the default
+        // single-approver mode a person may approve their own proposal, or a
+        // solo user could never activate a rule of their own.
         if enhanced && submitter == approver.id() {
             return Err(refused(ApprovalRefused::SelfApproval {
                 approver: approver.id().to_string(),
@@ -318,7 +315,7 @@ pub async fn record_human_approval(
         }
         // Approval is what makes a rule effective, and the effective set may
         // have changed since it was written, so stratification is checked
-        // again here (t_c16aac9a). Refused with `unstratifiable_rule_set`.
+        // again here. Refused with `unstratifiable_rule_set`.
         if let ApprovalTarget::Rule { rule_id, .. } = target {
             let rule = storage
                 .rule_get(ctx, rule_id)
@@ -802,9 +799,7 @@ impl FromStr for ArtifactKind {
 
 // ─── Property tests (T-P-002, T-P-003) ────────────────────────────
 //
-// Replaces the former `tests/property/test_expert_system_properties.py`
-// pseudo-property tests (which only grepped this file's source text) with real
-// proptests that drive the actual `reviewer_from_ctx`, `record_approval`,
+// Drive the actual `reviewer_from_ctx`, `record_approval`,
 // `alias_scope_rank`, and `resolve_alias` functions.
 #[cfg(test)]
 mod property_tests {
@@ -899,7 +894,7 @@ mod property_tests {
                     )
                     .await;
                     // An approval without a person is refused whatever the
-                    // replay order (t_1e3244f0); the rest keep the
+                    // replay order; the rest keep the
                     // auth-derived reviewer.
                     if matches!(decision, ApprovalDecision::Approved) {
                         assert!(recorded.is_err());

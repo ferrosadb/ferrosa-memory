@@ -4998,8 +4998,8 @@ mod tests {
 
     #[tokio::test]
     async fn viz_snapshot_drain_without_guard_streams_cycling_cursor_forever() {
-        // RED baseline for the cursor-progress guard (fmem t_c081cbb7,
-        // ferrosa paging bug t_a0f922a3): with progress detection disabled,
+        // RED baseline for the cursor-progress guard (the server
+        // re-serving the same pages): with progress detection disabled,
         // a cycling server cursor keeps the drain running unboundedly — a
         // live probe saw 37,347 chunks / 18.6M edge items from a ~50k-edge
         // table with no SnapshotStreamEnd. This test documents that failure
@@ -5154,7 +5154,7 @@ mod tests {
         // A storage stream that errors mid-page serves a PARTIAL snapshot. That
         // partial must be surfaced as TRUNCATED (error set on the end event),
         // not silently ended as a complete LIVE graph. Regression for the
-        // fail-silent drain terminator (t_0a2071d6).
+        // fail-silent drain terminator.
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let producer = async move {
             let _ = tx.send(Ok(make_typed_edges(3))).await;
@@ -5197,7 +5197,8 @@ mod tests {
         // A producer that holds the channel open but goes silent must trip the
         // idle budget and serve a PARTIAL snapshot flagged TRUNCATED. A tiny
         // injected idle budget keeps the test fast + deterministic (no real
-        // 5s wait, no tokio time-pause feature). Regression for t_0a2071d6.
+        // 5s wait, no tokio time-pause feature). Regression for the
+        // fail-silent drain terminator.
         let (tx, mut rx) =
             tokio::sync::mpsc::channel::<anyhow::Result<Vec<crate::types::TypedEdge>>>(4);
         // Move `tx` into the producer so the channel stays OPEN (rx.recv()

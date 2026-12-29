@@ -1586,7 +1586,7 @@ pub struct RecursiveExploreResult {
     /// Why Datalog discovery is not the whole answer, when it is not: the
     /// rule set was refused as unstratifiable, or a budget cut the fixpoint
     /// short so the derived relations are a prefix. `None` means every pass
-    /// that ran settled (t_c16aac9a). A caller that relies on discovery must
+    /// that ran settled. A caller that relies on discovery must
     /// read this; `converged` is never set on an incomplete pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datalog_incomplete: Option<String>,

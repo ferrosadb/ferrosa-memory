@@ -401,7 +401,7 @@ fn is_idempotent_already_exists(msg: &str) -> bool {
 /// with `<redacted>`.
 ///
 /// A failed DDL statement is echoed into its error, and the error reaches the
-/// daemon log and `/healthz/ready` (t_a93137d5). Case-insensitive, any spacing
+/// daemon log and `/healthz/ready`. Case-insensitive, any spacing
 /// around `=`, `''` escapes honoured; an unterminated string is redacted to
 /// the end, because the rest of it is the secret.
 pub fn redact_cql_secrets(text: &str) -> String {
@@ -592,10 +592,9 @@ pub fn pre_versioning_tables() -> Vec<String> {
 ///
 /// The historic signal — "does the keyspace exist?" — proves only that
 /// `ddl/001_keyspace.cql` ran. A first run killed at any point after that (the
-/// app quitting, a crash, the machine sleeping, an installer cancelled) left a
-/// half-created keyspace that the next start skipped the bootstrap for,
-/// recorded as a pre-versioning install at v19, and never repaired. See
-/// t_34ef406d.
+/// parent process quitting, a crash, the machine sleeping, an installer
+/// cancelled) left a half-created keyspace that the next start skipped the bootstrap for,
+/// recorded as a pre-versioning install at v19, and never repaired.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootstrapState {
     /// No keyspace at all: nothing has ever run.
@@ -680,8 +679,6 @@ fn destructive_head(stmt: &str) -> Option<DestructiveStmt> {
 /// (see [`auth_bootstrap_requested`]). When auth is disabled there is no
 /// `system_auth` role set to seed and the DDL would fail — the guard prevents
 /// that failure for operators who have not flipped auth on yet.
-///
-/// See specs/decisions/design-cql-role-auth-rollout.md Sprint B.
 pub const ROLES_DDL: &str = include_str!("../../../ddl/100_roles.cql");
 
 /// Keyspace-scope grants for the configured RUNTIME role.
@@ -849,7 +846,7 @@ pub enum MigrationError {
 /// left a half-created keyspace that the next start skipped the bootstrap for
 /// and then recorded as a pre-versioning install at v19 — asserting that DDLs
 /// 1-19 had run when they had not. Every unreached table was then created by
-/// nothing, forever, and the daemon never became ready (t_34ef406d).
+/// nothing, forever, and the daemon never became ready.
 ///
 /// The signal here is the schema itself: the bootstrap is finished when every
 /// table it creates exists.
@@ -1152,7 +1149,7 @@ pub async fn run_migrations(session: &CqlSession, keyspace: &str) -> Result<usiz
                 source: e.into(),
             });
         }
-        // WORKAROUND t_7512889f / t_6600d155, removal t_d5659f65: when the
+        // Phantom-index WORKAROUND (see the block of that name below): when the
         // block is deleted this goes back to `migration_postcondition_satisfied`.
         let satisfied = postcondition_satisfied_after_index_repair(session, keyspace, m)
             .await
@@ -1327,7 +1324,7 @@ async fn apply_bootstrap_files(
             // every statement that returns SCHEMA_CHANGE (automatic waiting is
             // on for every session that runs migrations), and an agreement
             // timeout fails `query_unpaged` above. A second wait per statement
-            // doubled the cost of every DDL (t_6fd6a7d7).
+            // doubled the cost of every DDL.
         }
     }
 
@@ -2749,13 +2746,12 @@ async fn migration_postcondition_satisfied(
 }
 
 // ---------------------------------------------------------------------------
-// WORKAROUND t_7512889f / t_6600d155 — DELETE THIS BLOCK when Ferrosa ships
-// the index-registration fix (planned for 0.5.14; removal task t_d5659f65),
-// together with its one call site in `run_migrations` and the
-// `phantom_index_repair_*` unit tests.
+// Phantom-index WORKAROUND — DELETE THIS BLOCK when Ferrosa ships the
+// index-registration fix (planned for 0.5.14), together with its one call site
+// in `run_migrations` and the `phantom_index_repair_*` unit tests.
 //
-// This repo's CLAUDE.md forbids workarounds for Ferrosa bugs. Ben approved
-// this one as an explicit exception for this bug only, expiring with 0.5.14.
+// This repo's CLAUDE.md forbids workarounds for Ferrosa bugs. This one
+// is an explicit exception for this bug only, expiring with 0.5.14.
 //
 // Ferrosa can answer `CREATE INDEX IF NOT EXISTS` with OK while the index is
 // absent from `system_schema.indexes` (seen after a node restart interrupted
@@ -2873,7 +2869,6 @@ where
             version = m.version,
             index = %repair.name,
             table = %repair.table,
-            task = "t_7512889f",
             "CREATE INDEX IF NOT EXISTS returned OK but the index is not in \
              system_schema.indexes (Ferrosa bug); re-registering it with DROP INDEX \
              IF EXISTS + CREATE INDEX"
@@ -2911,7 +2906,7 @@ async fn postcondition_satisfied_after_index_repair(
     .await
 }
 
-// --------------------------- end WORKAROUND t_7512889f ----------------------
+// ---------------------- end phantom-index WORKAROUND ------------------------
 
 pub async fn ensure_schema_version_table(
     session: &CqlSession,
@@ -3079,8 +3074,8 @@ const PREPARE_RESOLVED_NOTHING: &str = "resolved only 0";
 /// Ferrosa's driver reports a PREPARE whose bind markers resolve to nothing as
 /// "may not yet be visible on this node (schema replication lag). Retry in a
 /// moment." On a single-node install with the table genuinely absent, that
-/// wording is wrong and actively misleading — it sent the t_34ef406d
-/// investigation into the wrong repository. Ferrosa Memory knows which tables
+/// wording is wrong and actively misleading — it sends the
+/// investigation to the wrong repository. Ferrosa Memory knows which tables
 /// its own schema is supposed to create, so it can say what actually happened.
 ///
 /// Returns `None` for anything that is not a resolved-nothing PREPARE, so
@@ -3213,7 +3208,7 @@ mod tests {
         );
     }
 
-    // --- WORKAROUND t_7512889f / t_6600d155: phantom index re-registration ---
+    // --- WORKAROUND: phantom index re-registration ---
 
     fn registered(pairs: &[(&str, &str)]) -> HashSet<(String, String)> {
         pairs
@@ -3405,7 +3400,7 @@ mod tests {
         }
     }
 
-    // --- t_5beeb5da: runtime-grant verification (silent-data-loss guard) ---
+    // --- Runtime-grant verification (silent-data-loss guard) ---
 
     fn granted_map(pairs: &[(&str, &[&str])]) -> HashMap<String, HashSet<String>> {
         pairs
@@ -3522,7 +3517,7 @@ mod tests {
 
     #[test]
     fn migration_43_indexes_entity_content_for_lexical_recall() {
-        // t_72c2ce34: entity content (context_snippet) must be native-FTS indexed
+        // Entity content (context_snippet) must be native-FTS indexed
         // so a lexical search returns a plain-ingested entity without embeddings.
         let m = MIGRATIONS
             .iter()
@@ -3968,7 +3963,7 @@ mod tests {
         }
     }
 
-    /// t_a93137d5: the roles DDL is in a public repo, so a password it sets is
+    /// The roles DDL is in a public repo, so a password it sets is
     /// a published credential. Ferrosa's own bootstrap creates the roles and
     /// owns their passwords; this file only grants. The message names the
     /// statement's index, never its text, so a failure cannot print the literal.
@@ -3983,7 +3978,7 @@ mod tests {
         }
     }
 
-    /// t_a93137d5: a failed statement is echoed into the error, and the error
+    /// A failed statement is echoed into the error, and the error
     /// reaches the daemon log. Any `PASSWORD = '...'` in it is redacted.
     #[test]
     fn a_failed_statement_echo_contains_no_password_literal() {
@@ -4053,7 +4048,7 @@ mod tests {
         );
     }
 
-    // ── t_34ef406d: interrupted first-run bootstrap ──────────────────────────
+    // ── Interrupted first-run bootstrap ──────────────────────────────────────
 
     /// The `PRE_VERSIONING_DDL_COUNT` split point must actually land between
     /// `ddl/019` and `ddl/020`, or every table-completeness check below is

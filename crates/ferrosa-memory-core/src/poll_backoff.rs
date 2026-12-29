@@ -3,14 +3,14 @@
 //! The consolidation worker polls a durable queue on a fixed interval. That
 //! poll is a full ring scan by construction — `consolidation_requests` is
 //! keyed by `(tenant_id, session_id)`, so "outstanding for this tenant" cannot
-//! address a partition (see `t_a553df97`). It therefore costs the same whether
+//! address a partition. It therefore costs the same whether
 //! there is work or not, and an idle deployment pays it forever.
 //!
-//! The real fix is event-driven CDC (`t_25c736b8`). This is not a stopgap that
-//! that work deletes: the CDC decision explicitly keeps "a bounded
-//! low-frequency sweep as the correctness backstop", because the CDC bus is
-//! lossy by design with no replay or checkpoint. A sweep that slows down when
-//! idle is precisely the backstop that design asks for.
+//! The real fix is event-driven change-data capture (CDC). This is not a
+//! stopgap that CDC would delete: a bounded low-frequency sweep stays as the
+//! correctness backstop, because the CDC bus is lossy by design with no replay
+//! or checkpoint. A sweep that slows down when idle is precisely that
+//! backstop.
 //!
 //! ## Why this is a separate type
 //!
