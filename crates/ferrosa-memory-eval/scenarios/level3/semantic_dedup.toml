@@ -1,8 +1,8 @@
 # Level 3 Semantic: Semantic deduplication via smart_ingest + find_duplicates
 #
 # Validates that the system recognizes near-duplicate entities and makes
-# correct UPDATE/SKIP decisions rather than creating redundant copies.
-# Also verifies that find_duplicates detects overlapping descriptions.
+# correct UPDATE decisions for a name it knows, and that find_duplicates
+# detects overlapping descriptions stored under different names.
 
 [scenario]
 id = "semantic-dedup"
@@ -10,9 +10,9 @@ name = "Semantic Deduplication: Near-Duplicate Detection"
 description = """
 Tests semantic repository deduplication accuracy. Inserts entities via \
 smart_ingest with near-duplicate descriptions (same concept, different \
-phrasing). Verifies that smart_ingest makes UPDATE or SKIP decisions \
-for subsequent ingestions rather than creating redundant entities. Also \
-verifies that find_duplicates detects overlapping entities after creation."""
+phrasing). Verifies that smart_ingest updates the entity of the same name \
+and never overwrites one of another name. Also verifies that \
+find_duplicates detects overlapping entities after creation."""
 level = 3
 tags = ["semantic", "dedup", "smart_ingest", "find_duplicates", "precision"]
 timeout_ms = 30000
@@ -24,14 +24,15 @@ expect_in_response = ["Created"]
 expect_action = "Created"
 arguments = { content = "Ferrosa is a distributed database engine written in Rust that supports CQL, graph traversal, and vector search.", entity_type = "project", entity_name = "Ferrosa" }
 
-# Step 2: Ingest a near-duplicate with different phrasing (should UPDATE)
+# Step 2: Ingest the same thing in other words under another name. The name is
+# what identifies an entry, so this is kept beside the first (should CREATE)
 [[steps]]
 tool = "smart_ingest"
-expect_in_response = ["Updated"]
-expect_action = "Updated"
+expect_in_response = ["Created"]
+expect_action = "Created"
 arguments = { content = "Ferrosa DB is a Rust-based distributed database providing CQL queries, knowledge graph edges, and ANN vector similarity search.", entity_type = "project", entity_name = "Ferrosa DB" }
 
-# Step 3: Ingest another near-duplicate with more detail (should UPDATE)
+# Step 3: Ingest more detail under the first name (should UPDATE)
 [[steps]]
 tool = "smart_ingest"
 expect_in_response = ["Updated"]
@@ -62,22 +63,22 @@ methods = ["programmatic", "claim_rubric", "llm_judge"]
 [grading.claim_rubric]
 claims = [
     "First Ferrosa ingest creates a new entity",
-    "Second ingest (rephrased Ferrosa) updates existing entity, not creates new",
-    "Third ingest (expanded Ferrosa) updates existing entity, not creates new",
+    "Second ingest (rephrased, under another name) creates a second entity and leaves the first as it was",
+    "Third ingest (expanded, under the first name) updates the first entity, not creates new",
     "Redis ingest creates a separate new entity (clearly different)",
     "find_duplicates correctly identifies near-duplicate Ferrosa descriptions",
-    "Total entity count reflects deduplication (2 entities, not 4)",
+    "Total entity count reflects the names used (3 entities, not 4)",
 ]
 passing_threshold = 0.75
 
 [grading.llm_judge]
 rubric = """
 Evaluate whether the system correctly handled near-duplicate content:
-1. Three descriptions of Ferrosa (different phrasing, same concept) should result
-   in a single entity with UPDATE decisions for the 2nd and 3rd ingests.
+1. The two descriptions named "Ferrosa" should result in a single entity with an
+   UPDATE decision for the later one. The one named "Ferrosa DB" is kept apart.
 2. Redis description (clearly different concept) should create a separate entity.
-3. find_duplicates should detect the semantic overlap if any duplicates slipped through.
-Judge PASS if deduplication decisions are correct and entity count is minimal.
+3. find_duplicates should detect the semantic overlap between the two names.
+Judge PASS if the decisions are correct and no description was lost.
 """
 
 [semantic]

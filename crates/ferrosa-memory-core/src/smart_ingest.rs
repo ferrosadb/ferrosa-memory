@@ -3,11 +3,15 @@
 //! Inspired by vestige's prediction_error module and neuroscience research
 //! (Sinclair & Bhavnani 2020, Lee et al. 2017). When new content arrives,
 //! compare against existing memories to decide: CREATE new, UPDATE existing,
-//! or SUPERSEDE outdated.
+//! SUPERSEDE outdated, or SKIP what is already stored.
 //!
-//! The key insight: only store what's SURPRISING. If the new content is
-//! similar to an existing memory, update it. If it contradicts, supersede.
-//! If it's genuinely new, create.
+//! The same name means the same thing, so it is updated. Under another name
+//! nothing is overwritten: a moderately similar entry is superseded (its own row
+//! stays), one that reads almost the same is kept beside the new entry and
+//! named in the answer, and only a text that is already stored is skipped.
+//!
+//! What is reported is what was written: every outcome but `Skipped` follows a
+//! write, and `Skipped` says that nothing was written.
 
 use anyhow::Context;
 use uuid::Uuid;
@@ -19,17 +23,24 @@ use crate::types::TenantContext;
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "action")]
 pub enum IngestDecision {
-    /// Content is new — no similar memories found.
-    Created { entity_id: Uuid },
-    /// Content is similar to existing memory — updated in place.
+    /// Stored as a new entry. `similar` names an entry with much the same
+    /// text under another name; it was left as it was.
+    Created {
+        entity_id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        similar: Option<SimilarEntry>,
+    },
+    /// An entry with this exact name exists — its text was replaced.
     Updated { entity_id: Uuid, similarity: f64 },
-    /// Content contradicts existing memory — old one superseded.
+    /// Stored as a new entry that replaces a similar one. The old entry's row
+    /// stays; its links are removed.
     Superseded {
         new_entity_id: Uuid,
         old_entity_id: Uuid,
         similarity: f64,
     },
-    /// Content is too similar to existing — skipped (not novel enough).
+    /// An entry under a variant of this name already holds this text —
+    /// nothing was written.
     Skipped {
         existing_entity_id: Uuid,
         similarity: f64,
@@ -37,13 +48,22 @@ pub enum IngestDecision {
     },
 }
 
+/// An existing entry that an ingest was compared with and left untouched.
+#[derive(Debug, serde::Serialize)]
+pub struct SimilarEntry {
+    pub entity_id: Uuid,
+    pub entity_name: String,
+    pub similarity: f64,
+}
+
 /// Thresholds for prediction error gating.
 pub struct IngestConfig {
     /// Below this similarity, create new memory (content is novel).
     pub create_threshold: f64,
-    /// Above this similarity, skip (content is redundant).
+    /// Above this similarity, skip if the text is in fact the same.
     pub skip_threshold: f64,
-    /// Between create and skip: update if consistent, supersede if contradictory.
+    /// From create up to this similarity, supersede. Above it, a correction and
+    /// a second thing described in the same words look alike: keep both.
     pub update_threshold: f64,
 }
 
@@ -220,34 +240,29 @@ pub async fn smart_ingest(
         };
     }
 
+    let entry = crate::types::EntityEntry {
+        tenant_id: ctx.tenant_id,
+        entity_id: Uuid::new_v4(),
+        session_id: storage_session,
+        entity_name: resolved_name.clone(),
+        entity_type: resolved_type.clone(),
+        // Issue #148: store under the resolved partition (global sentinel for
+        // global types, caller's session otherwise) and record the caller as
+        // ingested_by for global entities so the audit/re-rank signal survives.
+        scope,
+        ingested_by_session: ingested_by,
+        source_fold_id,
+        context_snippet: content.to_string(),
+        entity_embedding: embedding.map(|e| e.to_vec()),
+        confidence: 1.0,
+        state: crate::types::MemoryState::default(),
+        created_at: jiff::Timestamp::now(),
+        ..Default::default()
+    };
+
     if existing.is_empty() {
         // No similar memories — create new
-        let entity_id = Uuid::new_v4();
-        let entry = crate::types::EntityEntry {
-            tenant_id: ctx.tenant_id,
-            entity_id,
-            session_id: storage_session,
-            entity_name: resolved_name.clone(),
-            entity_type: resolved_type.clone(),
-            // Issue #148: store under the resolved partition (global sentinel for
-            // global types, caller's session otherwise) and record the caller as
-            // ingested_by for global entities so the audit/re-rank signal survives.
-            scope,
-            ingested_by_session: ingested_by,
-            source_fold_id,
-            context_snippet: content.to_string(),
-            entity_embedding: embedding.map(|e| e.to_vec()),
-            confidence: 1.0,
-            state: crate::types::MemoryState::default(),
-            created_at: jiff::Timestamp::now(),
-            ..Default::default()
-        };
-        storage.entity_put(ctx, &entry).await?;
-        tracing::info!(
-            %entity_id,
-            "smart_ingest: CREATED (no similar memories)"
-        );
-        return Ok(IngestDecision::Created { entity_id });
+        return create(storage, ctx, &entry, None).await;
     }
 
     // Compare with most similar existing memory.
@@ -286,55 +301,39 @@ pub async fn smart_ingest(
         });
     }
 
+    // From here on the names differ, so this may be another thing that happens
+    // to read alike. Its entry is never overwritten, and the new text is only
+    // left out when that entry already holds it.
     let similarity = compute_text_similarity(content, &best_match.context_snippet);
 
-    if similarity > config.skip_threshold {
+    if similarity > config.skip_threshold
+        && same_words(content, &best_match.context_snippet)
+        && is_name_variant(&resolved_name, &best_match.entity_name)
+    {
         tracing::debug!(
             entity_id = %best_match.entity_id,
             similarity,
-            "smart_ingest: SKIPPED (too similar)"
+            "smart_ingest: SKIPPED (same text)"
         );
         return Ok(IngestDecision::Skipped {
             existing_entity_id: best_match.entity_id,
             similarity,
-            reason: "content too similar to existing memory".into(),
+            reason: format!(
+                "{:?} already holds this text; nothing was written",
+                best_match.entity_name
+            ),
         });
     }
 
-    if similarity > config.update_threshold {
-        // Similar enough to be about the same topic — update
-        tracing::info!(
-            entity_id = %best_match.entity_id,
-            similarity,
-            "smart_ingest: UPDATED"
-        );
-        return Ok(IngestDecision::Updated {
-            entity_id: best_match.entity_id,
-            similarity,
-        });
-    }
-
-    if similarity > config.create_threshold {
+    if similarity > config.create_threshold
+        && similarity <= config.update_threshold
+        && name_markers(&resolved_name) == name_markers(&best_match.entity_name)
+    {
         // Moderately similar but different — supersede
         let new_id = replacement_id(ctx.tenant_id, best_match.entity_id, &resolved_name);
         let entry = crate::types::EntityEntry {
-            tenant_id: ctx.tenant_id,
             entity_id: new_id,
-            session_id: storage_session,
-            entity_name: resolved_name.clone(),
-            entity_type: resolved_type.clone(),
-            // Issue #148: store under the resolved partition (global sentinel for
-            // global types, caller's session otherwise) and record the caller as
-            // ingested_by for global entities so the audit/re-rank signal survives.
-            scope,
-            ingested_by_session: ingested_by,
-            source_fold_id,
-            context_snippet: content.to_string(),
-            entity_embedding: embedding.map(|e| e.to_vec()),
-            confidence: 1.0,
-            state: crate::types::MemoryState::default(),
-            created_at: jiff::Timestamp::now(),
-            ..Default::default()
+            ..entry
         };
         supersede(storage, ctx, &best_match, &entry).await?;
         return Ok(IngestDecision::Superseded {
@@ -344,34 +343,52 @@ pub async fn smart_ingest(
         });
     }
 
-    // Very different — create new
-    let entity_id = Uuid::new_v4();
-    let entry = crate::types::EntityEntry {
-        tenant_id: ctx.tenant_id,
-        entity_id,
-        session_id: storage_session,
-        entity_name: resolved_name.clone(),
-        entity_type: resolved_type.clone(),
-        // Issue #148: store under the resolved partition (global sentinel for
-        // global types, caller's session otherwise) and record the caller as
-        // ingested_by for global entities so the audit/re-rank signal survives.
-        scope,
-        ingested_by_session: ingested_by,
-        source_fold_id,
-        context_snippet: content.to_string(),
-        entity_embedding: embedding.map(|e| e.to_vec()),
-        confidence: 1.0,
-        state: crate::types::MemoryState::default(),
-        created_at: jiff::Timestamp::now(),
-        ..Default::default()
-    };
-    storage.entity_put(ctx, &entry).await?;
-    tracing::info!(
-        %entity_id,
+    // Very different, or too alike to tell a correction from a second thing:
+    // keep both, and name the one that reads alike so the caller can decide.
+    let similar = (similarity > config.update_threshold).then(|| SimilarEntry {
+        entity_id: best_match.entity_id,
+        entity_name: best_match.entity_name.clone(),
         similarity,
-        "smart_ingest: CREATED (novel content)"
-    );
-    Ok(IngestDecision::Created { entity_id })
+    });
+    create(storage, ctx, &entry, similar).await
+}
+
+/// Store `entry` as a new entry.
+async fn create<S: Storage + ?Sized>(
+    storage: &S,
+    ctx: &TenantContext,
+    entry: &crate::types::EntityEntry,
+    similar: Option<SimilarEntry>,
+) -> anyhow::Result<IngestDecision> {
+    storage.entity_put(ctx, entry).await?;
+    tracing::info!(entity_id = %entry.entity_id, ?similar, "smart_ingest: CREATED");
+    Ok(IngestDecision::Created {
+        entity_id: entry.entity_id,
+        similar,
+    })
+}
+
+/// Whether two texts are the same but for whitespace.
+fn same_words(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
+}
+
+/// The parts of a name that tell numbered or lettered things apart, in order:
+/// `1` in "Server 1", `v2` in "API v2", `b` in "Plan B".
+fn name_markers(name: &str) -> Vec<String> {
+    name.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().any(|c| c.is_numeric()) || word.chars().count() == 1)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whether two names can be spellings of one: one contains the other, and any
+/// number in them is the same.
+fn is_name_variant(a: &str, b: &str) -> bool {
+    let contains = |inner: &str, outer: &str| {
+        crate::entity::name_match_rank(&inner.to_lowercase(), outer).is_some()
+    };
+    name_markers(a) == name_markers(b) && (contains(a, b) || contains(b, a))
 }
 
 /// Namespace of [`replacement_id`].
