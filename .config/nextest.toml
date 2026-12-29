@@ -3,14 +3,11 @@
 # ---------------------------------------------------------------------------
 # Requirement markers: a test that needs something the default run cannot
 # provide lives in a module NAMED for that requirement, and that module name
-# is the only marker. There is no `#[ignore]` in this workspace, and
-# `.github/scripts/check-no-ignored-tests.sh` keeps it that way.
+# is the only marker. There is no `#[ignore]` in this workspace.
 #
 #   needs_cluster       the isolated test cluster (FERROSA_TEST_CQL_PORT, ...)
 #   needs_auth_node     an auth-enforcing node (FMEM_AUTH_TEST_*, FMEM_GRANTS_TEST_*)
 #   needs_loopback_net  real UDP/TCP sockets on the loopback interface
-#   needs_tmux          a tmux binary and server
-#   needs_object_store  a real S3-compatible store (FERROSA_S3_*)
 #   needs_db_restart    the database restarted between two runs of the profile
 #   needs_embed_server  a llama.cpp embedding server (FERROSA_TEST_EMBED_URL)
 #   slow                minutes of wall clock; runs on the merge queue and main
@@ -86,12 +83,6 @@ test-threads = 1
 
 [profile.needs_loopback_net]
 default-filter = 'test(/(^|::)needs_loopback_net::/)'
-
-[profile.needs_tmux]
-default-filter = 'test(/(^|::)needs_tmux::/)'
-
-[profile.needs_object_store]
-default-filter = 'test(/(^|::)needs_object_store::/)'
 
 [profile.needs_db_restart]
 default-filter = 'test(/(^|::)needs_db_restart::/)'

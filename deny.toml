@@ -22,22 +22,17 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # A yanked release was pulled by its author, usually for a reason; it fails
 # the build rather than scrolling past as a warning.
 yanked = "deny"
-# Empty. RUSTSEC-2025-0134 (rustls-pemfile unmaintained) used to be ignored
-# here as "transitive"; it was a direct dependency of ferrosa-memory-core and
-# ferrosa-memory-sync, and both now parse PEM with rustls-pki-types' PemObject.
-# An entry added here needs the advisory id, a reason and a board task id.
+# An entry added here needs the advisory id and a reason.
 ignore = [
     # chrono is unmaintained. No crate here declares it any more — jiff 1.x
-    # replaced it (t_f06fc1a9) — but it still arrives transitively through
-    # scylla 0.15's default features and object_store, and neither offers a way
-    # to leave it out. No vulnerability is reported against it.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, transitive via scylla/object_store only" },
-    # humantime's ignore (RUSTSEC-2026-0542) is gone: it wrapped chrono and
-    # reached this tree only through object_store, which no longer pulls it.
+    # replaced it — but it still arrives transitively through
+    # scylla 0.15's default features, which offer no way to leave it out. No
+    # vulnerability is reported against it.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, transitive via scylla only" },
 ]
 [licenses]
-# Workspace crates don't declare `license = ...` individually — they're
-# private. Skip license checks on them.
+# Skip licence checks on the workspace's own crates: `private` here means
+# `publish = false`, not closed source.
 private = { ignore = true }
 # The allowlist is intentionally defensive — covers licenses we expect
 # to run into over time as deps churn. `license-not-encountered` on an
@@ -74,7 +69,4 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/ferrosadb/scylla-rust-driver",
-    # webrtc 0.21.1 with the connect-latency fixes, and its rtc submodule from
-    # ferrosadb/rtc; pinned by rev in Cargo.toml. Remove when upstream ships them.
-    "https://github.com/ferrosadb/webrtc",
 ]
