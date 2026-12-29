@@ -253,8 +253,10 @@ curl -s http://127.0.0.1:8793/v1/rerank -H 'content-type: application/json' -d '
   ```
 - **Stopping.** On Ctrl-C and SIGTERM the running request finishes and waiting
   ones get 503.
-- **Privacy.** There is no telemetry. The log holds no request text and no
-  token.
+- **Privacy.** The servers send nothing anywhere but the replies. The log holds
+  no request text and no token. ONNX Runtime, which GLiNER uses, has telemetry
+  of its own, and the GLiNER server
+  [turns it off](gliner/README.md#onnx-runtime-and-telemetry).
 
 `--help` lists all options. To start a server with the machine, use your
 system's service manager, such as systemd or launchd.

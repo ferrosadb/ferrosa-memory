@@ -639,6 +639,7 @@ dependencies = [
  "clap",
  "gliner2-rs",
  "gliner25-rs",
+ "memchr",
  "model-http",
  "ort",
  "reqwest",

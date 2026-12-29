@@ -1,9 +1,13 @@
 //! What the program does when it cannot start.
 use model_http::testing;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_ferrosa-gliner-server");
 
 /// Run the program and return its log. It must fail before it takes its port.
 fn refused(args: &[&str]) -> String {
-    let log = testing::refused(env!("CARGO_BIN_EXE_ferrosa-gliner-server"), args);
+    let log = testing::refused(PROGRAM, args);
     assert!(!log.contains("listening"), "{log}");
     log
 }
@@ -22,6 +26,78 @@ fn without_onnx_runtime_it_says_how_to_get_it() {
     let log = refused(&["--model", model, "--onnxruntime", library]);
     assert!(log.contains(library), "{log}");
     assert!(log.contains("brew install onnxruntime"), "{log}");
+}
+
+#[test]
+fn a_file_that_is_not_onnx_runtime_is_named() {
+    let dir = export();
+    let library = dir.path().join("encoder_fp16.onnx");
+    let library = library.to_str().unwrap();
+    let model = dir.path().to_str().unwrap();
+    let log = refused(&["--model", model, "--onnxruntime", library]);
+    assert!(log.contains(library), "{log}");
+    assert!(log.contains("1.17"), "{log}");
+}
+
+/// A library that says how the telemetry switch stands when it is loaded. It
+/// does not hold the switch's name, unless `TEXTS` does.
+const LIBRARY: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+const char texts[] = TEXTS;
+__attribute__((constructor)) static void loaded(void) {
+    char name[] = "ORT-DISABLE-TELEMETRY";
+    name[3] = name[11] = '_';
+    const char *value = getenv(name);
+    fprintf(stderr, "loaded with the switch at %s\n", value ? value : "nothing");
+}
+"#;
+
+/// Build [`LIBRARY`] with `texts` in it. It is not ONNX Runtime, so the
+/// program gives up after loading it.
+fn library(dir: &Path, texts: &str) -> PathBuf {
+    let source = dir.join("library.c");
+    std::fs::write(&source, LIBRARY).unwrap();
+    let library = dir.join("library");
+    let built = Command::new("cc")
+        .arg(format!("-DTEXTS={texts:?}"))
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&library, &source])
+        .status()
+        .expect("a C compiler, which linking Rust needs too");
+    assert!(built.success());
+    library
+}
+
+/// Run the program with `library` in an environment that asks for telemetry.
+fn load(model: &Path, library: &Path) -> String {
+    let output = Command::new(PROGRAM)
+        .args(["--listen", "127.0.0.1:0", "--model"])
+        .arg(model)
+        .arg("--onnxruntime")
+        .arg(library)
+        .env("ORT_DISABLE_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn telemetry_is_off_before_the_library_is_loaded() {
+    let dir = export();
+    let texts = "events.data.microsoft.com ORT_DISABLE_TELEMETRY";
+    let log = load(dir.path(), &library(dir.path(), texts));
+    assert!(log.contains("loaded with the switch at 1"), "{log}");
+}
+
+#[test]
+fn a_library_that_cannot_be_kept_from_reporting_is_not_loaded() {
+    let dir = export();
+    let library = library(dir.path(), "events.data.microsoft.com");
+    let log = load(dir.path(), &library);
+    assert!(log.contains("sends telemetry to Microsoft"), "{log}");
+    assert!(!log.contains("loaded with the switch"), "{log}");
 }
 
 #[test]

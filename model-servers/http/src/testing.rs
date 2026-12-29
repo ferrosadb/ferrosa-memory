@@ -15,9 +15,17 @@ impl Program {
     ///
     /// The program cannot be started or ends before its model is loaded.
     pub fn start(program: &str, args: &[&str]) -> Self {
-        let mut process = Command::new(program)
+        Self::run(Command::new(program).args(args))
+    }
+
+    /// [`Program::start`] with an environment or anything else of its own.
+    ///
+    /// # Panics
+    ///
+    /// As [`Program::start`].
+    pub fn run(program: &mut Command) -> Self {
+        let mut process = program
             .args(["--listen", "127.0.0.1:0"])
-            .args(args)
             .stderr(Stdio::piped())
             .spawn()
             .expect("start the server");

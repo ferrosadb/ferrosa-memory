@@ -40,7 +40,7 @@ struct Args {
 
 fn main() -> ExitCode {
     // SAFETY: this is the first statement of `main`, so no other thread runs.
-    unsafe { runtime::use_cpu() };
+    unsafe { runtime::set_environment() };
     let Args {
         model,
         onnxruntime,

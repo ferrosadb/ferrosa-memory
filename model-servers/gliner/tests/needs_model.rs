@@ -6,6 +6,9 @@
 mod needs_model {
     use model_http::testing::{Program, required};
     use serde_json::{Value, json};
+    use std::process::Command;
+
+    const PROGRAM: &str = env!("CARGO_BIN_EXE_ferrosa-gliner-server");
 
     struct Server {
         program: Program,
@@ -14,12 +17,16 @@ mod needs_model {
 
     impl Server {
         fn start() -> Self {
-            let model = required("GLINER_MODEL_DIR");
-            let runtime = required("ORT_DYLIB_PATH");
-            let args = ["--model-name", "gliner", "--model", &model];
-            let args = [&args[..], &["--onnxruntime", &runtime]].concat();
+            Self::run(&mut Command::new(PROGRAM))
+        }
+
+        fn run(program: &mut Command) -> Self {
+            program
+                .args(["--model-name", "gliner"])
+                .args(["--model", &required("GLINER_MODEL_DIR")])
+                .args(["--onnxruntime", &required("ORT_DYLIB_PATH")]);
             Self {
-                program: Program::start(env!("CARGO_BIN_EXE_ferrosa-gliner-server"), &args),
+                program: Program::run(program),
                 client: reqwest::blocking::Client::new(),
             }
         }
@@ -87,5 +94,25 @@ mod needs_model {
         let (entities, relations) = server.ask("Kim lives in Oslo.", &["person"], json!([]));
         assert_eq!(entities[0]["text"], "Kim");
         assert!(relations.is_empty());
+    }
+
+    /// With telemetry on, ONNX Runtime writes a device id, a queue of events
+    /// and a web cache below the home directory. The environment is cleared
+    /// because the library is silent by itself on a CI machine.
+    #[test]
+    fn onnx_runtime_leaves_nothing_in_the_home_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let mut program = Command::new(PROGRAM);
+        program
+            .env_clear()
+            .env("HOME", home.path())
+            .env("CFFIXED_USER_HOME", home.path()) // What macOS frameworks use.
+            .env("ORT_DISABLE_TELEMETRY", "0");
+        let server = Server::run(&mut program);
+        let (entities, _) = server.ask("Kim lives in Oslo.", &["person"], json!([]));
+        assert_eq!(entities.len(), 1);
+        drop(server);
+        let left: Vec<_> = std::fs::read_dir(home.path()).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }
