@@ -1425,6 +1425,23 @@ fn leg_answer<T>(
         }
     }
 }
+/// What an empty result means, as far as this search can tell.
+///
+/// It names embeddings only when they are the reason something was not looked at:
+/// a search that failed, or that ran in full and matched nothing, is neither.
+fn no_match_note(failed_legs: usize, searched_by_meaning: bool) -> &'static str {
+    match (failed_legs, searched_by_meaning) {
+        (0, true) => "Nothing matched.",
+        (0, false) => {
+            "Nothing matched by words. Search by meaning did not run, because no embedding \
+             server answered; see [embeddings] in the config."
+        }
+        _ => {
+            "Part of this search failed, so an entry that matches may exist. Check that the \
+             database is reachable: `fmem doctor`."
+        }
+    }
+}
 
 fn record_leg_failure(
     failures: &mut std::collections::BTreeMap<&'static str, String>,
@@ -2463,12 +2480,12 @@ pub async fn hybrid_search_with_diagnostics(
     diagnostics.notes.extend(scan_notes);
     if fallback_used && no_candidates {
         diagnostics.notes.push(
-            "Native content indexes were unavailable; results came from a bounded lexical scan. Install the embedding server and rebuild embeddings for full indexed recall.".to_owned(),
+            "Native content indexes were unavailable; results came from a bounded lexical scan."
+                .to_owned(),
         );
     } else if diagnostics.sources.is_empty() {
-        diagnostics.notes.push(
-            "No indexed candidates were available. Install the embedding server and rebuild embeddings, then retry search.".to_owned(),
-        );
+        let note = no_match_note(leg_failures.len(), embedding.is_some());
+        diagnostics.notes.push(note.to_owned());
     }
     let fusion_started = tokio::time::Instant::now();
     let evidence = collect_candidate_evidence(query, &lists);
@@ -2572,6 +2589,16 @@ pub async fn hybrid_search_with_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_result_blames_embeddings_only_when_they_did_not_run() {
+        assert!(!no_match_note(0, true).contains("embedding"));
+        assert!(no_match_note(0, false).contains("embedding"));
+        for searched_by_meaning in [true, false] {
+            let note = no_match_note(1, searched_by_meaning);
+            assert!(note.contains("failed") && !note.contains("embedding"));
+        }
+    }
 
     /// A task's `id` is a hash used for fusion; `get` cannot reverse it, so the
     /// result must carry the board id for `fmem get` to print.
@@ -3933,7 +3960,7 @@ mod tests {
                 .diagnostics
                 .notes
                 .iter()
-                .any(|note| note.contains("rebuild embeddings"))
+                .any(|note| note.contains("bounded lexical scan"))
         );
 
         // Negative control remains empty as well.

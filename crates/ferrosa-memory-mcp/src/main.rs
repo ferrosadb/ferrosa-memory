@@ -5249,9 +5249,9 @@ async fn run() -> anyhow::Result<()> {
                      (smart_ingest, hybrid_search, retrieve_fold_context, retrieve_entities) \
                      will continue with lexical/phonetic/graph fallback where possible; \
                      semantic ANN quality will be degraded and advertised eval results may \
-                     not be reproducible. This build embeds with llama-server, not Ollama: \
-                     check that it is running and serving the URL above, and that '{}' is \
-                     the model it loaded. Still probing; recovery will be logged.",
+                     not be reproducible. Embeddings are optional. To use them, check that an \
+                     embedding server is running at the URL above and serves '{}', or \
+                     change [embeddings] in the config. Still probing; recovery will be logged.",
                     embeddings_config.model
                 ),
                 (_, Err(e)) => {

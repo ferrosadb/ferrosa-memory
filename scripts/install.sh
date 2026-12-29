@@ -158,7 +158,7 @@ NEXT: point memory at your database, then connect your agents.
 
    No Ferrosa instance yet? This installer does not install one. Get it with:
 
-       curl -fsSL https://www.ferrosa.ai/install.sh | bash
+       curl -fsSL https://www.ferrosa.ai/install.sh | bash -s -- --service --no-password
 
 2. Your agents. This connects Claude Code and Codex, after asking:
 

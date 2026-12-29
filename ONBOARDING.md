@@ -178,7 +178,7 @@ Use this for the smallest single-user setup. It avoids Compose and S3-compatible
 If they are not installed yet, install both:
 
 ```bash
-curl -fsSL https://www.ferrosa.ai/setup.sh | bash -s -- --no-service --no-password
+curl -fsSL https://www.ferrosa.ai/install.sh | bash -s -- --service --no-password
 curl -fsSL https://raw.githubusercontent.com/ferrosadb/ferrosa-memory/main/scripts/install.sh | bash
 ```
 
@@ -192,7 +192,7 @@ cd ferrosa-memory
 python3 scripts/install-agent-hooks.py --harness auto --mcp-url http://127.0.0.1:18765/mcp
 ```
 
-A native setup still needs a Ferrosa node listening on CQL and graph ports, plus a Ferrosa Memory config pointing at those ports. `setup.sh` drops the database config at `~/.ferrosa/config/ferrosa.toml`; the memory installer writes `~/.ferrosa-memory/config/ferrosa-memory.toml`. Keep data under the user-selected data directory, for example:
+A native setup still needs a Ferrosa node listening on CQL and graph ports, plus a Ferrosa Memory config pointing at those ports. The database installer writes its config at `~/.ferrosa/config/ferrosa.toml`; the memory installer writes `~/.ferrosa-memory/config/ferrosa-memory.toml`. Keep data under the user-selected data directory, for example:
 
 ```text
 ~/data/ferrosa-memory/native/node1
@@ -724,8 +724,7 @@ expand to their member entities. See
 
 ### Install the agent skills
 
-The installer copies the bundled skills into `~/.claude/skills/` by default. From a source
-checkout you can install them manually:
+The installer does not install the bundled skills. Copy them from a source checkout:
 
 ```bash
 cp -R skills/* ~/.claude/skills/

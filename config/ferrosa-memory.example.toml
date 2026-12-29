@@ -120,6 +120,12 @@ skill_limit = 1
 # pagerank_weight = 1.0
 # reputation_weight = 0.5
 
+# The web view of the memory graph. It needs server.auth_file, so it is off here.
+[viz]
+enabled = false
+
+# Embeddings let search match by meaning. Optional: with no embedding server, search
+# still matches by words, sound and graph links.
 [embeddings]
 # provider selects the WIRE PROTOCOL, not a vendor:
 #   ollama                          -> POST {base_url}/api/embed        (Ollama only)
@@ -199,6 +205,7 @@ judge_timeout_seconds = 60
 judge_temperature = 0.0
 
 [judge]
+# Optional: search works without it. scripts/install.sh installs no model.
 # Live LLM reranker used by hybrid_search. Defaults to on for local installs
 # with Ollama qwen2.5-coder:7b available. On CI/offline hosts, set
 # enabled=false; if the model call fails, hybrid_search still falls back to
