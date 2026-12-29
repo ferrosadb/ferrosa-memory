@@ -86,6 +86,14 @@ skill_limit = 1
 # rerank_max_candidates = 50
 # rerank_min_score_coverage = 5
 # rerank_batch_size = 5
+# How search reads conversations (docs/dream.md). These are read at startup.
+# wordnet_dir = "/usr/share/wordnet"  # also search for synonyms and antonyms
+# parallel_reads = false
+# keep_snapshot = false
+# scoped_text = false
+# turn_features = ["events", "bridge", "windows", "weighted_speaker", "references", "aggregate", "visual", "scheduled", "recurrence"]
+# source_dates = true
+# rerank_replies = true
 
 [search.fusion]
 # Fusion weight overrides applied AFTER the auto profile selector picks a
@@ -152,6 +160,24 @@ dimensions = 768
 # base_url = "http://127.0.0.1:11435"
 # model = "nomic-embed-text-v2-moe"
 # dimensions = 768
+
+# Dream works through stored sessions in the background (docs/dream.md). It
+# sends session text to [embeddings] and to the servers in [models].
+# [dream]
+# enabled = true
+
+# Model servers for extraction, yes/no decisions, reranking and reading. The
+# server loads no weights. A role without a base_url is off. Hosts other than
+# localhost need https. Dream uses the extractor as soon as it is configured.
+# [models]
+# reader_reasoning = "none"
+# reader_system_file = "/etc/ferrosa-memory/reader-system.txt"
+# reader_user_file = "/etc/ferrosa-memory/reader-user.txt"
+# [models.extractor]
+# base_url = "http://127.0.0.1:8101"
+# model = "my-extractor"
+# revision = "1"
+# api_key_file = "/etc/ferrosa-memory/extractor.key"
 
 # Graph / typed-edge backend (create_edge, explore_connections, etc.).
 #
