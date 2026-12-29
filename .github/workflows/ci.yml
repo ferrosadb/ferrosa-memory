@@ -7,6 +7,9 @@ name: CI
 # Tests that need a Ferrosa cluster or another service live in `needs_<thing>`
 # modules (.config/nextest.toml) and are not run here, except
 # needs_loopback_net, which only needs the runner's own loopback interface.
+#
+# model-servers/ is a workspace of its own. Its job runs when a file in it
+# changed, and is skipped otherwise.
 
 on:
   push:
@@ -144,12 +147,100 @@ jobs:
       - name: Tests (needs_loopback_net profile)
         run: cargo nextest run --workspace --all-features --locked --no-fail-fast --profile needs_loopback_net
 
+  # Which files this run brings to main. The toolchain file and this workflow
+  # count as part of model-servers/: they decide how it is checked.
+  changes:
+    name: Changed Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      model-servers: ${{ steps.diff.outputs.model-servers }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compare with the base commit
+        id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE"
+          files=$(git diff --name-only "$BASE" HEAD -- model-servers rust-toolchain.toml .github/workflows/ci.yml)
+          if [ -n "$files" ]; then changed=true; else changed=false; fi
+          printf 'model-servers=%s\n%s\n' "$changed" "$files"
+          echo "model-servers=$changed" >> "$GITHUB_OUTPUT"
+
+  model-servers:
+    name: Model Servers (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.model-servers == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each system checks its own GPU backend, and Linux also the build
+        # without one. There are no model weights here, so no test that needs
+        # them runs.
+        include:
+          - os: ubuntu-latest
+            backend: cuda
+            cargo: cargo
+          - os: macos-15
+            backend: metal
+            cargo: engine/native/with-mlx.sh
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: model-servers
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-04-25
+        with:
+          toolchain: "1.98.0"   # keep in sync with rust-toolchain.toml
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: model-servers
+          shared-key: model-servers
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest and cargo-deny
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: nextest,cargo-deny@0.20.2
+      # Apple's own package of MLX, pinned by hash. Compiling MLX instead needs
+      # CMake and the Metal toolchain.
+      - name: Install MLX
+        if: runner.os == 'macOS'
+        run: |
+          echo "mlx-metal==0.32.2 --hash=sha256:55a369250d220b2cf10213a87a2ac1b1a420608c5b35b1df4e7147ac8e32f121" > "$RUNNER_TEMP/mlx.txt"
+          python3 -m pip install --no-deps --require-hashes --target "$RUNNER_TEMP/mlx" -r "$RUNNER_TEMP/mlx.txt"
+          echo "MLX_ROOT=$RUNNER_TEMP/mlx/mlx" >> "$GITHUB_ENV"
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Dependency policy
+        run: cargo deny --all-features check advisories bans licenses sources
+      - name: Clippy without a GPU backend
+        if: runner.os == 'Linux'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy with the GPU backend
+        run: ${{ matrix.cargo }} clippy --workspace --all-targets --features ${{ matrix.backend }},hardware-tests --locked -- -D warnings
+      - name: Documentation (warnings as errors)
+        run: ${{ matrix.cargo }} doc --workspace --features ${{ matrix.backend }} --no-deps --document-private-items --locked
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      - name: Tests without a GPU backend
+        if: runner.os == 'Linux'
+        run: cargo nextest run --workspace --locked --no-fail-fast
+      - name: Tests with the GPU backend
+        run: ${{ matrix.cargo }} nextest run --workspace --features ${{ matrix.backend }} --locked --no-fail-fast
+      - name: Examples in the documentation
+        run: ${{ matrix.cargo }} test --workspace --doc --locked
+
   # Final gate: all checks must pass.
   ci-pass:
     name: CI Pass
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [fmt-lint, docs, advisories, test]
+    needs: [fmt-lint, docs, advisories, test, changes, model-servers]
     if: always()
     steps:
       - name: Check all jobs passed
@@ -159,6 +250,16 @@ jobs:
              [ "${{ needs.advisories.result }}" != "success" ] || \
              [ "${{ needs.test.result }}" != "success" ]; then
             echo "::error::One or more CI stages failed"
+            exit 1
+          fi
+          # Being skipped is right only when nothing changed for that job.
+          expected=success
+          if [ "${{ needs.changes.outputs.model-servers }}" = "false" ]; then
+            expected=skipped
+          fi
+          if [ "${{ needs.changes.result }}" != "success" ] || \
+             [ "${{ needs.model-servers.result }}" != "$expected" ]; then
+            echo "::error::Model Servers: expected $expected, got ${{ needs.model-servers.result }}"
             exit 1
           fi
           echo "All CI stages passed"

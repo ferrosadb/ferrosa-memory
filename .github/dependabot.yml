@@ -39,3 +39,26 @@ updates:
     commit-message:
       prefix: "chore(deps)"
       include: "scope"
+
+  # The model servers are a workspace with its own lockfile.
+  - package-ecosystem: "cargo"
+    directory: "/model-servers"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "America/Los_Angeles"
+    groups:
+      model-servers-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+      include: "scope"
+    ignore:
+      # Pinned to MLX 0.32.2 together with the kernels, the build script and
+      # the reference scores. A new version means recording the scores again.
+      - dependency-name: "mlx-rs"
+      - dependency-name: "mlx-sys"
