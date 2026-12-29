@@ -1,8 +1,8 @@
 # Agent Plugins 1.0.0 schemas
 
 Copied unmodified from <https://agent-plugins.org/schemas/1.0.0/> on
-2026-11-19, so `scripts/plugins/validate.sh` checks the portable manifests
-offline and against a fixed version.
+2026-11-19, so the portable manifests can be checked offline and against a
+fixed version.
 
 | File | sha256 |
 |---|---|

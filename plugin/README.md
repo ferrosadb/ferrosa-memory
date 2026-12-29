@@ -1,7 +1,7 @@
 # Plugins
 
 Ferrosa Memory as an agent-harness plugin, replacing the per-harness
-installers (ferrosa-suite `specs/harness-plugins/decisions.md` D10–D15).
+installers.
 
 ```
 plugin/
@@ -22,40 +22,8 @@ plugin/
 │   ├── plugin.json                 Agent Plugins manifest; no mcp.json (it cannot carry a per-user URL)
 │   ├── libexec/plugin.sh           PLUGIN_VARIANT=remote
 │   └── ...                         every other file byte-identical to ferrosa-memory's
-└── marketplace/                    the public `ferrosa` marketplace: ferrosa-memory, ferrosa-memory-remote, forge, ferrosa-workflow
+└── marketplace/                    the public `ferrosa` marketplace: ferrosa-memory, ferrosa-memory-remote, forge
 ```
-
-## A remote memory: two ways, and which to use
-
-| | `ferrosa-memory` with `upstream_remote` (mux mode) | `ferrosa-memory-remote` |
-|---|---|---|
-| MCP entry | stdio: the local `ferrosa-memory-mcp`, its mux forwarding memory calls to the remote | Claude Code's native `type: http` to the remote |
-| Brokered local tools (the `ferrosa-pro` listener's `listener_status`) | yes: served here beside the remote's memory tools | no: only the remote's public tools |
-| Needs locally | `fmem` and `ferrosa-memory-mcp`, a stdio config (no node: consolidation off) | `fmem`, for the hooks |
-| Credential | `fmem remote credential <remote>`: a 0600 file the mux and the hooks read | the `authorization` option, in the keychain |
-| Harnesses | any that runs a stdio server | Claude Code only (Agent Plugins `mcp.json` has no per-user URL) |
-
-Use mux mode when private, brokered tools must work against the remote, which
-is the case with `ferrosa-pro`. Use `ferrosa-memory-remote` for the public
-memory tools alone, with nothing to run locally but `fmem`.
-
-Mux mode, set up once per host (`scripts/plugins/try-locally.sh --vm-upstream`
-does all of it inside its isolated `FERROSA_HOME`):
-
-```
-fmem remote add http://<host>:<port>/mcp --name vm      # include the MCP path
-fmem remote credential vm < <0600 file: username line, password line>
-fmem set default vm                                     # the mux forwards to the default
-# stdio config: [server] transport = "stdio", a tenant_id,
-#               [consolidation] enabled = false, a contact point that is not a live node
-```
-
-Then set the plugin's `upstream_remote` option to `vm`. The launcher runs
-`fmem remote credential vm --check-upstream` (registered, the default, a safe
-credential), requires consolidation off, skips the local-node probe and sets
-`FERROSA_MEMORY_HARNESS_ID`, which turns the mux on. Each failure is one line
-in `/mcp`. The config's `tenant_id` does not choose the remote's tenant; the
-remote's credential does.
 
 ## Local or remote: two plugins, one tree
 
@@ -94,7 +62,7 @@ and how to fix it.
   tenant other than the `tenant` option. It waits at most
   `FERROSA_MEMORY_READY_TIMEOUT` seconds (15) for the config's first contact
   point, then fails visibly. It never writes to stdout.
-- `ferrosa-memory-hook` runs `fmem hook <event> --harness <h>` (D14), passing the
+- `ferrosa-memory-hook` runs `fmem hook <event> --harness <h>`, passing the
   `server_url`, `authorization` and `tenant` options as `FERROSA_MEMORY_MCP_URL`,
   `FERROSA_MEMORY_AUTH_HEADER` and `FERROSA_MEMORY_TENANT_ID`. A missing fmem
   exits 1, never 2, so a hook can neither eat a prompt nor stop a session from
@@ -111,11 +79,10 @@ and how to fix it.
 `skills/<name>` at the repository root stays the source of the three memory
 skills, because `fmem doctor` reads it. The plugin needs real files (a harness installs the plugin directory alone,
 and refuses a symlinked source), so `plugin/ferrosa-memory/skills/<name>` is a
-copy, and `crates/fmem-cli/tests/plugin.rs` fails if any file differs. When D15
-retires those readers, move the skills here and delete the copies.
+copy, and `crates/fmem-cli/tests/plugin.rs` fails if any file differs.
 
-`skills/forge`, `defer`, `whats-next` and `roadmap` are not in this plugin: they
-ship in the `forge` and `ferrosa-workflow` plugins.
+`skills/forge`, `defer`, `whats-next` and `roadmap` are not in this plugin; see
+[`skills/README.md`](../skills/README.md) for how to load them.
 
 ## Checks
 

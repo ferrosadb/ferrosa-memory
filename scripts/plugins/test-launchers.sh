@@ -12,8 +12,8 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/fmem-plugin-launchers.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/home" "$work/data/bin"
 
-printf '#!/bin/sh\necho "fake ferrosa-memory-mcp $* harness=${FERROSA_MEMORY_HARNESS_ID:-}" >&2\nexit 0\n' >"$work/bin/ferrosa-memory-mcp"
-printf '#!/bin/sh\nif [ "$1 $2" = "remote credential" ]; then\n  if [ "${FAKE_UPSTREAM:-}" = ready ]; then echo "fake upstream $3 ready"; exit 0; fi\n  echo "fake: $3 is not the default; run fmem set default $3" >&2; exit 1\nfi\necho "fake fmem $* url=${FERROSA_MEMORY_MCP_URL:-} auth=${FERROSA_MEMORY_AUTH_HEADER%%%% *} tenant=${FERROSA_MEMORY_TENANT_ID:-}" >&2\nexit 0\n' >"$work/bin/fmem"
+printf '#!/bin/sh\necho "fake ferrosa-memory-mcp $*" >&2\nexit 0\n' >"$work/bin/ferrosa-memory-mcp"
+printf '#!/bin/sh\necho "fake fmem $* url=${FERROSA_MEMORY_MCP_URL:-} auth=${FERROSA_MEMORY_AUTH_HEADER%%%% *} tenant=${FERROSA_MEMORY_TENANT_ID:-}" >&2\nexit 0\n' >"$work/bin/fmem"
 chmod +x "$work/bin/ferrosa-memory-mcp" "$work/bin/fmem"
 
 # The PATH every launcher runs under: the system utilities, and none of
@@ -64,8 +64,6 @@ fi
 config "$work/stdio.toml" stdio "$tenant" 127.0.0.1:1
 config "$work/http.toml" http "$tenant" 127.0.0.1:1
 config "$work/no-tenant.toml" stdio "" 127.0.0.1:1
-cp "$work/stdio.toml" "$work/mux.toml"
-printf '\n[consolidation]\nenabled = false\n' >>"$work/mux.toml"
 [ -n "$listen_port" ] && config "$work/up.toml" stdio "$tenant" "127.0.0.1:$listen_port"
 
 pass=0
@@ -113,15 +111,6 @@ if [ -n "$listen_port" ]; then
 fi
 cp "$work/bin/ferrosa-memory-mcp" "$work/data/bin/"
 expect "the plugin data dir is used when there is no override" 1 "ferrosa-memory-mcp is $work/data/bin/ferrosa-memory-mcp" $L FERROSA_PLUGIN_DATA="$work/data" FERROSA_MEMORY_PLUGIN_CONFIG="$work/stdio.toml" FERROSA_MEMORY_READY_TIMEOUT=0
-
-expect "remote upstream: a failed upstream check is refused with fmem's reason" 1 "is not the default; run fmem set default" $L FERROSA_MEMORY_BIN_DIR="$work/bin" FERROSA_MEMORY_PLUGIN_CONFIG="$work/mux.toml" FERROSA_MEMORY_PLUGIN_UPSTREAM=vm
-expect "remote upstream: consolidation must be off in the config" 1 "[consolidation] enabled = false" $L FERROSA_MEMORY_BIN_DIR="$work/bin" FERROSA_MEMORY_PLUGIN_CONFIG="$work/stdio.toml" FERROSA_MEMORY_PLUGIN_UPSTREAM=vm FAKE_UPSTREAM=ready
-expect "remote upstream: starts the mux with no local node and no probe" 0 "fake ferrosa-memory-mcp --config $work/mux.toml harness=claude-code" $L FERROSA_MEMORY_BIN_DIR="$work/bin" FERROSA_MEMORY_PLUGIN_CONFIG="$work/mux.toml" FERROSA_MEMORY_PLUGIN_UPSTREAM=vm FAKE_UPSTREAM=ready
-if [ "$took" -gt 3 ]; then
-  echo "FAIL the remote-upstream start took ${took}s: it must not wait for the absent local node"
-  fail=$((fail + 1))
-fi
-expect "remote upstream: the agent names the harness" 0 "harness=codex" $L FERROSA_MEMORY_BIN_DIR="$work/bin" FERROSA_MEMORY_PLUGIN_CONFIG="$work/mux.toml" FERROSA_MEMORY_PLUGIN_UPSTREAM=vm FAKE_UPSTREAM=ready FERROSA_MEMORY_AGENT=codex
 
 H=ferrosa-memory-hook
 expect "a hook with no fmem exits 1, never 2" 1 "memory hook not run" $H -- turn-end --harness claude-code
