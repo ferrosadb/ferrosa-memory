@@ -9,8 +9,6 @@
 //! Correctness: Correct when one URL is one remote, its name never collides
 //! with another server's id or name, and removing it removes its default and
 //! name with it.
-//! Last revised: 2026-10-15
-//! Last changed: Moved onto the unified server registry (t_982b7c43).
 
 use std::path::Path;
 
@@ -25,7 +23,7 @@ use crate::servers::{self, Kind, Remote};
 /// explicit `--name` becomes the remote's name, and only an explicit one may
 /// rename an existing remote.
 ///
-/// Returns the canonical URL, so a caller can then contact that gateway.
+/// Returns the canonical URL. The remote is recorded, not contacted.
 ///
 /// # Errors
 ///
@@ -84,7 +82,7 @@ pub fn add(root: &Path, host: &str, name: Option<&str>) -> Result<String> {
 ///
 /// See [`servers::set_default`].
 pub fn set_default(root: &Path, selector: &str) -> Result<()> {
-    servers::set_default(root, selector, None)
+    servers::set_default(root, selector)
 }
 
 /// Remove a configured remote endpoint, with its name and, if it was the

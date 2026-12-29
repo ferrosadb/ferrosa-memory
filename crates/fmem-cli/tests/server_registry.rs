@@ -1,24 +1,19 @@
 //! The one set of memory servers `fmem` knows, its default, and its names.
 //!
-//! Local systems (by MCP port), console enrollments and HTTP remotes are listed
-//! together, logged in or not, with the default first. Any of them can be the
-//! default, and any of them can carry a human-readable name that selects it.
+//! Local systems (by MCP port) and HTTP remotes are listed together, with the
+//! default first. Either can be the default, and either can carry a
+//! human-readable name that selects it.
 //!
 //! The migration test here is the one the on-disk rule demands: a host laid out
-//! the way fmem 0.30 left it (single-console enrollment records, one of them
-//! under the pre-rename spelling, and a `remotes.toml` with a default) must come
-//! through with nothing dropped.
+//! the way an older fmem left it (a `remotes.toml` with a default, and files this
+//! version does not use) must come through with nothing dropped.
 //!
 //! Correctness: Correct when every server on disk is listed, selection by id or
 //! name is exact or refused, and migration preserves every byte it replaces.
-//! Last revised: 2026-10-20
-//! Last changed: Isolated registry tests from production console discovery.
 
 mod support;
 
-use support::{
-    configure_system, devices_dir, fmem, make_key, ok, refused, stderr, v1_record, write_record,
-};
+use support::{configure_system, fmem, ok, refused, stderr};
 use tempfile::TempDir;
 
 /// The server lines of `fmem list`: every line that names a server id.
@@ -27,7 +22,7 @@ fn server_lines(listing: &str) -> Vec<String> {
         .lines()
         .filter(|l| {
             let t = l.trim_start_matches(['*', ' ']);
-            t.starts_with("local:") || t.starts_with("remote:") || t.contains('@')
+            t.starts_with("local:") || t.starts_with("remote:")
         })
         .map(str::to_string)
         .collect()
@@ -35,37 +30,24 @@ fn server_lines(listing: &str) -> Vec<String> {
 
 const LEGACY_REMOTES: &str = "default = \"gpu\"\n\n[[servers]]\nname = \"gpu\"\nurl = \"http://gpu-memory.local:8080/\"\n\n[[servers]]\nname = \"mac-memory.example\"\nurl = \"https://mac-memory.example/\"\n";
 
-/// THE migration test. The user's real layout: two systems enrolled against two
-/// consoles (one under the legacy spelling), plus HTTP remotes with a default.
+/// THE migration test: two local systems, HTTP remotes with a default, and the
+/// files an older fmem kept that this one does not use.
 #[test]
-fn migrating_a_legacy_host_keeps_every_enrollment_remote_and_the_default() {
+fn migrating_a_legacy_host_keeps_every_server_and_the_default() {
     let home = TempDir::new().expect("home");
     configure_system(&home, 43971);
     configure_system(&home, 43972);
-    let fp1 = make_key(&home, 43971);
-    let fp2 = make_key(&home, 43972);
-    let prod = write_record(
-        &home,
-        "43971.enrollment.json",
-        &v1_record(
-            "ferrosa-memory.enrollment.v1",
-            43971,
-            &fp1,
-            "https://console.fmem.ai",
-        ),
-    );
-    let dev = write_record(
-        &home,
-        "43972.enrolment.json",
-        &v1_record(
-            "ferrosa-memory.enrolment.v1",
-            43972,
-            &fp2,
-            "https://console.dev.fmem.ai",
-        ),
-    );
-    let prod_bytes = std::fs::read(&prod).expect("prod");
-    let dev_bytes = std::fs::read(&dev).expect("dev");
+    let config = home.path().join("config");
+    std::fs::create_dir_all(config.join("devices")).expect("devices");
+    let unused = [
+        (config.join("devices").join("43971.json"), "{}"),
+        // Not even valid TOML: an ignored file must never be parsed.
+        (config.join("credentials.toml"), "not [ toml"),
+        (config.join("fmem.toml"), "url = \"https://old.example\"\n"),
+    ];
+    for (path, body) in &unused {
+        std::fs::write(path, body).expect("write an unused file");
+    }
     let remotes = home.path().join("config").join("remotes.toml");
     std::fs::write(&remotes, LEGACY_REMOTES).expect("remotes");
 
@@ -75,12 +57,19 @@ fn migrating_a_legacy_host_keeps_every_enrollment_remote_and_the_default() {
         stderr(&out).contains("migrated"),
         "the migration must announce itself"
     );
+    for name in ["devices", "credentials.toml", "fmem.toml"] {
+        let path = config.join(name);
+        assert!(
+            stderr(&out).contains(&format!("ignoring {}", path.display())),
+            "{} is ignored without a word: {}",
+            path.display(),
+            stderr(&out)
+        );
+    }
 
     for id in [
         "local:43971",
         "local:43972",
-        "console.fmem.ai@43971",
-        "console.dev.fmem.ai@43972",
         "remote:gpu-memory.local:8080",
         "remote:mac-memory.example",
     ] {
@@ -123,70 +112,65 @@ fn migrating_a_legacy_host_keeps_every_enrollment_remote_and_the_default() {
         .expect("the legacy registry is preserved");
     assert_eq!(kept, LEGACY_REMOTES);
 
-    // Enrollment records are not rewritten: other tools read them as-is.
-    assert_eq!(std::fs::read(&prod).expect("prod"), prod_bytes);
-    assert_eq!(std::fs::read(&dev).expect("dev"), dev_bytes);
+    // The unused files are left exactly as they were.
+    for (path, body) in &unused {
+        assert_eq!(&std::fs::read_to_string(path).expect("kept"), body);
+    }
 
     // Idempotent: a second run migrates nothing.
     let again = fmem(&home, &["list"]);
     ok(&again);
     assert!(!stderr(&again).contains("migrated"), "{}", stderr(&again));
 
-    // And a migrated enrollment can now be the default.
-    ok(&fmem(
-        &home,
-        &["set", "default", "console.dev.fmem.ai@43972"],
-    ));
+    // And another server can now be the default.
+    ok(&fmem(&home, &["set", "default", "local:43972"]));
     let got = ok(&fmem(&home, &["config", "get", "default"]));
-    assert!(got.contains("console.dev.fmem.ai@43972"), "{got}");
+    assert!(got.contains("local:43972"), "{got}");
 }
 
-/// A host with only enrollment records and no remotes.toml also comes through.
+/// `fmem status` shows each configured system and its config, and `--system`
+/// narrows it. Files an older fmem left are named, not silently skipped.
 #[test]
-fn a_host_with_no_remote_registry_lists_its_enrollments() {
-    // Registry listing tests use a local console with no discovery route.
-    // A real console may start advertising a live gateway at any time.
-    let (console, _) = support::stub(|_, _| (404, String::new()));
-    let console_id = fmem_cli::enrollment::server_id(&console, 43971);
+fn status_shows_the_configured_systems() {
     let home = TempDir::new().expect("home");
+    let empty = ok(&fmem(&home, &["status"]));
+    assert!(empty.contains("No memory system is configured"), "{empty}");
+
     configure_system(&home, 43971);
-    let fp = make_key(&home, 43971);
-    write_record(
-        &home,
-        "43971.enrollment.json",
-        &v1_record("ferrosa-memory.enrollment.v1", 43971, &fp, &console),
+    configure_system(&home, 43972);
+    std::fs::create_dir_all(home.path().join("config/devices")).expect("devices");
+    let out = fmem(&home, &["status"]);
+    let shown = ok(&out);
+    assert!(
+        shown.contains("local:43971") && shown.contains("local:43972"),
+        "{shown}"
     );
-    let listing = ok(&fmem(&home, &["list"]));
-    assert!(listing.contains(&console_id), "{listing}");
-    assert!(listing.contains("logged in"), "{listing}");
+    assert!(stderr(&out).contains("ignoring "), "{}", stderr(&out));
+
+    let one = ok(&fmem(&home, &["status", "--system", "43972"]));
+    assert!(
+        one.contains("local:43972") && !one.contains("local:43971"),
+        "{one}"
+    );
+    let none = ok(&fmem(&home, &["status", "--system", "43999"]));
+    assert!(none.contains("with MCP port 43999"), "{none}");
 }
 
-/// Requirement 2 and the naming requirement: default by id or by name, for a
-/// console enrollment, a local system, or a remote.
+/// The default by id or by name, for a local system or a remote.
 #[test]
 fn set_default_and_name_accept_an_id_or_a_name_for_every_kind() {
-    // Registry listing tests use a local console with no discovery route.
-    // A real console may start advertising a live gateway at any time.
-    let (console, _) = support::stub(|_, _| (404, String::new()));
-    let console_id = fmem_cli::enrollment::server_id(&console, 43971);
     let home = TempDir::new().expect("home");
     configure_system(&home, 43971);
-    let fp = make_key(&home, 43971);
-    write_record(
-        &home,
-        "43971.enrollment.json",
-        &v1_record("ferrosa-memory.enrollment.v1", 43971, &fp, &console),
-    );
     ok(&fmem(
         &home,
         &["remote", "add", "http://gpu-memory.local:8080"],
     ));
 
-    ok(&fmem(&home, &["set", "name", &console_id, "Studio prod"]));
+    ok(&fmem(&home, &["set", "name", "local:43971", "Studio prod"]));
     ok(&fmem(&home, &["set", "default", "Studio prod"]));
     let got = ok(&fmem(&home, &["config", "get", "default"]));
     assert!(
-        got.contains(&console_id) && got.contains("Studio prod"),
+        got.contains("local:43971") && got.contains("Studio prod"),
         "{got}"
     );
 
@@ -195,31 +179,27 @@ fn set_default_and_name_accept_an_id_or_a_name_for_every_kind() {
     assert!(
         lines
             .first()
-            .is_some_and(|l| l.contains(&console_id) && l.contains("Studio prod")),
+            .is_some_and(|l| l.contains("local:43971") && l.contains("Studio prod")),
         "the default is listed first, with its name:\n{listing}"
     );
 
-    // A local system, by id.
-    ok(&fmem(&home, &["set", "default", "local:43971"]));
-    assert!(ok(&fmem(&home, &["config", "get", "default"])).contains("local:43971"));
-
-    // A remote, named and then selected by that name.
-    ok(&fmem(
-        &home,
-        &["set", "name", "remote:gpu-memory.local:8080", "GPU box"],
-    ));
-    ok(&fmem(&home, &["set", "default", "gpu box"]));
-    assert!(
-        ok(&fmem(&home, &["config", "get", "default"])).contains("remote:gpu-memory.local:8080")
-    );
+    // A remote, by id.
+    let remote = "remote:gpu-memory.local:8080";
+    ok(&fmem(&home, &["set", "default", remote]));
+    assert!(ok(&fmem(&home, &["config", "get", "default"])).contains(remote));
 
     // The old spelling still works and lands on the same model.
     ok(&fmem(&home, &["remote", "set", "Studio prod", "default"]));
-    assert!(ok(&fmem(&home, &["config", "get", "default"])).contains(&console_id));
+    assert!(ok(&fmem(&home, &["config", "get", "default"])).contains("local:43971"));
+
+    // A remote, named and then selected by that name.
+    ok(&fmem(&home, &["set", "name", remote, "GPU box"]));
+    ok(&fmem(&home, &["set", "default", "gpu box"]));
+    assert!(ok(&fmem(&home, &["config", "get", "default"])).contains(remote));
 
     // Names are labels; ids stay stable. Renaming does not move the default.
-    ok(&fmem(&home, &["set", "name", &console_id, "Studio"]));
-    assert!(ok(&fmem(&home, &["config", "get", "default"])).contains(&console_id));
+    ok(&fmem(&home, &["set", "name", remote, "GPU"]));
+    assert!(ok(&fmem(&home, &["config", "get", "default"])).contains(remote));
 }
 
 /// No default is an answer that fails loudly and says how to set one.
@@ -276,81 +256,39 @@ fn an_unknown_server_is_refused_and_the_known_ones_are_named() {
     assert!(refusal.contains("local:43971"), "{refusal}");
 }
 
-/// Requirement 3: servers that are not logged in are listed, and say so.
+/// A remote says whether a credential is stored for it.
 #[test]
-fn list_shows_servers_that_are_not_logged_in() {
+fn list_shows_whether_a_remote_has_a_credential() {
     let home = TempDir::new().expect("home");
     configure_system(&home, 43973);
     ok(&fmem(&home, &["remote", "add", "mac-memory.example"]));
+    let remote_line = |listing: &str| {
+        server_lines(listing)
+            .into_iter()
+            .find(|l| l.contains("remote:mac-memory.example"))
+            .expect("remote listed")
+    };
 
     let listing = ok(&fmem(&home, &["list"]));
-    let lines = server_lines(&listing);
-    let local = lines
-        .iter()
-        .find(|l| l.contains("local:43973"))
-        .expect("local listed");
-    assert!(local.contains("not logged in"), "{listing}");
-    let remote = lines
-        .iter()
-        .find(|l| l.contains("remote:mac-memory.example"))
-        .expect("remote listed");
-    assert!(remote.contains("not logged in"), "{listing}");
-}
-
-/// A record that does not match its key is listed as a PROBLEM, not hidden.
-#[test]
-fn a_broken_enrollment_is_listed_as_a_problem_not_dropped() {
-    let home = TempDir::new().expect("home");
-    configure_system(&home, 43971);
-    make_key(&home, 43971);
-    write_record(
-        &home,
-        "43971.enrollment.json",
-        &v1_record(
-            "ferrosa-memory.enrollment.v1",
-            43971,
-            "ffff",
-            "https://console.fmem.ai",
-        ),
-    );
-    let listing = ok(&fmem(&home, &["list"]));
-    assert!(listing.contains("PROBLEM"), "{listing}");
-    assert!(devices_dir(&home).join("43971.enrollment.json").exists());
-}
-
-/// The default carries an optional tenant on that server. It is stored and
-/// shown as given; it is validated against the server once tenant listing
-/// exists, and the output says it has not been.
-#[test]
-fn a_default_tenant_is_stored_shown_and_cleared_with_the_server() {
-    let home = TempDir::new().expect("home");
-    configure_system(&home, 43971);
-    ok(&fmem(
-        &home,
-        &["set", "default", "local:43971", "--tenant", "acme"],
-    ));
-
-    let got = ok(&fmem(&home, &["config", "get", "default"]));
+    assert!(listing.contains("local:43973"), "{listing}");
     assert!(
-        got.contains("local:43971") && got.contains("tenant acme"),
-        "{got}"
+        remote_line(&listing).contains("no credential stored"),
+        "{listing}"
     );
-    assert!(
-        got.contains("not validated"),
-        "an unchecked tenant must say so:\n{got}"
-    );
-    let listing = ok(&fmem(&home, &["list"]));
-    assert!(listing.contains("tenant acme"), "{listing}");
 
-    let registry: toml::Value = toml::from_str(
-        &std::fs::read_to_string(home.path().join("config/servers.toml")).expect("servers.toml"),
+    fmem_cli::remote_credential::write(
+        home.path(),
+        "remote:mac-memory.example",
+        &fmem_cli::remote_credential::RemoteCredential {
+            username: "eval".into(),
+            password: "pw".into(),
+        },
     )
-    .expect("parse");
-    assert_eq!(registry["default"]["tenant"].as_str(), Some("acme"));
-
-    // Choosing a default again without --tenant does not carry a tenant meant
-    // for a different server.
-    ok(&fmem(&home, &["set", "default", "local:43971"]));
-    let got = ok(&fmem(&home, &["config", "get", "default"]));
-    assert!(!got.contains("tenant"), "{got}");
+    .expect("store");
+    let listing = ok(&fmem(&home, &["list"]));
+    let line = remote_line(&listing);
+    assert!(
+        line.contains("credential stored") && !line.contains("no credential"),
+        "{listing}"
+    );
 }

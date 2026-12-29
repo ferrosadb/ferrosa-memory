@@ -31,6 +31,9 @@ pub const ENV_USER: &str = "FERROSA_MEMORY_MCP_USER";
 pub const ENV_PASSWORD: &str = "FERROSA_MEMORY_MCP_PASSWORD";
 pub const ENV_AUTH_HEADER: &str = "FERROSA_MEMORY_AUTH_HEADER";
 
+/// The header a configured tenant travels in. Its value is a full tenant UUID.
+pub const TENANT_HEADER: &str = "Fmem-Tenant";
+
 /// Where the hook environment file lives, relative to the user's home.
 pub const HOOK_ENV_RELATIVE: &str = ".config/ferrosa-memory/hooks/env";
 
@@ -165,22 +168,21 @@ fn environment_auth(environment: &BTreeMap<String, String>) -> Option<String> {
 /// The MCP port of the memory system used when nothing else names a server.
 pub const FALLBACK_PORT: u16 = 43971;
 
-/// Choose the memory server an MCP command (`search`, `tools`, `call`,
-/// `share`) talks to, and say which on stderr in one line.
+/// Choose the memory server an MCP command (`search`, `get`, `tools`, `call`,
+/// `tune`) or a hook talks to, and say which on stderr in one line.
 ///
 /// Precedence, explicit first: `--endpoint`, then `FERROSA_MEMORY_MCP_URL`,
-/// then `--system <port>`, then the default server (`fmem get default`), and
-/// only when no default is set, this host's port [`FALLBACK_PORT`]. The default
-/// resolves by kind: a local system to its loopback port; an enrollment to its
-/// gateway `/mcp`, device-signed, with the default's tenant as `Fmem-Tenant`;
-/// a remote to its URL.
+/// then `--system <port>`, then the default server (`fmem config get default`).
+/// With no default set, the URL in the hook env file, then this host's port
+/// [`FALLBACK_PORT`]. A default that is a local system resolves to its loopback
+/// port, and one that is a remote to its URL.
 ///
 /// # Errors
 ///
 /// The registry cannot be read; the default names a server this host does not
-/// know; an enrollment default cannot sign or has no gateway; or the tenant is
-/// not a full UUID. None of these falls back to port 43971: that would answer
-/// from a different memory than the one the operator chose.
+/// know; or a remote's stored credential is unsafe or malformed. None of these
+/// falls back to port 43971: that would answer from a different memory than the
+/// one the operator chose.
 pub fn client_for_command(
     root: &std::path::Path,
     endpoint: Option<&str>,
@@ -243,26 +245,11 @@ fn choose_client(
     };
     let servers = crate::servers::inventory(root, &registry)?;
     let Some(server) = servers.iter().find(|s| s.id == default.server) else {
-        anyhow::bail!(
-            "the default memory server is {}, which this host no longer knows. Choose another \
-             with `fmem set default <id|name>`, or pass --endpoint; see `fmem list`.",
-            default.server
-        );
+        anyhow::bail!(crate::servers::unknown_default(&default, &servers));
     };
     let shown = crate::servers::describe(server);
     match &server.kind {
-        crate::servers::Kind::Enrollment { .. } => {
-            let tenant = crate::gateway_mcp::tenant_uuid(default.tenant.as_deref())?;
-            let gateway = crate::gateway_mcp::resolve(root, &server.id)?;
-            let tenant_note = tenant.map(|t| format!("; tenant {t}")).unwrap_or_default();
-            let said = format!(
-                "{shown} at {} (default; signed with this system's device key{tenant_note})",
-                gateway.mcp_url()
-            );
-            Ok((McpClient::enrolled(gateway, tenant), said))
-        }
-        crate::servers::Kind::Local { system, .. } => {
-            warn_tenant_ignored(&default);
+        crate::servers::Kind::Local { system } => {
             let url = loopback(system.port);
             Ok((
                 McpClient::new(url.clone(), auth),
@@ -270,7 +257,6 @@ fn choose_client(
             ))
         }
         crate::servers::Kind::Remote { url, .. } => {
-            warn_tenant_ignored(&default);
             let url = remote_mcp_url(url);
             let (auth, from_file) =
                 remote_auth(process_auth(), root, &server.id).map_err(anyhow::Error::msg)?;
@@ -286,8 +272,8 @@ fn choose_client(
 }
 
 /// The `Authorization` for a registered remote: the credential `fmem remote
-/// credential` stored for THIS remote (the one the stdio mux uses), else an
-/// explicit header or user and password from the PROCESS environment, else none.
+/// credential` stored for THIS remote, else an explicit header or user and
+/// password from the PROCESS environment, else none.
 ///
 /// Never the hook env file's: that file holds the credential for the server
 /// the agent hooks were installed against, and sending it to a different
@@ -322,16 +308,6 @@ fn process_auth() -> Option<String> {
         std::env::var(ENV_USER).ok().as_deref(),
         std::env::var(ENV_PASSWORD).ok().as_deref(),
     )
-}
-
-/// A tenant only travels to an enrollment's gateway. Said, not dropped quietly.
-fn warn_tenant_ignored(default: &crate::servers::DefaultSelection) {
-    if let Some(tenant) = &default.tenant {
-        eprintln!(
-            "fmem: WARNING: the default's tenant {tenant} is not sent: only an enrollment's \
-             gateway takes a tenant."
-        );
-    }
 }
 
 fn loopback(port: u16) -> String {
@@ -381,9 +357,6 @@ pub enum McpError {
     Protocol { detail: String },
     /// The HTTP call itself failed.
     Http { detail: String },
-    /// An enrolled gateway was unreachable or refused; the message says which
-    /// and who can fix it.
-    Gateway(crate::gateway_mcp::GatewayMcpError),
 }
 
 impl fmt::Display for McpError {
@@ -404,7 +377,6 @@ impl fmt::Display for McpError {
                 write!(f, "unexpected reply from the memory server: {detail}")
             }
             Self::Http { detail } => write!(f, "the request failed: {detail}"),
-            Self::Gateway(error) => write!(f, "{error}"),
         }
     }
 }
@@ -416,10 +388,7 @@ impl std::error::Error for McpError {}
 pub struct McpClient {
     endpoint: String,
     auth: Option<String>,
-    /// Set for an enrolled gateway: requests are device-signed instead of
-    /// carrying `auth`, with the tenant as `Fmem-Tenant`.
-    device: Option<(crate::gateway_mcp::EnrolledGateway, Option<uuid::Uuid>)>,
-    /// The tenant a plain (not enrolled) client names, sent as `Fmem-Tenant`.
+    /// The tenant this client names on every request, sent as [`TENANT_HEADER`].
     tenant: Option<uuid::Uuid>,
 }
 
@@ -428,55 +397,29 @@ impl McpClient {
         Self {
             endpoint,
             auth,
-            device: None,
             tenant: None,
         }
     }
 
-    /// The tenant this client names on every request, if any.
-    #[must_use]
-    pub fn tenant(&self) -> Option<uuid::Uuid> {
-        match &self.device {
-            Some((_, tenant)) => *tenant,
-            None => self.tenant,
-        }
-    }
-
-    /// Name `tenant` on every request (`Fmem-Tenant`).
+    /// Name `tenant` on every request ([`TENANT_HEADER`]).
     ///
     /// # Errors
     ///
-    /// The client already names a different tenant, such as the one the default
-    /// enrollment carries. Two tenants for one request is a configuration error,
-    /// and picking either would write to a memory nobody chose.
+    /// The client already names a different tenant. Two tenants for one request
+    /// is a configuration error, and picking either would write to a memory
+    /// nobody chose.
     pub fn with_tenant(mut self, tenant: uuid::Uuid) -> Result<Self, String> {
-        match self.tenant() {
+        match self.tenant {
             Some(existing) if existing != tenant => {
                 return Err(format!(
-                    "the memory server is chosen for tenant {existing}, but tenant {tenant} \
+                    "this client already names tenant {existing}, but tenant {tenant} \
                      is configured; nothing was sent"
                 ));
             }
             _ => {}
         }
-        match &mut self.device {
-            Some((_, device_tenant)) => *device_tenant = Some(tenant),
-            None => self.tenant = Some(tenant),
-        }
+        self.tenant = Some(tenant);
         Ok(self)
-    }
-
-    /// A client for an enrolled gateway's `/mcp`, device-signed.
-    pub fn enrolled(
-        gateway: crate::gateway_mcp::EnrolledGateway,
-        tenant: Option<uuid::Uuid>,
-    ) -> Self {
-        Self {
-            endpoint: gateway.mcp_url().to_owned(),
-            auth: None,
-            device: Some((gateway, tenant)),
-            tenant: None,
-        }
     }
 
     pub fn endpoint(&self) -> &str {
@@ -503,16 +446,6 @@ impl McpClient {
                 detail: error.to_string(),
             })?;
 
-        if let Some((gateway, tenant)) = &self.device {
-            let bytes = serde_json::to_vec(&body).map_err(|error| McpError::Protocol {
-                detail: format!("encoding the request: {error}"),
-            })?;
-            let answer = crate::gateway_mcp::post(&client, gateway, bytes, *tenant)
-                .await
-                .map_err(McpError::Gateway)?;
-            return result_of(&parse_rpc_body(&answer)?);
-        }
-
         let mut request = client
             .post(&self.endpoint)
             .header("Content-Type", "application/json")
@@ -522,7 +455,7 @@ impl McpClient {
             request = request.header("Authorization", auth);
         }
         if let Some(tenant) = self.tenant {
-            request = request.header(crate::gateway_mcp::TENANT_HEADER, tenant.to_string());
+            request = request.header(TENANT_HEADER, tenant.to_string());
         }
 
         let response = request.send().await.map_err(|error| {
@@ -559,8 +492,8 @@ impl McpClient {
     }
 }
 
-/// A gateway answer as JSON-RPC: a JSON body, or the first JSON `data:` line of
-/// an event stream (the gateway relays the engine's streamable-HTTP reply).
+/// An HTTP answer as JSON-RPC: a JSON body, or the first JSON `data:` line of an
+/// event stream (streamable HTTP lets a server answer with either).
 pub(crate) fn parse_rpc_body(body: &[u8]) -> Result<serde_json::Value, McpError> {
     if let Ok(value) = serde_json::from_slice(body) {
         return Ok(value);
@@ -570,7 +503,7 @@ pub(crate) fn parse_rpc_body(body: &[u8]) -> Result<serde_json::Value, McpError>
         .filter_map(|line| line.strip_prefix("data:"))
         .find_map(|payload| serde_json::from_str(payload.trim()).ok())
         .ok_or_else(|| McpError::Protocol {
-            detail: "the gateway's answer is neither JSON nor a JSON event stream".to_owned(),
+            detail: "the server's answer is neither JSON nor a JSON event stream".to_owned(),
         })
 }
 

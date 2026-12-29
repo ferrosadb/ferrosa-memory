@@ -1,7 +1,5 @@
 //! Smoke-test the public `fmem` remote command flow through the compiled binary.
 //! Correctness: Correct when list, add, and default selection share persisted state.
-//! Last revised: 2026-10-15
-//! Last changed: Default selection now reports the unified server id (t_982b7c43).
 
 use std::process::{Command, Output};
 
@@ -26,7 +24,6 @@ fn list_add_and_set_default_work_through_the_cli() {
     let listed = fmem(&home, &["list"]);
     assert!(listed.status.success());
     let listing = stdout(&listed);
-    assert!(listing.contains("Account memory servers unavailable"));
     assert!(listing.contains("No memory servers are known"));
 
     let added_mac = fmem(&home, &["remote", "add", "mac-memory.example"]);

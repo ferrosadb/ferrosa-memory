@@ -9,6 +9,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
+/// `fmem`'s global options, for a helper to parse exactly as `fmem` did. They
+/// go before the helper's own arguments.
+#[must_use]
+pub fn global_options(system: Option<u16>) -> Vec<String> {
+    system.map_or_else(Vec::new, |port| {
+        vec!["--system".to_owned(), port.to_string()]
+    })
+}
+
 /// The executable that serves `fmem <name>`.
 ///
 /// # Errors
@@ -83,6 +92,12 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         path
+    }
+
+    #[test]
+    fn the_global_options_round_trip_to_a_helper() {
+        assert!(global_options(None).is_empty());
+        assert_eq!(global_options(Some(43972)), ["--system", "43972"]);
     }
 
     #[test]
