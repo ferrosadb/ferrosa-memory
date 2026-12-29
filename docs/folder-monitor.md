@@ -1,0 +1,178 @@
+# Keep folders in memory
+
+`fmem monitor` keeps whole folders in memory. Point it at a folder once. From
+then on the notes, code, configuration and logs in it are found by `search`, and
+stay right as files are added, edited, renamed and deleted.
+
+```sh
+fmem monitor ~/notes
+```
+
+It shows what it will read and where the text will be sent, and asks before it
+reads anything. Then it shows the import until all text is in memory.
+
+## What you can do
+
+| Command | What it does |
+|---|---|
+| `fmem monitor <folder>...` | Add folders. Adding one again checks it again |
+| `fmem monitor <folder> --files '*.md'` | Read only files that match. Repeat `--files` for more patterns |
+| `fmem monitor list` | State, how much is stored, what was skipped and why, and any problem |
+| `fmem monitor pause <n>` | Read no more changes. What is stored is still found |
+| `fmem monitor resume <n>` | Read changes again, starting with those made meanwhile |
+| `fmem monitor remove <n>` | Delete what is stored of the folder. The files are not touched |
+
+`<n>` is the number in the list. The folder's path works too. `--yes` answers the
+question, for scripts. `list --json` prints JSON. A folder that is itself called
+`list` is written `./list`.
+
+A pattern without `/` matches file names anywhere in the folder. One with `/`
+matches the path from the folder, so `docs/**/*.md` is everything below `docs`.
+`--files` replaces the patterns given before.
+
+Agents can list folders with the `folders` tool. They cannot add one: only
+someone who can run commands on the computer can.
+
+## What is read
+
+Everything that is UTF-8 text: Markdown, plain text, source code, configuration,
+JSON, logs. Files up to 2 MiB are read as a whole. Logs (`.log`, `.log.1`,
+`.jsonl`, `.ndjson`) have no size limit and are read in parts, so a line added to
+a large log does not read the log again.
+
+These are skipped, and `fmem monitor list` counts them by reason:
+
+- files and folders whose name starts with a dot
+- what `.gitignore` or `.fmemignore` files in the folder name. `.fmemignore` has the
+  same syntax and is for files that git keeps and memory should not. If such a file
+  cannot be read, is a link or is longer than 1 MiB, its folder is not read at all
+- installed packages and build output, such as `node_modules`, or `target` beside a
+  `Cargo.toml`
+- lock files and other generated files
+- formats that are not text: PDF, Office documents, images, audio, archives
+- files with names that usually hold secrets, such as `.env`, `*.pem`, `id_rsa` and
+  `credentials.json`
+- links, other volumes inside the folder, and cloud files that are not downloaded
+
+Your home folder as a whole, system folders, `~/.ssh` and folders like it, and
+memory's own folder are refused. Up to 16 folders can be added, and they may not
+overlap.
+
+### Secrets
+
+Passwords, keys and tokens in the files that are read are replaced with
+`[redacted]` before anything is stored or sent. They are recognized by their shape,
+such as a cloud key, or by the name they are assigned to, such as `password:`. **A
+secret that has neither is not recognized.** Leave out files that hold such
+secrets with `.fmemignore`, or do not add the folder.
+
+## Where the text goes
+
+- to the Ferrosa database in `[ferrosa] contact_points`
+- to the embedding server in `[embeddings]`, which turns it into vectors
+- passages that a search finds: to the model in `[judge]`, if that is enabled, and to
+  the agent that searched and the model it uses
+
+With the template configuration the first three are on your own computer. If the
+database is shared, everyone who uses your tenant can find the text.
+
+## When files change
+
+| What happens | What memory does |
+|---|---|
+| A file is edited | Only the passages that changed are replaced |
+| A file or folder is renamed or moved in the folder | It is found under the new name. Nothing is read again |
+| A file is deleted | Its passages are deleted. If it comes back, it is read again |
+| A file cannot be read for now | What is stored is kept |
+| The folder is gone, or its disk is not mounted | Everything is kept, and the list says the folder is unavailable |
+
+Changes are picked up within a few seconds, and everything is checked once an hour
+in case the system did not report one. Where the system reports no changes, as on
+some network drives, everything is checked every five minutes instead; the list
+says so. On Linux the number of folders the system can watch is limited
+(`fs.inotify.max_user_watches`); past the limit the same applies.
+
+New text is found by its words at once, and by its meaning once its vectors are
+stored. Search by meaning is approximate and can miss a passage that shares no word
+with the question, most of all in a folder that also holds large logs. The first import of a large folder can keep the embedding server busy for a
+while. If the embedding server does not answer, text is still found by its words,
+the list names the problem, and vectors follow when it answers.
+
+### A memory server has to run
+
+Changes are read by the memory server, the one your agent starts or one that serves
+HTTP. While none runs nothing is read, and the next one catches up when it starts.
+With several running, one of them reads the folders and another takes over when it
+ends. `fmem monitor list` says whether one is reading now.
+
+The folder must be on the same computer as the server. With a memory server on
+another computer, run `fmem monitor` there.
+
+## How it is found
+
+A result from a folder has a `location` with the folder, the file and the lines:
+
+```json
+{
+  "content": "## Budget\n\nThe crane costs 40 000 per month.",
+  "location": {
+    "folder": "notes",
+    "file": "plans/2026/harbor.md",
+    "path": "/home/you/notes/plans/2026/harbor.md",
+    "lines": "3-5"
+  }
+}
+```
+
+The file's name and path are searched too. A search returns at most half its results
+from folders unless there is nothing else to fill the page, so a large folder does
+not push out what you told memory yourself. A search limited to one session leaves
+folders out.
+
+## Forget a passage
+
+Ask your agent to forget it. `forget` proposes passages of folders together with
+other memories, and forgets those you confirm. The file is not changed. The text
+stays out of memory from then on: after an edit elsewhere in the file, a restart, a
+rename, a copy of the file in the same folder, or removing and adding the folder.
+
+`restore` brings a passage back, by reading it from its file. A passage that was
+forgotten permanently (`mode: "hard"`) cannot be restored. Changing the text itself
+makes it new text, which is stored.
+
+Results that an agent has already seen, or saved elsewhere, are not forgotten with
+it.
+
+## Stop
+
+`fmem monitor remove <n>` stops one folder and deletes what is stored of it. To stop
+all reading and keep what is stored, put this in the server's configuration and
+restart it:
+
+```toml
+[monitor]
+enabled = false
+```
+
+## Files on your computer
+
+The text is in the database. Beside the server's configuration file there is a
+directory named after it, `ferrosa-memory.folders`, with one small file per
+folder: the permission to read it. Deleting such a file stops the reading and leaves
+what is stored; the folder is then listed without a permission and can still be
+removed. Keep the directory when you move the configuration, so that a folder keeps
+its identity.
+
+## If something is wrong
+
+**On macOS a folder is unavailable with "Operation not permitted".** macOS protects
+Desktop, Documents, Downloads and iCloud Drive. Allow the program that starts the
+memory server (your terminal, editor or agent) under System Settings, Privacy &
+Security, Files and Folders.
+
+**A file is not found.** Look for its reason in `fmem monitor list`. If it is not
+listed there, a rule in a `.gitignore` above it may apply.
+
+**The folder "is not the folder that was added".** Another folder has taken its
+place, usually an empty mount point. Mount the disk. If the new content is what you
+want, remove the folder and add it again.

@@ -49,6 +49,8 @@ aged out, superseded, or deleted.
   expire.
 - **Document recall** — ingest documents as document, section, and chunk records
   with BM25, vector, phonetic, and graph-based candidate generation.
+- **Whole folders** — `fmem monitor ~/notes` keeps the notes, code and logs in a
+  folder searchable, and follows edits, renames and deletions.
 - **Consolidated scenes** — background consolidation folds clusters of related
   entities into coherent retrievable scenes, then expands them back to member
   entities during recall.
@@ -122,6 +124,23 @@ Ferrosa behavior locally. If a public Ferrosa interface cannot express a needed
 operation, the fix belongs in Ferrosa's public graph/query surface rather than in
 a private backing-table workaround.
 
+## Keep folders in memory
+
+```sh
+fmem monitor ~/notes          # shows where the text goes, asks, and reads it
+fmem monitor list             # state, counts, and what was skipped and why
+fmem monitor remove 1         # deletes what is stored; the files stay
+```
+
+Everything readable in the folder is then found by `search`, with its file and
+lines. A running memory server reads files as they are added, edited, renamed and
+deleted. Hidden and ignored files, build output and files that hold secrets are
+skipped, and passwords and keys that are recognized elsewhere are removed before
+text is stored. The text goes to your database and your embedding server.
+
+See [Keep folders in memory](docs/folder-monitor.md) for what is read, what happens
+on edit and delete, forgetting, and how to stop.
+
 ## Search review and tuning
 
 Use `fmem search "rust" --review` to inspect and rate results. At the review
@@ -188,6 +207,7 @@ stale cursor returns current version plus safe restart arguments.
 | Batch ops | `batch_update_entities`, `batch_delete_entities`, `delete_session` | Bulk entity updates, deletions, and scoped cleanup |
 | Knowledge plane | `run_consolidation`, `enrich_entities`, `importance_score`, `predict_needed`, `spread_activation`, `find_duplicates`, `recursive_explore`, `query_derived`, `evaluate`, `list_derived_cache` | Consolidation, scoring, associative recall, recursive search, derived-fact access, and read-only evaluation of caller-supplied Datalog rules |
 | Governance | `manage_rules`, `manage_claims`, `manage_approvals`, `manage_aliases`, `explain_derived`, `get_effective_rule_set`, `promote_predicate`, `promote_memory`, `demote_memory` | Rule governance, claims, approvals, explanations, and memory promotion |
+| Folders | `folders` | List the folders kept in memory with their state, counts and skipped files. Only `fmem monitor` can add one |
 | Maintenance | `get_stats`, `migration_status`, `record_outcome`, `ensure_parent_tag` | Health stats, schema status, strategy feedback, and tag hierarchy |
 | Management | `describe` | Read-only, management-safe self-description (contract `ferrosa-memory.system.describe.v1`): identity, runtime/store health, redacted config, live ferrosa cluster info, summary statistics, schema drift, capabilities, and management actions |
 | Forgetting | `forget`, `restore_forgotten` | Candidate-confirmed forgetting: propose candidates (with blast radius) → confirm to retract (reversible, audited, restorable) or hard-delete; `restore_forgotten` reverses a retraction |
@@ -407,6 +427,7 @@ See [`examples/ferrosa-memory.toml`](examples/ferrosa-memory.toml) for all optio
 | `[retrieval]` | Default result count for retrieval tools when `k`/`limit` is omitted |
 | `[eval]` | Eval harness settings such as BRIGHT-Pro/MemoryBench `retrieval_k` |
 | `[embeddings]` | Provider (Ollama/OpenAI), model, dimensions |
+| `[monitor]` | Whether this server reads the folders added with `fmem monitor` |
 | `[security]` | Audit log, anomaly detection, sigma threshold |
 | `[routing]` | Guideline version, feedback export schedule |
 
@@ -491,7 +512,7 @@ model-servers/           Optional model servers that you build and run yourself
 ddl/                     CQL schema definitions
 examples/                Config file templates
 skills/                  Portable agent skills (copy into your agent skill directory)
-docs/                    Guides (recall-quality.md), brand assets, operations
+docs/                    Guides (folder-monitor.md, recall-quality.md), brand assets, operations
 scripts/                 install.sh (the curl installer), its test, the release tarball stager
 ```
 

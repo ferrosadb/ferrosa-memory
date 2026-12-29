@@ -43,6 +43,9 @@ ollama_base_url = "http://127.0.0.1:11434"
 model = "nomic-embed-text-v2-moe"
 dimensions = 768
 
+[monitor]
+# enabled = true                    # read the folders added with `fmem monitor`
+
 [graph]
 bolt_uri = "bolt://localhost:17687"
 username = "ferrosa_user"
