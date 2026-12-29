@@ -487,6 +487,7 @@ crates/
   fmem-cli/              The `fmem` command-line client
   ferrosa-memory-batch/  Nightly routing guideline job
   ferrosa-memory-eval/   Evaluation runner and scenarios
+model-servers/           Optional model servers that you build and run yourself
 ddl/                     CQL schema definitions
 examples/                Config file templates
 skills/                  Portable agent skills (copy into your agent skill directory)

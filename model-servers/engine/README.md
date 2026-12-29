@@ -6,8 +6,9 @@ Inference for two small models, as a Rust library:
 - **QRRanker** orders documents by how well they help to answer a query. It
   reads all of them in one pass.
 
-It does not serve HTTP and downloads nothing. A failed GPU is an error: there is
-no silent fallback to the CPU.
+[The servers](../README.md) `ferrosa-kev-server` and `ferrosa-qrranker-server`
+use it. It downloads nothing. A failed GPU is an error: there is no silent
+fallback to the CPU.
 
 | | Apple Silicon (`metal`) | NVIDIA on Linux (`cuda`) | CPU |
 |---|---|---|---|
@@ -39,9 +40,8 @@ is to link the one in Apple's Python package. You need the Xcode command line
 tools and `jq`, which macOS 15 has. In `model-servers`:
 
 ```sh
-python3 -m venv env && . env/bin/activate
-pip install mlx==0.32.2
-export MLX_ROOT="$(python -c 'import mlx.core as m, pathlib; print(pathlib.Path(m.__file__).parent)')"
+python3 -m pip install --no-deps --target ~/.local/share/mlx-0.32.2 mlx-metal==0.32.2
+export MLX_ROOT=~/.local/share/mlx-0.32.2/mlx
 engine/native/with-mlx.sh build --release --features metal
 ```
 
@@ -75,8 +75,8 @@ QRRanker's kernels in [`qr.cu`](native/qr.cu) are compiled when the model loads.
 
 Kev was trained with a normalization step that rounds once, after its learned
 scale. Stock MLX also rounds before it. The engine follows the training. Set
-`Options::mlx_rounding` to get the scores of Kev's own MLX server on the same
-export.
+`Options::mlx_rounding`, or start the server with `--mlx-rounding`, to get the
+scores of Kev's own MLX server on the same export.
 
 Scores differ slightly between devices, so a score next to your threshold can
 fall on either side of it.
@@ -91,7 +91,7 @@ own code writes a passage without a title as `[1] : text`. `Style` picks one:
 
 - `Untitled`, the default, for plain text.
 - `Titled`, for documents that already start with a title, a speaker or a date
-  and a colon.
+  and a colon. The server's option is `--titled`.
 
 A score adds up sixteen attention heads and depends on the other documents of
 the request. Compare scores only within one request.
