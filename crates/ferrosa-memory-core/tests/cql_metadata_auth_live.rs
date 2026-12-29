@@ -2,7 +2,7 @@
 //! Correctness: a disposable auth-enforcing node accepts application SELECTs
 //! while the exact optional metadata query exposes its authorization failure.
 //! Last revised: 2026-11-02
-//! Last changed: Added active DT-84 characterization through the real factory.
+//! Last changed: Added active characterization through the real factory.
 
 mod needs_auth_node {
     use ferrosa_memory_core::{config::parse_config, cql_storage::connect_session};

@@ -1,4 +1,4 @@
-//! Adopting the session partitions earlier server processes stranded (DT-44).
+//! Adopting the session partitions earlier server processes stranded.
 //!
 //! Until `scope::server_owned_session_uuid` existed, a server with no
 //! configured session and no agent session minted a random default session on

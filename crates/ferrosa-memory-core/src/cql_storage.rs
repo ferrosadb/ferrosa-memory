@@ -5109,7 +5109,7 @@ impl Storage for CqlStorage {
         );
         // The embedding comes back with each neighbour so a caller can tell
         // how NEAR it is: ANN answers with the k nearest rows however far
-        // away they are, and a nearest neighbour is not a match (DT-37).
+        // away they are, and a nearest neighbour is not a match.
         let query = format!(
             "SELECT entity_id, entity_name, entity_type, source_fold_id, \
              context_snippet, confidence, state, created_at, entity_embedding \

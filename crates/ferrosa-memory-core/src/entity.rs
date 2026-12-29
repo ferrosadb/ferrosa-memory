@@ -161,7 +161,7 @@ pub struct ScoredEntity {
 ///
 /// ANN returns the k NEAREST rows, not the rows that match: in a store holding
 /// one entity, that entity is the nearest neighbour of every query. Without a
-/// floor `find` answered every miss with whatever was stored (DT-37). 0.6 sits
+/// floor `find` answered every miss with whatever was stored. 0.6 sits
 /// above the 0.5 the scene leg treats as the least meaningful cosine, because
 /// `find` is a name lookup and a weak semantic neighbour is not an answer to it.
 pub const FIND_ANN_MIN_SIMILARITY: f64 = 0.6;
@@ -697,7 +697,7 @@ mod tests {
         v
     }
 
-    /// DT-37: `find` for a name nobody stored returned the one entity that
+    /// `find` for a name nobody stored returned the one entity that
     /// was stored, reported at 1.0. ANN always answers with its nearest
     /// neighbours, however far away they are, and `find` appended them
     /// unconditionally; the 1.0 the caller saw was the entity's stored
@@ -742,7 +742,7 @@ mod tests {
         }
     }
 
-    /// The positive control for DT-37 (and DT-7): the stored name still comes
+    /// The positive control: the stored name still comes
     /// back, and the score describes the MATCH, not the stored confidence.
     #[tokio::test]
     async fn find_scores_describe_the_match_not_the_stored_confidence() {
