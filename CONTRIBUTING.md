@@ -68,6 +68,10 @@ The same checks CI runs:
    `cargo nextest run --workspace --all-features --profile needs_loopback_net` — tests pass
 5. `cargo deny --all-features check advisories bans licenses sources` — dependency policy
 
+[`model-servers/`](model-servers/README.md) is a separate workspace. When you
+change it, run the same checks from inside it. The `model-servers` job in
+`.github/workflows/ci.yml` lists the commands.
+
 ## Development Workflow
 
 ### Branching
