@@ -80,6 +80,20 @@ impl QrRanker {
     /// Most bytes of query and documents, checked before tokenizing.
     pub const MAX_BYTES: usize = 4 << 20;
 
+    /// Whether this build can run the model at all.
+    ///
+    /// # Errors
+    ///
+    /// It has no GPU backend.
+    pub fn available() -> Result<()> {
+        ensure!(
+            Self::BACKEND != "none",
+            "QRRanker needs a GPU: build with --features metal on Apple Silicon \
+             or --features cuda on Linux"
+        );
+        Ok(())
+    }
+
     /// Load and verify the model in `dir`, then rank one short document, so a
     /// device that cannot run the model fails here and not on a request.
     ///
@@ -88,11 +102,7 @@ impl QrRanker {
     /// A file is missing or has another digest, this build has no GPU
     /// backend, or the device failed.
     pub fn load(dir: &Path) -> Result<Self> {
-        ensure!(
-            Self::BACKEND != "none",
-            "QRRanker needs a GPU: build with --features metal on Apple Silicon \
-             or --features cuda on Linux"
-        );
+        Self::available()?;
         let json = crate::verified(&dir.join(TOKENIZER.0), TOKENIZER.1)?;
         let mut shards: Vec<PathBuf> = Vec::new();
         for (name, digest) in SHARDS {

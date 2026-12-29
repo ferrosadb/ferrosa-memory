@@ -4,53 +4,22 @@
 //! FP16 export and `ORT_DYLIB_PATH` naming an ONNX Runtime library.
 
 mod needs_model {
+    use model_http::testing::{Program, required};
     use serde_json::{Value, json};
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
 
     struct Server {
-        process: Child,
-        url: String,
+        program: Program,
         client: reqwest::blocking::Client,
     }
 
-    impl Drop for Server {
-        fn drop(&mut self) {
-            if self.process.try_wait().expect("child status").is_none() {
-                self.process.kill().expect("stop the server");
-                self.process.wait().expect("reap the server");
-            }
-        }
-    }
-
-    fn required(variable: &str) -> String {
-        std::env::var(variable).unwrap_or_else(|_| panic!("{variable} is not set"))
-    }
-
     impl Server {
-        /// Start the server and read its log until the model is loaded.
         fn start() -> Self {
-            let mut process = Command::new(env!("CARGO_BIN_EXE_ferrosa-gliner-server"))
-                .args(["--listen", "127.0.0.1:0", "--model-name", "gliner"])
-                .args(["--model", &required("GLINER_MODEL_DIR")])
-                .args(["--onnxruntime", &required("ORT_DYLIB_PATH")])
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("start the server");
-            let mut url = None;
-            let log = BufReader::new(process.stderr.take().expect("the log"));
-            for line in log.lines() {
-                let line = line.expect("a line of the log");
-                if let Some((_, rest)) = line.split_once("listening on ") {
-                    url = rest.split(' ').next().map(str::to_owned);
-                }
-                if line.contains("model loaded") {
-                    break;
-                }
-            }
+            let model = required("GLINER_MODEL_DIR");
+            let runtime = required("ORT_DYLIB_PATH");
+            let args = ["--model-name", "gliner", "--model", &model];
+            let args = [&args[..], &["--onnxruntime", &runtime]].concat();
             Self {
-                process,
-                url: url.expect("the server gave up before listening"),
+                program: Program::start(env!("CARGO_BIN_EXE_ferrosa-gliner-server"), &args),
                 client: reqwest::blocking::Client::new(),
             }
         }
@@ -58,8 +27,8 @@ mod needs_model {
         fn ask(&self, text: &str, labels: &[&str], relations: Value) -> (Vec<Value>, Vec<Value>) {
             let body = json!({"model": "gliner", "text": text, "labels": labels,
                 "relations": relations});
-            let url = format!("{}/v1/ner", self.url);
-            let reply = self.client.post(url).json(&body).send().unwrap();
+            let request = self.client.post(self.program.url("/v1/ner"));
+            let reply = request.json(&body).send().unwrap();
             assert_eq!(reply.status(), 200);
             let reply: Value = reply.json().unwrap();
             let list = |name: &str| reply[name].as_array().expect("always a list").clone();

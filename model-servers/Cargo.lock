@@ -649,6 +649,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrosa-kev-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "model-engine",
+ "model-http",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "ferrosa-qrranker-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "model-engine",
+ "model-http",
+ "reqwest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
