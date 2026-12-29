@@ -15,11 +15,12 @@
 //!   selected entity, and **skips** any whose content hash changed since
 //!   propose (TOCTOU guard, URS-FORGET-006). It then writes ONE
 //!   [`ForgetJournalEntry`] for every survivor, recording each one's prior
-//!   state, *before* mutating — conditionally, keyed by the token, which is
+//!   state and authority scores, *before* mutating — conditionally, keyed by the token, which is
 //!   what spends the token. It then retracts (default, reversible) or
 //!   hard-deletes each entity with its edges and derived rows, marks the
 //!   journal `completed` and writes an audit row.
-//! - [`restore`] reverses a retraction via [`crate::entity::restore_entity`].
+//! - [`restore`] reverses a retraction via [`crate::entity::restore_entity`],
+//!   and puts the authority scores back (see the `authority` module).
 //! - [`recover_unfinished_forgets`] rolls every journal left `in_progress` by a
 //!   crash forward to the end: the journal row is the commitment point
 //!   (Q-RET-04/05).
@@ -108,6 +109,10 @@
 //! the lease has no token or expiry: its lease is judged from `updated_at`
 //! (the insert, while its confirm still runs), and a claim from the null
 //! token matches it. Such a confirm renews nothing, so it is not fenced.
+
+mod authority;
+
+pub use authority::LoweredAuthority;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -243,6 +248,7 @@ pub struct ConfirmResult {
     pub skipped: Vec<SkippedItem>,
     pub restorable_until: Option<jiff::Timestamp>,
     pub forget_id: Uuid,
+    pub authority: LoweredAuthority,
 }
 
 // ─── Content hashing ──────────────────────────────────────────────
@@ -717,6 +723,7 @@ pub async fn confirm(
         }
     }
 
+    authority::record(storage, ctx, &mut targets).await?;
     let journal = journal_entry(ctx, &token, &targets, mode, reason, actor, now)?;
     redeem(storage, ctx, &journal).await?;
 
@@ -739,6 +746,7 @@ pub async fn confirm(
         lease.renew(storage, ctx, jiff::Timestamp::now()).await?;
         delete_shared_copies(storage, ctx, &targets).await?;
     }
+    let authority = authority::lower(storage, ctx, &targets).await?;
     storage
         .forget_journal_update_status(
             ctx,
@@ -757,6 +765,7 @@ pub async fn confirm(
         skipped,
         restorable_until: restorable.then_some(restorable_until),
         forget_id: journal.forget_id,
+        authority,
     })
 }
 
@@ -899,6 +908,7 @@ async fn screen_candidate(
         object_id: entity.entity_id,
         session_id: entity.session_id,
         prior_state: Some(entity.state),
+        prior_authority: None,
     }))
 }
 
@@ -1126,7 +1136,8 @@ async fn delete_facts_and_derived(
 ///
 /// The retract's marks are cleared first (edges, `SUPERSEDES`, facts), so
 /// each comes back exactly as it was, timestamps and strengths included
-/// (`restore ∘ retract = id`, MEM-04). Then [`crate::entity::restore_entity`]
+/// (`restore ∘ retract = id`, MEM-04), and the authority scores the forget
+/// lowered are put back. Then [`crate::entity::restore_entity`]
 /// puts the state back and drops the retraction record, last, so a restore
 /// that crashes part way is retried from the start. The derived stores the
 /// retract cleared are derived again from the source data, not restored.
@@ -1148,10 +1159,35 @@ pub async fn restore(
 ) -> anyhow::Result<bool> {
     complete_pending_forgets_of(storage, ctx, entity_id, purge_days, now).await?;
     let Some(rec) = storage.retraction_get_latest(ctx, entity_id).await? else {
-        return Ok(false);
+        return finish_older_restore(storage, ctx, entity_id).await;
     };
     set_retracted(storage, ctx, rec.session_id, entity_id, None).await?;
+    let forget_id = Some(rec.forget_id);
+    authority::put_back(storage, ctx, rec.session_id, entity_id, forget_id).await?;
     crate::entity::restore_entity(storage, ctx, entity_id).await
+}
+
+/// Put back the scores of an entry that an earlier release restored without
+/// them, which left it hidden from search. `false` when there is no such entry.
+async fn finish_older_restore(
+    storage: &(impl Storage + ?Sized),
+    ctx: &TenantContext,
+    entity_id: Uuid,
+) -> anyhow::Result<bool> {
+    if !authority::left_forgotten(storage, ctx, entity_id).await? {
+        return Ok(false);
+    }
+    // A hard forget leaves the scores of an entry that is gone.
+    let Some(owner) = storage.entity_find_session(ctx, entity_id).await? else {
+        return Ok(false);
+    };
+    match storage.entity_get_by_id(ctx, owner, entity_id).await? {
+        Some(entity) if entity.state.is_retrievable() => {
+            authority::put_back(storage, ctx, owner, entity_id, None).await?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Roll forward every unfinished forget journal that names `entity_id`.
@@ -1215,6 +1251,10 @@ struct JournalTarget {
     /// it was recorded.
     #[serde(default)]
     prior_state: Option<String>,
+    /// The scores the forget lowers. Absent in journals written before they
+    /// were recorded.
+    #[serde(default)]
+    prior_authority: Option<authority::PriorAuthority>,
 }
 
 impl From<&ParsedTarget> for JournalTarget {
@@ -1224,6 +1264,7 @@ impl From<&ParsedTarget> for JournalTarget {
             object_id: t.object_id.to_string(),
             session_id: t.session_id.to_string(),
             prior_state: t.prior_state.as_ref().map(ToString::to_string),
+            prior_authority: t.prior_authority.clone(),
         }
     }
 }
@@ -1440,6 +1481,7 @@ pub(crate) struct ParsedTarget {
     pub(crate) object_id: Uuid,
     pub(crate) session_id: Uuid,
     prior_state: Option<MemoryState>,
+    prior_authority: Option<authority::PriorAuthority>,
 }
 
 /// Decode a journal's `target_ids`. Any malformed part is an error: only
@@ -1466,6 +1508,7 @@ pub(crate) fn decode_targets(target_ids: &str) -> anyhow::Result<Vec<ParsedTarge
                     .as_deref()
                     .map(crate::entity::parse_memory_state)
                     .transpose()?,
+                prior_authority: t.prior_authority,
             })
         })
         .collect()
@@ -1871,6 +1914,9 @@ async fn endpoint_retrievable(
     let entity = crate::item_locator::find_entity(storage, ctx, session_id, entity_id).await?;
     Ok(entity.is_some_and(|entity| entity.state.is_retrievable()))
 }
+
+#[cfg(test)]
+mod authority_tests;
 
 #[cfg(test)]
 mod tests {

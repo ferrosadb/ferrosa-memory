@@ -1848,7 +1848,7 @@ fn stats_tools() -> &'static [ToolFactory] {
         |_types: &Value| {
             ToolDef {
                 name: "restore_forgotten".into(),
-                description: "Reverse a retraction: restore a soft-forgotten entity to its prior memory state so it is recalled again. Also takes the id of a forgotten passage of a monitored folder, which is then read from its file again. Works only for retract-mode forgets that have not yet been purged (within retract_purge_days); hard deletes are irreversible. Note: edges removed at forget time are not auto-recreated in v1.\n\nCALL WHEN: the user wants to undo a forget / bring back a retracted memory.\nCost: ~10ms.".into(),
+                description: "Reverse a retraction: restore a soft-forgotten entity to its prior memory state so it is recalled again. Also takes the id of a forgotten passage of a monitored folder, which is then read from its file again. Works only for retract-mode forgets that have not yet been purged (within retract_purge_days); hard deletes are irreversible. Its links, facts and search ranking come back with it.\n\nCALL WHEN: the user wants to undo a forget / bring back a retracted memory.\nCost: ~10ms.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
