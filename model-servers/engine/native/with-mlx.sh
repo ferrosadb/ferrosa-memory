@@ -1,8 +1,8 @@
 #!/bin/sh
 # Run cargo against an installed MLX instead of compiling MLX from source.
 #
-#     pip install mlx==0.32.2
-#     export MLX_ROOT="$(python3 -c 'import mlx.core as m, pathlib; print(pathlib.Path(m.__file__).parent)')"
+#     python3 -m pip install --no-deps --target ~/.local/share/mlx-0.32.2 mlx-metal==0.32.2
+#     export MLX_ROOT=~/.local/share/mlx-0.32.2/mlx
 #     engine/native/with-mlx.sh build --release --features metal
 #
 # All arguments go to cargo. Run it inside model-servers. The binaries load
@@ -14,7 +14,7 @@ fail() {
     exit 1
 }
 
-: "${MLX_ROOT:?set it to the mlx directory of the Python package mlx 0.32.2}"
+: "${MLX_ROOT:?set it to the mlx directory of the Python package mlx-metal 0.32.2}"
 root=$(cd "$MLX_ROOT" && pwd -P)
 header="$root/include/mlx/version.h"
 [ -f "$root/lib/libmlx.dylib" ] && [ -f "$root/lib/mlx.metallib" ] && [ -f "$header" ] ||
