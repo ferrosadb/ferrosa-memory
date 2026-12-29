@@ -1383,6 +1383,15 @@ pub trait Storage: Send + Sync {
         event: &TemporalEvent,
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
+    /// Store a temporal event unless one with its key exists. Returns the
+    /// `valid_until` of the one that is stored now, so callers that race to
+    /// store it go on with the same time.
+    fn temporal_put_if_absent(
+        &self,
+        ctx: &TenantContext,
+        event: &TemporalEvent,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<jiff::Timestamp>>> + Send;
+
     /// Get the current (valid_until IS NULL) fact for an entity.
     fn temporal_get_current(
         &self,
@@ -5011,6 +5020,25 @@ pub mod mock {
             });
             events.push(event.clone());
             Ok(())
+        }
+
+        async fn temporal_put_if_absent(
+            &self,
+            _ctx: &TenantContext,
+            event: &TemporalEvent,
+        ) -> anyhow::Result<Option<jiff::Timestamp>> {
+            let mut events = self.temporal_events.lock().await;
+            let stored = events.iter().find(|e| {
+                e.tenant_id == event.tenant_id
+                    && e.entity_id == event.entity_id
+                    && e.event_time == event.event_time
+                    && e.event_id == event.event_id
+            });
+            if let Some(stored) = stored {
+                return Ok(stored.valid_until);
+            }
+            events.push(event.clone());
+            Ok(event.valid_until)
         }
 
         async fn temporal_get_current(

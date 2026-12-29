@@ -91,8 +91,9 @@ async fn put_current_fact(
 /// quoted: the text stays in one place, and forgetting the replaced entity for
 /// good leaves no copy of it here.
 ///
-/// Writes nothing twice: a repeat after a partial failure rewrites the first
-/// fact in place and reuses the second.
+/// Writes nothing twice, neither in a repeat after a partial failure nor when
+/// several servers record the same replacement at once: the first fact is
+/// stored once, and the key of the second follows from it.
 pub async fn record_replacement(
     storage: &(impl Storage + ?Sized),
     ctx: &TenantContext,
@@ -113,7 +114,10 @@ pub async fn record_replacement(
         source_session: replaced.session_id,
         confidence: replaced.confidence,
     };
-    storage.temporal_put(ctx, &first).await?;
+    let ended = storage
+        .temporal_put_if_absent(ctx, &first)
+        .await?
+        .unwrap_or(now);
 
     let current = match storage.temporal_get_current(ctx, entity_id).await? {
         Some(fact) if fact.fact_text == fact_text => fact,
@@ -123,8 +127,8 @@ pub async fn record_replacement(
         }
         None => {
             let fact = TemporalEvent {
-                event_time: now,
-                event_id: Uuid::now_v7(),
+                event_time: ended,
+                event_id: Uuid::new_v5(&entity_id, first.event_id.as_bytes()),
                 fact_text: fact_text.to_string(),
                 supersedes_id: Some(first.event_id),
                 valid_until: None,
@@ -209,6 +213,36 @@ mod tests {
         let events = store.temporal_events.lock().await;
         let old = events.iter().find(|e| e.event_id == first).unwrap();
         assert!(old.valid_until.is_some());
+    }
+
+    /// Two servers that record one replacement at once both find no current
+    /// fact. What the later one stores must be the same rows.
+    #[tokio::test]
+    async fn a_replacement_recorded_twice_at_once_is_one_history() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let entity = Uuid::new_v4();
+        let replaced = EntityEntry {
+            tenant_id: ctx.tenant_id,
+            entity_id: Uuid::new_v4(),
+            created_at: jiff::Timestamp::now(),
+            ..Default::default()
+        };
+        let mut histories = Vec::new();
+        for _ in 0..2 {
+            record_replacement(&store, &ctx, entity, "new text", Uuid::nil(), &replaced)
+                .await
+                .unwrap();
+            let current = get_current_fact(&store, &ctx, entity).await.unwrap();
+            let current = current.expect("a current fact");
+            histories.push((current.event_time, current.event_id));
+            // The second has not seen what the first stored last.
+            let mut facts = store.temporal_events.lock().await;
+            assert_eq!(facts.len(), 2);
+            facts.retain(|fact| fact.event_id != current.event_id);
+        }
+        assert_eq!(histories[0], histories[1]);
+        assert_eq!(store.edges.lock().await.len(), 1, "one SUPERSEDES edge");
     }
 
     #[tokio::test]
