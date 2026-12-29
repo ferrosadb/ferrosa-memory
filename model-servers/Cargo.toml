@@ -1,5 +1,5 @@
 [workspace]
-members = ["compat/fxhash", "gliner", "http"]
+members = ["compat/fxhash", "gliner", "http", "kev-loader"]
 resolver = "3"
 
 [workspace.package]
@@ -12,6 +12,7 @@ publish = false
 fxhash = { path = "compat/fxhash" }
 
 [workspace.dependencies]
+kev-loader = { path = "kev-loader" }
 model-http = { path = "http" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
