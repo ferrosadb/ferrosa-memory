@@ -3,10 +3,15 @@
 # such a test fails and names what is missing.
 #
 #   needs_model   model weights and a runtime library on this machine
+#   needs_tagger  the same for GLiNER, and weights for its relation tagger
 [profile.default]
-default-filter = "not test(needs_model)"
+default-filter = "not test(needs_model) and not test(needs_tagger)"
 
 [profile.needs_model]
 default-filter = "test(needs_model)"
 # One model in memory at a time.
+test-threads = 1
+
+[profile.needs_tagger]
+default-filter = "test(needs_tagger)"
 test-threads = 1

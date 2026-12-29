@@ -73,8 +73,8 @@ curl -s http://127.0.0.1:8791/v1/ner -H 'content-type: application/json' -d '{
     {"label": "organization", "text": "Café Müller", "score": 0.9967396855354309, "start": 15, "end": 28}
   ],
   "relations": [
-    {"name": "works for", "slot": 0, "role": "head", "text": "Zoë", "score": 0.997285008430481, "start": 0, "end": 4},
-    {"name": "works for", "slot": 0, "role": "tail", "text": "Café Müller", "score": 0.9954082369804382, "start": 15, "end": 28}
+    {"name": "works for", "slot": 0, "role": "head", "text": "Zoë", "score": 0.997285008430481, "start": 0, "end": 4, "source": "gliner"},
+    {"name": "works for", "slot": 0, "role": "tail", "text": "Café Müller", "score": 0.9954082369804382, "start": 15, "end": 28, "source": "gliner"}
   ],
   "latency_ms": 121
 }
@@ -85,6 +85,8 @@ curl -s http://127.0.0.1:8791/v1/ner -H 'content-type: application/json' -d '{
 - A relation takes one to eight roles with any names. It is returned only when
   every role is filled and there is no doubt which filler belongs to it.
 - `slot` tells instances of one relation apart.
+- `source` says what found the relation. It is `gliner`, or `tagger` if you add
+  the [relation tagger](gliner/README.md#the-relation-tagger).
 
 | Limit | |
 |---|---|
@@ -96,7 +98,8 @@ curl -s http://127.0.0.1:8791/v1/ner -H 'content-type: application/json' -d '{
 
 A token is a short word or a piece of a longer one. Prose stays far below the
 token limits, also with 64 labels. [`gliner/README.md`](gliner/README.md) says
-more about relations, long texts, data in a text and other GLiNER exports.
+more about relations, long texts, data in a text, other GLiNER exports and the
+optional relation tagger.
 
 ## Kev
 
@@ -355,5 +358,8 @@ export GLINER_MODEL_DIR=$PWD/gliner2.5 ORT_DYLIB_PATH=/opt/homebrew/lib/libonnxr
 export KEV_DIR=$PWD/kev-q4 QRRANKER_DIR=$PWD/qrranker
 engine/native/with-mlx.sh nextest run --release --features metal --profile needs_model
 ```
+
+The profile `needs_tagger` tests GLiNER together with the relation tagger. It
+needs `RELATION_TAGGER`, the path of a tagger file, besides the first two.
 
 [`NOTICE`](NOTICE) credits the models and the code this was adapted from.

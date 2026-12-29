@@ -115,3 +115,28 @@ fn another_export_needs_a_name_of_its_own() {
     let log = refused(&["--model", "x", "--checksums", "y"]);
     assert!(log.contains("--model-name"), "{log}");
 }
+
+#[test]
+fn a_bad_tagger_file_is_named() {
+    let dir = export();
+    let model = dir.path().to_str().unwrap();
+    let file = dir.path().join("tagger.json");
+    let tagger = file.to_str().unwrap();
+    let sha256 = "0".repeat(64);
+    let args = ["--model", model, "--tagger", tagger];
+    let args = [&args[..], &["--tagger-sha256", &sha256]].concat();
+    let log = refused(&args);
+    assert!(log.contains(tagger), "{log}");
+    std::fs::write(&file, "{}").unwrap();
+    let log = refused(&args);
+    assert!(log.contains(tagger) && log.contains(&sha256), "{log}");
+}
+
+#[test]
+fn the_tagger_needs_a_checksum() {
+    let args = ["--model", "x", "--tagger", "y"];
+    let log = refused(&args);
+    assert!(log.contains("--tagger-sha256"), "{log}");
+    let log = refused(&[&args[..], &["--tagger-sha256", "12"]].concat());
+    assert!(log.contains("64 hexadecimal digits"), "{log}");
+}

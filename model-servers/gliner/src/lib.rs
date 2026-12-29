@@ -10,6 +10,7 @@
 //! | [`runtime`] | finding and loading the ONNX Runtime library |
 //! | [`engine`] | the two GLiNER architectures behind one call |
 //! | [`extract`] | what the model found, turned into entities and relations |
+//! | [`tagger`] | relations from grammar, when the operator adds its weights |
 //! | [`service`] | requests, limits and replies |
 //! | [`windows`] | what the model reads at once, counted in tokens |
 
@@ -18,4 +19,5 @@ pub mod extract;
 pub mod files;
 pub mod runtime;
 pub mod service;
+pub mod tagger;
 pub mod windows;

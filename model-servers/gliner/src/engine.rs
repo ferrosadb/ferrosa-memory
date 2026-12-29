@@ -22,13 +22,28 @@ pub struct Found {
     pub unread: Vec<Range>,
 }
 
-/// A loaded model.
+/// What finds the spans of a request.
+pub trait Model: 'static {
+    /// Every span found for the labels and for each relation's roles.
+    ///
+    /// # Errors
+    ///
+    /// The request is over a limit in tokens, or inference failed.
+    fn mentions(
+        &mut self,
+        text: &str,
+        labels: &[String],
+        relations: &[Relation],
+    ) -> Result<Found, Failure>;
+}
+
+/// A loaded GLiNER model.
 pub struct Engine {
-    model: Model,
+    network: Network,
     reader: Reader,
 }
 
-enum Model {
+enum Network {
     Boundary(Box<BoundaryEngine>),
     Span(Box<SpanEngine>),
 }
@@ -42,33 +57,30 @@ impl Engine {
     /// ONNX Runtime refused a file, or inference would not run on the CPU.
     pub fn load(export: &Export, threads: usize) -> Result<Self> {
         runtime::check_device()?;
-        let model = match export.architecture() {
+        let network = match export.architecture() {
             Architecture::Boundary => {
                 let config = BoundaryConfig::new(export.root())
                     .with_precision(gliner25_rs::Precision::Fp16)
                     .with_execution(gliner25_rs::ExecutionMode::Standard)
                     .with_intra_threads(threads)
                     .eager_heads();
-                Model::Boundary(Box::new(BoundaryEngine::new(config)?))
+                Network::Boundary(Box::new(BoundaryEngine::new(config)?))
             }
             Architecture::Span => {
                 let config = SpanConfig::new(export.root())
                     .with_precision(gliner2_rs::Precision::Fp16)
                     .with_execution(gliner2_rs::ExecutionMode::Standard)
                     .with_intra_threads(threads);
-                Model::Span(Box::new(SpanEngine::new(config)?))
+                Network::Span(Box::new(SpanEngine::new(config)?))
             }
         };
         let reader = Reader::open(export.root())?;
-        Ok(Self { model, reader })
+        Ok(Self { network, reader })
     }
+}
 
-    /// Every span the model found for the labels and for each relation's roles.
-    ///
-    /// # Errors
-    ///
-    /// The request is over a limit in tokens, or inference failed.
-    pub fn mentions(
+impl Model for Engine {
+    fn mentions(
         &mut self,
         text: &str,
         labels: &[String],
@@ -81,9 +93,9 @@ impl Engine {
             .iter()
             .map(|r| SchemaTask::Relations(r.name.clone(), r.roles.clone()));
         let tasks: Vec<_> = entities.into_iter().chain(relations).collect();
-        match &mut self.model {
-            Model::Boundary(engine) => boundary(engine, &self.reader, text, &tasks),
-            Model::Span(engine) => {
+        match &mut self.network {
+            Network::Boundary(engine) => boundary(engine, &self.reader, text, &tasks),
+            Network::Span(engine) => {
                 self.reader.check_whole(text, &tasks)?;
                 let mentions = span(engine, text, tasks).map_err(|error| failure(&error))?;
                 Ok(Found {
