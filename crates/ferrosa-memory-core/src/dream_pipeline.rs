@@ -3834,13 +3834,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streaming_links_cross_every_tile_and_old_edge_limit() {
+    async fn streaming_links_cross_every_tile_and_stay_limited_per_name() {
         let storage = MockStorage::default();
         let ctx = ctx();
         let session = Uuid::new_v4();
         let count = 260;
-        // 47 identical rows span the old 1,000-edge limit. The other
-        // candidates are orthogonal, including across tile boundaries.
+        // 47 identical rows would have a link for each of 1,081 pairs. The
+        // other candidates are orthogonal, including across tile boundaries.
         for i in 0..count {
             let mut vector = vec![0.0f32; count];
             vector[if i >= count - 47 { count - 1 } else { i }] = 1.0;
@@ -3880,7 +3880,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(written, 47 * 46 / 2);
+        assert_eq!(written, 47 * 8 - 36);
         let edges = storage
             .typed_edge_list_session(&ctx, session)
             .await

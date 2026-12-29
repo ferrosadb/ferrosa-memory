@@ -144,19 +144,31 @@ A failed call is never read as "nothing found".
 When you forget a message, what Dream made from it goes at once: chunks, vectors,
 claims, facts that only this message supports, and every index row that cites it.
 Index rows about a speaker, place, day or topic are written again from the messages
-that are left. Two things stay on purpose:
+that are left. If Dream is working on the message at that moment, the run clears what
+it wrote from it before it ends. If the server is stopped in between, the next run
+does.
 
-- The name of something the message mentioned, when it was found by extraction. One
-  row stands for the name in every message. It loses the message's text.
-- The place of the message in the list of recent relationships. It holds two ids and
-  no text.
+One row stands for a name in every message that mentions it, and one link for two
+names that occur together:
+
+- A name goes when no message is left that mentions it, and a link between two names
+  when none is left that mentions both.
+- Otherwise it stays, without the text of the forgotten message, and cites one of the
+  others.
+- A name also stays, without that text, if you published it or linked it to something
+  yourself.
+
+A `retract` keeps the message itself and its own links hidden, so that `restore` can
+bring them back. Dream then derives the rest again.
 
 ## Links
 
 Two sources that mention the same name get a link, each with at most eight sources
 before and after it. A name in every note of a long session thus does not cost a
-link for each pair of notes. `search` with the `datalog_frontier` does not follow
-Dream's links, so turning Dream on does not change it.
+link for each pair of notes. With an embedding server, names that are spelled
+differently but mean nearly the same are linked too, each to its eight nearest at
+most. `search` with the `datalog_frontier` does not follow Dream's links, so turning
+Dream on does not change it.
 
 ## Ontology
 

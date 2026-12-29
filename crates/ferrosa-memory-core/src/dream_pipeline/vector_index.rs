@@ -1,5 +1,6 @@
-//! Exact cosine radius join, indexed by disjoint spherical caps. A cache miss
-//! always causes additional work, never a missing pair.
+//! The nearest names of each name within a cosine radius, indexed by disjoint
+//! spherical caps. A cache miss always causes additional work, never a missing
+//! pair. The links grow with the names, not with their pairs.
 use super::*;
 use rusqlite::{Connection, params};
 use tokio::sync::mpsc;
@@ -7,7 +8,9 @@ use tokio::sync::mpsc;
 pub(super) const SCHEMA:&str="
 CREATE TABLE vectors(id BLOB PRIMARY KEY,v BLOB,d INTEGER,cap INTEGER,dirty INTEGER,digest BLOB) WITHOUT ROWID;
 CREATE INDEX caps ON vectors(d,cap,id);
-CREATE INDEX dimensions ON vectors(d,id);";
+CREATE INDEX dimensions ON vectors(d,id);
+CREATE TABLE near(id BLOB PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE linked(src BLOB,dst BLOB,PRIMARY KEY(src,dst)) WITHOUT ROWID;";
 
 // If both normalized vectors lie less than (90° - arccos(threshold))/2
 // from different signed axes, the triangle inequality precludes a match.
@@ -80,51 +83,143 @@ pub(super) struct Counts {
     pub matched: usize,
 }
 
+/// A name in the join, with its vector.
+struct Name {
+    id: Uuid,
+    vector: Vec<f32>,
+    dimensions: i64,
+    cap: i64,
+}
+
+impl Name {
+    /// From the columns `id,v,d,cap`.
+    fn read(row: &rusqlite::Row<'_>) -> Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            vector: decode(row.get_ref(1)?.as_blob()?),
+            dimensions: row.get(2)?,
+            cap: row.get(3)?,
+        })
+    }
+}
+
+/// Another name that is alike enough, and whether it changed since the last run.
+struct Match {
+    id: Uuid,
+    weight: f64,
+    dirty: bool,
+}
+
+/// Every name whose vector is at least `threshold` like that of `name`.
+fn alike(
+    c: &Connection,
+    name: &Name,
+    threshold: f64,
+    stats: &mut Counts,
+    mut found: impl FnMut(Match) -> Result<()>,
+) -> Result<()> {
+    let sql = if name.cap == 0 {
+        "SELECT id,v,dirty FROM vectors WHERE d=?1 AND ?2=0 AND id<>?3"
+    } else {
+        "SELECT id,v,dirty FROM vectors WHERE d=?1 AND cap IN (0,?2) AND id<>?3"
+    };
+    let mut others = c.prepare_cached(sql)?;
+    let mut rows = others.query(params![name.dimensions, name.cap, name.id])?;
+    while let Some(row) = rows.next()? {
+        stats.compared += 1;
+        let weight = cosine_similarity(&name.vector, &decode(row.get_ref(1)?.as_blob()?));
+        if weight >= threshold && weight.is_finite() {
+            stats.matched += 1;
+            found(Match {
+                id: row.get(0)?,
+                weight,
+                dirty: row.get(2)?,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Keep `new` among the [`links::NEIGHBORS`] best in `best`. Equal weights
+/// are ordered by id, so a run picks the same ones again.
+fn keep_best(best: &mut Vec<Match>, new: Match) {
+    let better = |m: &Match| {
+        m.weight.total_cmp(&new.weight).is_gt() || (m.weight == new.weight && m.id < new.id)
+    };
+    let place = best.partition_point(better);
+    best.insert(place, new);
+    best.truncate(links::NEIGHBORS as usize);
+}
+
+/// Link the pair unless the other end has linked it already. Returns whether
+/// anyone still reads the links.
+fn link(
+    c: &Connection,
+    tx: &mpsc::Sender<Result<links::Link>>,
+    name: Uuid,
+    other: &Match,
+) -> Result<bool> {
+    let (src, dst) = (name.min(other.id), name.max(other.id));
+    let new = c
+        .prepare_cached("INSERT OR IGNORE INTO linked VALUES(?,?)")?
+        .execute([src, dst])?;
+    if new == 0 {
+        return Ok(true);
+    }
+    let link = links::Link {
+        src,
+        dst,
+        entity: None,
+        weight: other.weight,
+    };
+    Ok(tx.blocking_send(Ok(link)).is_ok())
+}
+
+/// Link every changed name to the names most like it, and to those that have
+/// it among the names most like them.
 pub(super) fn compare(
     c: &Connection,
     tx: &mpsc::Sender<Result<links::Link>>,
     threshold: f64,
 ) -> Result<Counts> {
     let mut stats = Counts::default();
-    let mut outer = c.prepare("SELECT id,v,d,cap FROM vectors WHERE dirty ORDER BY id")?;
-    let mut rows = outer.query([])?;
+    let mut changed = c.prepare("SELECT id,v,d,cap FROM vectors WHERE dirty ORDER BY id")?;
+    let mut rows = changed.query([])?;
+    let mut near = c.prepare("INSERT OR IGNORE INTO near VALUES(?)")?;
     while let Some(row) = rows.next()? {
         if tx.is_closed() {
-            break;
+            return Ok(stats);
         }
         stats.dirty += 1;
-        let id: Uuid = row.get(0)?;
-        let left = decode(row.get_ref(1)?.as_blob()?);
-        let d: i64 = row.get(2)?;
-        let axis: i64 = row.get(3)?;
-        let sql = if axis == 0 {
-            "SELECT id,v,dirty FROM vectors WHERE d=?1 AND (?2=0) AND (dirty=0 OR id>?3)"
-        } else {
-            "SELECT id,v,dirty FROM vectors WHERE d=?1 AND cap IN (0,?2) AND (dirty=0 OR id>?3)"
-        };
-        let mut q = c.prepare_cached(sql)?;
-        let mut matches = q.query(params![d, axis, id])?;
-        while let Some(r) = matches.next()? {
-            let other: Uuid = r.get(0)?;
-            if other == id {
-                continue;
+        let name = Name::read(row)?;
+        let mut best = Vec::new();
+        alike(c, &name, threshold, &mut stats, |other| {
+            if !other.dirty {
+                near.execute([other.id])?;
             }
-            let right = decode(r.get_ref(1)?.as_blob()?);
-            stats.compared += 1;
-            let weight = cosine_similarity(&left, &right);
-            if weight >= threshold && weight.is_finite() {
-                stats.matched += 1;
-                if tx
-                    .blocking_send(Ok(links::Link {
-                        src: id.min(other),
-                        dst: id.max(other),
-                        entity: None,
-                        weight,
-                    }))
-                    .is_err()
-                {
-                    return Ok(stats);
-                }
+            keep_best(&mut best, other);
+            Ok(())
+        })?;
+        for other in &best {
+            if !link(c, tx, name.id, other)? {
+                return Ok(stats);
+            }
+        }
+    }
+    // An unchanged name can have a changed one among its best now.
+    let mut unchanged =
+        c.prepare("SELECT id,v,d,cap FROM vectors WHERE id IN (SELECT id FROM near) ORDER BY id")?;
+    let mut rows = unchanged.query([])?;
+    while let Some(row) = rows.next()? {
+        let name = Name::read(row)?;
+        let mut best = Vec::new();
+        alike(c, &name, threshold, &mut stats, |other| {
+            keep_best(&mut best, other);
+            Ok(())
+        })?;
+        for other in best.iter().filter(|other| other.dirty) {
+            if !link(c, tx, name.id, other)? {
+                return Ok(stats);
             }
         }
     }
@@ -191,6 +286,36 @@ mod tests {
         }
         Ok(())
     }
+    /// Every name links to the eight most like it, whichever of them changed.
+    #[test]
+    fn names_that_are_alike_link_to_the_nearest_only() -> Result<()> {
+        // All within the radius, spread over an arc.
+        let vs: Vec<Vec<f32>> = (0..100)
+            .map(|i| {
+                let angle = (i * 37 % 100) as f32 * 0.004;
+                vec![angle.cos(), angle.sin()]
+            })
+            .collect();
+        let nearest = |i: usize| {
+            let mut others: Vec<usize> = (0..vs.len()).filter(|j| *j != i).collect();
+            let weight = |j: &usize| cosine_similarity(&vs[i], &vs[*j]);
+            others.sort_by(|a, b| weight(b).total_cmp(&weight(a)).then(a.cmp(b)));
+            others.truncate(8);
+            others
+        };
+        for changed in [0, 60, 99, 100] {
+            let picks = (0..vs.len()).flat_map(|i| nearest(i).into_iter().map(move |j| (i, j)));
+            let want: BTreeSet<_> = picks
+                .filter(|(i, j)| *i >= changed || *j >= changed)
+                .map(|(i, j)| (i.min(j), i.max(j)))
+                .collect();
+            let (_, got) = run(&vs, 0.82, changed)?;
+            assert_eq!(got, want, "from {changed}");
+            assert!(got.len() <= 8 * vs.len());
+        }
+        Ok(())
+    }
+
     #[test]
     fn separated_caps_need_no_cross_comparisons() -> Result<()> {
         let mut vs: Vec<_> = (0..512)
@@ -202,7 +327,7 @@ mod tests {
             .collect();
         vs.push(vs[0].clone());
         let (stats, got) = run(&vs, 0.82, 0)?;
-        assert_eq!(stats.compared, 1);
+        assert_eq!(stats.compared, 2, "once from each end of the one pair");
         assert_eq!(got, BTreeSet::from([(0, 512)]));
         Ok(())
     }
