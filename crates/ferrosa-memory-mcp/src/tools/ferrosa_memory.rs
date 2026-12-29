@@ -1631,6 +1631,22 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// The config holds the database password. Provisioning rewrites it, and
+    /// a second run, which has nothing to write, closes it as well.
+    #[cfg(unix)]
+    #[test]
+    fn provision_tenant_keeps_the_config_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let (directory, _, cli) = provision_dir(None);
+        let config = PathBuf::from(cli.config.clone().unwrap());
+        for run in ["rewritten", "unchanged"] {
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+            provision_tenant(&cli).unwrap();
+            assert_eq!(mode_of(&config), 0o600, "{run}");
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     /// An auth file that exists but cannot be read is an error. It used to
     /// read as "absent" (`.ok()`), so provisioning generated fresh
     /// credentials and wrote them over the existing file.

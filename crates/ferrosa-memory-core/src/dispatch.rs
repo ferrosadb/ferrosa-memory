@@ -16223,6 +16223,27 @@ mod tests {
         );
     }
 
+    /// An edge once left an empty row for its end in its own session. The
+    /// locator can list that one first.
+    #[tokio::test]
+    async fn get_returns_the_entity_and_not_an_empty_row_of_its_id() {
+        let store = MockStorage::new();
+        let ctx = test_ctx();
+        let entity_id = Uuid::new_v4();
+        for name in ["", "Programming Rust", ""] {
+            let entry = crate::types::EntityEntry {
+                tenant_id: ctx.tenant_id,
+                entity_id,
+                session_id: Uuid::new_v4(),
+                entity_name: name.into(),
+                ..Default::default()
+            };
+            store.entity_put(&ctx, &entry).await.unwrap();
+        }
+        let result = unwrap_tool_result(call_get(&store, &ctx, entity_id).await.unwrap());
+        assert_eq!(result["item"]["entity_name"], "Programming Rust");
+    }
+
     #[tokio::test]
     async fn get_returns_a_document_chunk_by_id_alone() {
         let store = MockStorage::new();

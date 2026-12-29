@@ -4760,11 +4760,12 @@ pub mod mock {
         ) -> anyhow::Result<Option<Uuid>> {
             let global = crate::scope::tenant_global_session_uuid(ctx.tenant_id);
             let entities = self.entities.lock().await;
+            // The empty row of an edge's end has no name, and is not the entity.
             Ok(entities
                 .iter()
                 .filter(|e| e.tenant_id == ctx.tenant_id && e.entity_id == entity_id)
-                .map(|e| e.session_id)
-                .min_by_key(|session_id| *session_id != global))
+                .min_by_key(|e| (e.entity_name.is_empty(), e.session_id != global))
+                .map(|e| e.session_id))
         }
 
         async fn entity_update_state(
