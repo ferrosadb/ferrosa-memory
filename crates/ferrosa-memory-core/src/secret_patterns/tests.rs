@@ -223,7 +223,7 @@ fn assigned_values_are_found_whole_in_every_form() {
 }
 
 #[test]
-fn quoted_values_honour_escapes_and_unterminated_runs_to_the_end() {
+fn quoted_values_honour_escapes_and_unterminated_ends_with_its_line() {
     assert_eq!(
         found(r#"{"password": "a \"b\" c", "x": 1}"#),
         vec![r#"a \"b\" c"#]
@@ -231,8 +231,15 @@ fn quoted_values_honour_escapes_and_unterminated_runs_to_the_end() {
     assert_eq!(found("PASSWORD = 'it''s mine' rest"), vec!["it''s mine"]);
     assert_eq!(
         found("password: \"open ended\nnext line"),
-        vec!["open ended\nnext line"]
+        vec!["open ended"]
     );
+    assert_eq!(found("password: \"two\nlines\" x"), vec!["two\nlines"]);
+    for quotes in ["\"\"\"", "'''"] {
+        let text = format!("password = {quotes}a \"b\"\n\nc{quotes}\nnext");
+        assert_eq!(found(&text), vec!["a \"b\"\n\nc"], "{text}");
+        let text = format!("password = {quotes}open\nnext");
+        assert_eq!(found(&text), vec!["open"], "{text}");
+    }
     assert_eq!(
         found("PASSWORD = $$dollar quoted$$ x"),
         vec!["dollar quoted"]
@@ -247,6 +254,66 @@ fn an_unquoted_json_value_ends_at_the_next_field() {
         found(r#"{"password": hunter two, "user": "bob"}"#),
         vec!["hunter two"]
     );
+}
+
+#[test]
+fn a_key_in_emphasis_is_a_key() {
+    for text in [
+        "**Password**: hunter two",
+        "**Password:** hunter two",
+        "`password`: hunter two",
+    ] {
+        assert!(found(text)[0].ends_with("hunter two"), "{text}");
+    }
+}
+
+/// Paths, addresses and long names have the shape of a mixed-case key.
+#[test]
+fn names_are_no_keys_and_a_key_among_names_is() {
+    for text in [
+        "in /Volumes/Archive/Projects2026/Harbor/plans/crane",
+        "https://example.com/wiki/Projects2026/HarborCranePlansOverview",
+        "call handleIncomingWebSocketConnectionV2Retry first",
+        "2026-12-29-Meeting-Notes-Harbor-Project-v2",
+        "tests/snapshots/T2_x86_64_unknown_linux_gnu_Archive",
+    ] {
+        assert_eq!(found(text), Vec::<&str>::new(), "{text}");
+    }
+    let key = "Zx9Qw3Er5Ty7Ui9Op1As3Df5Gh7Jk9Lz2Xc4";
+    let text = format!("/Volumes/Archive/Projects/Harbor/plans/documents/crane/lifting/{key}");
+    assert!(found(&text).iter().any(|found| found.ends_with(key)));
+    assert!(
+        found(&format!(
+            "x {}/K7MDENG/{}",
+            "wJalrXUtnFEMI", "bPxRfiCYEXAMPLEKEY"
+        ))
+        .len()
+            == 1
+    );
+}
+
+#[test]
+fn a_mention_of_a_key_block_does_not_take_the_rest() {
+    let first = ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat();
+    let text = format!("A file with\n{first}\nis a key.\n\nMore text.\n");
+    assert_eq!(found(&text), vec![first.as_str()]);
+    let body = "MIIEpAIBAAKCAQEAabcd";
+    let text = format!("{first}\nProc-Type: 4,ENCRYPTED\n\n{body}\n{body}\nMore text.\n");
+    let want = text.replace("\nMore text.\n", "");
+    assert_eq!(found(&text), vec![want.as_str()]);
+}
+
+/// A caller may drop or narrow a value. What is in the rest is still found.
+#[test]
+fn a_judged_value_hides_nothing_behind_it() {
+    let text = "token: see password: hunter two, then postgres://app:pw12345@db/x";
+    let first = text.find("see").unwrap();
+    let got = find_judged(text, |value| (value.start != first).then_some(value));
+    let got: Vec<&str> = got.iter().map(|f| &text[f.start..f.end]).collect();
+    assert_eq!(got, ["hunter two, then postgres://app:pw12345@db/x"]);
+    let got = find_judged(text, |_| None);
+    assert_eq!(got.len(), 1);
+    assert_eq!(&text[got[0].start..got[0].end], "pw12345");
 }
 
 /// A pattern that marks its secret (`s`) leaves the context readable.
