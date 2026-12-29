@@ -21,8 +21,7 @@ fail without their requirement.
   missing.
 - A test that needs something the default run cannot provide goes in a module
   named for the requirement: `needs_cluster`, `needs_auth_node`,
-  `needs_loopback_net`, `needs_tmux`, `needs_object_store`, `needs_db_restart`,
-  `needs_embed_server`, or `slow`. Each has a profile in `.config/nextest.toml`
+  `needs_loopback_net`, `needs_db_restart`, `needs_embed_server`, or `slow`. Each has a profile in `.config/nextest.toml`
   that runs exactly its tests (`cargo nextest run --profile needs_loopback_net`).
 - Without its requirement, the test FAILS naming the missing variable
   (`TestClusterConfig::from_env_or_panic` for the test cluster).

@@ -39,8 +39,7 @@ cargo nextest run -p ferrosa-memory-core
 Tests run through [cargo-nextest](https://nexte.st). A test that needs
 something the default run cannot provide lives in a module named for the
 requirement: `needs_cluster`, `needs_auth_node`, `needs_loopback_net`,
-`needs_tmux`, `needs_object_store`, `needs_db_restart`, `needs_embed_server`,
-or `slow`. The default profile in `.config/nextest.toml` leaves those out; each
+`needs_db_restart`, `needs_embed_server`, or `slow`. The default profile in `.config/nextest.toml` leaves those out; each
 has a profile of the same name that runs exactly its tests:
 
 ```bash

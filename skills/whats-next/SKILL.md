@@ -77,7 +77,7 @@ Supporting reference: `../defer/references/deferred-work-conventions.md`.
 ## Examples
 ```
 /whats-next
-/whats-next ~/src/ferrosa-suite/ferrosa --limit 10
+/whats-next ~/src/ferrosa --limit 10
 /whats-next --global
 ```
 

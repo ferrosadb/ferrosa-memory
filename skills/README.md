@@ -33,14 +33,14 @@ somebody made by hand from a checkout. Two rules follow:
 - **Edit here first.** The installed copy is downstream of this tree, not a peer. A copy
   that is older *here* than on a machine silently downgrades that machine the next time
   somebody copies this tree over it.
-- **Compare mirrors by hash, never by eye.** Other trees carry copies of these skills (a
-  research catalog, usually symlinked into `~/.claude/skills` and `~/.codex/skills`, and
-  other worktrees of this repo at older commits). Hash every file on both sides
+- **Compare mirrors by hash, never by eye.** Other trees carry copies of these skills (your
+  own catalog, symlinked into `~/.claude/skills` or `~/.codex/skills`, or another
+  worktree of this repo at an older commit). Hash every file on both sides
   (`shasum -a 256`) and compare the lists; a skill directory one side lacks is drift
   too.
 
-Other programs vendor `memory-session-start/` verbatim and pin it by hash, so a change
-here also means updating their pins.
+The plugins under [`plugin/`](../plugin/README.md) carry byte-identical copies of the three
+memory skills, and a test fails when they differ, so a change here means copying it there.
 
 ## Skills
 

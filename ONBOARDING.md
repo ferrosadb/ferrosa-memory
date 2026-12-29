@@ -10,19 +10,19 @@ Use this prompt with an LLM agent:
 onboard me using ONBOARDING.md
 ```
 
-The agent must read this file, ask the questions in Phase 0, then execute only the steps that match the user's machine, preferred runtime, and agent harness. The agent must not assume credentials, ports, data paths, or whether Docker/Podman is available.
+The agent must read this file, ask the questions in Phase 0, then execute only the steps that match the user's machine, preferred runtime, and agent harness. The agent must not assume credentials, ports, or data paths.
 
 ---
 
 ## Agent rules for this onboarding
 
 1. **Ask first, then act.** Ask the Phase 0 questions before running setup commands.
-2. **Do not delete data.** Never run `docker compose down -v`, `podman compose down -v`, `rm -rf`, `git clean`, or volume cleanup unless the user explicitly asks for destructive reset.
+2. **Do not delete data.** Never run `rm -rf`, `git clean`, or any other data cleanup unless the user explicitly asks for destructive reset.
 3. **Prefer public repos.** Clone from the public repositories unless the user gives alternate remotes.
 4. **Keep secrets out of chat.** Ask users to set API keys and passwords in environment/config files; do not ask them to paste secrets into the conversation.
-5. **Verify each layer.** Source checkout, build, containers, HTTP health, MCP tools, and agent harness integration each need separate verification.
-6. **Record decisions.** If the harness supports memory/notes, save only stable decisions: install directory, container runtime, exposed ports, and selected agent integrations.
-7. **Verify persistent mounts before diagnosing missing data.** For the full local compose stack, node data must be mounted from `~/data/ferrosa-memory/node1`, `~/data/ferrosa-memory/node2`, and `~/data/ferrosa-memory/node3`. If `19042-19044` are served by CI/test containers or `.runtime/` data directories, stop and fix the runtime wiring before searching for or restoring data.
+5. **Verify each layer.** Source checkout, build, database, HTTP health, MCP tools, and agent harness integration each need separate verification.
+6. **Record decisions.** If the harness supports memory/notes, save only stable decisions: install directory, ports, and selected agent integrations.
+7. **Check which database and tenant you are reading before diagnosing missing data.** Memories live in the database the config's `contact_points` name, under one tenant id. A different node, or a different tenant id, looks exactly like an empty memory. Confirm both before searching for or restoring data.
 8. **Preserve schema migration order and data.** Follow `AGENTS.md`: every schema change needs an ordered version bump and an automatic migration. A database at version `N` must upgrade to version `M` by applying every migration in sequence, and migrations must preserve or transform old rows rather than dropping, damaging, or orphaning them.
 
 ---
@@ -32,18 +32,16 @@ The agent must read this file, ask the questions in Phase 0, then execute only t
 Ask these before setup:
 
 1. **Operating system:** macOS, Linux, or WSL2?
-2. **Deployment mode:** native binaries, Docker Compose, Podman Compose, or no preference? For a minimal local setup, native binaries with local filesystem storage are enough; S3/MinIO is optional.
-3. **Container runtime, if using containers:** Docker, Podman, neither, or no preference?
-4. **Install directory:** where should the repos live? Default: `~/src/ferrosa-suite`.
-5. **Data directory:** where should persistent Ferrosa data live? Default: `~/data/ferrosa-memory`.
+2. **Install type:** the prebuilt release, or a source checkout?
+3. **Transport:** stdio (each agent starts its own server) or HTTP (one server that several agents share, and what the hooks in Phase 12 need)?
+4. **Source directory, for a source checkout:** where should the repos live? Default: `~/src`.
+5. **Ferrosa database:** is one already running, and at what address? If not, Phase 3 installs one on this machine.
 6. **Embedding layer:** should semantic/vector search use local Nomic embeddings via Ollama? If skipped, lexical/phonetic search still works but semantic recall will be degraded.
 7. **Ports:** are these available?
-   - MCP/workbench: `18765`
-   - Viz: `18766`
-   - CQL nodes: `19042`, `19043`, `19044`
-   - Graph HTTP: `17474`, `17475`, `17476`
-   - Bolt: `17687`, `17688`, `17689`
-   - MinIO, full stack only: `19000`, `19001`
+   - MCP over HTTP: `18765`
+   - Viz, if enabled: `18766`
+   - Ferrosa CQL: `9042`
+   - Ferrosa graph: `7474` (HTTP) and `7687` (Bolt)
 8. **Agent harnesses to configure:** Hermes, Claude Desktop/Claude Code, Codex, or all three?
 9. **Should the setup use local default credentials for a single-user dev stack?** If no, pause and ask the user to provide their preferred auth policy out-of-band.
 10. **Should the agent build from source now, or only write setup commands for the user to run?**
@@ -51,7 +49,7 @@ Ask these before setup:
 If the user is unsure, recommend:
 
 ```text
-Native binaries + local filesystem storage for the quickest single-user setup, Docker Compose for the full 3-node/S3-like dev stack, Nomic embeddings enabled when semantic search quality matters, Hermes first, then Claude/Codex MCP configs.
+The prebuilt release over HTTP with a local single-node database, Nomic embeddings enabled when semantic search quality matters, and hooks installed for the harness you use most first.
 ```
 
 ---
@@ -83,7 +81,7 @@ That is all it installs. It takes no flags; `FERROSA_MEMORY_VERSION` pins a rele
 If the user already cloned `ferrosa-memory`, use the repo-local setup script from that checkout — the right path for contributors, local development, and anyone following instructions from inside the repository. It builds the MCP binary by default, installs/restarts the macOS LaunchAgent when available, writes Codex/Claude/Hermes/Pi hook wrappers, patches supported harness config files (or drops the Pi extension), and verifies the default MCP tool list includes `ingest`:
 
 ```bash
-cd ~/src/ferrosa-suite/ferrosa-memory
+cd ~/src/ferrosa-memory
 ./setup.sh --harness auto
 ```
 
@@ -116,46 +114,32 @@ is supplied):
   --mcp-user ferrosa_user --mcp-password "$FERROSA_MEMORY_MCP_PASSWORD"
 ```
 
-Manual clone/update remains available for contributors:
+Clone, or update an existing clone:
 
 ```bash
-mkdir -p ~/src/ferrosa-suite
-cd ~/src/ferrosa-suite
-
-git clone https://github.com/ferrosadb/ferrosa.git ferrosa
+mkdir -p ~/src
+git clone https://github.com/ferrosadb/ferrosa-memory.git ~/src/ferrosa-memory
 # If it already exists:
-git -C ferrosa fetch --all --prune
-
-# FERROSA_MEMORY_GIT: the clone URL of the repository this guide came from.
-git clone "$FERROSA_MEMORY_GIT" ferrosa-memory
-# If it already exists:
-git -C ferrosa-memory fetch --all --prune
+git -C ~/src/ferrosa-memory fetch --all --prune
 ```
 
 Verification:
 
 ```bash
-git -C ~/src/ferrosa-suite/ferrosa remote -v
-git -C ~/src/ferrosa-suite/ferrosa-memory remote -v
-git -C ~/src/ferrosa-suite/ferrosa status --short --branch
-git -C ~/src/ferrosa-suite/ferrosa-memory status --short --branch
+git -C ~/src/ferrosa-memory remote -v
+git -C ~/src/ferrosa-memory status --short --branch
 ```
-
-Expected remotes: `https://github.com/ferrosadb/ferrosa.git` for `ferrosa`, and
-`$FERROSA_MEMORY_GIT` for `ferrosa-memory`.
 
 ---
 
 ## Phase 2 — Prerequisites
 
-Check tools:
+The quick install needs only `curl`. A source checkout needs the rest. Check tools:
 
 ```bash
 rustc --version
 cargo --version
 git --version
-docker --version || podman --version
-docker compose version || podman compose version
 curl --version
 python3 --version
 ```
@@ -164,11 +148,9 @@ Install missing prerequisites with the OS package manager. Do not invent one-siz
 
 ---
 
-## Phase 3 — Choose runtime mode
+## Phase 3 — Install the binaries
 
-### Option A: minimal native binaries
-
-Use this for the smallest single-user setup. It avoids Compose and S3-compatible object storage. Run Ferrosa Database and Ferrosa Memory directly from the prebuilt binaries: `setup.sh` installs the database under `~/.ferrosa`, and `scripts/install.sh` installs Ferrosa Memory under `~/.ferrosa-memory`.
+Run Ferrosa Database and Ferrosa Memory directly from their prebuilt binaries. The database installer puts the database under `~/.ferrosa`, and `scripts/install.sh` puts Ferrosa Memory under `~/.ferrosa-memory`.
 
 ```bash
 ~/.ferrosa/bin/ferrosa --version
@@ -182,122 +164,70 @@ curl -fsSL https://www.ferrosa.ai/install.sh | bash -s -- --service --no-passwor
 curl -fsSL https://raw.githubusercontent.com/ferrosadb/ferrosa-memory/main/scripts/install.sh | bash
 ```
 
-The memory installer does not install the harness hooks. To install them — or
-to reinstall them after switching harnesses — run the hook installer from a
-source checkout:
-
-```bash
-git clone https://github.com/ferrosadb/ferrosa-memory.git
-cd ferrosa-memory
-python3 scripts/install-agent-hooks.py --harness auto --mcp-url http://127.0.0.1:18765/mcp
-```
-
-A native setup still needs a Ferrosa node listening on CQL and graph ports, plus a Ferrosa Memory config pointing at those ports. The database installer writes its config at `~/.ferrosa/config/ferrosa.toml`; the memory installer writes `~/.ferrosa-memory/config/ferrosa-memory.toml`. Keep data under the user-selected data directory, for example:
-
-```text
-~/data/ferrosa-memory/native/node1
-~/data/ferrosa-memory/native/memory
-```
-
-Native mode is enough for local onboarding, MCP tool testing, and agent harness integration. Use the Compose stack when you need the full three-node cluster shape, MinIO/S3-like object storage, or operational testing.
-
-Contributors who need a from-source build can clone the repositories (Phase 1 `git clone` block) and run `cargo build --release` inside each, but the onboarding flow does not require it.
-
-### Option B: full Compose development stack
-
-Use this when you want the three-node Ferrosa cluster plus MinIO and the same port layout used by development docs.
+For a source checkout, run `cargo build --release -p ferrosa-memory-mcp -p fmem-cli` in it and use `target/release/` in place of `~/.ferrosa-memory/bin/` below.
 
 ---
 
-## Phase 4 — Build Ferrosa Database image
+## Phase 4 — Check the database
 
-From the Ferrosa repo:
-
-```bash
-cd ~/src/ferrosa-suite/ferrosa
-docker build -t ferrosa-memory-node:latest .
-```
-
-For Podman:
+`--service` starts the database now and at every login, listening for CQL on `localhost:9042`. Confirm it accepts connections before going further:
 
 ```bash
-cd ~/src/ferrosa-suite/ferrosa
-podman build -t ferrosa-memory-node:latest .
+nc -z -w 2 127.0.0.1 9042 && echo "cql: listening"
 ```
 
-Verification:
-
-```bash
-docker image inspect ferrosa-memory-node:latest --format 'image={{.Id}} created={{.Created}}' \
-  || podman image inspect ferrosa-memory-node:latest --format 'image={{.Id}} created={{.Created}}'
-```
+To use a Ferrosa node on another machine, skip the local install and put its address in `contact_points` in Phase 5.
 
 ---
 
-## Phase 5 — Configure Ferrosa Memory runtime files
+## Phase 5 — Configure Ferrosa Memory
 
-The development compose file is in:
+The installer wrote `~/.ferrosa-memory/config/ferrosa-memory.toml`, which serves stdio against `localhost:9042`. If the user chose stdio, check its `contact_points`, connect the agents with `~/.ferrosa-memory/bin/fmem harness setup`, run `~/.ferrosa-memory/bin/fmem doctor`, and go to Phase 7. Phases 6 and 8 to 12 are for HTTP.
 
-```text
-~/src/ferrosa-suite/ferrosa-memory/docker-compose.yml
-```
-
-It expects runtime config under:
-
-```text
-~/src/ferrosa-suite/ferrosa-memory/.runtime/
-```
-
-Generate the local runtime files before starting Compose:
+For HTTP, create an auth file. It maps each user to the tenant their memories are stored under:
 
 ```bash
-cd ~/src/ferrosa-suite/ferrosa-memory
-scripts/init-runtime.sh
+cp ~/.ferrosa-memory/share/http-auth-single-tenant.toml ~/.ferrosa-memory/config/http-auth.toml
+chmod 600 ~/.ferrosa-memory/config/http-auth.toml
 ```
 
-The generated `.runtime/ferrosa-memory-http-podman.toml` is designed for the repository compose file's `network_mode: host` MCP service:
+Edit the copy. Replace `tenant_id`: use the id in `~/.ferrosa-memory/config/ferrosa-memory.tenant-id` if this memory already ran over stdio, or a new one from `uuidgen`. Replace the seeded `ferrosa_user` password, which is published in the template; the file explains how to make the digest. The examples below use the seeded user name and password, so substitute your own.
 
-- MCP/workbench bound to loopback on `127.0.0.1:18765`
-- CQL contact points `127.0.0.1:19042`, `127.0.0.1:19043`, `127.0.0.1:19044`
-- `agent_memory` keyspace
-- file-backed local HTTP auth via `.runtime/http-auth.toml`
-- viz disabled by default for HTTP mode
+Then change the `[server]` section of `~/.ferrosa-memory/config/ferrosa-memory.toml`:
 
-Do not commit `.runtime/` secrets.
+```toml
+[server]
+transport = "http"
+bind_addr = "127.0.0.1"      # loopback only, so TLS is not required
+http_port = 18765
+auth_file = "/Users/you/.ferrosa-memory/config/http-auth.toml"
+# no tenant_id here: with HTTP the tenant comes from the auth file
+```
+
+A server that other machines reach needs TLS: start from `~/.ferrosa-memory/share/ferrosa-memory-http.toml` instead.
+
+The graph viewer is off by default. To turn it on, set `enabled = true`, `port = 18766` and `tenant_id` under `[viz]`. It has no authentication and binds to loopback only.
+
+Do not commit the auth file or put its password in the conversation.
 
 ---
 
-## Phase 6 — Start Ferrosa Memory stack
+## Phase 6 — Start Ferrosa Memory
 
-Docker:
-
-```bash
-cd ~/src/ferrosa-suite/ferrosa-memory
-scripts/init-runtime.sh
-make build-podman
-docker compose build ferrosa-memory-mcp
-docker compose up -d
-```
-
-Podman:
+In the foreground:
 
 ```bash
-cd ~/src/ferrosa-suite/ferrosa-memory
-scripts/init-runtime.sh
-make build-podman
-podman compose build ferrosa-memory-mcp
-podman compose up -d
+~/.ferrosa-memory/bin/ferrosa-memory-mcp
 ```
+
+To run it as a service on Linux, use `systemd/ferrosa-memory.service` from a source checkout as a `--user` unit. On macOS, `./setup.sh --config ~/.ferrosa-memory/config/ferrosa-memory.toml` in a source checkout installs a LaunchAgent.
 
 Expected local endpoints:
 
 ```text
-Ferrosa Memory MCP/workbench: http://127.0.0.1:18765/
 Ferrosa Memory MCP JSON-RPC: http://127.0.0.1:18765/mcp
-Ferrosa Memory viz:          http://127.0.0.1:18766/viz
-Ferrosa CQL node 1:          127.0.0.1:19042
-Ferrosa CQL node 2:          127.0.0.1:19043
-Ferrosa CQL node 3:          127.0.0.1:19044
+Ferrosa Memory viz:          http://127.0.0.1:18766/viz   (only when enabled)
+Ferrosa CQL:                 127.0.0.1:9042
 ```
 
 Health checks:
@@ -305,26 +235,9 @@ Health checks:
 ```bash
 curl -fsS http://127.0.0.1:18765/healthz/live && echo
 curl -fsS http://127.0.0.1:18765/healthz/ready && echo
+# only when viz is enabled:
 curl -fsS http://127.0.0.1:18766/viz | head -c 64 && echo
 ```
-
-Container checks:
-
-```bash
-docker compose ps || podman compose ps
-```
-
-Expected DB services:
-
-```text
-node1 healthy
-node2 healthy
-node3 healthy
-minio healthy
-ferrosa-memory-mcp running/healthy
-```
-
-If MCP is run as a standalone host-network container instead of compose, preserve the existing topology and verify with container inspect before changing it.
 
 ---
 
@@ -373,7 +286,7 @@ Success criteria:
 
 - `/healthz/live` returns `ok`.
 - `/healthz/ready` returns `ready`.
-- `/viz` returns HTML.
+- `/viz` returns HTML, when viz is enabled.
 - `tools/list` includes memory tools.
 - Compact `tools/list` includes `edge` for typed edge creation and `turn_chain` for captured-turn traversal.
 - `get_stats` returns JSON, not a timeout.
@@ -804,24 +717,18 @@ The full-corpus loader writes `heartbeat.json`, `progress.json`, and `load.log` 
 
 | Symptom | First checks |
 |---|---|
-| `curl :18765` fails | Is the MCP container running? Is it host-networked or port-mapped? Is the config HTTP or HTTPS? |
+| `curl :18765` fails | Is `ferrosa-memory-mcp` running with `transport = "http"`? Is `http_port` 18765? Is the config HTTP or HTTPS? |
 | `ready` fails but `live` works | Check CQL contact points, auth, and node health. |
-| `get_stats` times out | Check all three Ferrosa nodes, recent replay/OOM logs, and CQL read timeouts. |
+| `get_stats` times out | Check every Ferrosa node, recent replay/OOM logs, and CQL read timeouts. |
 | All tools return 504 immediately after restart | ANN index cold-load: Ferrosa rebuilds its vector index in memory before serving queries. With a large entity store this takes several minutes. Wait and retry. |
 | `ingest` reports success but entities are missing on retrieval | `ferrosa_user` is missing `MODIFY` on `agent_memory.entity_store` (or another write-path table) — writes are silently dropped. Restore grants by re-applying the role DDL as a superuser (`ferrosa_admin`): `cqlsh -u ferrosa_admin -f ddl/100_roles.cql`, or the minimal fix `GRANT MODIFY ON agent_memory.entity_store TO ferrosa_user;`. The startup runner re-asserts all grants automatically **only when `FERROSA_AUTH_ENABLED=true`** and an admin credential is configured — set both and restart so the idempotent grant pass converges. Prefer re-running `ddl/100_roles.cql` over the blunt `GRANT ALL PERMISSIONS ON KEYSPACE … `, which also grants the deliberately-ungranted graph-owned tables. See BUG-M-002 / BUG-F-002 in BUGS.md. |
-| `/health` fails | `/health` is an alias of `/healthz/live`; check whether the listener is HTTP or HTTPS, host-networked or port-mapped, and whether a proxy/tunnel is intercepting the host/port. Prefer `127.0.0.1` for bind-specific local stacks. |
+| `/health` fails | `/health` is an alias of `/healthz/live`; check whether the server speaks HTTP or HTTPS, and whether a proxy/tunnel is intercepting the host/port. Prefer `127.0.0.1` for bind-specific local stacks. |
 | Claude/Codex cannot see tools | Verify the harness MCP config path and restart the harness. |
 | Hermes tools list is stale | Run `/reload-mcp` in a new session after fmem health is green. |
-| Bridge container cannot reach `localhost:19042` | Use host networking for MCP or change CQL contact points to container-routable names. |
+| A server in a container cannot reach `localhost:9042` | Use host networking, or change the CQL contact points to names the container can route to. |
 | Viz blank or unhelpful | Open `http://127.0.0.1:18766/viz`, wait for the query to finish, then use the detail view. |
 
-Log commands:
-
-```bash
-docker compose logs --tail=100 node1 node2 node3 ferrosa-memory-mcp
-# or
-podman compose logs --tail=100 node1 node2 node3 ferrosa-memory-mcp
-```
+Memory logs are in `~/.ferrosa-memory/logs/`, or in `FERROSA_MEMORY_DEBUG_LOG_DIR` when it is set.
 
 Never run destructive cleanup as part of troubleshooting unless the user explicitly asks for a reset.
 
@@ -831,26 +738,16 @@ Never run destructive cleanup as part of troubleshooting unless the user explici
 
 Onboarding is complete when:
 
-- Repos are cloned or updated from public remotes.
-- Ferrosa Database node image exists.
-- Ferrosa Memory stack is running.
-- `/healthz/live`, `/healthz/ready`, and `/viz` work.
+- The Ferrosa database accepts CQL connections.
+- For stdio, `fmem doctor` exits 0.
+- For HTTP, `/healthz/live` and `/healthz/ready` work, and `/viz` does when it is enabled.
 - At least one selected harness can list Ferrosa Memory MCP tools.
 - `get_stats` succeeds.
 - A small ingest + content-only retrieval example succeeds. Without embeddings,
   its query diagnostics report `embedding_status` as `unavailable` or `failed`
   and semantic ANN ranking is treated as unavailable.
-- The user knows where data is persisted and how to stop/start without deleting volumes.
+- The user knows where data is persisted and how to stop and start the server without deleting it.
 
-Safe stop/start commands:
+Stopping `ferrosa-memory-mcp` is always safe: memories live in the database. Back up `~/.ferrosa-memory/config/`, which holds the tenant id they are stored under.
 
-```bash
-cd ~/src/ferrosa-suite/ferrosa-memory
-docker compose stop
-docker compose start
-# or
-podman compose stop
-podman compose start
-```
-
-Do **not** use `down -v` unless intentionally deleting data.
+Do **not** delete the database's data directory unless intentionally deleting data.

@@ -60,7 +60,7 @@ Statuses: `triage` → `ready` → `in_progress` → `complete` (or `blocked`,
    - `created_by` — who filed it (`deferred:manual`, `deferred:hook`, an agent name).
    - `priority` 1–100 (default 50; blockers and prerequisites higher), `assignee`,
      `skills` for domain tags, `parents` for prerequisites.
-   - **`origin`** — `agent` unless a *person* typed the request. The Work tab separates
+   - **`origin`** — `agent` unless a *person* typed the request. Board views separate
      a person's own work from what agents file; claiming `human` for an agent's
      finding buries the person's own tasks.
 4. **Confirm the id and title back in one line.** That id is how the work is found
@@ -85,7 +85,7 @@ Statuses: `triage` → `ready` → `in_progress` → `complete` (or `blocked`,
 ```
 mcp__forge__task_create(title="repair the quarantined system_schema.columns node",
                         body="Found while …; repro: `cqlsh -e 'DESCRIBE system_schema.columns'`",
-                        workspace_path="/Users/me/src/ferrosa-suite/ferrosa-memory",
+                        workspace_path="/Users/me/src/ferrosa-memory",
                         workspace_kind="repo", created_by="deferred:manual",
                         priority=70, origin="agent")
 

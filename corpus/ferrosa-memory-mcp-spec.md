@@ -123,7 +123,7 @@ The design is grounded in the following papers, grouped by the architectural con
 The server supports two transport modes:
 
 - **stdio** — default for Claude Code local usage (`~/.claude/settings.json` entry)
-- **HTTP + SSE** — for remote / multi-user deployment, compatible with Claude.ai connectors and the Ferrosa DBaaS control plane
+- **HTTP + SSE** — for remote / multi-user deployment, compatible with Claude.ai connectors
 
 Authentication uses HTTP Basic (same credentials as CQL) in HTTP mode; stdio mode inherits the process owner's credentials.
 
