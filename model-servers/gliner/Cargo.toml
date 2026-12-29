@@ -24,6 +24,7 @@ ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dy
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokenizers = { version = "1.0", default-features = false, features = ["convert", "normalizers", "regex", "unigram"] }
 
 [dev-dependencies]
 model-http = { workspace = true, features = ["testing"] }

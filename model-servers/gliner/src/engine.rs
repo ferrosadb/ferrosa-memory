@@ -1,10 +1,12 @@
 //! The two GLiNER architectures behind one call.
-use crate::extract::{Mention, Relation};
+use crate::extract::{Mention, Range, Relation};
 use crate::files::{Architecture, Export};
 use crate::runtime;
+use crate::windows::Reader;
 use anyhow::Result;
 use gliner2_rs::{InferenceParams, SpanConfig, SpanEngine};
-use gliner25_rs::{BoundaryConfig, BoundaryEngine, BoundaryParams, Chunker};
+use gliner25_rs::chunker::{merge, remap};
+use gliner25_rs::{BoundaryConfig, BoundaryEngine, BoundaryParams, SchemaTask};
 use model_http::Failure;
 
 /// Lowest score a span may have. Callers filter further by score.
@@ -13,8 +15,20 @@ const THRESHOLD: f32 = 0.3;
 /// The group name both engines give to entity spans.
 pub const ENTITIES: &str = "entities";
 
+/// What a model made of one text.
+pub struct Found {
+    pub mentions: Vec<Mention>,
+    /// Stretches the model was not given.
+    pub unread: Vec<Range>,
+}
+
 /// A loaded model.
-pub enum Engine {
+pub struct Engine {
+    model: Model,
+    reader: Reader,
+}
+
+enum Model {
     Boundary(Box<BoundaryEngine>),
     Span(Box<SpanEngine>),
 }
@@ -28,87 +42,105 @@ impl Engine {
     /// ONNX Runtime refused a file, or inference would not run on the CPU.
     pub fn load(export: &Export, threads: usize) -> Result<Self> {
         runtime::check_device()?;
-        Ok(match export.architecture() {
+        let model = match export.architecture() {
             Architecture::Boundary => {
                 let config = BoundaryConfig::new(export.root())
                     .with_precision(gliner25_rs::Precision::Fp16)
                     .with_execution(gliner25_rs::ExecutionMode::Standard)
                     .with_intra_threads(threads)
                     .eager_heads();
-                Self::Boundary(Box::new(BoundaryEngine::new(config)?))
+                Model::Boundary(Box::new(BoundaryEngine::new(config)?))
             }
             Architecture::Span => {
                 let config = SpanConfig::new(export.root())
                     .with_precision(gliner2_rs::Precision::Fp16)
                     .with_execution(gliner2_rs::ExecutionMode::Standard)
                     .with_intra_threads(threads);
-                Self::Span(Box::new(SpanEngine::new(config)?))
+                Model::Span(Box::new(SpanEngine::new(config)?))
             }
-        })
+        };
+        let reader = Reader::open(export.root())?;
+        Ok(Self { model, reader })
     }
 
     /// Every span the model found for the labels and for each relation's roles.
     ///
     /// # Errors
     ///
-    /// Inference failed.
+    /// The request is over a limit in tokens, or inference failed.
     pub fn mentions(
         &mut self,
         text: &str,
         labels: &[String],
         relations: &[Relation],
-    ) -> Result<Vec<Mention>, Failure> {
-        match self {
-            Self::Boundary(engine) => boundary(engine, text, labels, relations),
-            Self::Span(engine) => span(engine, text, labels, relations),
+    ) -> Result<Found, Failure> {
+        // Entities first, then the relations in request order. The prompt
+        // depends on the order, and so do the scores.
+        let entities = (!labels.is_empty()).then(|| SchemaTask::Entities(labels.to_vec()));
+        let relations = relations
+            .iter()
+            .map(|r| SchemaTask::Relations(r.name.clone(), r.roles.clone()));
+        let tasks: Vec<_> = entities.into_iter().chain(relations).collect();
+        match &mut self.model {
+            Model::Boundary(engine) => boundary(engine, &self.reader, text, &tasks),
+            Model::Span(engine) => {
+                self.reader.check_whole(text, &tasks)?;
+                let mentions = span(engine, text, tasks).map_err(|error| failure(&error))?;
+                Ok(Found {
+                    mentions,
+                    unread: Vec::new(),
+                })
+            }
         }
-        .map_err(|error| failure(&error))
     }
 }
 
-/// Entities first, then the relations in request order. The prompt depends on
-/// the order, and so do the scores.
 fn boundary(
     engine: &mut BoundaryEngine,
+    reader: &Reader,
     text: &str,
-    labels: &[String],
-    relations: &[Relation],
-) -> Result<Vec<Mention>> {
-    use gliner25_rs::SchemaTask;
-    let entities = (!labels.is_empty()).then(|| SchemaTask::Entities(labels.to_vec()));
-    let relations = relations
-        .iter()
-        .map(|r| SchemaTask::Relations(r.name.clone(), r.roles.clone()));
-    let tasks: Vec<_> = entities.into_iter().chain(relations).collect();
+    tasks: &[SchemaTask],
+) -> Result<Found, Failure> {
     let params = BoundaryParams {
         threshold: THRESHOLD,
         ..Default::default()
     };
-    let output = engine.extract_long_with(text, &tasks, &params, Chunker::default())?;
-    let mentions = output.mentions.into_iter().map(|m| Mention {
-        task: m.task,
-        field: m.field,
-        slot: 0,
-        text: m.text,
-        score: m.score,
-        start: m.char_start,
-        end: m.char_end,
+    let plan = reader.plan(text, tasks)?;
+    let mut parts = Vec::with_capacity(plan.windows.len());
+    for window in &plan.windows {
+        let mut part = engine
+            .extract_with(window.chunk.slice(&plan.text), tasks, &params)
+            .map_err(|error| failure(&error))?;
+        remap(&mut part, &window.chunk, &plan.text);
+        parts.push(part);
+    }
+    plan.drop_cut_spans(&mut parts);
+    let output = match parts.len() {
+        1 => parts.remove(0),
+        _ => merge(parts),
+    };
+    let mentions = output.mentions.into_iter().map(|m| {
+        let (start, end) = (plan.original(m.char_start), plan.original(m.char_end));
+        Mention {
+            task: m.task,
+            field: m.field,
+            slot: 0,
+            // Offsets that do not fit give no text, and `extract::sort` reports
+            // that as an error.
+            text: text.get(start..end).unwrap_or_default().to_owned(),
+            score: m.score,
+            start,
+            end,
+        }
     });
-    Ok(mentions.collect())
+    Ok(Found {
+        mentions: mentions.collect(),
+        unread: plan.unread,
+    })
 }
 
-fn span(
-    engine: &mut SpanEngine,
-    text: &str,
-    labels: &[String],
-    relations: &[Relation],
-) -> Result<Vec<Mention>> {
-    use gliner2_rs::SchemaTask;
-    let entities = (!labels.is_empty()).then(|| SchemaTask::Entities(labels.to_vec()));
-    let relations = relations
-        .iter()
-        .map(|r| SchemaTask::Relations(r.name.clone(), r.roles.clone()));
-    let tasks: Vec<_> = entities.into_iter().chain(relations).collect();
+fn span(engine: &mut SpanEngine, text: &str, tasks: Vec<SchemaTask>) -> Result<Vec<Mention>> {
+    let tasks: Vec<_> = tasks.into_iter().map(span_task).collect();
     let params = InferenceParams {
         threshold: THRESHOLD,
         ..Default::default()
@@ -124,6 +156,24 @@ fn span(
         end: e.char_end,
     });
     Ok(mentions.collect())
+}
+
+/// The two crates have the same type each.
+fn span_task(task: SchemaTask) -> gliner2_rs::SchemaTask {
+    use gliner2_rs::SchemaTask as Span;
+    match task {
+        SchemaTask::Entities(labels) => Span::Entities(labels),
+        SchemaTask::Relations(name, roles) => Span::Relations(name, roles),
+        SchemaTask::Classifications {
+            task,
+            labels,
+            multi_label,
+        } => Span::Classifications {
+            task,
+            labels,
+            multi_label,
+        },
+    }
 }
 
 /// Both engines start a known error with a code. The rest of the message can

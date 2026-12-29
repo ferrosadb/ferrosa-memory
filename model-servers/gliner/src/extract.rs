@@ -50,6 +50,13 @@ pub struct Filler {
     pub end: usize,
 }
 
+/// A stretch of the text, as UTF-8 byte offsets, end excluded.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Range {
+    pub start: usize,
+    pub end: usize,
+}
+
 /// Split the mentions into entities and complete relations.
 ///
 /// # Errors

@@ -33,8 +33,9 @@ The programs load MLX from that directory, so keep it.
 
 ## GLiNER
 
-Needs about 2 GB of memory and ONNX Runtime 1.17 or newer. Short texts take
-around 0.1 s and 32 KiB takes 10 s or more.
+Needs 2 GB of memory for the model and up to 2 GB more for the largest requests,
+and ONNX Runtime 1.17 or newer. Short texts take around 0.1 s and 32 KiB of prose
+takes 10 s or more. The largest requests take over a minute.
 
 1. Install ONNX Runtime.
    - macOS: `brew install onnxruntime`
@@ -90,10 +91,12 @@ curl -s http://127.0.0.1:8791/v1/ner -H 'content-type: application/json' -d '{
 | Text | 32 KiB |
 | Labels, relations | 64 each |
 | One label, relation name or role | 256 bytes |
-| All of them together | 8 KiB |
+| All of them together | 1024 tokens and 8 KiB |
+| Text with labels, in all [windows](gliner/README.md#text) | 65,536 tokens |
 
-[`gliner/README.md`](gliner/README.md) says more about relations, long texts and
-other GLiNER exports.
+A token is a short word or a piece of a longer one. Prose stays far below the
+token limits, also with 64 labels. [`gliner/README.md`](gliner/README.md) says
+more about relations, long texts, data in a text and other GLiNER exports.
 
 ## Kev
 
@@ -233,8 +236,8 @@ curl -s http://127.0.0.1:8793/v1/rerank -H 'content-type: application/json' -d '
 
 - **Checksums.** It checks the SHA-256 of every model file it uses before it
   loads the model. If one does not match, it names the file and exits.
-- **Limits.** Input over a limit is refused with 413. It is never shortened or
-  split. A field the server does not know is a 400, and another model's name is
+- **Limits.** Input over a limit is refused with 413 before the model runs. It
+  is never shortened. A field the server does not know is a 400, and another model's name is
   a 404. `model` may be left out.
 - **Queue.** One request runs at a time and 32 more wait (`--queue`). When the
   queue is full the answer is 503 with `Retry-After`. A caller that gives up
