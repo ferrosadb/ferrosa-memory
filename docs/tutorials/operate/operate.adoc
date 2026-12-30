@@ -140,8 +140,8 @@ Version 0.59.2 and older used a new random tenant id each time an agent started,
 agent did not find what it had stored in an earlier session. Newer versions keep one id.
 The old entries are still in the database, but under ids that no agent uses any more.
 
-You can save them in a file. This needs `cqlsh`, which the first two lines install into a
-folder of its own. Debian and Ubuntu need the package `python3-venv` for that.
+You can save them in a file with `cqlsh`, the shell of the database. The first line installs
+https://docs.astral.sh/uv/[uv], which runs `cqlsh` with a Python of its own.
 
 [source,bash,timeout=600]
 ----
@@ -174,6 +174,8 @@ include::steps.sh[tag=stop-linux]
 ----
 include::steps.sh[tag=stop-macos]
 ----
+
+The last line waits until the database has stopped, because `launchctl` returns earlier.
 
 While the database is stopped, memory does not work, and `fmem doctor` says so after 45
 seconds:
