@@ -2,6 +2,7 @@
 {
 ...
   "skill_limit": 2,
-  "skill_min_relevance": 0.6
+  "skill_min_relevance": 0.6,
+...
 }
 Saved on the server; applies to all attached agents and survives restarts.

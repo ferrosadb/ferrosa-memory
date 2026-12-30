@@ -122,6 +122,10 @@
 | Start a record of a sub-task
 | *`depth`*, *`initial_context`*, `parent_fold_id`
 
+| `folders`
+| List the folders that are kept in memory, with their state and the files that were skipped
+| none
+
 | `history`
 | Return the facts about an entry, newest first, or the one that is current
 | *`entity_id`*

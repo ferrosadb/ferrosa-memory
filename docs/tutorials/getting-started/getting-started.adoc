@@ -230,6 +230,7 @@ the optional models.
 start. Your memories are stored under this id. *Keep this file.* With another id
 the server starts with an empty memory, although the old entries are still in the
 database.
+`config/ferrosa-memory.folders`:: The folders that you add with `fmem monitor`. None at first.
 `logs/memory-mcp.log`:: What the server reports. Look here first when something is wrong.
 `share/`:: Example configuration files.
 
