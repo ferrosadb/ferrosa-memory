@@ -1,5 +1,7 @@
 # Keep folders in memory
 
+Our tests do not run the commands on this page.
+
 `fmem monitor` keeps whole folders in memory. Point it at a folder once. From
 then on the notes, code, configuration and logs in it are found by `search`, and
 stay right as files are added, edited, renamed and deleted.

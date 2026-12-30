@@ -90,8 +90,9 @@ output. [`scripts/docs/README.md`](scripts/docs/README.md) describes the format.
 After a change to a page, to `README.md` or to something they show:
 
 ```bash
-python3 scripts/docs/doc_blocks.py lock docs/tutorials
-python3 scripts/docs/doc_blocks.py check docs/tutorials --readme README.md
+docs=(--docs docs --docs plugin --docs CONTRIBUTING.md)
+python3 scripts/docs/doc_blocks.py lock docs/tutorials "${docs[@]}"
+python3 scripts/docs/doc_blocks.py check docs/tutorials --readme README.md "${docs[@]}"
 ```
 
 To run the pages yourself, use a virtual machine that you can throw away. They install

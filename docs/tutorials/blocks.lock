@@ -38,6 +38,8 @@
     }
   },
   "untested": {
+    "docs/dream.md": 7,
+    "docs/folder-monitor.md": 3,
     "docs/mcp-2026-07-28-demo.md": 6,
     "docs/mcp-2026-07-28.md": 18,
     "plugin/README.md": 1,
