@@ -1,5 +1,7 @@
 # Dream
 
+Our tests do not run the commands on this page.
+
 Dream works through stored sessions in the background. It extracts entities and
 dates, links them, builds chunks and indexes, and writes the results next to the
 sources. Search reads those results. Every derived row names its source and the
