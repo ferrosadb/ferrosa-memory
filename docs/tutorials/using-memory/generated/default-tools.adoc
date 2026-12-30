@@ -56,7 +56,7 @@
 
 | `search`
 | Search entries, conversations, documents, facts and skills together
-| *`query`*, `candidate_limit`, `chunk_expansion`, `chunk_max_tokens`, `chunk_next`, `chunk_prev`, `cwd`, `datalog_frontier`, `datalog_frontier_edge_limit`, `datalog_frontier_max_hops`, `datalog_frontier_min_confidence`, `datalog_frontier_seed_limit`, `embedding`, `fusion_profile`, `fusion_weights`, `include_cross_session`, `limit`, `memory_kinds`, `min_score`, `offset`, `query_decomposition`, `query_embed_variants`, `query_task`, `query_variant_limit`, `query_variants`, `rerank`, `rerank_candidates`, `scope`, `skill_limit`, `skill_min_relevance`, `workspace_cwd`
+| *`query`*, `candidate_limit`, `chunk_expansion`, `chunk_max_tokens`, `chunk_next`, `chunk_prev`, `cwd`, `datalog_frontier`, `datalog_frontier_edge_limit`, `datalog_frontier_max_hops`, `datalog_frontier_min_confidence`, `datalog_frontier_seed_limit`, `embedding`, `entity_multihop`, `fusion_profile`, `fusion_weights`, `grounded`, `grounded_adaptive`, `grounded_answer`, `grounded_hops`, `include_cross_session`, `limit`, `memory_kinds`, `min_score`, `offset`, `query_decomposition`, `query_embed_variants`, `query_task`, `query_variant_limit`, `query_variants`, `rerank`, `rerank_candidates`, `retrieval_mode`, `scope`, `skill_limit`, `skill_min_relevance`, `workspace_cwd`
 
 | `set_foresight`
 | Store a fact that is true for a limited time
@@ -64,7 +64,7 @@
 
 | `stats`
 | Count what is stored
-| `scope`
+| `scope`, `view`, `workspace_hash`
 
 | `task_cancel`
 | Close a task without finishing it

@@ -43,10 +43,14 @@ def settings_table(settings: list, texts: dict) -> str:
     return "\n".join(rows + ["|==="]) + "\n"
 
 
+def help_text(words: list) -> str:
+    command = [ROOT / "bin" / "fmem", *words, "--help"]
+    return subprocess.run(command, text=True, capture_output=True, check=True).stdout
+
+
 def subcommands(words: list) -> list:
     """The (name, description) pairs that a command lists in its help."""
-    shown = subprocess.run([ROOT / "bin" / "fmem", *words, "--help"], text=True, capture_output=True, check=True)
-    lines = iter(shown.stdout.splitlines())
+    lines = iter(help_text(words).splitlines())
     if "Commands:" not in lines:
         return []
     listed = []
@@ -66,7 +70,11 @@ def command_table() -> str:
         raise SystemExit("fmem --help lists no commands")
     for name, text in commands:
         below = subcommands([name])
-        for words, meaning in [(f"{name} {n}", t) for n, t in below] or [(name, text)]:
+        listed = [(f"{name} {n}", t) for n, t in below]
+        # A command can also do something without one of its subcommands.
+        if not below or "\nArguments:\n" in help_text([name]):
+            listed.insert(0, (name, text))
+        for words, meaning in listed:
             rows += [f"| `fmem {words}`", f"| {meaning}", ""]
     return "\n".join(rows + ["|==="]) + "\n"
 

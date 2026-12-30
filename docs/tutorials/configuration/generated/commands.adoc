@@ -56,6 +56,21 @@
 | `fmem tune set`
 | Persist settings, e.g. skill_min_relevance=60% skill_limit=2
 
+| `fmem monitor`
+| Keep whole folders in memory: text files are read now and when they change
+
+| `fmem monitor list`
+| Show the folders, what is stored of them and what was skipped
+
+| `fmem monitor pause`
+| Stop reading a folder. What is stored stays and is still found
+
+| `fmem monitor resume`
+| Read a paused folder again
+
+| `fmem monitor remove`
+| Stop reading a folder and delete what is stored of it. The files stay
+
 | `fmem search`
 | Run a memory search and show what each retrieval leg contributed
 

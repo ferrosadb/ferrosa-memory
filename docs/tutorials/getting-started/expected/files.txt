@@ -5,5 +5,6 @@ logs
 share
 
 /home/you/.ferrosa-memory/config:
+ferrosa-memory.folders
 ferrosa-memory.tenant-id
 ferrosa-memory.toml
