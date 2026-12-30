@@ -39,6 +39,13 @@ search.rerank_min_candidates: With fewer results than this the judge is not aske
 search.rerank_max_candidates: The most results a search may ask the judge to sort
 search.rerank_min_score_coverage: How many results the judge must score before its order is used
 search.rerank_batch_size: How many results the judge gets at a time
+search.wordnet_dir: A folder with WordNet, to also search for synonyms and antonyms
+search.parallel_reads: `true` reads the search indexes at the same time
+search.keep_snapshot: `true` keeps the last conversation that was searched in memory for up to a minute
+search.scoped_text: `true` asks the text index only about the session that is searched
+search.turn_features: How parts of a conversation are picked and explained. `docs/dream.md` describes each name
+search.source_dates: `true` adds the date that words such as "next Friday" mean to a source
+search.rerank_replies: `true` lets direct replies to a speaker that the question names take the last places of the page
 search.fusion.ann_weight: Entries with a similar meaning
 search.fusion.context_ann_weight: Conversations with a similar meaning
 search.fusion.context_bm25_weight: Conversations with the same words
@@ -68,4 +75,13 @@ enrich.llm_model: Its name
 viz.enabled: `true` serves a web page that shows the entries and links
 viz.port: The port of that page
 viz.tenant_id: Whose memory the page shows. Required with `http`
+monitor.enabled: `false` reads none of the folders added with `fmem monitor`. What is stored from them stays searchable
+dream.enabled: `true` runs Dream, which links names and dates across stored conversations in the background
+models.reader_reasoning: How much the reader thinks before it answers, in the words its server uses
+models.reader_system_file: A file with instructions for the reader, in place of the built-in ones
+models.reader_user_file: A file with the template of the question that the reader gets
+models.extractor.base_url: The server that finds names and relations in text. Dream uses it once it is set
+models.extractor.model: The name of the model it runs
+models.extractor.revision: Change it when the server loads other weights. Dream then works through the text again
+models.extractor.api_key_file: A file that holds only the key of that server
 security.enhanced_security_mode: `true` means that two people must approve a rule before it is used
