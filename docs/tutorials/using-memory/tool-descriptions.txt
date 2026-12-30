@@ -53,6 +53,7 @@ fold: Find the summaries of finished sub-tasks that match a vector
 fold_append: Add a turn to the record of a sub-task
 fold_done: Close the record of a sub-task with a summary
 fold_start: Start a record of a sub-task
+folders: List the folders that are kept in memory, with their state and the files that were skipped
 history: Return the facts about an entry, newest first, or the one that is current
 importance: Compute how important an entry is from its age, use and past ratings
 ingest_batch: Store several entries

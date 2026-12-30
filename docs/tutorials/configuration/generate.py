@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path.home() / ".ferrosa-memory"
-SECTION = re.compile(r"^\[([a-z_.]+)\]$")
+SECTION = re.compile(r"^(?:# )?\[([a-z_.]+)\]$")
 SETTING = re.compile(r"^(# )?([a-z0-9_]+) = (.+)$")
 
 

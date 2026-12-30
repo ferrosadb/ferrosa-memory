@@ -125,6 +125,11 @@ include::expected/upgrade.txt[]
 If a new version needs other tables, the server changes them at its first start. That is
 why you made a backup.
 
+Version 0.60.0 does so. After its first start, version 0.59.2 and older no longer open the
+database, and only the backup brings you back. If several computers use one database, stop
+the older servers on all of them first. The
+link:../../releases/dream-upgrade-notes.md[upgrade notes] say what else changes.
+
 If you run an HTTP server, restart it as well. The database has its own installer.
 Run it again to upgrade the database.
 
