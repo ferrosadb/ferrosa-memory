@@ -5,7 +5,7 @@ Claude Code: ok
   server    ok           started it: it answers, and so does its database
   hooks     note         not installed (optional)
   skills    note         not installed (optional)
-  versions  ok           both are 0.59.2
+  versions  ok           both are 0.60.0
 
 Codex: ok
   config    ok           `ferrosa-memory` in /home/you/.codex/config.toml
@@ -13,6 +13,6 @@ Codex: ok
   server    ok           started it: it answers, and so does its database
   hooks     note         not installed (optional)
   skills    note         not installed (optional)
-  versions  ok           both are 0.59.2
+  versions  ok           both are 0.60.0
 
 Memory is working.
