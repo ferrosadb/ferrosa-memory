@@ -41,4 +41,13 @@ fi
 
 export MLX_ROOT="$root"
 export RUSTFLAGS="${RUSTFLAGS:-} -Clink-arg=-Wl,-rpath,$root/lib"
-exec cargo --config "paths=['$copy']" "$@"
+# The setting goes after the command. Before it, cargo keeps the setting for itself
+# and does not tell clippy and nextest, which then compile MLX from source.
+command=${1:?name a cargo command}
+shift
+if [ "$command" = nextest ]; then
+    verb=${1:?name a nextest command}
+    shift
+    exec cargo nextest "$verb" --config "paths=['$copy']" "$@"
+fi
+exec cargo "$command" --config "paths=['$copy']" "$@"
