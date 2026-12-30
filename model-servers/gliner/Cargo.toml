@@ -20,7 +20,7 @@ gliner25-rs = { git = "https://github.com/ferrosadb/gliner25-rs", rev = "279c6e3
 memchr = "2"
 model-http.workspace = true
 # Exact, because a release candidate can change its API in the next one.
-ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic", "std"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std"] }
 # Already in the tree through the tokenizer.
 regex = "1"
 serde.workspace = true
