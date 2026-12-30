@@ -17,9 +17,8 @@ fmem doctor
 # end::upgrade[]
 
 # tag::old-memories[]
-python3 -m venv ~/ferrosa-clients
-~/ferrosa-clients/bin/pip install -q cqlsh
-~/ferrosa-clients/bin/cqlsh -u ferrosa_admin -p ferrosa_admin 127.0.0.1 -e "
+curl -LsSf https://astral.sh/uv/install.sh | sh
+~/.local/bin/uvx --quiet --python 3.14 cqlsh -u ferrosa_admin -p ferrosa_admin 127.0.0.1 -e "
   SELECT tenant_id, entity_type, entity_name, context_snippet FROM agent_memory.entity_store" > ~/old-memories.txt
 # end::old-memories[]
 
@@ -28,7 +27,9 @@ systemctl --user stop ferrosa.service
 # end::stop-linux[]
 
 # tag::stop-macos[]
+database=$(launchctl print "gui/$(id -u)/com.ferrosadb.ferrosa" | awk '$1 == "pid" {print $3}')
 launchctl bootout "gui/$(id -u)/com.ferrosadb.ferrosa"
+caffeinate -w "${database:?the database was not running}"
 # end::stop-macos[]
 
 # tag::broken[]
@@ -66,7 +67,9 @@ systemctl --user stop ferrosa.service
 # end::stop-again-linux[]
 
 # tag::stop-again-macos[]
+database=$(launchctl print "gui/$(id -u)/com.ferrosadb.ferrosa" | awk '$1 == "pid" {print $3}')
 launchctl bootout "gui/$(id -u)/com.ferrosadb.ferrosa"
+caffeinate -w "${database:?the database was not running}"
 # end::stop-again-macos[]
 
 # tag::restore[]
