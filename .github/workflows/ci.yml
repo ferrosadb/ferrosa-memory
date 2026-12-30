@@ -86,7 +86,7 @@ jobs:
       # Pinned: an unpinned cargo-deny picks up whatever release is newest, so
       # a new default or lint could turn this red with no change here.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-deny@0.20.2
       # The four checks named rather than implied, over the same feature set
@@ -137,7 +137,7 @@ jobs:
           shared-key: ws-test
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: nextest
       # nextest's default profile leaves out every needs_<requirement> module.
@@ -203,7 +203,7 @@ jobs:
           shared-key: model-servers
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-nextest and cargo-deny
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: nextest,cargo-deny@0.20.2
       # Apple's own package of MLX, pinned by hash. Compiling MLX instead needs
